@@ -1,6 +1,8 @@
 # Ignore local data directories
 /data/
 /docker/
+# Local scratch (OCR dumps, page captures, one-off notes)
+/tmp/
 
 # Ignore drivers temporary files
 /drivers/
