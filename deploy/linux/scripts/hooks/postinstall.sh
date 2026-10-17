@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # postinstall.sh
 #
@@ -19,6 +20,8 @@ mkdir -p "${runtime_dir}" "${config_dir}"
 mkdir -p "${runtime_dir}/data" "${runtime_dir}/certs" "${runtime_dir}/pki/own" "${runtime_dir}/pki/private"
 mkdir -p "${runtime_dir}/drivers/builtin" "${runtime_dir}/drivers/custom"
 mkdir -p "${runtime_dir}/plugins/builtin" "${runtime_dir}/plugins/custom"
+chmod 0700 "${runtime_dir}/data" "${runtime_dir}/certs" "${runtime_dir}/pki" \
+    "${runtime_dir}/pki/own" "${runtime_dir}/pki/private"
 
 # Copy default config on first install (do not overwrite users' config).
 if [[ ! -f "${config_dir}/gateway.toml" && -f "${opt_dir}/gateway.toml" ]]; then

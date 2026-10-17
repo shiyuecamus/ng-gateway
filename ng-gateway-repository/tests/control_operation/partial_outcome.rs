@@ -1,0 +1,381 @@
+use super::*;
+
+/// Definite mixed protocol completions release claims both before and after timeout.
+#[tokio::test]
+async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = database().await?;
+    let db = fixture.connection();
+    for late in [false, true] {
+        let mut input = request(&format!("protocol-partial-{late}"), "ignored");
+        input.binding.requires_termination = true;
+        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        Repository::record_dispatch(
+            &db,
+            operation.operation_id,
+            State::Registered,
+            None,
+            Phase::Action,
+            None,
+        )
+        .await?;
+        let evidence = json!({"commands":[{"result":"protocolSucceeded","actCon":7,"actTerm":10},{"result":"protocolRejected","actCon":71},{"result":"notSent"}]});
+        let result = if late {
+            Repository::record_transition(
+                &db,
+                operation.operation_id,
+                State::Dispatching,
+                Some(Phase::Action),
+                ControlTransition {
+                    state: State::Indeterminate,
+                    reason: "caller deadline".into(),
+                    evidence: None,
+                },
+            )
+            .await?;
+            Repository::reconcile_unresolved(
+                &db,
+                operation.operation_id,
+                ControlReconciliation::VerifiedCompletion {
+                    state: State::PartialProtocolCompleted,
+                    reason: "late original association evidence".into(),
+                    evidence,
+                },
+            )
+            .await?
+        } else {
+            Repository::record_transition(
+                &db,
+                operation.operation_id,
+                State::Dispatching,
+                Some(Phase::Action),
+                ControlTransition {
+                    state: State::PartialProtocolCompleted,
+                    reason: "all effects known".into(),
+                    evidence: Some(evidence),
+                },
+            )
+            .await?
+        };
+        assert_eq!(result.state, State::PartialProtocolCompleted);
+        assert!(result.state.is_terminal());
+        assert!(!Repository::has_unresolved_channel(&db, 1).await?);
+        assert_eq!(
+            serde_json::to_value(result)?["state"],
+            "partialProtocolCompleted"
+        );
+    }
+    let mut input = request("late-native-zero-send", "ignored");
+    input.binding.requires_termination = true;
+    let operation = operation(Repository::register(&db, input, &limits()).await?);
+    Repository::record_dispatch(
+        &db,
+        operation.operation_id,
+        State::Registered,
+        None,
+        Phase::ParameterWrite,
+        None,
+    )
+    .await?;
+    Repository::record_transition(
+        &db,
+        operation.operation_id,
+        State::Dispatching,
+        Some(Phase::ParameterWrite),
+        ControlTransition {
+            state: State::Indeterminate,
+            reason: "deadline raced native dequeue".into(),
+            evidence: None,
+        },
+    )
+    .await?;
+    let result = Repository::reconcile_unresolved(
+        &db,
+        operation.operation_id,
+        ControlReconciliation::VerifiedCompletion {
+            state: State::FailedBeforeDispatch,
+            reason: "native writer never claimed any item".into(),
+            evidence: json!({"sent":0,"commands":["notSent"]}),
+        },
+    )
+    .await?;
+    assert_eq!(result.state, State::FailedBeforeDispatch);
+    assert!(!Repository::has_unresolved_channel(&db, 1).await?);
+    Ok(())
+}
+
+/// Partial termination evidence is never admissible for a service-only or single-item phase.
+#[tokio::test]
+async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_batch_contract(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = database().await?;
+    let db = fixture.connection();
+    for (index, termination, phase, evidence) in [
+        (0, false, Phase::Action, Some(json!({"mixed":true}))),
+        (1, true, Phase::ParameterWrite, Some(json!({"mixed":true}))),
+        (2, true, Phase::Action, None),
+    ] {
+        let mut input = request(&format!("illegal-protocol-partial-{index}"), "ignored");
+        input.binding.requires_termination = termination;
+        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        Repository::record_dispatch(
+            &db,
+            operation.operation_id,
+            State::Registered,
+            None,
+            phase,
+            None,
+        )
+        .await?;
+        assert!(Repository::record_transition(
+            &db,
+            operation.operation_id,
+            State::Dispatching,
+            Some(phase),
+            ControlTransition {
+                state: State::PartialProtocolCompleted,
+                reason: "invalid proof".into(),
+                evidence
+            }
+        )
+        .await
+        .is_err());
+        let encoded = if index == 2 {
+            "NULL"
+        } else {
+            "'{\"mixed\":true}'"
+        };
+        assert!(execute(&db,&format!("INSERT INTO control_operation_event(operation_id,sequence,previous_state,state,phase,phase_mask,reason,evidence,recorded_at,encoded_bytes) SELECT operation_id,event_count+1,state,'partialProtocolCompleted',phase,phase_mask,'invalid proof',{encoded},CURRENT_TIMESTAMP,128 FROM control_operation WHERE operation_id='{}'",operation.operation_id)).await.is_err());
+        assert_eq!(
+            Repository::get(&db, operation.operation_id)
+                .await?
+                .ok_or("missing operation")?
+                .state,
+            State::Dispatching
+        );
+        Repository::record_transition(
+            &db,
+            operation.operation_id,
+            State::Dispatching,
+            Some(phase),
+            ControlTransition {
+                state: State::ProtocolRejected,
+                reason: "fixture cleanup".into(),
+                evidence: Some(json!({"rejected":true})),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn definite_partial() -> ControlTransition {
+    ControlTransition {
+        state: State::PartialServiceAccepted,
+        reason: "All item responses are correlated; one service accepted and one rejected".into(),
+        evidence: Some(json!({"expectedItems":2,"results":[
+            {"item":0,"status":"Good"},{"item":1,"status":"BadNotWritable"}
+        ]})),
+    }
+}
+
+#[tokio::test]
+async fn normal_action_and_parameter_write_partial_results_release_all_definite_claims(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = database().await?;
+    let db = fixture.connection();
+    for phase in [Phase::Action, Phase::ParameterWrite] {
+        let mut input = request(&format!("partial-{phase:?}"), "ignored");
+        input.binding.requires_termination = false;
+        input.binding.footprints = vec![
+            ControlFootprint::Object {
+                space: "test-objects".into(),
+                key: "accepted-item".into(),
+            },
+            ControlFootprint::Object {
+                space: "test-objects".into(),
+                key: "rejected-item".into(),
+            },
+        ];
+        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        Repository::record_dispatch(
+            &db,
+            operation.operation_id,
+            State::Registered,
+            None,
+            phase,
+            None,
+        )
+        .await?;
+        let finished = Repository::record_transition(
+            &db,
+            operation.operation_id,
+            State::Dispatching,
+            Some(phase),
+            definite_partial(),
+        )
+        .await?;
+        assert_eq!(finished.state, State::PartialServiceAccepted);
+        assert!(finished.state.is_terminal());
+        assert_eq!(
+            serde_json::to_value(&finished)?["state"],
+            "partialServiceAccepted"
+        );
+        assert!(!Repository::has_unresolved_channel(&db, 1).await?);
+        let events = Repository::get_events(&db, operation.operation_id).await?;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2].state, State::PartialServiceAccepted);
+        assert_eq!(
+            events[2]
+                .evidence
+                .as_ref()
+                .ok_or("missing per-item evidence")?["results"][1]["status"],
+            "BadNotWritable"
+        );
+        assert!(Repository::record_dispatch(
+            &db,
+            operation.operation_id,
+            State::PartialServiceAccepted,
+            Some(phase),
+            phase,
+            None
+        )
+        .await
+        .is_err());
+    }
+    assert_eq!(
+        number(
+            &db,
+            "SELECT COUNT(*) AS n FROM control_operation_claim",
+            "n"
+        )
+        .await?,
+        4
+    );
+    assert_eq!(
+        number(
+            &db,
+            "SELECT COUNT(*) AS n FROM control_operation_occupancy",
+            "n"
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = database().await?;
+    let db = fixture.connection();
+    for (index, requires_termination, phase) in [
+        (0, true, Phase::Action),
+        (1, true, Phase::ParameterWrite),
+        (2, false, Phase::Operate),
+        (3, false, Phase::Select),
+    ] {
+        let mut input = request(
+            &format!("invalid-partial-{index}"),
+            &format!("target-{index}"),
+        );
+        input.binding.requires_termination = requires_termination;
+        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        Repository::record_dispatch(
+            &db,
+            operation.operation_id,
+            State::Registered,
+            None,
+            phase,
+            None,
+        )
+        .await?;
+        assert!(matches!(
+            Repository::record_transition(
+                &db,
+                operation.operation_id,
+                State::Dispatching,
+                Some(phase),
+                definite_partial()
+            )
+            .await,
+            Err(ControlError::InvalidTransition { .. })
+        ));
+        assert_eq!(
+            Repository::get(&db, operation.operation_id)
+                .await?
+                .ok_or("missing unresolved operation")?
+                .state,
+            State::Dispatching
+        );
+        assert!(execute(&db, &format!("INSERT INTO control_operation_event(operation_id,sequence,previous_state,state,phase,phase_mask,reason,evidence,recorded_at,encoded_bytes) SELECT operation_id,event_count+1,state,'partialServiceAccepted',phase,phase_mask,'mixed definitive results','{{\"results\":[\"Good\",\"BadNotWritable\"]}}',CURRENT_TIMESTAMP,128 FROM control_operation WHERE operation_id='{}'", operation.operation_id)).await.is_err());
+    }
+    assert_eq!(
+        number(
+            &db,
+            "SELECT COUNT(*) AS n FROM control_operation_occupancy",
+            "n"
+        )
+        .await?,
+        4
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unknown(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = database().await?;
+    let db = fixture.connection();
+    let mut input = request("uncertain-batch", "object");
+    input.binding.requires_termination = false;
+    let operation = operation(Repository::register(&db, input, &limits()).await?);
+    Repository::record_dispatch(
+        &db,
+        operation.operation_id,
+        State::Registered,
+        None,
+        Phase::Action,
+        None,
+    )
+    .await?;
+    for missing in [None, Some(serde_json::Value::Null)] {
+        let mut invalid = definite_partial();
+        invalid.evidence = missing;
+        assert!(matches!(
+            Repository::record_transition(
+                &db,
+                operation.operation_id,
+                State::Dispatching,
+                Some(Phase::Action),
+                invalid
+            )
+            .await,
+            Err(ControlError::InvalidInput(_))
+        ));
+    }
+    assert!(execute(&db, &format!("INSERT INTO control_operation_event(operation_id,sequence,previous_state,state,phase,phase_mask,reason,recorded_at,encoded_bytes) SELECT operation_id,event_count+1,state,'partialServiceAccepted',phase,phase_mask,'missing evidence',CURRENT_TIMESTAMP,128 FROM control_operation WHERE operation_id='{}'", operation.operation_id)).await.is_err());
+    Repository::record_transition(
+        &db,
+        operation.operation_id,
+        State::Dispatching,
+        Some(Phase::Action),
+        ControlTransition {
+            state: State::Indeterminate,
+            reason: "At least one result is missing or uncertain".into(),
+            evidence: Some(
+                json!({"expectedItems":3,"results":["Good","Uncertain"],"missingResults":1}),
+            ),
+        },
+    )
+    .await?;
+    assert!(Repository::has_unresolved_channel(&db, 1).await?);
+    assert_eq!(
+        Repository::get(&db, operation.operation_id)
+            .await?
+            .ok_or("missing uncertain operation")?
+            .state,
+        State::Indeterminate
+    );
+    Ok(())
+}

@@ -27,10 +27,9 @@ use opcua_types::{
     AttributeId, CreateSubscriptionRequest, CreateSubscriptionResponse, DataEncoding, DataValue,
     DateTimeUtc, MessageSecurityMode, ModifySubscriptionRequest, ModifySubscriptionResponse,
     MonitoredItemCreateResult, MonitoredItemModifyRequest, MonitoringMode, NodeId,
-    NotificationMessage, NumericRange, PublishRequest, RepublishRequest, RepublishResponse,
-    ResponseHeader, SetPublishingModeRequest, SetPublishingModeResponse, StatusCode,
-    TimestampsToReturn, TransferResult, TransferSubscriptionsRequest,
-    TransferSubscriptionsResponse,
+    NotificationMessage, PublishRequest, RepublishRequest, RepublishResponse, ResponseHeader,
+    SetPublishingModeRequest, SetPublishingModeResponse, StatusCode, TimestampsToReturn,
+    TransferResult, TransferSubscriptionsRequest, TransferSubscriptionsResponse,
 };
 
 use crate::node_manager::RequestContextInner;
@@ -78,8 +77,6 @@ pub struct MonitoredItemEntry {
     pub enabled: bool,
     /// The data encoding of the monitored item.
     pub data_encoding: DataEncoding,
-    /// The index range of the monitored item.
-    pub index_range: NumericRange,
 }
 
 struct SubscriptionCacheInner {
@@ -369,22 +366,21 @@ impl SubscriptionCache {
         }
     }
 
-    /// Notify with a dynamic sampler, to avoid getting values for nodes that
+    /// Notify with a dynamic full-source sampler, to avoid getting values for nodes that
     /// may not have monitored items.
     /// This is potentially much more efficient than simply notifying blindly, but is
     /// also somewhat harder to use.
-    pub fn maybe_notify<'a>(
+    /// The MonitoredItem owns its range projection; the sampler returns the complete source value.
+    pub fn maybe_notify_source<'a>(
         &self,
         items: impl Iterator<Item = (&'a NodeId, AttributeId)>,
-        sample: impl Fn(&NodeId, AttributeId, &NumericRange, &DataEncoding) -> Option<DataValue>,
+        sample: impl Fn(&NodeId, AttributeId, &DataEncoding) -> Option<DataValue>,
     ) {
         let mut notif = self.data_notifier();
         for (id, attribute_id) in items {
             if let Some(mut batch) = notif.notify_for(id, attribute_id) {
                 for (handle, entry) in batch.entries() {
-                    if let Some(value) =
-                        sample(id, attribute_id, &entry.index_range, &entry.data_encoding)
-                    {
+                    if let Some(value) = sample(id, attribute_id, &entry.data_encoding) {
                         batch.data_value_to_item(value, handle);
                     }
                 }
@@ -422,13 +418,10 @@ impl SubscriptionCache {
                         attribute_id: create.item_to_monitor().attribute_id,
                     };
 
-                    let index_range = create.item_to_monitor().index_range.clone();
-
                     lck.monitored_items.entry(key).or_default().insert(
                         create.handle(),
                         MonitoredItemEntry {
                             enabled: !matches!(create.monitoring_mode(), MonitoringMode::Disabled),
-                            index_range,
                             data_encoding: create.item_to_monitor().data_encoding.clone(),
                         },
                     );

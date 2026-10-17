@@ -3,9 +3,16 @@ use ng_driver_modbus::types::{
     ModbusFunctionCode, ModbusPoint,
 };
 use ng_gateway_sdk::{
-    supervision::NoopObserverFactory, AccessMode, CollectionType, ConnectionPolicy, DataPointType,
-    DataType, NoopSouthwardTransportMeter, NorthwardData, NorthwardPublisher, ReportType,
-    RuntimeChannel, RuntimeDevice, RuntimePoint, SouthwardInitContext, Status, Transform,
+    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress},
+    northward::NorthwardData,
+    southward::{
+        model::{ConnectionPolicy, SouthwardInitContext},
+        transport::noop::NoopSouthwardTransportMeter,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::observer::NoopObserverFactory,
+    transform::Transform,
 };
 use std::{
     collections::HashMap,
@@ -13,34 +20,61 @@ use std::{
 };
 use tracing::Level;
 
-// ============================================================================
-// 用户配置区域 (USER CONFIGURATION AREA)
-// ============================================================================
-
-pub const SLAVE_IP: &str = "8.155.153.52"; // 模拟器/设备 IP
-pub const SLAVE_PORT: u16 = 502; // Modbus TCP 端口
-pub const SLAVE_ID: u8 = 1; // 从站地址 (Unit ID)
-
-/// Simple no-op northward publisher used only for testing.
+/// Simple no-op northward ingress used only for testing.
 #[derive(Debug)]
-pub struct TestPublisher;
+pub struct TestIngress;
 
-impl NorthwardPublisher for TestPublisher {
-    fn try_publish(&self, data: Arc<NorthwardData>) -> ng_gateway_sdk::NorthwardResult<()> {
+impl SampleIngress for TestIngress {
+    fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+        // This observation-only fixture has no authoritative withdrawal owner.
+        Err(IngressError::RetirementUnconfirmed)
+    }
+
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
+        Ok(IngressGeneration {
+            config_epoch: 1,
+            session_epoch: 1,
+        })
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        data: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
         // In a real test, you might want to send this to a channel to verify assertions.
         // For now, we just log it.
-        match data.as_ref() {
-            NorthwardData::Telemetry(t) => {
-                tracing::info!(target: "modbus::test", "Published Telemetry: {:?}", t.values);
+        for datum in data {
+            match datum {
+                NorthwardData::Telemetry(t) => {
+                    tracing::info!(target: "modbus::test", "Published Telemetry: {:?}", t.values);
+                }
+                NorthwardData::Attributes(a) => {
+                    tracing::info!(target: "modbus::test", "Published Attributes (Client): {:?}", a.client_attributes);
+                    tracing::info!(target: "modbus::test", "Published Attributes (Shared): {:?}", a.shared_attributes);
+                    tracing::info!(target: "modbus::test", "Published Attributes (Server): {:?}", a.server_attributes);
+                }
+                _ => {}
             }
-            NorthwardData::Attributes(a) => {
-                tracing::info!(target: "modbus::test", "Published Attributes (Client): {:?}", a.client_attributes);
-                tracing::info!(target: "modbus::test", "Published Attributes (Shared): {:?}", a.shared_attributes);
-                tracing::info!(target: "modbus::test", "Published Attributes (Server): {:?}", a.server_attributes);
-            }
-            _ => {}
         }
-        Ok(())
+        Ok(IngressReceipt {
+            accepted_samples: 0,
+            changed_samples: 0,
+        })
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+        _: std::time::Instant,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
 }
 
@@ -90,7 +124,11 @@ pub fn build_modbus_tcp_topology(
         max_gap_registers: 1,
         max_batch_bits: 512,
         max_gap_bits: 16,
-        max_timeouts: 3,
+        max_planning_inputs: 4096,
+        max_planning_references: 65536,
+        max_collection_bytes: 16 * 1024 * 1024,
+        max_pending_operations: 32,
+        max_pending_bytes: 32 * 1024 * 1024,
     };
 
     let channel = ModbusChannel {
@@ -164,10 +202,21 @@ pub fn build_init_context(
     points_by_device.insert(device_id, runtime_points_vec);
 
     let ctx = SouthwardInitContext {
+        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            64 * 1024 * 1024,
+        )),
+        prepared: None,
+        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        ethernet_captures:
+            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
+                16,
+                64 * 1024 * 1024,
+            )
+            .expect("valid test Ethernet interface registry"),
         devices: vec![Arc::clone(&device_arc)],
         points_by_device,
         runtime_channel,
-        publisher: Arc::new(TestPublisher),
+        ingress: Arc::new(TestIngress),
         channel_id,
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         observer_factory: Arc::new(NoopObserverFactory),

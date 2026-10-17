@@ -1,7 +1,10 @@
 use crate::types::{SerialDataBits, SerialStopBits};
 use ng_gateway_sdk::{
-    ui_text, DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps,
-    Union, UnionCase,
+    ui_schema::{
+        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, Union,
+        UnionCase,
+    },
+    ui_text,
 };
 use serde_json::json;
 
@@ -21,21 +24,28 @@ fn build_channel_nodes() -> Vec<Node> {
     vec![
         // Protocol version
         Node::Field(Box::new(Field {
-            path: "version".into(),
-            label: ui_text!(en = "Protocol Version", zh = "协议版本"),
+            path: "profile".into(),
+            label: ui_text!(en = "Qualified Plaintext Profile", zh = "明文协议配置"),
             data_type: UiDataType::Enum {
                 items: vec![
                     EnumItem {
-                        key: json!("V2004"),
+                        key: json!("standard2004"),
                         label: ui_text!(en = "CJ/T 188-2004", zh = "CJ/T 188-2004"),
                     },
                     EnumItem {
-                        key: json!("V2018"),
+                        key: json!("standard2018"),
                         label: ui_text!(en = "CJ/T 188-2018", zh = "CJ/T 188-2018"),
+                    },
+                    EnumItem {
+                        key: json!("yiduWaterV12"),
+                        label: ui_text!(
+                            en = "Yidu Optical Water V1.2",
+                            zh = "益都光电直读水表 V1.2"
+                        ),
                     },
                 ],
             },
-            default_value: Some(json!("V2004")),
+            default_value: None,
             order: Some(1),
             ui: None,
             rules: Some(Rules {
@@ -52,21 +62,21 @@ fn build_channel_nodes() -> Vec<Node> {
         })),
         // Connection kind selector
         Node::Field(Box::new(Field {
-            path: "connection.type".into(),
+            path: "connection.kind".into(),
             label: ui_text!(en = "Connection Type", zh = "连接方式"),
             data_type: UiDataType::Enum {
                 items: vec![
                     EnumItem {
-                        key: json!("Serial"),
-                        label: ui_text!(en = "Serial", zh = "串口"),
+                        key: json!("serial"),
+                        label: ui_text!(en = "serial", zh = "串口"),
                     },
                     EnumItem {
-                        key: json!("Tcp"),
+                        key: json!("tcp"),
                         label: ui_text!(en = "TCP", zh = "TCP"),
                     },
                 ],
             },
-            default_value: Some(json!("Serial")),
+            default_value: Some(json!("serial")),
             order: Some(4),
             ui: None,
             rules: Some(Rules {
@@ -78,11 +88,11 @@ fn build_channel_nodes() -> Vec<Node> {
         // Serial / TCP specific settings
         Node::Union(Union {
             order: Some(5),
-            discriminator: "connection.type".into(),
+            discriminator: "connection.kind".into(),
             mapping: vec![
                 // Serial case
                 UnionCase {
-                    case_value: json!("Serial"),
+                    case_value: json!("serial"),
                     children: vec![
                         Node::Field(Box::new(Field {
                             path: "connection.port".into(),
@@ -104,7 +114,7 @@ fn build_channel_nodes() -> Vec<Node> {
                             when: None,
                         })),
                         Node::Field(Box::new(Field {
-                            path: "connection.baud_rate".into(),
+                            path: "connection.baudRate".into(),
                             label: ui_text!(en = "Baud Rate", zh = "波特率"),
                             data_type: UiDataType::Integer,
                             default_value: Some(json!(9600)),
@@ -119,7 +129,7 @@ fn build_channel_nodes() -> Vec<Node> {
                             when: None,
                         })),
                         Node::Field(Box::new(Field {
-                            path: "connection.data_bits".into(),
+                            path: "connection.dataBits".into(),
                             label: ui_text!(en = "Data Bits", zh = "数据位"),
                             data_type: UiDataType::Enum {
                                 items: vec![
@@ -151,7 +161,7 @@ fn build_channel_nodes() -> Vec<Node> {
                             when: None,
                         })),
                         Node::Field(Box::new(Field {
-                            path: "connection.stop_bits".into(),
+                            path: "connection.stopBits".into(),
                             label: ui_text!(en = "Stop Bits", zh = "停止位"),
                             data_type: UiDataType::Enum {
                                 items: vec![
@@ -206,7 +216,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 },
                 // TCP case
                 UnionCase {
-                    case_value: json!("Tcp"),
+                    case_value: json!("tcp"),
                     children: vec![
                         Node::Field(Box::new(Field {
                             path: "connection.host".into(),
@@ -254,30 +264,53 @@ fn build_channel_nodes() -> Vec<Node> {
             collapsible: true,
             order: Some(6),
             children: vec![
+                integer_budget(
+                    "idleMs",
+                    ui_text!(en = "Bus Idle (ms)", zh = "总线空闲间隔 (ms)"),
+                    30,
+                    30.0,
+                    1000.0,
+                ),
+                integer_budget(
+                    "maxPendingRequests",
+                    ui_text!(en = "Pending Requests", zh = "排队请求上限"),
+                    32,
+                    1.0,
+                    1024.0,
+                ),
+                integer_budget(
+                    "maxNoiseBytes",
+                    ui_text!(en = "Noise Bytes", zh = "噪声字节上限"),
+                    1024,
+                    1.0,
+                    65536.0,
+                ),
                 Node::Field(Box::new(Field {
-                    path: "max_timeouts".into(),
+                    path: "sourceUtcOffsetMinutes".into(),
                     label: ui_text!(
-                        en = "Max Timeouts",
-                        zh = "最大超时数"
+                        en = "Source UTC Offset (minutes)",
+                        zh = "表具 UTC 偏移 (分钟)"
                     ),
                     data_type: UiDataType::Integer,
-                    default_value: Some(json!(3)),
+                    default_value: None,
                     order: Some(4),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "Continuous timeouts exceeding this value will automatically trigger a reconnection",
-                            zh = "连续超时超过此数值将会自动触发重连"
+                            en =
+                                "Required for calendar points; absent source time remains unknown.",
+                            zh = "采集时间字段时必填；未配置时源时间保持未知。"
                         )),
                         ..Default::default()
                     }),
                     rules: Some(Rules {
-                        min: Some(RuleValue::Value(0.0)),
+                        min: Some(RuleValue::Value(-1439.0)),
+                        max: Some(RuleValue::Value(1439.0)),
                         ..Default::default()
                     }),
                     when: None,
                 })),
                 Node::Field(Box::new(Field {
-                    path: "wakeup_preamble".into(),
+                    path: "wakeupPreamble".into(),
                     label: ui_text!(en = "Wakeup Preamble", zh = "前置唤醒码"),
                     data_type: UiDataType::Any,
                     default_value: Some(json!([0xFE, 0xFE, 0xFE, 0xFE])),
@@ -295,7 +328,11 @@ fn build_device_nodes() -> Vec<Node> {
     // Enumerate meter types 0x10..=0x49 as requested.
     // We keep labels explicit for common codes and generic for the rest.
     let mut meter_type_items: Vec<EnumItem> = Vec::with_capacity(0x49 - 0x10 + 1);
-    for code in 0x10u8..=0x49u8 {
+    for code in (0x10u8..=0x19)
+        .chain(0x20..=0x29)
+        .chain(0x30..=0x39)
+        .chain(0x40..=0x49)
+    {
         let label_en = match code {
             0x10 => "0x10 (Cold Water)",
             0x11 => "0x11 (Domestic Hot Water)",
@@ -373,8 +410,8 @@ fn build_device_nodes() -> Vec<Node> {
             order: Some(2),
             ui: Some(UiProps {
                 help: Some(ui_text!(
-                    en = "Format: 14 hex characters representing A6..A0 bytes (high address first). The protocol wire order is A0..A6 (low byte first).",
-                    zh = "格式：14位hex字符串，表示 A6..A0 字节（高位在前）。协议传输次序为 A0..A6（低位字节先传）。"
+                    en = "Format: 14 decimal digits representing A6..A0 bytes (high address first). The protocol wire order is A0..A6 (low byte first).",
+                    zh = "格式：14位十进制字符串，表示 A6..A0 字节（高位在前）。协议传输次序为 A0..A6（低位字节先传）。"
                 )),
                 ..Default::default()
             }),
@@ -387,10 +424,10 @@ fn build_device_nodes() -> Vec<Node> {
                     )),
                 }),
                 pattern: Some(RuleValue::WithMessage {
-                    value: "^[0-9A-Fa-f]{14}$".to_string(),
+                    value: "^[0-9]{14}$".to_string(),
                     message: Some(ui_text!(
-                        en = "Address must be 14 hex characters",
-                        zh = "地址必须为 14 位十六进制字符"
+                        en = "Address must be 14 decimal digits",
+                        zh = "地址必须为 14 位十进制数字"
                     )),
                 }),
                 ..Default::default()
@@ -432,8 +469,8 @@ fn build_point_nodes() -> Vec<Node> {
             when: None,
         })),
         Node::Field(Box::new(Field {
-            path: "field_key".into(),
-            label: ui_text!(en = "Field Key", zh = "字段键 field_key"),
+            path: "fieldKey".into(),
+            label: ui_text!(en = "Field Key", zh = "字段键 fieldKey"),
             data_type: UiDataType::String,
             default_value: None,
             order: Some(2),
@@ -448,8 +485,8 @@ fn build_point_nodes() -> Vec<Node> {
                 required: Some(RuleValue::WithMessage {
                     value: true,
                     message: Some(ui_text!(
-                        en = "field_key is required",
-                        zh = "field_key 是必填项"
+                        en = "fieldKey is required",
+                        zh = "fieldKey 是必填项"
                     )),
                 }),
                 ..Default::default()
@@ -457,4 +494,27 @@ fn build_point_nodes() -> Vec<Node> {
             when: None,
         })),
     ]
+}
+
+fn integer_budget(
+    path: &str,
+    label: ng_gateway_sdk::ui_schema::UiText,
+    default: u64,
+    min: f64,
+    max: f64,
+) -> Node {
+    Node::Field(Box::new(Field {
+        path: path.into(),
+        label,
+        data_type: UiDataType::Integer,
+        default_value: Some(json!(default)),
+        order: None,
+        ui: None,
+        rules: Some(Rules {
+            min: Some(RuleValue::Value(min)),
+            max: Some(RuleValue::Value(max)),
+            ..Default::default()
+        }),
+        when: None,
+    }))
 }

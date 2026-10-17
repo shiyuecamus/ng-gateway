@@ -1,0 +1,6 @@
+--- a/src/tools/ab_server/cip.c
++++ b/src/tools/ab_server/cip.c
+@@ -175,2 +175,3 @@
+         /* Qualification adapter: route direct tag services to the unchanged native handlers. */
++        case 0x01:
+         case CIP_SRV_READ_NAMED_TAG:

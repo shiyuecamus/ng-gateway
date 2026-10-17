@@ -1,13 +1,21 @@
 mod common;
+#[path = "support/manual_settings.rs"]
+mod manual_settings;
 
-use common::{
-    build_init_context, build_modbus_tcp_topology, init_tracing, TestPointConfig, SLAVE_ID,
-    SLAVE_IP, SLAVE_PORT,
-};
-use ng_driver_modbus::{types::ModbusFunctionCode, ModbusConnector};
+use common::{build_init_context, build_modbus_tcp_topology, init_tracing, TestPointConfig};
+use manual_settings::{SLAVE_ID, SLAVE_IP, SLAVE_PORT};
+use ng_driver_modbus::{connector::ModbusConnector, types::ModbusFunctionCode};
 use ng_gateway_sdk::{
-    supervision::{Connector, SupervisorLoop, SupervisorParams},
-    AccessMode, DataType, Driver, NorthwardData, SupervisedDriver,
+    northward::NorthwardData,
+    southward::{
+        supervised::SupervisedDriver,
+        types::{AccessMode, DataType},
+        Driver,
+    },
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
 };
 use std::{
     sync::Arc,
@@ -69,6 +77,7 @@ async fn test_modbus_tcp_collect() {
     let (ctx, device_arc, runtime_points) = build_init_context(channel, device, points);
 
     // 3. 创建驱动实例
+    let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <ModbusConnector as Connector>::new(ctx)
         .await
         .unwrap_or_else(|e| panic!("Failed to create ModbusConnector: {e}"));
@@ -76,6 +85,7 @@ async fn test_modbus_tcp_collect() {
         connector,
         SupervisorParams::default(),
         tracing::Span::current(),
+        Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<ModbusConnector> = SupervisedDriver::new(loop_);
 
@@ -121,11 +131,16 @@ async fn test_modbus_tcp_collect() {
 
         tracing::info!("Collecting data...");
         let res = driver
-            .collect_data(&[(Arc::clone(&device_arc), runtime_points.clone())])
+            .collect_data(
+                &[(Arc::clone(&device_arc), runtime_points.clone())],
+                collection_context(&[(Arc::clone(&device_arc), runtime_points.clone())])
+                    .expect("valid collection fixture context"),
+            )
             .await;
 
         match res {
-            Ok(values) => {
+            Ok(outcome) => {
+                let values = outcome.data();
                 tracing::info!("Collection successful. Received {} batches.", values.len());
                 for (i, data) in values.iter().enumerate() {
                     match data {
@@ -158,4 +173,25 @@ async fn test_modbus_tcp_collect() {
     // 7. 停止驱动
     let _ = driver.stop().await;
     tracing::info!("Collection Test finished.");
+}
+
+/// Issue an explicit collection identity for this external read-only fixture.
+fn collection_context(
+    items: &[ng_gateway_sdk::southward::CollectItem],
+) -> ng_gateway_sdk::error::DriverResult<ng_gateway_sdk::collection::CollectionContext> {
+    ng_gateway_sdk::collection::CollectionContext::new(
+        ng_gateway_sdk::collection::CollectionIdentity {
+            generation: ng_gateway_sdk::ingress::IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            },
+            attempt: 1,
+        },
+        ng_gateway_sdk::collection::CollectionPoint::from_items(items)?,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        tokio_util::sync::CancellationToken::new(),
+        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            16 * 1024 * 1024,
+        )),
+    )
 }

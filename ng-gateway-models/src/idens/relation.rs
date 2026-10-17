@@ -1,3 +1,4 @@
+use super::pk_auto;
 use super::{menu::Menu, role::Role, user::User};
 use crate::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
@@ -8,8 +9,9 @@ use crate::{
     },
 };
 use ng_gateway_macros::SeedableInitializer;
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, SeedableInitializer)]
 #[seedable(meta(
@@ -33,7 +35,6 @@ pub enum Relation {
 fn create_relation_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Relation::Table)
-        .if_not_exists()
         .col(pk_auto(Relation::Id))
         .col(
             ColumnDef::new(Relation::FromId)
@@ -100,7 +101,7 @@ async fn get_relation_seed_data(ctx: &mut InitContext) -> Result<Option<Vec<NewR
     let system_admin_role = roles
         .iter()
         .find(|r| r.code == SYSTEM_ADMIN_ROLE_CODE)
-        .unwrap();
+        .ok_or_else(|| DbErr::Custom("boot administrator role is missing".into()))?;
 
     let users = ctx
         .get::<NewUserWithId>(User::Table.name())

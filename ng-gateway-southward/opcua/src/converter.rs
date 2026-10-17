@@ -7,14 +7,18 @@
 //! - Conversions MUST be deterministic.
 //! - Conversions MUST NOT perform any network or blocking I/O.
 
-use super::types::{OpcUaAction, OpcUaChannel, OpcUaDevice, OpcUaParameter, OpcUaPoint};
+use super::types::{
+    OpcUaAction, OpcUaChannel, OpcUaChannelConfig, OpcUaDevice, OpcUaParameter, OpcUaPoint,
+};
 use ng_gateway_sdk::{
-    supervision::converter::SouthwardModelConverter, ActionModel, ChannelModel, DeviceModel,
-    DriverError, DriverResult, PointModel, RuntimeAction, RuntimeChannel, RuntimeDevice,
-    RuntimePoint,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::{ActionModel, ChannelModel, DeviceModel, PointModel},
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::converter::SouthwardModelConverter,
 };
 use std::sync::Arc;
-use tracing::info;
 
 /// Default model converter for the OPC UA driver.
 #[derive(Debug, Clone, Default)]
@@ -25,7 +29,13 @@ impl SouthwardModelConverter for OpcUaConverter {
         &self,
         channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
-        info!("Converting OPC UA channel: {:?}", channel);
+        let config: OpcUaChannelConfig =
+            serde_json::from_value(channel.driver_config).map_err(|error| {
+                DriverError::ConfigurationError(format!(
+                    "Failed to deserialize OpcUaChannelConfig: {error}",
+                ))
+            })?;
+        config.validate()?;
         Ok(Arc::new(OpcUaChannel {
             id: channel.id,
             name: channel.name,
@@ -35,11 +45,7 @@ impl SouthwardModelConverter for OpcUaConverter {
             report_type: channel.report_type,
             period: channel.period,
             connection_policy: channel.connection_policy,
-            config: serde_json::from_value(channel.driver_config).map_err(|e| {
-                DriverError::ConfigurationError(format!(
-                    "Failed to deserialize OpcUaChannelConfig: {e}"
-                ))
-            })?,
+            config,
         }))
     }
 
@@ -61,7 +67,7 @@ impl SouthwardModelConverter for OpcUaConverter {
             .ok_or(DriverError::ConfigurationError(
                 "nodeId is required for OPC UA point".to_string(),
             ))?
-            .to_string();
+            .parse()?;
 
         Ok(Arc::new(OpcUaPoint {
             id: point.id,
@@ -91,7 +97,7 @@ impl SouthwardModelConverter for OpcUaConverter {
                     .ok_or(DriverError::ConfigurationError(
                         "nodeId is required for OPC UA input".to_string(),
                     ))?
-                    .to_string();
+                    .parse()?;
                 Ok(OpcUaParameter {
                     name: input.name,
                     key: input.key,
@@ -111,7 +117,12 @@ impl SouthwardModelConverter for OpcUaConverter {
             device_id: action.device_id,
             name: action.name,
             command: action.command,
-            input_parameters: inputs,
+            input_parameters: inputs
+                .into_iter()
+                .map(|parameter| {
+                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
+                })
+                .collect(),
         }))
     }
 }

@@ -7,15 +7,18 @@
 
 use crate::{
     northward::router::SubscriptionInfo,
-    southward::manager::{ConnectedDeviceSnapshot, SubscriptionFilter},
+    southward::{ConnectedDeviceSnapshot, SubscriptionFilter},
 };
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use ng_gateway_sdk::ingress::IngressGeneration;
 use std::{collections::HashSet, sync::Arc};
 
 /// Tracks the last known status of a device for a specific application.
 #[derive(Debug, Clone)]
 pub struct DeviceSyncState {
+    /// Host generation whose lifecycle event was admitted to the app actor.
+    pub generation: IngressGeneration,
     /// Last observed status.
     pub status: DeviceSyncStatus,
     /// Device name (cached for disconnect events).
@@ -37,9 +40,9 @@ pub struct DeviceSyncState {
 /// Enumerates the states maintained for subscription reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSyncStatus {
-    /// The application has already received a `DeviceConnected` event.
+    /// A `DeviceConnected` event was admitted; remote confirmation belongs to the actor.
     Connected,
-    /// The application has received a `DeviceDisconnected` event.
+    /// A `DeviceDisconnected` event was admitted; remote confirmation belongs to the actor.
     Disconnected,
 }
 
@@ -79,10 +82,16 @@ impl SubscriptionSyncTracker {
     }
 
     /// Record the fact that an application observed a connected device.
-    pub fn mark_connected(&self, app_id: i32, snapshot: &ConnectedDeviceSnapshot) {
+    pub fn mark_connected(
+        &self,
+        app_id: i32,
+        snapshot: &ConnectedDeviceSnapshot,
+        generation: IngressGeneration,
+    ) {
         self.states.insert(
             (app_id, snapshot.device_id),
             DeviceSyncState {
+                generation,
                 status: DeviceSyncStatus::Connected,
                 device_name: Arc::clone(&snapshot.device_name),
                 device_type: Arc::clone(&snapshot.device_type),

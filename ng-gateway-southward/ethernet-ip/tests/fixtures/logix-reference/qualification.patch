@@ -1,0 +1,152 @@
+--- a/src/EthernetIPSharp.Logix/TagServices.cs
++++ b/src/EthernetIPSharp.Logix/TagServices.cs
+@@ -60,6 +60,14 @@
+     public static CipServiceResponse HandleWriteTag(Tag tag, byte serviceCode, ReadOnlyMemory<byte> data,
+         int elementOffset = 0)
+     {
++        if (tag.Template is not null)
++        {
++            if (data.Length < 6 || BinaryPrimitives.ReadUInt16LittleEndian(data.Span) != 0x02A0
++                || BinaryPrimitives.ReadUInt16LittleEndian(data.Span.Slice(2)) != tag.Template.StructureHandle)
++                return CipServiceResponse.Error(serviceCode, CipStatus.Error(0xFF, 0x2107));
++            data = data.Slice(2);
++        }
++
+         if (data.Length < 4)
+             return CipServiceResponse.Error(serviceCode, CipStatus.Error(0x13));
+ 
+@@ -182,17 +190,20 @@
+     /// </summary>
+     private static CipServiceResponse BuildReadResponse(Tag tag, byte serviceCode,
+         int byteOffset, int dataLength, bool isPartial)
+-        => BuildReadResponseWithType(tag, serviceCode, byteOffset, dataLength, isPartial, tag.TagType);
++        => BuildReadResponseWithType(tag, serviceCode, byteOffset, dataLength, isPartial, tag.TagType, tag.Template);
+ 
+     private static CipServiceResponse BuildReadResponseWithType(Tag tag, byte serviceCode,
+-        int byteOffset, int dataLength, bool isPartial, ushort typeCode)
+-    {
+-        int responseLen = 2 + dataLength;
++        int byteOffset, int dataLength, bool isPartial, ushort typeCode, TemplateDefinition? template)
++    {
++        int prefix = template is null ? 2 : 4;
++        int responseLen = prefix + dataLength;
+         var rented = ArrayPool<byte>.Shared.Rent(responseLen);
+         try
+         {
+-            BinaryPrimitives.WriteUInt16LittleEndian(rented, typeCode);
+-            tag.GetData(byteOffset, dataLength).CopyTo(rented.AsSpan(2));
++            BinaryPrimitives.WriteUInt16LittleEndian(rented, template is null ? typeCode : (ushort)0x02A0);
++            if (template is not null)
++                BinaryPrimitives.WriteUInt16LittleEndian(rented.AsSpan(2), template.StructureHandle);
++            tag.GetData(byteOffset, dataLength).CopyTo(rented.AsSpan(prefix));
+ 
+             // Copy to exact-sized array for the response (ArrayPool may over-allocate)
+             var result = rented.AsSpan(0, responseLen).ToArray();
+@@ -252,15 +263,23 @@
+         if (responseLen > MaxReplyData)
+         {
+             int fitBytes = MaxReplyData - 2;
+-            return BuildReadResponseWithType(tag, serviceCode, walked.Offset, fitBytes, isPartial: true, walked.TypeCode);
+-        }
+-        return BuildReadResponseWithType(tag, serviceCode, walked.Offset, bytesToRead, isPartial: false, walked.TypeCode);
++            return BuildReadResponseWithType(tag, serviceCode, walked.Offset, fitBytes, isPartial: true, walked.TypeCode, walked.Template);
++        }
++        return BuildReadResponseWithType(tag, serviceCode, walked.Offset, bytesToRead, isPartial: false, walked.TypeCode, walked.Template);
+     }
+ 
+     /// <summary>Write Tag at a walker-resolved target (member, element, or BOOL bit).</summary>
+     public static CipServiceResponse HandleWriteTagAt(Tag tag, byte serviceCode,
+         ReadOnlyMemory<byte> data, TagPathWalker.WalkResult walked)
+     {
++        if (walked.Template is not null)
++        {
++            if (data.Length < 6 || BinaryPrimitives.ReadUInt16LittleEndian(data.Span) != 0x02A0
++                || BinaryPrimitives.ReadUInt16LittleEndian(data.Span.Slice(2)) != walked.Template.StructureHandle)
++                return CipServiceResponse.Error(serviceCode, CipStatus.Error(0xFF, 0x2107));
++            data = data.Slice(2);
++        }
++
+         if (data.Length < 4)
+             return CipServiceResponse.Error(serviceCode, CipStatus.Error(0x13));
+ 
+@@ -268,7 +287,7 @@
+         ushort tagType = BinaryPrimitives.ReadUInt16LittleEndian(span);
+         ushort elementCount = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(2));
+ 
+-        if (tagType != walked.TypeCode)
++        if (tagType != (walked.Template?.StructureHandle ?? walked.TypeCode))
+             return CipServiceResponse.Error(serviceCode, CipStatus.Error(0xFF, 0x2107));
+ 
+         // BOOL member bit write: atomic RMW on the host byte via Interlocked so
+@@ -358,7 +377,7 @@
+         bool moreData = (int)byteOffsetInMember + chunkSize < totalBytes;
+         int absoluteOffset = walked.Offset + (int)byteOffsetInMember;
+ 
+-        return BuildReadResponseWithType(tag, serviceCode, absoluteOffset, chunkSize, isPartial: moreData, walked.TypeCode);
++        return BuildReadResponseWithType(tag, serviceCode, absoluteOffset, chunkSize, isPartial: moreData, walked.TypeCode, walked.Template);
+     }
+ 
+     /// <summary>Fragmented Write at a walker-resolved base offset.</summary>
+--- a/src/EthernetIPSharp.Logix/TemplateObject.cs
++++ b/src/EthernetIPSharp.Logix/TemplateObject.cs
+@@ -177,7 +177,7 @@
+ 
+         int totalSize = memberInfoSize + nameBytes;
+         // Pad to 4-byte boundary
+-        totalSize = (totalSize + 3) / 4 * 4;
++        totalSize = checked((int)(template.DefinitionSize * 4 - 23));
+ 
+         var data = new byte[totalSize];
+         int offset = 0;
+@@ -193,6 +193,8 @@
+ 
+             // Upper 16 bits: data type
+             ushort typeValue = member.DataType;
++            if (member.ArraySize > 0 && member.DataType != LogixDataTypes.BOOL)
++                typeValue |= 0x2000;
+ 
+             // Pack as UDINT: upper 16 = type, lower 16 = info
+             uint typeAndInfo = (uint)(typeValue << 16) | infoValue;
+--- a/src/EthernetIPSharp.Logix/SymbolObject.cs
++++ b/src/EthernetIPSharp.Logix/SymbolObject.cs
+@@ -157,9 +157,20 @@
+                 symbolType: 0x1068,
+                 tagType: 0x1068,
+                 elementSize: 0)))
+-            .Where(t => t.InstanceId > startInstance)
++            .Where(t => t.InstanceId >= startInstance)
+             .OrderBy(t => t.InstanceId)
+             .ToList();
++
++        var scope = request.Path.Segments.OfType<SymbolicPathSegment>()
++            .FirstOrDefault(segment => segment.Name.StartsWith("Program:", StringComparison.OrdinalIgnoreCase));
++        if (scope is not null)
++        {
++            var program = _tags.FindProgram(scope.Name.Substring("Program:".Length));
++            if (program is null)
++                return CipServiceResponse.Error(request.ServiceCode, CipStatus.Error(0x05));
++            tags = program.AllTags.Where(tag => tag.InstanceId >= startInstance)
++                .OrderBy(tag => tag.InstanceId).ToList();
++        }
+ 
+         // Ensure all real tags have CIP instances (skip synthetic program pseudo-tags).
+         foreach (var tag in tags)
+--- a/src/EthernetIPSharp.Logix/LogixDispatcher.cs
++++ b/src/EthernetIPSharp.Logix/LogixDispatcher.cs
+@@ -110,6 +110,16 @@
+     protected override CipServiceResponse OnUnhandled(byte serviceCode, CipPath path,
+         ReadOnlyMemory<byte> data, byte defaultStatus = CipStatus.PathDestinationUnknown)
+     {
++        // The 0x55 instance segment is an inclusive enumeration cursor, not a
++        // requirement that the cursor itself identify an existing tag instance.
++        if (serviceCode == 0x55 && path.ClassId == SymbolObject.ClassCode)
++        {
++            var enumerate = _symbolObject.CipClass.GetClassService(0x55);
++            if (enumerate is not null)
++                return enumerate.Handler(_symbolObject.CipClass.ClassInstance,
++                    new CipServiceRequest { ServiceCode = serviceCode, Path = path, Data = data });
++        }
++
+         // Prefer the ordered Segments list when it carries a symbolic root plus
+         // post-root drilling. Otherwise fall back to the flat SymbolicName lookup
+         // for back-compat with callers that build CipPath via an object initializer

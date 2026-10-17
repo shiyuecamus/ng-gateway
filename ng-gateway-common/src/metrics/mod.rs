@@ -35,7 +35,7 @@ use ng_gateway_models::{
     enums::core::GatewayState,
     web::PrometheusTextPayload,
 };
-use ng_gateway_sdk::ConnectionState;
+use ng_gateway_sdk::supervision::state::ConnectionState;
 use prometheus::{Encoder, Registry, TextEncoder};
 use std::sync::{
     atomic::{AtomicU64, Ordering},

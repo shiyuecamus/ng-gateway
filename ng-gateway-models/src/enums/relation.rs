@@ -1,6 +1,5 @@
 use ng_gateway_macros::IntoActiveValue;
-use sea_orm::prelude::StringLen;
-use sea_orm::{DeriveActiveEnum, EnumIter};
+use sea_orm::{prelude::StringLen, DeriveActiveEnum, EnumIter};
 use serde::{Deserialize, Serialize};
 
 #[derive(

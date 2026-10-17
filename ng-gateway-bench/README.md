@@ -1,253 +1,87 @@
 # ng-gateway-bench
 
-`ng-gateway-bench` 是一个 **基于场景的性能基准测试工具**，用于压测 ng-gateway 的南向驱动（Modbus / OPC UA）以及网关 HTTP API 写点链路，并输出 Markdown 表格结果。
+该工具测量 Modbus / OPC UA 的本地采集，以及经过真实宿主权限、类型校验、持久审计和协议驱动的控制链路。场景 7、8 都通过宿主 API，已删除绕过宿主的裸驱动写入路径。
 
-## 测量内容
+## 场景与结果
 
-- **数据采集（Collection）** — 场景 1–7
-  - 周期调度下的端到端 `Driver::collect_data()` 执行情况
-- **驱动层数据下发（Driver Downlink）** — 场景 7
-  - 在采集同时进行 `Driver::write_point()` 的响应时间
-- **API 数据下发（API Downlink）** — 场景 8
-  - 通过 HTTP `POST /api/point/write` 测试完整链路延迟：HTTP → 认证 → 网关验证 → 值转换 → 通道串行化 → 驱动写入 → HTTP 响应
-- **资源摘要（best-effort）** — 场景 1–7
-  - **CPU 使用(avg)**：当前进程的平均 CPU 使用率（采样平均）
-  - **内存使用(peak RSS)**：当前进程在测试窗口内的 RSS 峰值
-  - **网络带宽消耗**：整机网卡累计字节数差分/时间（`receive: ... transmit: ...`，注意是**系统级**，非进程级）
+| 场景 | 本地采集负载 | 控制 |
+|---|---|---|
+| 1–3 | 1 / 5 / 10 个通道，每通道 10 设备，每设备 1000 点，周期 1000 ms | 无 |
+| 4–6 | 1 / 5 / 10 个通道，每通道 1 设备，每设备 1000 点，周期 100 ms | 无 |
+| 7 | 10 通道 × 10 设备 × 1000 点，周期 1000 ms | 真实宿主 API |
+| 8 | 无本地采集连接 | 真实宿主 API |
 
-## 场景说明
+登记耗时和持久结果耗时分别统计。Registered 不算执行成功；ServiceAccepted、PartialServiceAccepted、ProtocolSucceeded、ProtocolRejected、Indeterminate 等分别计数。观察超时不改写宿主持久状态，不自动重发命令。服务接受不代表现场值已到位。
 
-场景定义在 `ng-gateway-bench/src/scenarios.rs`：
+CPU/RSS/网络统计针对本地 benchmark 进程所在机器，采样窗口由 duration-secs 决定；网络是整机网卡统计。场景 7 的采集连接会保留到控制工作负载结束，不能用本地资源摘要替代宿主或目标硬件的容量验收。
 
-| 场景 | 类型 | 说明 |
-|---:|---|---|
-| 1 | 采集 | 1 ch · 10 dev · 1k pts · 1000 ms |
-| 2 | 采集 | 5 ch · 10 dev · 1k pts · 1000 ms |
-| 3 | 采集 | 10 ch · 10 dev · 1k pts · 1000 ms |
-| 4 | 采集 | 1 ch · 1 dev · 1k pts · 100 ms |
-| 5 | 采集 | 5 ch · 1 dev · 1k pts · 100 ms |
-| 6 | 采集 | 10 ch · 1 dev · 1k pts · 100 ms |
-| 7 | 采集 + 驱动下发 | 10 ch · 10 dev · 1k pts · 1000 ms + driver `write_point` |
-| 8 | API 写点 | 纯 HTTP API `write_point` 延迟测试（无需本地驱动） |
+## 采集示例
 
-> **场景 8** 不建立本地通道/驱动，bench 仅作为 HTTP 客户端向运行中的网关发送写点请求。需要通过 `--api-base-url` 指定网关地址。
-
-## 快速开始
-
-建议优先用 release 构建（吞吐更稳定）。
-
-由于 Rust 链接限制（多个驱动包含相同的 C-ABI 符号），测试不同协议时需要使用不同的 `--features` 参数。
-
-### Modbus — 采集测试（场景 1–6）
+端点必须明确提供；工具没有默认实机地址。以下端口仅为本地已准备的测试对端示例：
 
 ```bash
-# 运行单个场景
-cargo run --release -p ng-gateway-bench -- --protocol modbus --scenario 3
+cargo run --release -p ng-gateway-bench --bin ng-gateway-bench -- \
+  --protocol modbus --scenario 3 \
+  --modbus-host 127.0.0.1 --modbus-port 1502 \
+  --warmup-secs 5 --duration-secs 20
 
-# 运行所有场景（1–7，场景 8 需要 --api-base-url 才会包含）
-cargo run --release -p ng-gateway-bench -- --protocol modbus --all-scenarios
+cargo run --release -p ng-gateway-bench --bin ng-gateway-bench \
+  --no-default-features --features opcua -- \
+  --protocol opcua --scenario 3 \
+  --opcua-endpoint opc.tcp://127.0.0.1:4840 \
+  --opcua-namespace-uri urn:local-test:process \
+  --opcua-node-id-start 1002
 ```
 
-### Modbus — 混合负载测试（场景 7：采集 + 驱动下发）
+OPC UA 必须提供设备实际 NamespaceArray 中的 URI。不能把 `ns=3` 当成稳定身份；本地采集生成 `nsu=<URI>;i=<numeric-id>`。两种驱动的 C ABI 导出符号相同，因此一个二进制只启用一个驱动 feature。
+
+Modbus Float32 每点占两个 Holding Registers；默认地址依次为 0、2、4。需要时使用 `--modbus-address-base`、`--modbus-address-step`、`--modbus-slave-id`、`--modbus-slave-id-max` 和 `--modbus-tcp-pool-size` 指定实际模型。不存在的地址或设备不应被统计成成功采集。
+
+## 宿主控制示例
+
+宿主必须已配置目标可写点、验证物理身份和访问路径，并给测试用户对应写入及查询权限。点位 ID、值、API 地址和账号必须明确给出；不能从设备编号和点名猜测目标。
 
 ```bash
-cargo run --release -p ng-gateway-bench -- \
-  --protocol modbus \
-  --scenario 7 \
-  --downlink-points 100 \
-  --downlink-iterations 50 \
-  --downlink-timeout-ms 3000
-```
-
-### Modbus — API 写点延迟测试（场景 8）
-
-```bash
-cargo run --release -p ng-gateway-bench -- \
-  --protocol modbus \
+cargo run --release -p ng-gateway-bench --bin ng-gateway-bench -- \
   --scenario 8 \
-  --api-base-url http://192.168.1.11:8978 \
-  --api-username system_admin \
-  --api-password system_admin \
-  --api-device-id-start 1 \
-  --api-device-id-end 100 \
-  --api-point-key-prefix p \
-  --api-points-per-device 1000 \
-  --api-downlink-iterations 100 \
-  --api-downlink-timeout-ms 3000
+  --api-base-url http://127.0.0.1:5678 \
+  --api-username "$BENCH_USER" --api-password "$BENCH_PASSWORD" \
+  --control-point-id 17,81 --control-value-json true \
+  --control-iterations 100 --control-timeout-ms 3000 \
+  --control-observe-timeout-ms 10000 --control-poll-ms 100
 ```
 
-### OPC UA — 采集测试
+该示例会向指定点位发出真实写入，示例 ID 必须替换为已核实的测试点。配置多个点时，值必须对每个点都合法。INT128 使用 JSON 十进制字符串，例如 `--control-value-json '"170141183460469231731687303715884105727"'`，不能通过浮点数中转。
 
-必须显式**禁用默认 feature** 并 **开启 opcua feature**。
+场景 7 使用相同控制参数，并另行提供本地采集的协议端点。每一次有意执行产生新的业务幂等键；对单次请求的确认与查询始终保留原键和操作 ID。工具不把 MQTT packet ID 或任意传输序号作为业务身份。
 
-```bash
-# 运行单个场景
-cargo run --release -p ng-gateway-bench --no-default-features --features opcua -- \
-  --protocol opcua --scenario 3
+`--all-scenarios` 表示完整运行 1–8，因此需要同时提供采集及控制参数；缺少参数会明确失败，不静默跳过控制场景。
 
-# 运行所有场景
-cargo run --release -p ng-gateway-bench --no-default-features --features opcua -- \
-  --protocol opcua --all-scenarios
-```
-
-### OPC UA — API 写点延迟测试（场景 8）
-
-```bash
-cargo run --release -p ng-gateway-bench --no-default-features --features opcua -- \
-  --protocol opcua \
-  --scenario 8 \
-  --api-base-url http://192.168.1.11:8978 \
-  --api-username system_admin \
-  --api-password system_admin \
-  --api-device-id-start 1 \
-  --api-device-id-end 100 \
-  --api-point-key-prefix p \
-  --api-points-per-device 1000 \
-  --api-downlink-iterations 100 \
-  --api-downlink-timeout-ms 3000
-```
-
-### 全场景一次跑完（1–8）
-
-```bash
-cargo run --release -p ng-gateway-bench -- \
-  --protocol modbus \
-  --all-scenarios \
-  --api-base-url http://192.168.1.11:8978 \
-  --api-username system_admin \
-  --api-password system_admin \
-  --api-device-id-start 1 \
-  --api-device-id-end 100 \
-  --api-downlink-iterations 100
-```
-
-> `--all-scenarios` 会自动运行 1–8。若未提供 `--api-base-url`，场景 8 将被静默跳过。
-
-### 调整预热/测量时长
-
-```bash
-cargo run --release -p ng-gateway-bench -- \
-  --protocol modbus --scenario 3 --warmup-secs 10 --duration-secs 60
-```
-
-### 调整资源采样间隔
-
-```bash
-cargo run --release -p ng-gateway-bench -- \
-  --protocol modbus --scenario 3 --sample-interval-ms 200
-```
-
-## 参数说明
-
-### 运行控制
-
-| 参数 | 说明 | 默认值 |
+| 参数 | 含义 | 缺省 |
 |---|---|---|
-| `--protocol <modbus\|opcua>` | 选择协议 | `modbus` |
-| `--scenario <1..=8>` | 选择单个场景 | — |
-| `--all-scenarios` | 顺序执行所有场景 | `false` |
-| `--warmup-secs <s>` | 预热时长（不记录统计） | `5` |
-| `--duration-secs <s>` | 正式测量时长 | `20` |
-| `--sample-interval-ms <ms>` | CPU/RSS/网络采样间隔 | `500` |
+| `--control-point-id` | 已持久配置的准确点位 ID，可重复或逗号分隔 | 必填 |
+| `--control-value-json` | 本次测试的明确 JSON 值 | 必填 |
+| `--control-iterations` | 顺序执行的操作次数 | 100 |
+| `--control-timeout-ms` | 宿主单个操作的绝对执行预算 | 3000 |
+| `--control-observe-timeout-ms` | HTTP 登记与持久结果观察预算 | 10000 |
+| `--control-poll-ms` | 未终结操作的查询间隔 | 100 |
 
-### Modbus 参数
+API 使用现有 `/api/auth/login` 获取 Bearer token，`POST /api/point/write` 登记，`GET /api/control/operations/{operationId}` 查询。观察失败与协议失败分别展示；不得把 HTTP 200 或登记回执统计为现场执行成功。
 
-| 参数 | 说明 | 默认值 |
-|---|---|---|
-| `--modbus-host` | Modbus TCP server 地址 | `8.155.153.52` |
-| `--modbus-port` | 端口 | `502` |
-| `--modbus-slave-id` | UnitId/SlaveId 起始值 | `1` |
-| `--modbus-slave-id-max` | UnitId/SlaveId 最大值（轮询分配） | `10` |
-| `--modbus-address-base` | 寄存器起始地址 | `0` |
-| `--modbus-address-step` | 点位地址步进（寄存器单位） | `2` |
-| `--modbus-tcp-pool-size` | 每个 channel 的 TCP 连接池大小 | `10` |
-
-### OPC UA 参数
-
-| 参数 | 说明 | 默认值 |
-|---|---|---|
-| `--opcua-endpoint` | OPC UA endpoint URL | `opc.tcp://192.168.66.8:53530/...` |
-| `--opcua-application-name` | 客户端 application name | `SimulationServer@shiyuecamus-MacBook-Pro` |
-| `--opcua-application-uri` | 客户端 application URI | `urn:shiyuecamus-MacBook-Pro.local:...` |
-| `--opcua-node-id-start` | 点位 NodeId 起始 (`ns=3;i=<start>`) | `1002` |
-
-### 驱动下发参数（场景 7）
-
-| 参数 | 说明 | 默认值 |
-|---|---|---|
-| `--downlink-points` | 下发点位数量 | `100` |
-| `--downlink-iterations` | 下发测试次数 | `50` |
-| `--downlink-timeout-ms` | 单次 `write_point` 超时 | `3000` |
-
-### API 下发参数（场景 8）
-
-| 参数 | 说明 | 默认值 |
-|---|---|---|
-| `--api-base-url` | 网关 API 地址（如 `http://192.168.1.11:8978`） | — (必填) |
-| `--api-username` | 登录用户名 | `system_admin` |
-| `--api-password` | 登录密码 | `system_admin` |
-| `--api-version` | API 版本头 | `v1` |
-| `--api-device-id-start` | 设备 ID 起始（含） | `1` |
-| `--api-device-id-end` | 设备 ID 结束（含） | `100` |
-| `--api-point-key-prefix` | 点位 key 前缀（如 `p` → `p1`…`p1000`） | `p` |
-| `--api-points-per-device` | 每设备点位数 | `1000` |
-| `--api-downlink-iterations` | 写点测试次数 | `100` |
-| `--api-downlink-timeout-ms` | 单次写超时（毫秒） | `3000` |
-
-## 输出说明
-
-### 数据采集性能表（场景 1–7）
-
-```
-| 场景 | 协议 | Channel数量 | 每个Channel设备数 | 每个设备点位数 | 采集频率 | 总计点位 | 点位类型 | 内存使用(peak RSS) | CPU 使用(avg) | 网络带宽消耗 |
-```
-
-> 场景 8 不出现在此表中（bench 进程不做采集）。
-
-### 数据下发延迟表（场景 7 & 8）
-
-```
-| 场景 | 协议 | 下发方式 | 设备范围 | 点位数/设备 | 测试次数 | 成功 | 失败 | 最小响应时间 | 最大响应时间 | 平均响应时间 |
-```
-
-- **下发方式**：`driver write_point`（场景 7）或 `API write_point`（场景 8）
-- **设备范围**：场景 8 显示 `1..=100` 形式；场景 7 显示 `-`
-
-## 重要说明
-
-### Modbus Float32 映射
-
-本 benchmark 将每个 Float32 点位建模为 **2 个 Modbus Holding Registers**（`quantity = 2`），默认地址布局为：
-
-- point 0 → address 0（寄存器 0..1）
-- point 1 → address 2（寄存器 2..3）
-- ...
-
-如果你的 simulator 地址布局不同，请调整 `--modbus-address-base` 和 `--modbus-address-step`。
-
-### 场景 8 前置条件
-
-- 网关必须已启动并可达
-- 网关中已创建好目标设备和点位（设备 ID 和点位 key 需与 CLI 参数匹配）
-- bench 会先调用 `/api/auth/login` 获取 Bearer token，然后复用该 token 发送所有写点请求
-
-## 生成压测用 DevicePoints 点位表（Excel）
-
-有些压测/性能回归场景会需要一批符合网关导入格式的 **DevicePoints 模板文件**（含隐藏 `__meta__`），命名形如：
-
-- `{driver}-scenario{S}-channel{N}-device-points.xlsx`
+## 点位表生成
 
 ```bash
-# 生成 Modbus 的 scenario 1..7
 cargo run --release -p ng-gateway-bench --bin gen_point_tables -- \
   --all --out-dir generated --locale zh-CN
 
-# 生成 OPC UA 的 scenario 1..7
 cargo run --release -p ng-gateway-bench --bin gen_point_tables \
   --no-default-features --features opcua -- \
-  --all --out-dir generated --locale zh-CN
-
-# 只生成某几个场景
-cargo run --release -p ng-gateway-bench --bin gen_point_tables -- \
-  --scenarios 1,3,7 --out-dir generated --locale zh-CN
+  --all --out-dir generated --locale zh-CN \
+  --opcua-namespace-uri urn:local-test:process
 ```
+
+生成器不连接现场。OPC UA 表格也要求显式 URI，旧的固定 namespace index 输入不再接受。
+
+## 本轮破坏式迁移
+
+删除 `--downlink-*`、`--api-device-id-*`、`--api-point-key-prefix`、`--api-points-per-device` 和 `--api-downlink-*`。不保留别名或转发包装。所有控制改用明确点 ID 和宿主持久操作结果；旧版将 HTTP 成功等同控制成功的统计不能与新版混用。

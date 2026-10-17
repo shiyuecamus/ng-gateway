@@ -3,6 +3,7 @@ mod connector;
 mod converter;
 mod handle;
 mod metadata;
+mod producer;
 mod session;
 
 pub use config::PulsarPluginConfig;

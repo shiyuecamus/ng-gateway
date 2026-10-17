@@ -9,8 +9,10 @@
 //! - **Bounded labels**: strictly low-cardinality (`channel_id/app_id` + `kind`).
 
 use ng_gateway_sdk::supervision::{
-    ConnectionState, FailureKind, FailureReport, NoopObserver, NorthwardObserverLabels, Observer,
-    ObserverFactory, Phase, RetryBudgetSnapshot, SouthwardObserverLabels,
+    observer::{
+        NoopObserver, NorthwardObserverLabels, Observer, ObserverFactory, SouthwardObserverLabels,
+    },
+    state::{ConnectionState, FailureKind, FailureReport, Phase, RetryBudgetSnapshot},
 };
 use std::{
     sync::{
@@ -153,6 +155,7 @@ impl Observer for LoggingObserver {
             FailureKind::Retryable => "retryable",
             FailureKind::Fatal => "fatal",
             FailureKind::Stop => "stop",
+            FailureKind::ShutdownIncomplete => "shutdown_incomplete",
         };
 
         match &self.target {

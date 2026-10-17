@@ -3,7 +3,7 @@ use validator::Validate;
 
 pub use crate::domain::{
     action::{ActionInfo, ActionPageParams, NewAction, UpdateAction},
-    app::{AppInfo, AppPageParams, ChangeAppStatus, NewApp, UpdateApp},
+    app::{AppInfo, AppPageParams, ChangeAppStatus, DeleteAppRequest, NewApp, UpdateApp},
     app_sub::{
         AppSubInfo, AppSubPageParams, ChannelDeviceTree, DeviceTreeNode, NewAppSub, UpdateAppSub,
     },
@@ -39,9 +39,7 @@ pub use crate::domain::{
     },
     opcua_server::OpcuaServerExportContext,
     plugin::{NewPlugin, PluginInfo, PluginPageParams, UpdatePlugin},
-    point::{
-        NewPoint, PointInfo, PointPageParams, UpdatePoint, WritePointPayload, WritePointResult,
-    },
+    point::{NewPoint, PointInfo, PointPageParams, UpdatePoint, WritePointPayload},
     relation::{NewRelation, RelationDelete, RelationInfo, RelationQuery, UpdateRelation},
     role::{
         ChangeRoleStatus, NewRole, NewRoleWithId, RoleInfo, RolePageParams, SimpleRole, UpdateRole,
@@ -64,8 +62,8 @@ pub use crate::domain::{
         SystemSettingsOverviewView, TtlRange,
     },
     user::{
-        ChangeUserPassword, ChangeUserPasswordWithId, ChangeUserStatus, NewUser, NewUserWithId,
-        ResetUserPassword, UpdateUser, UserInfo, UserInfoWithRoles, UserPageParams,
+        ChangeUserStatus, NewUser, NewUserWithId, ResetUserPassword, UpdateUser, UserInfo,
+        UserInfoWithRoles, UserPageParams,
     },
 };
 

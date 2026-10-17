@@ -9,8 +9,8 @@ use crate::{info::ServerInfo, node_manager::ParsedReadValueId};
 use opcua_types::{
     match_extension_object_owned, DataChangeFilter, DataValue, DateTime, EventFieldList,
     EventFilter, EventFilterResult, ExtensionObject, MonitoredItemCreateRequest,
-    MonitoredItemModifyRequest, MonitoredItemNotification, MonitoringMode, NumericRange,
-    ParsedDataChangeFilter, StatusCode, TimestampsToReturn, Variant,
+    MonitoredItemModifyRequest, MonitoredItemNotification, MonitoringMode, ParsedDataChangeFilter,
+    StatusCode, TimestampsToReturn, Variant,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,11 +176,11 @@ impl CreateMonitoredItem {
             Err(e) => (FilterType::None, e),
         };
 
-        let item_to_monitor = match ParsedReadValueId::parse(req.item_to_monitor) {
+        let item_to_monitor = match ParsedReadValueId::try_from(req.item_to_monitor) {
             Ok(r) => r,
             Err(e) => {
                 status = e;
-                ParsedReadValueId::null()
+                ParsedReadValueId::default()
             }
         };
 
@@ -210,8 +210,18 @@ impl CreateMonitoredItem {
         }
     }
 
-    /// Set the initial value of the monitored item.
-    pub fn set_initial_value(&mut self, value: DataValue) {
+    /// Construct the unrestricted source read needed before this item's own range projection.
+    pub fn source_read(&self) -> ParsedReadValueId {
+        ParsedReadValueId {
+            node_id: self.item_to_monitor.node_id.clone(),
+            attribute_id: self.item_to_monitor.attribute_id,
+            index_range: Default::default(),
+            data_encoding: self.item_to_monitor.data_encoding.clone(),
+        }
+    }
+
+    /// Set the complete source value; the monitored item applies its range exactly once.
+    pub fn set_initial_source_value(&mut self, value: DataValue) {
         self.initial_value = Some(value);
     }
 
@@ -493,7 +503,7 @@ impl MonitoredItem {
             }
         }
 
-        if !matches!(self.item_to_monitor.index_range, NumericRange::None) {
+        if !self.item_to_monitor.index_range.is_none() {
             if let Some(v) = value.value {
                 match v.range_of(&self.item_to_monitor.index_range) {
                     Ok(r) => value.value = Some(r),
@@ -773,7 +783,7 @@ pub(super) mod tests {
     ) -> MonitoredItem {
         let mut v = MonitoredItem {
             id,
-            item_to_monitor: ParsedReadValueId::parse(item_to_monitor).unwrap(),
+            item_to_monitor: ParsedReadValueId::try_from(item_to_monitor).unwrap(),
             monitoring_mode,
             triggered_items: Default::default(),
             client_handle: Default::default(),

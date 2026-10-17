@@ -1,19 +1,17 @@
 mod capacity;
-pub mod codec;
-mod connector;
+pub mod connector;
 mod converter;
 mod handle;
 mod metadata;
+pub mod node_ref;
 mod session;
 mod subscribe;
+mod task;
+mod trust;
 pub mod types;
+pub mod value_codec;
 
-pub use connector::OpcUaConnector;
-pub use types::{
-    OpcUaAuth, OpcUaChannel, OpcUaChannelConfig, OpcUaDevice, OpcUaPoint, OpcUaReadMode,
-    SecurityMode, SecurityPolicy,
-};
-
+use connector::OpcUaConnector;
 use converter::OpcUaConverter;
 use metadata::build_metadata;
 use ng_gateway_sdk::ng_driver_factory;

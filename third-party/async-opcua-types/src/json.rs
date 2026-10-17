@@ -1,0 +1,358 @@
+//! Enabled with the "json" feature.
+//!
+//! Core utilities for JSON encoding and decoding from OPC-UA JSON.
+
+use std::io::{Cursor, Read, Write};
+
+pub use crate::Context;
+pub use struson::{
+    json_path,
+    reader::{JsonReader, JsonStreamReader, ValueType},
+    writer::{JsonStreamWriter, JsonWriter},
+};
+use struson::{
+    reader::ReaderSettings,
+    writer::{JsonNumberError, StringValueWriter},
+};
+
+use crate::{EncodingResult, Error, UaNullable};
+
+/// Trait for OPC-UA json encoding.
+pub trait JsonEncodable: UaNullable {
+    #[allow(unused)]
+    /// Write the type to the provided JSON writer.
+    fn encode(
+        &self,
+        stream: &mut JsonStreamWriter<&mut dyn Write>,
+        ctx: &crate::Context<'_>,
+    ) -> EncodingResult<()>;
+}
+
+impl From<struson::reader::ReaderError> for Error {
+    fn from(value: struson::reader::ReaderError) -> Self {
+        Self::decoding(value)
+    }
+}
+
+impl From<JsonNumberError> for Error {
+    fn from(value: JsonNumberError) -> Self {
+        Self::encoding(value)
+    }
+}
+
+impl From<struson::reader::TransferError> for Error {
+    fn from(value: struson::reader::TransferError) -> Self {
+        Self::decoding(value)
+    }
+}
+
+/// Trait for decoding a type from a JSON stream.
+///
+/// Construct readers with `restrict_number_values: false` to admit the complete
+/// Float/Double exponent range. The typed decoders reject overflow and underflow;
+/// stream size and nesting limits remain the caller's responsibility.
+pub trait JsonDecodable: Sized {
+    #[allow(unused)]
+    /// Decode Self from a JSON stream.
+    fn decode(
+        stream: &mut JsonStreamReader<&mut dyn Read>,
+        ctx: &Context<'_>,
+    ) -> EncodingResult<Self>;
+}
+
+impl<T> JsonEncodable for Option<T>
+where
+    T: JsonEncodable,
+{
+    fn encode(
+        &self,
+        stream: &mut JsonStreamWriter<&mut dyn Write>,
+        ctx: &crate::Context<'_>,
+    ) -> EncodingResult<()> {
+        match self {
+            Some(s) => s.encode(stream, ctx),
+            None => Ok(stream.null_value()?),
+        }
+    }
+}
+
+impl<T> JsonDecodable for Option<T>
+where
+    T: JsonDecodable,
+{
+    fn decode(
+        stream: &mut JsonStreamReader<&mut dyn Read>,
+        ctx: &Context<'_>,
+    ) -> EncodingResult<Self> {
+        match stream.peek()? {
+            ValueType::Null => {
+                stream.next_null()?;
+                Ok(None)
+            }
+            _ => Ok(Some(T::decode(stream, ctx)?)),
+        }
+    }
+}
+
+impl<T> JsonEncodable for Vec<T>
+where
+    T: JsonEncodable,
+{
+    fn encode(
+        &self,
+        stream: &mut JsonStreamWriter<&mut dyn Write>,
+        ctx: &crate::Context<'_>,
+    ) -> EncodingResult<()> {
+        stream.begin_array()?;
+        for elem in self {
+            elem.encode(stream, ctx)?;
+        }
+        stream.end_array()?;
+        Ok(())
+    }
+}
+
+impl<T> JsonDecodable for Vec<T>
+where
+    T: JsonDecodable,
+{
+    fn decode(
+        stream: &mut JsonStreamReader<&mut dyn Read>,
+        ctx: &Context<'_>,
+    ) -> EncodingResult<Self> {
+        if stream.peek()? == ValueType::Null {
+            stream.next_null()?;
+            return Ok(Vec::new());
+        }
+
+        let mut res = Vec::new();
+        stream.begin_array()?;
+        while stream.has_next()? {
+            res.push(T::decode(stream, ctx)?);
+        }
+        stream.end_array()?;
+
+        Ok(res)
+    }
+}
+
+impl<T> JsonEncodable for Box<T>
+where
+    T: JsonEncodable,
+{
+    fn encode(
+        &self,
+        stream: &mut JsonStreamWriter<&mut dyn Write>,
+        ctx: &crate::Context<'_>,
+    ) -> EncodingResult<()> {
+        T::encode(self, stream, ctx)
+    }
+}
+
+impl<T> JsonDecodable for Box<T>
+where
+    T: JsonDecodable,
+{
+    fn decode(
+        stream: &mut JsonStreamReader<&mut dyn Read>,
+        ctx: &Context<'_>,
+    ) -> EncodingResult<Self> {
+        Ok(Box::new(T::decode(stream, ctx)?))
+    }
+}
+
+const VALUE_INFINITY: &str = "Infinity";
+const VALUE_NEG_INFINITY: &str = "-Infinity";
+const VALUE_NAN: &str = "NaN";
+
+macro_rules! json_enc_float {
+    ($t:ty) => {
+        impl JsonEncodable for $t {
+            fn encode(
+                &self,
+                stream: &mut JsonStreamWriter<&mut dyn Write>,
+                _ctx: &crate::Context<'_>,
+            ) -> EncodingResult<()> {
+                if self.is_infinite() {
+                    if self.is_sign_positive() {
+                        stream.string_value(VALUE_INFINITY)?;
+                    } else {
+                        stream.string_value(VALUE_NEG_INFINITY)?;
+                    }
+                } else if self.is_nan() {
+                    stream.string_value(VALUE_NAN)?;
+                } else {
+                    stream.fp_number_value(*self)?;
+                }
+
+                Ok(())
+            }
+        }
+
+        impl JsonDecodable for $t {
+            fn decode(
+                stream: &mut JsonStreamReader<&mut dyn Read>,
+                _ctx: &Context<'_>,
+            ) -> EncodingResult<Self> {
+                if stream.peek()? == ValueType::String {
+                    let v = stream.next_str()?;
+                    match v {
+                        VALUE_INFINITY => Ok(Self::INFINITY),
+                        VALUE_NEG_INFINITY => Ok(Self::NEG_INFINITY),
+                        VALUE_NAN => Ok(Self::NAN),
+                        _ => Err(Error::decoding(
+                            "Floating-point strings must be NaN, Infinity or -Infinity",
+                        )),
+                    }
+                } else {
+                    let number = stream.next_number_as_str()?;
+                    let value: Self = number.parse()?;
+                    let underflow = value == 0.0
+                        && number
+                            .bytes()
+                            .take_while(|&byte| !matches!(byte, b'e' | b'E'))
+                            .any(|byte| matches!(byte, b'1'..=b'9'));
+                    if !value.is_finite() || underflow {
+                        return Err(Error::decoding(
+                            "JSON number exceeds the native floating-point range",
+                        ));
+                    }
+                    Ok(value)
+                }
+            }
+        }
+    };
+}
+
+macro_rules! json_enc_number {
+    ($t:ty) => {
+        impl JsonEncodable for $t {
+            fn encode(
+                &self,
+                stream: &mut JsonStreamWriter<&mut dyn Write>,
+                _ctx: &crate::Context<'_>,
+            ) -> EncodingResult<()> {
+                stream.number_value(*self)?;
+                Ok(())
+            }
+        }
+
+        impl JsonDecodable for $t {
+            fn decode(
+                stream: &mut JsonStreamReader<&mut dyn Read>,
+                _ctx: &Context<'_>,
+            ) -> EncodingResult<Self> {
+                Ok(stream.next_number()??)
+            }
+        }
+    };
+}
+
+macro_rules! json_enc_integer64 {
+    ($t:ty) => {
+        impl JsonEncodable for $t {
+            fn encode(
+                &self,
+                stream: &mut JsonStreamWriter<&mut dyn Write>,
+                _ctx: &crate::Context<'_>,
+            ) -> EncodingResult<()> {
+                // Part 6 encodes 64-bit integers as decimal strings. Stream the
+                // digits directly instead of allocating an intermediate String.
+                let mut value = stream.string_value_writer()?;
+                write!(value, "{self}")?;
+                value.finish_value()?;
+                Ok(())
+            }
+        }
+
+        impl JsonDecodable for $t {
+            fn decode(
+                stream: &mut JsonStreamReader<&mut dyn Read>,
+                _ctx: &Context<'_>,
+            ) -> EncodingResult<Self> {
+                Ok(stream.next_str()?.parse()?)
+            }
+        }
+    };
+}
+
+json_enc_number!(u8);
+json_enc_number!(u16);
+json_enc_number!(u32);
+json_enc_number!(i8);
+json_enc_number!(i16);
+json_enc_number!(i32);
+json_enc_integer64!(u64);
+json_enc_integer64!(i64);
+json_enc_float!(f32);
+json_enc_float!(f64);
+
+impl JsonEncodable for String {
+    fn encode(
+        &self,
+        stream: &mut JsonStreamWriter<&mut dyn Write>,
+        _ctx: &crate::Context<'_>,
+    ) -> EncodingResult<()> {
+        stream.string_value(self.as_str())?;
+        Ok(())
+    }
+}
+
+impl JsonDecodable for String {
+    fn decode(
+        stream: &mut JsonStreamReader<&mut dyn Read>,
+        _ctx: &Context<'_>,
+    ) -> EncodingResult<Self> {
+        Ok(stream.next_string()?)
+    }
+}
+
+impl JsonEncodable for bool {
+    fn encode(
+        &self,
+        stream: &mut JsonStreamWriter<&mut dyn Write>,
+        _ctx: &crate::Context<'_>,
+    ) -> EncodingResult<()> {
+        stream.bool_value(*self)?;
+        Ok(())
+    }
+}
+
+impl JsonDecodable for bool {
+    fn decode(
+        stream: &mut JsonStreamReader<&mut dyn Read>,
+        _ctx: &Context<'_>,
+    ) -> EncodingResult<Self> {
+        Ok(stream.next_bool()?)
+    }
+}
+
+/// Utility method used in unions to consume a JSON value from the stream,
+/// and return it as a vector that can be parsed later.
+pub fn consume_raw_value(
+    r: &mut JsonStreamReader<&mut dyn std::io::Read>,
+) -> EncodingResult<Vec<u8>> {
+    let mut res = Vec::new();
+    let cursor = Cursor::new(&mut res);
+    let mut writer = JsonStreamWriter::new(cursor);
+    r.transfer_to(&mut writer)?;
+    writer.finish_document()?;
+    Ok(res)
+}
+
+/// Utility method to write a stream of raw JSON bytes to the stream.
+pub fn write_raw_value(
+    data: &[u8],
+    r: &mut JsonStreamWriter<&mut dyn std::io::Write>,
+) -> EncodingResult<()> {
+    let cursor = Cursor::new(data);
+    let mut reader = JsonStreamReader::new_custom(
+        cursor,
+        ReaderSettings {
+            restrict_number_values: false,
+            ..ReaderSettings::default()
+        },
+    );
+    reader.transfer_to(r)?;
+    Ok(())
+}

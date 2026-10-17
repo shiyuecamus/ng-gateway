@@ -6,21 +6,17 @@ use std::{
 use opcua_core::{
     comms::{
         buffer::SendBuffer,
-        chunker::Chunker,
-        message_chunk::{MessageChunk, MessageIsFinalType},
-        message_chunk_info::ChunkInfo,
         secure_channel::SecureChannel,
-        sequence_number::SequenceNumberHandle,
-        tcp_codec::{Message, TcpCodec},
+        tcp_codec::{FrameSizeLimit, Message, TcpCodec},
         tcp_types::{AcknowledgeMessage, ErrorMessage},
     },
-    RequestMessage, ResponseMessage,
+    ResponseMessage,
 };
 use tracing::error;
 use tracing_futures::Instrument;
 
 use crate::info::ServerInfo;
-use opcua_types::{DecodingOptions, Error, ResponseHeader, ServiceFault, StatusCode};
+use opcua_types::{DecodingOptions, ResponseHeader, ServiceFault, StatusCode};
 
 use futures::StreamExt;
 use tokio::{
@@ -29,7 +25,10 @@ use tokio::{
 };
 use tokio_util::{codec::FramedRead, sync::CancellationToken};
 
-use super::connect::Connector;
+use super::{
+    connect::Connector,
+    receive::{Request, RequestReceiver},
+};
 
 /// Transport implementation for opc.tcp.
 pub(crate) struct TcpTransport {
@@ -37,12 +36,14 @@ pub(crate) struct TcpTransport {
     write: WriteHalf<TcpStream>,
     send_buffer: SendBuffer,
     state: TransportState,
-    pending_chunks: Vec<MessageChunk>,
+    receiver: RequestReceiver,
     /// Client protocol version set during HELLO
     pub(crate) client_protocol_version: u32,
-    /// Last decoded sequence number
-    sequence_numbers: SequenceNumberHandle,
 }
+
+#[cfg(test)]
+#[path = "tcp_receive_tests.rs"]
+mod receive_tests;
 
 enum TransportState {
     Running,
@@ -59,13 +60,6 @@ pub(crate) struct TransportConfig {
 }
 
 #[derive(Debug)]
-pub(crate) struct Request {
-    pub message: RequestMessage,
-    pub chunk_info: ChunkInfo,
-    pub request_id: u32,
-}
-
-#[derive(Debug)]
 /// Result of polling a TCP transport.
 pub(crate) enum TransportPollResult {
     OutgoingMessageSent,
@@ -76,22 +70,11 @@ pub(crate) enum TransportPollResult {
     Closed,
 }
 
-fn min_zero_infinite(server: u32, client: u32) -> u32 {
-    if client == 0 {
-        server
-    } else if server == 0 {
-        client
-    } else {
-        client.min(server)
-    }
-}
-
 pub(crate) struct TcpConnector {
     read: FramedRead<ReadHalf<TcpStream>, TcpCodec>,
     write: WriteHalf<TcpStream>,
     deadline: Instant,
     config: TransportConfig,
-    decoding_options: DecodingOptions,
 }
 
 impl TcpConnector {
@@ -99,30 +82,28 @@ impl TcpConnector {
         stream: TcpStream,
         config: TransportConfig,
         decoding_options: DecodingOptions,
-    ) -> Self {
+    ) -> Result<Self, StatusCode> {
+        let frame_limit = FrameSizeLimit::try_from(config.receive_buffer_size)?;
         let (read, write) = tokio::io::split(stream);
-        let read = FramedRead::new(read, TcpCodec::new(decoding_options.clone()));
-        TcpConnector {
+        let read = FramedRead::new(read, TcpCodec::new(decoding_options.clone(), frame_limit));
+        Ok(TcpConnector {
             read,
             write,
             deadline: Instant::now() + config.hello_timeout,
             config,
-            decoding_options,
-        }
+        })
     }
 
     pub(super) fn new_split(
         read: FramedRead<ReadHalf<TcpStream>, TcpCodec>,
         write: WriteHalf<TcpStream>,
         config: TransportConfig,
-        decoding_options: DecodingOptions,
     ) -> Self {
         TcpConnector {
             read,
             write,
             deadline: Instant::now() + config.hello_timeout,
             config,
-            decoding_options,
         }
     }
 
@@ -176,26 +157,27 @@ impl TcpConnector {
             ));
         }
 
-        let decoding_options = &self.decoding_options;
-
         // Send acknowledge
         let acknowledge = AcknowledgeMessage::new(
             server_protocol_version,
             (self.config.receive_buffer_size as u32).min(hello.send_buffer_size),
             (buffer.send_buffer_size as u32).min(hello.receive_buffer_size),
-            min_zero_infinite(
-                decoding_options.max_message_size as u32,
-                hello.max_message_size,
-            ),
-            min_zero_infinite(
-                decoding_options.max_chunk_count as u32,
-                hello.max_chunk_count,
-            ),
+            u32::try_from(self.config.max_message_size).map_err(|_| {
+                ErrorMessage::new(StatusCode::BadOutOfRange, "Invalid incoming message size")
+            })?,
+            u32::try_from(self.config.max_chunk_count).map_err(|_| {
+                ErrorMessage::new(StatusCode::BadOutOfRange, "Invalid incoming chunk count")
+            })?,
+        );
+        self.read.decoder_mut().restrict_frame_size(
+            FrameSizeLimit::try_from(acknowledge.receive_buffer_size).map_err(|status| {
+                ErrorMessage::new(status, "Invalid negotiated receive-frame size")
+            })?,
         );
         buffer.revise(
             acknowledge.send_buffer_size as usize,
-            acknowledge.max_message_size as usize,
-            acknowledge.max_chunk_count as usize,
+            hello.max_message_size as usize,
+            hello.max_chunk_count as usize,
         );
 
         let mut buf =
@@ -229,7 +211,7 @@ impl Connector for TcpConnector {
             }
             r = self.connect_inner(info).instrument(tracing::info_span!("OPC-UA TCP handshake")) => {
                 match r {
-                    Ok(r) => return Ok(TcpTransport::new(self.read, self.write, r)),
+                    Ok(r) => return Ok(TcpTransport::new(self.read, self.write, r, RequestReceiver::new(self.config.max_message_size, self.config.max_chunk_count))),
                     Err(e) => e,
                 }
             }
@@ -251,13 +233,13 @@ impl TcpTransport {
         read: FramedRead<ReadHalf<TcpStream>, TcpCodec>,
         write: WriteHalf<TcpStream>,
         send_buffer: SendBuffer,
+        receiver: RequestReceiver,
     ) -> Self {
         Self {
             read,
             write,
             state: TransportState::Running,
-            pending_chunks: Vec::new(),
-            sequence_numbers: SequenceNumberHandle::new(true),
+            receiver,
             client_protocol_version: 0,
             send_buffer,
         }
@@ -354,14 +336,10 @@ impl TcpTransport {
             return TransportPollResult::Closed;
         };
         match incoming {
-            Ok(message) => match self.process_message(message, channel) {
+            Ok(message) => match self.receiver.receive(message, channel) {
                 Ok(None) => TransportPollResult::IncomingChunk,
-                Ok(Some(message)) => {
-                    self.pending_chunks.clear();
-                    TransportPollResult::IncomingMessage(message)
-                }
+                Ok(Some(message)) => TransportPollResult::IncomingMessage(message),
                 Err(e) => {
-                    self.pending_chunks.clear();
                     if let Some((id, handle)) = e.full_context() {
                         TransportPollResult::RecoverableError(e.status(), id, handle)
                     } else {
@@ -373,58 +351,6 @@ impl TcpTransport {
                 error!("Error reading from stream {:?}", err);
                 TransportPollResult::Error(StatusCode::BadConnectionClosed)
             }
-        }
-    }
-
-    fn process_message(
-        &mut self,
-        message: Message,
-        channel: &mut SecureChannel,
-    ) -> Result<Option<Request>, Error> {
-        match message {
-            Message::Chunk(chunk) => {
-                let header = chunk.message_header(&channel.decoding_options())?;
-
-                if header.is_final == MessageIsFinalType::FinalError {
-                    self.pending_chunks.clear();
-                    Ok(None)
-                } else {
-                    let chunk = channel.verify_and_remove_security_server(chunk.data)?;
-
-                    if self.send_buffer.max_chunk_count > 0
-                        && self.pending_chunks.len() == self.send_buffer.max_chunk_count
-                    {
-                        return Err(Error::decoding(format!(
-                            "Message has more than {} chunks, exceeding negotiated limits",
-                            self.send_buffer.max_chunk_count
-                        )));
-                    }
-                    let chunk_info = chunk.chunk_info(channel)?;
-                    self.sequence_numbers
-                        .validate_and_increment(chunk_info.sequence_header.sequence_number)?;
-                    self.pending_chunks.push(chunk);
-
-                    if header.is_final == MessageIsFinalType::Intermediate {
-                        return Ok(None);
-                    }
-
-                    let chunk_info = self.pending_chunks[0].chunk_info(channel)?;
-
-                    Chunker::validate_chunks(channel, &self.pending_chunks)?;
-
-                    let request = Chunker::decode(&self.pending_chunks, channel, None)
-                        .map_err(|e| e.with_request_id(chunk_info.sequence_header.request_id))?;
-                    Ok(Some(Request {
-                        request_id: chunk_info.sequence_header.request_id,
-                        chunk_info,
-                        message: request,
-                    }))
-                }
-            }
-            unexpected => Err(Error::new(
-                StatusCode::BadUnexpectedError,
-                format!("Received unexpected message: {unexpected:?}"),
-            )),
         }
     }
 }

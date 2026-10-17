@@ -1,14 +1,29 @@
-use crate::protocol::{ChannelRuntime, PointsByDevice};
-use crate::publisher::NullPublisher;
+use crate::{
+    ingress::ReadBenchmarkIngress,
+    protocol::{ChannelRuntime, PointsByDevice},
+};
 use ng_driver_opcua::{
-    OpcUaAuth, OpcUaChannel, OpcUaChannelConfig, OpcUaConnector, OpcUaDevice, OpcUaPoint,
-    OpcUaReadMode, SecurityMode, SecurityPolicy,
+    connector::OpcUaConnector,
+    types::{
+        OpcUaAuth, OpcUaChannel, OpcUaChannelConfig, OpcUaDevice, OpcUaPoint, SecurityMode,
+        SecurityPolicy,
+    },
 };
 use ng_gateway_sdk::{
-    supervision::{Connector, NoopObserverFactory, SupervisorLoop, SupervisorParams},
-    AccessMode, CollectionType, ConnectionPolicy, DataPointType, DataType, Driver, DriverResult,
-    NoopSouthwardTransportMeter, ReportType, RuntimeChannel, RuntimeDevice, RuntimePoint,
-    SouthwardInitContext, Status, SupervisedDriver, Transform,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::{ConnectionPolicy, SouthwardInitContext},
+        supervised::SupervisedDriver,
+        transport::noop::NoopSouthwardTransportMeter,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        Driver, RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::{
+        observer::NoopObserverFactory,
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
+    transform::Transform,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -35,12 +50,14 @@ pub struct OpcuaChannelRuntimeArgs {
     pub application_uri: String,
     /// NodeId start for `ns=3;i=...`.
     pub node_id_start: u32,
+    /// Explicit engineering namespace identity, never a session-local numeric index.
+    pub namespace_uri: String,
 }
 
 /// Create an OPC UA channel runtime for benchmarks.
 ///
 /// # Assumptions
-/// - Node ids are `ns=3;i={start..start+count}` (inclusive of start, exclusive of end).
+/// - Node identities use the supplied namespace URI and a checked numeric range.
 /// - All points are Float32.
 pub async fn build_opcua_channel_runtime(
     args: OpcuaChannelRuntimeArgs,
@@ -54,23 +71,31 @@ pub async fn build_opcua_channel_runtime(
         period: Some(args.period_ms),
         status: Status::Enabled,
         connection_policy: ConnectionPolicy::default(),
-        config: OpcUaChannelConfig {
-            application_name: args.application_name,
-            application_uri: args.application_uri,
-            url: args.endpoint_url,
-            auth: OpcUaAuth::Anonymous,
-            security_policy: SecurityPolicy::None,
-            security_mode: SecurityMode::None,
-            read_mode: OpcUaReadMode::Read,
-            session_timeout: 30_000,
-            keep_alive_interval: 30_000,
-            max_failed_keep_alive_count: 3,
-            subscribe_batch_size: 256,
-            max_timeouts: 3,
-        },
+        // Decode the driver-owned configuration contract so optional defaults
+        // remain owned by the driver rather than a native-library dependency.
+        config: serde_json::from_value::<OpcUaChannelConfig>(serde_json::json!({
+            "applicationName": args.application_name,
+            "applicationUri": args.application_uri,
+            "url": args.endpoint_url,
+            "auth": OpcUaAuth::Anonymous,
+            "securityPolicy": SecurityPolicy::None,
+            "securityMode": SecurityMode::None,
+            "trustedServerCerts": [],
+            "sessionTimeout": 30_000,
+            "keepAliveInterval": 30_000,
+            "maxFailedKeepAliveCount": 3,
+            "subscribeBatchSize": 256,
+            "maxConcurrentReads": 4,
+            "maxTimeouts": 3,
+        }))
+        .map_err(|error| {
+            DriverError::ConfigurationError(format!(
+                "OPC UA benchmark configuration is invalid: {error}"
+            ))
+        })?,
     });
 
-    let publisher = Arc::new(NullPublisher::default());
+    let ingress = Arc::new(ReadBenchmarkIngress);
 
     let mut devices: Vec<Arc<dyn RuntimeDevice>> = Vec::with_capacity(args.devices_per_channel);
     let mut points_by_device: HashMap<i32, Vec<Arc<dyn RuntimePoint>>> =
@@ -91,8 +116,14 @@ pub async fn build_opcua_channel_runtime(
 
         let mut pts: Vec<Arc<dyn RuntimePoint>> = Vec::with_capacity(args.points_per_device);
         for i in 0..args.points_per_device {
-            let nid = args.node_id_start.saturating_add(i as u32);
-            let node_id = format!("ns=3;i={}", nid);
+            let offset = u32::try_from(i).map_err(|_| {
+                DriverError::ValidationError("OPC UA point count exceeds u32".into())
+            })?;
+            let nid = args.node_id_start.checked_add(offset).ok_or_else(|| {
+                DriverError::ValidationError("OPC UA node identifier range overflows".into())
+            })?;
+            let escaped_uri = args.namespace_uri.replace('%', "%25").replace(';', "%3B");
+            let node_id = format!("nsu={escaped_uri};i={nid}").parse()?;
             let point = OpcUaPoint {
                 id: (12_000_000i32)
                     .saturating_add((args.channel_idx as i32).saturating_mul(1_000_000))
@@ -117,16 +148,11 @@ pub async fn build_opcua_channel_runtime(
     }
 
     let mut collect_items: PointsByDevice = Vec::with_capacity(devices.len());
-    let mut downlink_points: Vec<Arc<dyn RuntimePoint>> = Vec::new();
 
     for dev in devices.iter() {
         let dev_id = dev.id();
         let pts = points_by_device.get(&dev_id).cloned().unwrap_or_default();
         let pts_arc: Arc<[Arc<dyn RuntimePoint>]> = Arc::from(pts.into_boxed_slice());
-
-        if downlink_points.is_empty() {
-            downlink_points = pts_arc.iter().take(200).cloned().collect();
-        }
 
         collect_items.push((Arc::clone(dev), pts_arc));
     }
@@ -134,23 +160,35 @@ pub async fn build_opcua_channel_runtime(
     let channel_id = runtime_channel.id();
 
     let ctx = SouthwardInitContext {
+        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            64 * 1024 * 1024,
+        )),
+        prepared: None,
+        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        ethernet_captures:
+            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
+                16,
+                64 * 1024 * 1024,
+            )?,
         devices: devices.clone(),
         points_by_device: collect_items
             .iter()
             .map(|(d, pts)| (d.id(), pts.to_vec()))
             .collect(),
         runtime_channel: runtime_channel as Arc<dyn RuntimeChannel>,
-        publisher,
+        ingress,
         channel_id,
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         observer_factory: Arc::new(NoopObserverFactory),
     };
 
+    let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <OpcUaConnector as Connector>::new(ctx).await?;
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
         tracing::Span::current(),
+        Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<OpcUaConnector> = SupervisedDriver::new(loop_);
     let driver: Arc<dyn Driver> = Arc::new(driver);
@@ -160,6 +198,5 @@ pub async fn build_opcua_channel_runtime(
         driver,
         devices,
         points_by_device: collect_items,
-        downlink_points,
     })
 }

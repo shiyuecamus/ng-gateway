@@ -1,6 +1,9 @@
 use super::common::{PageParams, SortParams, TimeRangeParams};
 use crate::{entities::device::ActiveModel, enums::common::Status};
-use ng_gateway_sdk::{DriverError, FromValidatedRow, RowMappingContext, ValidatedRow};
+use ng_gateway_sdk::{
+    error::DriverError,
+    ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
+};
 use sea_orm::{DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, ModelTrait};
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::*;
@@ -55,7 +58,7 @@ pub struct DeviceInfo {
 }
 
 /// Payload to create a new device
-#[derive(Clone, Debug, PartialEq, Deserialize, DeriveIntoActiveModel, Validate)]
+#[derive(Clone, Debug, PartialEq, Deserialize, DeriveIntoActiveModel, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewDevice {
     /// Channel id the device belongs to
@@ -114,7 +117,7 @@ impl FromValidatedRow for NewDevice {
 }
 
 /// Payload to update an existing device
-#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Deserialize, Validate)]
+#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Deserialize, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateDevice {
     /// Device id
@@ -132,7 +135,7 @@ pub struct UpdateDevice {
 }
 
 /// Change device status payload
-#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Validate, Deserialize)]
+#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Validate, Deserialize, Serialize)]
 pub struct ChangeDeviceStatus {
     /// Device id
     pub id: i32,

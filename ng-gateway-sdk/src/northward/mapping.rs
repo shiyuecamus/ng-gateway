@@ -9,7 +9,7 @@
 //! Feature gate:
 //! - This module depends on `jmespath` and is intended for async runtimes.
 
-use crate::{envelope::EnvelopeKind, northward::NorthwardData};
+use crate::northward::{envelope::wire::EnvelopeKind, NorthwardData};
 use jmespath::Expression;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -267,7 +267,7 @@ fn set_out_path_segments(
 /// Build the canonical mapping input JSON view for a `NorthwardData`.
 ///
 /// JSON shape (stable):
-/// `{ schema_version, event_kind, ts_ms, app:{...}, device:{...}, channel?, data:{...} }`
+/// `{ boot_contract, event_kind, ts_ms, app:{...}, device:{...}, channel?, data:{...} }`
 ///
 /// This is the **only** recommended input shape for `mapped_json` across all plugins.
 pub fn build_mapping_input(
@@ -291,7 +291,7 @@ pub fn build_mapping_input(
     }
     #[derive(Debug, Serialize)]
     struct MappingInput {
-        schema_version: u32,
+        boot_contract: &'static str,
         event_kind: EnvelopeKind,
         ts_ms: i64,
         app: MappingApp,
@@ -333,7 +333,7 @@ pub fn build_mapping_input(
 
     let data_v = serde_json::to_value(data).unwrap_or(Value::Null);
     serde_json::to_value(MappingInput {
-        schema_version: 1,
+        boot_contract: crate::sdk::SDK_BOOT_CONTRACT,
         event_kind: kind,
         ts_ms,
         app: MappingApp {

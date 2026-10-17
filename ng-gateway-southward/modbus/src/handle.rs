@@ -1,211 +1,284 @@
 //! Modbus southward data-plane handle.
 //!
 //! This is the **only** hot-path object published by the SDK supervision loop.
-//! It performs batching/planning and executes Modbus operations on a connected context pool.
+//! It admits complete original fields and owns one native connection lease for each logical operation.
 
 use super::{
-    codec::ModbusCodec,
-    planner::{ModbusPlanner, ModbusPlannerConfig},
-    types::{
-        ModbusChannel, ModbusConnection, ModbusDevice, ModbusFunctionCode, ModbusParameter,
-        ModbusPoint,
-    },
+    connection::{Connection, Lease},
+    layout::Layout,
+    planner::{Function, Input, Limits, Plan},
+    types::{ModbusChannel, ModbusConnection, ModbusDevice, ModbusPoint},
+    value_codec,
+    write::Write,
 };
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
-use futures_util::StreamExt;
 use ng_gateway_sdk::{
-    downcast_parameters, supervision::ReconnectHandle, AccessMode, CollectItem, CollectionGroupKey,
-    CollectorConcurrencyProfile, DataType, DeviceBuffers, DriverError, DriverResult,
-    ExecuteOutcome, ExecuteResult, NGValue, NorthwardData, PointValue, RuntimeAction, RuntimeDelta,
-    RuntimeDevice, RuntimeParameter, RuntimePoint, SouthwardHandle, ValueCodec, WriteOutcome,
-    WriteResult,
-};
-use serde_json::json;
-use std::{
-    collections::HashMap,
-    future::Future,
-    sync::{
-        atomic::{AtomicU32, AtomicUsize, Ordering},
-        Arc, OnceLock,
+    control::{ControlContext, ControlOutcome, ControlSendPhase},
+    error::{DriverError, DriverResult},
+    northward::{buffer::DeviceBuffers, NorthwardData},
+    sample::PointSample,
+    southward::{
+        codec::ValueCodec, concurrency::CollectorConcurrencyProfile, supervised::SouthwardHandle,
+        types::AccessMode, CollectItem, CollectionGroupKey, RuntimeAction, RuntimeDevice,
+        RuntimeParameter, RuntimePoint,
     },
-    time::Duration as StdDuration,
+    value::NGValue,
 };
-use tokio::{sync::Mutex, time::timeout};
+use std::{collections::HashMap, sync::Arc, time::Duration as StdDuration};
 use tokio_modbus::{
-    client::{Client as _, Context, Reader, Writer},
+    client::Client,
     slave::{Slave, SlaveContext as _},
-    ExceptionCode,
+    Request, Response,
 };
-use tracing::warn;
-
-/// A pool of Modbus contexts (each is single-flight via `Mutex<Context>`).
-pub struct SessionPool {
-    contexts: Vec<Arc<Mutex<Context>>>,
-    rr: AtomicUsize,
-}
-
-impl SessionPool {
-    pub fn new(contexts: Vec<Context>) -> Self {
-        Self {
-            contexts: contexts
-                .into_iter()
-                .map(|c| Arc::new(Mutex::new(c)))
-                .collect(),
-            rr: AtomicUsize::new(0),
-        }
-    }
-
-    #[inline]
-    pub fn pick(&self) -> Option<Arc<Mutex<Context>>> {
-        let n = self.contexts.len();
-        if n == 0 {
-            return None;
-        }
-        let i = self.rr.fetch_add(1, Ordering::Relaxed) % n;
-        Some(Arc::clone(&self.contexts[i]))
-    }
-
-    pub async fn disconnect_all(self: Arc<Self>, timeout_each: StdDuration) {
-        for ctx in &self.contexts {
-            let ctx = Arc::clone(ctx);
-            let _ = timeout(timeout_each, async move {
-                let mut g = ctx.lock().await;
-                g.disconnect().await
-            })
-            .await;
-        }
-    }
-}
 
 /// Modbus data-plane handle.
 pub struct ModbusHandle {
     inner: Arc<ModbusChannel>,
-    pool: ArcSwapOption<SessionPool>,
-    reconnect: OnceLock<ReconnectHandle>,
-    /// Consecutive timeout counter. Reconnect is requested only after
-    /// exceeding `config.max_timeouts`. Transport errors bypass the counter.
-    consecutive_timeouts: AtomicU32,
+    connection: ArcSwapOption<Connection>,
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/handle/control.rs"]
+mod control_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/handle/collection.rs"]
+mod collection_tests;
 
 impl ModbusHandle {
     /// ASCII: "MODB"
     const KIND_MODBUS_SLAVE: u32 = 0x4D4F_4442;
 
-    #[inline]
     pub fn new(inner: Arc<ModbusChannel>) -> Self {
         Self {
             inner,
-            pool: ArcSwapOption::from(None),
-            reconnect: OnceLock::new(),
-            consecutive_timeouts: AtomicU32::new(0),
+            connection: ArcSwapOption::empty(),
         }
     }
 
-    #[inline]
-    pub(crate) fn attach_pool(&self, pool: Arc<SessionPool>) {
-        self.pool.store(Some(pool));
+    pub(crate) fn attach(&self, connection: Arc<Connection>) {
+        self.connection.store(Some(connection));
     }
 
-    #[inline]
-    pub(crate) fn detach_pool(&self) -> Option<Arc<SessionPool>> {
-        self.pool.swap(None)
+    pub(crate) fn detach(&self) -> Option<Arc<Connection>> {
+        self.connection.swap(None)
     }
 
-    #[inline]
-    pub(crate) fn set_reconnect(&self, reconnect: ReconnectHandle) {
-        let _ = self.reconnect.set(reconnect);
+    fn connection(&self) -> DriverResult<Arc<Connection>> {
+        self.connection
+            .load_full()
+            .ok_or(DriverError::ServiceUnavailable)
     }
 
-    #[inline]
-    fn try_request_reconnect(&self, reason: &'static str) {
-        if let Some(h) = self.reconnect.get() {
-            let _ = h.try_request_reconnect(reason);
-        }
-    }
-
-    #[inline]
-    fn pick_ctx(&self) -> DriverResult<Arc<Mutex<Context>>> {
-        let pool = self.pool.load_full();
-        let Some(pool) = pool else {
-            self.try_request_reconnect("modbus no session pool");
-            return Err(DriverError::ServiceUnavailable);
-        };
-        pool.pick().ok_or_else(|| {
-            self.try_request_reconnect("modbus empty session pool");
-            DriverError::ServiceUnavailable
-        })
-    }
-
-    #[inline]
-    async fn run_op<T, F, Fut>(
+    async fn read(
         &self,
-        ctx: Arc<Mutex<Context>>,
-        op_timeout_ms: u64,
-        op_label: &'static str,
-        op: F,
-    ) -> DriverResult<T>
-    where
-        F: FnOnce(Arc<Mutex<Context>>) -> Fut + Send + 'static,
-        Fut:
-            Future<Output = Result<Result<T, ExceptionCode>, tokio_modbus::Error>> + Send + 'static,
-        T: Send + 'static,
-    {
-        let duration = StdDuration::from_millis(op_timeout_ms.max(1));
-        match timeout(duration, op(Arc::clone(&ctx))).await {
-            Ok(Ok(inner)) => {
-                // Success — reset consecutive timeout counter.
-                self.consecutive_timeouts.store(0, Ordering::Relaxed);
-                inner.map_err(|code| {
-                    DriverError::ExecutionError(format!("Modbus exception on {op_label}: {code:?}"))
-                })
+        lease: &mut Lease<'_>,
+        owner: &Connection,
+        input: Input,
+        slave: Slave,
+        collection: &ng_gateway_sdk::collection::CollectionContext,
+    ) -> DriverResult<NorthwardReadResult> {
+        let local = std::time::Instant::now()
+            .checked_add(StdDuration::from_millis(
+                self.inner.connection_policy.read_timeout_ms,
+            ))
+            .ok_or_else(|| {
+                DriverError::ConfigurationError(
+                    "Modbus read timeout overflows monotonic time".into(),
+                )
+            })?;
+        let deadline = collection.deadline().min(local);
+        lease.authorize(deadline, collection.cancellation()).await?;
+        let request = match input.function {
+            Function::Coils => Request::ReadCoils(input.address, input.quantity),
+            Function::DiscreteInputs => Request::ReadDiscreteInputs(input.address, input.quantity),
+            Function::HoldingRegisters => {
+                Request::ReadHoldingRegisters(input.address, input.quantity)
             }
-            Ok(Err(e)) => {
-                // Transport error — always reconnect immediately (broken pipe, etc.).
-                let msg = e.to_string();
-                warn!(op = op_label, err = %msg, "Transport error, request reconnect");
-                self.consecutive_timeouts.store(0, Ordering::Relaxed);
-                self.try_request_reconnect("modbus transport error");
-                Err(DriverError::ExecutionError(msg))
+            Function::InputRegisters => Request::ReadInputRegisters(input.address, input.quantity),
+        };
+        let native = lease.native()?;
+        native.set_slave(slave);
+        let response = tokio::select! {
+            biased;
+            _ = owner.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
+            _ = collection.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
+            _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(StdDuration::ZERO)),
+            response = native.call(request) => response.map_err(|error| DriverError::ExecutionError(error.to_string()))?,
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(exception) => {
+                lease.response_completed(2)?;
+                return Err(DriverError::ExecutionError(format!(
+                    "Modbus native read exception: {exception:?}"
+                )));
             }
-            Err(_) => {
-                // Timeout — use consecutive counter to avoid churn from transient slowness.
-                let count = self.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
-                let threshold = self.inner.config.max_timeouts.max(1);
-                if count >= threshold {
-                    warn!(
-                        op = op_label,
-                        consecutive_timeouts = count,
-                        threshold,
-                        "Timeout threshold reached, request reconnect"
-                    );
-                    self.consecutive_timeouts.store(0, Ordering::Relaxed);
-                    self.try_request_reconnect("modbus timeout threshold reached");
-                } else {
-                    warn!(
-                        op = op_label,
-                        consecutive_timeouts = count,
-                        threshold,
-                        "Operation timeout (below reconnect threshold)"
-                    );
+        };
+        let (reply, pdu_length) = match (input.function, response) {
+            (Function::Coils, Response::ReadCoils(mut bits))
+            | (Function::DiscreteInputs, Response::ReadDiscreteInputs(mut bits)) => {
+                let quantity = usize::from(input.quantity);
+                let bytes = quantity.div_ceil(8);
+                if bits.len() != bytes * 8 || bits[quantity..].iter().any(|bit| *bit) {
+                    return Err(DriverError::CodecError(
+                        "Modbus bit response has wrong quantity or nonzero unused bits".into(),
+                    ));
                 }
-                Err(DriverError::Timeout(tokio::time::Duration::from_millis(
-                    op_timeout_ms.max(1),
-                )))
+                bits.truncate(quantity); // Only explicit unused wire padding is removed.
+                (NorthwardReadResult::Coils(bits), 2 + bytes)
+            }
+            (Function::HoldingRegisters, Response::ReadHoldingRegisters(words))
+            | (Function::InputRegisters, Response::ReadInputRegisters(words)) => {
+                if words.len() != usize::from(input.quantity) {
+                    return Err(DriverError::CodecError(
+                        "Modbus register response differs from its original quantity".into(),
+                    ));
+                }
+                let length = 2 + words.len() * 2;
+                (NorthwardReadResult::Registers(words), length)
+            }
+            _ => {
+                return Err(DriverError::CodecError(
+                    "Modbus original read function changed in its response".into(),
+                ))
+            }
+        };
+        lease.response_completed(pdu_length)?;
+        collection.remaining()?;
+        Ok(reply)
+    }
+
+    /// A durable grant covers a fully validated batch; every subsequent request
+    /// retains the same absolute deadline and the same owned transport lock.
+    async fn dispatch_writes(
+        &self,
+        slave: Slave,
+        plans: Vec<Write>,
+        context: ControlContext,
+        phase: ControlSendPhase,
+    ) -> DriverResult<ControlOutcome> {
+        if plans.is_empty() {
+            return Err(DriverError::ValidationError(
+                "Modbus control has no writes".into(),
+            ));
+        }
+        for plan in &plans {
+            plan.range()
+                .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+        }
+        let actual = ng_gateway_sdk::control_binding::ControlBinding {
+            authority_id: context.target().binding.authority_id,
+            footprints: crate::control::footprints(slave.0, &plans)?,
+            requires_termination: false,
+            requires_release: false,
+        };
+        if !context.target().binding.covers(&actual) {
+            return Err(DriverError::InvalidStateError(
+                "Modbus encoded write plan exceeds admitted physical scope".into(),
+            ));
+        }
+        let owner = self.connection()?;
+        owner.validate_unit(slave.0)?;
+        let mut lease = owner
+            .acquire(
+                context.deadline(),
+                context.cancellation(),
+                plans
+                    .iter()
+                    .map(|plan| match &plan.data {
+                        crate::write::Data::Coils(values) => values.capacity(),
+                        crate::write::Data::Registers(values) => values.capacity() * 2,
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+                    + plans.capacity() * std::mem::size_of::<Write>()
+                    + 260,
+            )
+            .await?;
+        let mut progress = crate::control::WriteProgress {
+            total: plans.len(),
+            ..Default::default()
+        };
+        let grant = tokio::select! {
+            biased;
+            _ = owner.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
+            _ = context.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
+            _ = tokio::time::sleep_until(context.deadline().into()) => return Err(DriverError::Timeout(StdDuration::ZERO)),
+            grant = context.before_send(phase) => grant,
+        };
+        grant?;
+        lease.native()?.set_slave(slave);
+        for plan in plans {
+            if let Err(error) = lease
+                .authorize(context.deadline(), context.cancellation())
+                .await
+            {
+                return progress.outcome(Some(error.to_string()));
+            }
+            let request = plan.request();
+            let result = tokio::select! {
+                biased;
+                _ = owner.cancellation().cancelled() => None,
+                _ = context.cancellation().cancelled() => None,
+                _ = tokio::time::sleep_until(context.deadline().into()) => None,
+                result = lease.native()?.call(request) => Some(result),
+            };
+            // A dispatch grant or buffered request is not proof of an attempted physical send.
+            if lease.written() > 0 {
+                progress.attempted += 1;
+            }
+            let result = match result {
+                Some(Ok(response)) => response,
+                Some(Err(error)) => return progress.outcome(Some(error.to_string())),
+                None => {
+                    return progress.outcome(Some(
+                        "Modbus original control expired or was cancelled".into(),
+                    ))
+                }
+            };
+            match result {
+                Err(exception) => {
+                    if let Err(error) = lease.response_completed(2) {
+                        return progress.outcome(Some(error.to_string()));
+                    }
+                    progress.rejection = Some(format!("{exception:?}"));
+                    lease.complete();
+                    return progress.outcome(None);
+                }
+                Ok(response) => {
+                    let valid = plan.matches(&response);
+                    if !valid {
+                        return progress.outcome(Some("Modbus response did not echo the exact original address/value/quantity".into()));
+                    }
+                    if let Err(error) = lease.response_completed(5) {
+                        return progress.outcome(Some(error.to_string()));
+                    }
+                    progress.accepted += 1;
+                }
             }
         }
+        lease.complete();
+        progress.outcome(None)
     }
 
     async fn collect_group_with_slave(
         &self,
         slave_id: u8,
         items: &[CollectItem],
+        collection: &ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<Vec<NorthwardData>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
 
+        if items.len() > self.inner.config.max_planning_inputs {
+            return Err(DriverError::ResourceExhausted {
+                resource: "Modbus collection device groups".into(),
+            });
+        }
         let mut buffers = HashMap::with_capacity(items.len());
         let mut modbus_points = Vec::new();
 
@@ -227,11 +300,22 @@ impl ModbusHandle {
                 .or_insert_with(|| DeviceBuffers::new(md.device_name.clone()));
 
             for p in points_any.iter() {
-                let Some(mp) = p.downcast_ref::<ModbusPoint>() else {
-                    continue;
-                };
+                let mp = p.downcast_ref::<ModbusPoint>().ok_or_else(|| {
+                    DriverError::ConfigurationError("Modbus point has another runtime type".into())
+                })?;
+                mp.validate()?;
+                if mp.device_id != md.id {
+                    return Err(DriverError::ConfigurationError(
+                        "Modbus point belongs to another device".into(),
+                    ));
+                }
                 if !matches!(mp.access_mode(), AccessMode::Read | AccessMode::ReadWrite) {
                     continue;
+                }
+                if modbus_points.len() >= self.inner.config.max_planning_inputs {
+                    return Err(DriverError::ResourceExhausted {
+                        resource: "Modbus logical planning inputs".into(),
+                    });
                 }
                 modbus_points.push(mp);
             }
@@ -241,171 +325,139 @@ impl ModbusHandle {
             return Ok(Vec::new());
         }
 
-        let cfg = ModbusPlannerConfig {
-            max_gap_registers: self.inner.config.max_gap_registers,
-            max_batch_registers: self.inner.config.max_batch_registers.clamp(1, 125),
-            max_gap_bits: self.inner.config.max_gap_bits,
-            max_batch_bits: self.inner.config.max_batch_bits.clamp(1, 2000),
+        let limits = Limits {
+            registers: self.inner.config.max_batch_registers,
+            bits: self.inner.config.max_batch_bits,
+            register_gap: self.inner.config.max_gap_registers,
+            bit_gap: self.inner.config.max_gap_bits,
+            inputs: self.inner.config.max_planning_inputs,
+            references: self.inner.config.max_planning_references,
+            value_bytes: self.inner.config.max_collection_bytes,
         };
-        let batches = ModbusPlanner::plan_read_batches(cfg, &modbus_points);
-        let batches_len = batches.len();
-
+        let inputs = modbus_points
+            .iter()
+            .map(|point| {
+                let function = Function::try_from(point.function_code)?;
+                Ok(Input {
+                    function,
+                    address: point.address,
+                    quantity: point.quantity,
+                })
+            })
+            .collect::<DriverResult<Vec<_>>>()?;
+        let plan = Plan::new(&inputs, limits)
+            .map_err(|error| DriverError::PlannerError(error.to_string()))?;
+        let owner = self.connection()?;
+        owner.validate_unit(slave_id)?;
+        let mut lease = owner
+            .acquire(
+                collection.deadline(),
+                collection.cancellation(),
+                plan.retained_bytes + 260,
+            )
+            .await?;
+        let mut values = inputs
+            .iter()
+            .map(|input| match input.function {
+                Function::Coils | Function::DiscreteInputs => {
+                    NorthwardReadResult::Coils(vec![false; usize::from(input.quantity)])
+                }
+                _ => NorthwardReadResult::Registers(vec![0; usize::from(input.quantity)]),
+            })
+            .collect::<Vec<_>>();
+        let mut received = vec![None; inputs.len()];
         let slave = Slave(slave_id);
-        let timeout_ms = self.inner.connection_policy.read_timeout_ms.max(1);
-        let ts = Utc::now();
-
-        // Execute read batches concurrently across the TCP context pool.
-        //
-        // Why: each slave may require multiple (e.g. 17) Modbus reads. Running these
-        // sequentially on a single TCP session amplifies per-request latency and can
-        // easily exceed a 1s collection period. By distributing batches across a pool,
-        // we reduce end-to-end latency to roughly the max of a few request "waves".
-        //
-        // Safety: each `Context` is guarded by `Mutex` (single-flight). Concurrency is
-        // achieved by using multiple contexts (connections) from the pool.
-        // Concurrency limit per slave: use full pool size (Mutex already serializes
-        // per-connection). Removing the old `.clamp(1, 8)` hard cap so that all
-        // pool connections can be utilised simultaneously.
-        let batch_concurrency = 1usize;
-
-        // Execute ALL read batches through a single `buffer_unordered` stream.
-        //
-        // Why: the old wave model (`join_all` per chunk of N) created a "convoy
-        // effect" — the first-polled group monopolised most pool connections,
-        // and `join_all` forced every batch in a wave to complete before the
-        // next wave could start. Replacing it with `buffer_unordered` lets
-        // each batch fire as soon as a connection becomes available, with no
-        // artificial synchronisation barrier between waves.
-        //
-        // Safety: each `Context` is guarded by `Mutex` (single-flight per
-        // connection). `buffer_unordered(batch_concurrency)` limits how many
-        // futures are polled concurrently so we don't over-subscribe the pool.
-        let batches_ref = &batches;
-        let results: Vec<(usize, NorthwardReadResult)> = futures_util::stream::iter(0..batches_len)
-            .map(|idx| async move {
-                let batch = &batches_ref[idx];
-                let op_label = match batch.function {
-                    ModbusFunctionCode::ReadCoils => "ReadCoils",
-                    ModbusFunctionCode::ReadDiscreteInputs => "ReadDiscreteInputs",
-                    ModbusFunctionCode::ReadHoldingRegisters => "ReadHoldingRegisters",
-                    ModbusFunctionCode::ReadInputRegisters => "ReadInputRegisters",
-                    _ => "UnknownRead",
-                };
-
-                let func = batch.function;
-                let start = batch.start_addr;
-                let qty = batch.quantity;
-                let ctx = self.pick_ctx()?;
-
-                let op_res = self
-                    .run_op(ctx, timeout_ms, op_label, move |ctx| {
-                        Box::pin(async move {
-                            let mut guard = ctx.lock().await;
-                            guard.set_slave(slave);
-                            match func {
-                                ModbusFunctionCode::ReadCoils => guard
-                                    .read_coils(start, qty)
-                                    .await
-                                    .map(|r| r.map(NorthwardReadResult::Coils)),
-                                ModbusFunctionCode::ReadDiscreteInputs => guard
-                                    .read_discrete_inputs(start, qty)
-                                    .await
-                                    .map(|r| r.map(NorthwardReadResult::Coils)),
-                                ModbusFunctionCode::ReadHoldingRegisters => guard
-                                    .read_holding_registers(start, qty)
-                                    .await
-                                    .map(|r| r.map(NorthwardReadResult::Registers)),
-                                ModbusFunctionCode::ReadInputRegisters => guard
-                                    .read_input_registers(start, qty)
-                                    .await
-                                    .map(|r| r.map(NorthwardReadResult::Registers)),
-                                _ => unreachable!(),
-                            }
-                        })
-                    })
-                    .await?;
-
-                Ok::<(usize, NorthwardReadResult), DriverError>((idx, op_res))
-            })
-            .buffer_unordered(batch_concurrency)
-            .filter_map(|r| async {
-                match r {
-                    Ok(item) => Some(item),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Modbus read batch failed; skipping batch");
-                        None
+        for batch in plan.batches() {
+            let quantity = batch.quantity;
+            let result = self
+                .read(
+                    &mut lease,
+                    &owner,
+                    Input {
+                        function: batch.function,
+                        address: batch.address,
+                        quantity,
+                    },
+                    slave,
+                    collection,
+                )
+                .await?;
+            let received_at = Utc::now();
+            let length = match &result {
+                NorthwardReadResult::Coils(values) => values.len(),
+                NorthwardReadResult::Registers(values) => values.len(),
+            };
+            if length != usize::from(quantity) {
+                return Err(DriverError::CodecError(
+                    "Modbus response has an incomplete or oversized original quantity".into(),
+                ));
+            }
+            for slice in &batch.slices {
+                let count = usize::from(slice.quantity);
+                let input = usize::from(slice.input_offset);
+                let batch = usize::from(slice.batch_offset);
+                match (&result, &mut values[slice.input]) {
+                    (NorthwardReadResult::Coils(source), NorthwardReadResult::Coils(target)) => {
+                        target[input..input + count].copy_from_slice(&source[batch..batch + count])
+                    }
+                    (
+                        NorthwardReadResult::Registers(source),
+                        NorthwardReadResult::Registers(target),
+                    ) => {
+                        target[input..input + count].copy_from_slice(&source[batch..batch + count])
+                    }
+                    _ => {
+                        return Err(DriverError::CodecError(
+                            "Modbus original function changed its address space".into(),
+                        ))
                     }
                 }
-            })
-            .collect()
-            .await;
-
-        if results.is_empty() && !batches.is_empty() {
-            return Err(DriverError::ExecutionError(
-                "All Modbus read batches failed".to_string(),
-            ));
-        }
-
-        for (idx, op_res) in results {
-            let batch = &batches[idx];
-            match op_res {
-                NorthwardReadResult::Coils(bits) => {
-                    for p in &batch.points {
-                        let offset = p.address.saturating_sub(batch.start_addr) as usize;
-                        let val = bits.get(offset).copied().unwrap_or(false);
-                        let Some(buf) = buffers.get_mut(&p.device_id) else {
-                            continue;
-                        };
-                        let Some(value) = ValueCodec::coerce_bool_to_value(
-                            val,
-                            p.logical_data_type(),
-                            &p.transform,
-                        ) else {
-                            continue;
-                        };
-                        buf.push(
-                            p.r#type(),
-                            PointValue {
-                                point_id: p.id,
-                                point_key: Arc::<str>::from(p.key.as_str()),
-                                value,
-                                ts: None,
-                            },
-                        );
-                    }
-                }
-                NorthwardReadResult::Registers(words) => {
-                    for p in &batch.points {
-                        let offset = p.address.saturating_sub(batch.start_addr) as usize;
-                        let qty = p.quantity.max(1) as usize;
-                        if offset + qty > words.len() {
-                            continue;
-                        }
-                        let Some(buf) = buffers.get_mut(&p.device_id) else {
-                            continue;
-                        };
-                        let slice = &words[offset..offset + qty];
-                        let value = ModbusCodec::parse_register_value(
-                            slice,
-                            p.wire_data_type(),
-                            p.logical_data_type(),
-                            self.inner.config.byte_order,
-                            self.inner.config.word_order,
-                            &p.transform,
-                        )?;
-                        buf.push(
-                            p.r#type(),
-                            PointValue {
-                                point_id: p.id,
-                                point_key: Arc::<str>::from(p.key.as_str()),
-                                value,
-                                ts: None,
-                            },
-                        );
-                    }
-                }
+                received[slice.input] = Some(received_at);
             }
         }
+        lease.complete();
+        // Publish only complete admitted logical fields. Any failed PDU returns before projection,
+        // so default buffer initialization cannot escape as a fabricated false/zero observation.
+        for (index, point) in modbus_points.iter().enumerate() {
+            let timestamp = received[index].ok_or_else(|| {
+                DriverError::CodecError("Modbus plan did not cover an original field".into())
+            })?;
+            let value = match &values[index] {
+                NorthwardReadResult::Coils(bits) => {
+                    if bits.len() != 1 {
+                        return Err(DriverError::ConfigurationError(
+                            "Modbus scalar coil point requires quantity=1".into(),
+                        ));
+                    }
+                    ValueCodec::wire_to_logical_value(
+                        &NGValue::Boolean(bits[0]),
+                        point.wire_data_type(),
+                        point.logical_data_type(),
+                        &point.transform,
+                    )?
+                }
+                NorthwardReadResult::Registers(words) => value_codec::decode(
+                    words,
+                    point.wire_data_type(),
+                    point.logical_data_type(),
+                    Layout {
+                        byte_order: self.inner.config.byte_order.into(),
+                        word_order: self.inner.config.word_order.into(),
+                    },
+                    &point.transform,
+                )?,
+            };
+            let buffer = buffers.get_mut(&point.device_id).ok_or_else(|| {
+                DriverError::ConfigurationError(
+                    "Modbus point belongs to an unconfigured device".into(),
+                )
+            })?;
+            buffer.push(
+                point.r#type(),
+                PointSample::observed(point.id, Arc::from(point.key.as_str()), value, timestamp),
+            );
+        }
+        let ts = Utc::now();
 
         let mut device_ids: Vec<i32> = buffers.keys().copied().collect();
         device_ids.sort_unstable();
@@ -422,36 +474,62 @@ impl ModbusHandle {
 
 #[async_trait]
 impl SouthwardHandle for ModbusHandle {
-    #[inline]
+    fn resolve_control_binding(
+        &self,
+        authority_id: ng_gateway_sdk::control_binding::PhysicalAuthorityId,
+        request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
+    ) -> DriverResult<ng_gateway_sdk::control_binding::ControlBinding> {
+        if matches!(&request, ng_gateway_sdk::control::ControlBindingRequest::Action { parameters, .. } if parameters.len() > self.inner.config.max_planning_inputs)
+        {
+            return Err(DriverError::ResourceExhausted {
+                resource: "Modbus original action parameters".into(),
+            });
+        }
+        crate::control::resolve(
+            authority_id,
+            request,
+            self.inner.config.byte_order,
+            self.inner.config.word_order,
+        )
+    }
+
     fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
         device
             .downcast_ref::<ModbusDevice>()
             .map(|d| CollectionGroupKey::from_u64(Self::KIND_MODBUS_SLAVE, d.slave_id as u64))
     }
 
-    #[inline]
     fn collector_concurrency_profile(&self) -> CollectorConcurrencyProfile {
         match &self.inner.config.connection {
             // TCP: allow up to 8 slave-groups in-flight simultaneously.
-            // The Mutex<Context> serialises actual wire I/O; cross-group
-            // concurrency only eliminates scheduling gaps between groups.
+            // One attempt-scoped connection serializes whole logical groups; queued
+            // group admission is bounded by maxPendingOperations.
             ModbusConnection::Tcp { .. } => CollectorConcurrencyProfile::concurrent(8),
             // RTU: strictly serial (shared half-duplex serial bus).
             ModbusConnection::Rtu { .. } => CollectorConcurrencyProfile::serial(),
         }
     }
 
-    async fn collect_data(&self, items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>> {
-        let (device, _) = items.first().ok_or(DriverError::ValidationError(
-            "collect_data called with empty items".to_string(),
-        ))?;
-        let device =
-            device
-                .downcast_ref::<ModbusDevice>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeDevice is not ModbusDevice for ModbusHandle".to_string(),
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: ng_gateway_sdk::collection::CollectionContext,
+    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        let data = context
+            .run(async {
+                let (device, _) = items.first().ok_or(DriverError::ValidationError(
+                    "collect_data called with empty items".to_string(),
                 ))?;
-        self.collect_group_with_slave(device.slave_id, items).await
+                let device = device.downcast_ref::<ModbusDevice>().ok_or(
+                    DriverError::ConfigurationError(
+                        "RuntimeDevice is not ModbusDevice for ModbusHandle".to_string(),
+                    ),
+                )?;
+                self.collect_group_with_slave(device.slave_id, items, &context)
+                    .await
+            })
+            .await?;
+        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
     }
 
     async fn execute_action(
@@ -459,99 +537,46 @@ impl SouthwardHandle for ModbusHandle {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult> {
-        let device =
-            device
-                .downcast_ref::<ModbusDevice>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeDevice is not ModbusDevice".to_string(),
-                ))?;
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let authorization = context.target();
+        if authorization.channel_id != self.inner.id
+            || authorization.device_id != device.id()
+            || device.channel_id() != self.inner.id
+        {
+            return Err(DriverError::InvalidStateError(
+                "Control context does not own this driver/device route".into(),
+            ));
+        }
+        let actual = self.resolve_control_binding(
+            authorization.binding.authority_id,
+            ng_gateway_sdk::control::ControlBindingRequest::Action {
+                device: device.as_ref(),
+                action: action.as_ref(),
+                parameters: &parameters,
+            },
+        )?;
+        if !authorization.binding.covers(&actual) {
+            return Err(DriverError::InvalidStateError(
+                "Control authorization does not cover the current physical write plan".into(),
+            ));
+        }
 
-        let resolved = downcast_parameters::<ModbusParameter>(parameters)?;
-        let plans = ModbusPlanner::plan_write_plans(
-            &resolved,
+        let device = device.downcast_ref::<ModbusDevice>().ok_or_else(|| {
+            DriverError::ConfigurationError("RuntimeDevice is not ModbusDevice".into())
+        })?;
+        let plans = crate::control::prepare_action(
+            &parameters,
             self.inner.config.byte_order,
             self.inner.config.word_order,
         )?;
-
-        let ctx_arc = self.pick_ctx()?;
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let slave = Slave(device.slave_id);
-
-        for plan in plans.into_iter() {
-            let function = plan.function;
-            let address = plan.address;
-            let coils = plan.coils;
-            let registers = plan.registers;
-
-            let result: DriverResult<()> = match function {
-                ModbusFunctionCode::WriteSingleCoil => {
-                    let bit = coils
-                        .as_ref()
-                        .and_then(|v| v.first())
-                        .copied()
-                        .unwrap_or(false);
-                    let ctx = Arc::clone(&ctx_arc);
-                    self.run_op(ctx, timeout_ms, "WriteSingleCoil", move |ctx| {
-                        Box::pin(async move {
-                            let mut guard = ctx.lock().await;
-                            guard.set_slave(slave);
-                            guard.write_single_coil(address, bit).await
-                        })
-                    })
-                    .await
-                }
-                ModbusFunctionCode::WriteMultipleCoils => {
-                    let coils_vec = coils.unwrap_or_default();
-                    let ctx = Arc::clone(&ctx_arc);
-                    self.run_op(ctx, timeout_ms, "WriteMultipleCoils", move |ctx| {
-                        Box::pin(async move {
-                            let mut guard = ctx.lock().await;
-                            guard.set_slave(slave);
-                            guard.write_multiple_coils(address, &coils_vec[..]).await
-                        })
-                    })
-                    .await
-                }
-                ModbusFunctionCode::WriteSingleRegister => {
-                    let reg = registers
-                        .as_ref()
-                        .and_then(|v| v.first())
-                        .copied()
-                        .unwrap_or(0);
-                    let ctx = Arc::clone(&ctx_arc);
-                    self.run_op(ctx, timeout_ms, "WriteSingleRegister", move |ctx| {
-                        Box::pin(async move {
-                            let mut guard = ctx.lock().await;
-                            guard.set_slave(slave);
-                            guard.write_single_register(address, reg).await
-                        })
-                    })
-                    .await
-                }
-                ModbusFunctionCode::WriteMultipleRegisters => {
-                    let regs_vec = registers.unwrap_or_default();
-                    let ctx = Arc::clone(&ctx_arc);
-                    self.run_op(ctx, timeout_ms, "WriteMultipleRegisters", move |ctx| {
-                        Box::pin(async move {
-                            let mut guard = ctx.lock().await;
-                            guard.set_slave(slave);
-                            guard.write_multiple_registers(address, &regs_vec[..]).await
-                        })
-                    })
-                    .await
-                }
-                other => Err(DriverError::ConfigurationError(format!(
-                    "Unsupported function in write phase: {other:?}"
-                ))),
-            };
-            result?;
-        }
-
-        Ok(ExecuteResult {
-            outcome: ExecuteOutcome::Completed,
-            payload: Some(json!(format!("Action '{}' executed", action.name()))),
-        })
+        self.dispatch_writes(
+            Slave(device.slave_id),
+            plans,
+            context,
+            ControlSendPhase::Action,
+        )
+        .await
     }
 
     async fn write_point(
@@ -559,170 +584,50 @@ impl SouthwardHandle for ModbusHandle {
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult> {
-        let device =
-            device
-                .downcast_ref::<ModbusDevice>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeDevice is not ModbusDevice".to_string(),
-                ))?;
-        let point = point
-            .downcast_ref::<ModbusPoint>()
-            .ok_or(DriverError::ConfigurationError(
-                "RuntimePoint is not ModbusPoint for ModbusHandle".to_string(),
-            ))?;
-
-        if !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite) {
-            return Err(DriverError::ValidationError(
-                "point is not writeable".to_string(),
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let authorization = context.target();
+        if authorization.channel_id != self.inner.id
+            || authorization.device_id != device.id()
+            || device.channel_id() != self.inner.id
+        {
+            return Err(DriverError::InvalidStateError(
+                "Control context does not own this driver/device route".into(),
+            ));
+        }
+        let actual = self.resolve_control_binding(
+            authorization.binding.authority_id,
+            ng_gateway_sdk::control::ControlBindingRequest::Point {
+                device: device.as_ref(),
+                point: point.as_ref(),
+                value,
+            },
+        )?;
+        if !authorization.binding.covers(&actual) {
+            return Err(DriverError::InvalidStateError(
+                "Control authorization does not cover the current physical write plan".into(),
             ));
         }
 
-        let effective_timeout_ms = timeout_ms
-            .unwrap_or(self.inner.connection_policy.write_timeout_ms)
-            .max(1);
-
-        let write_fc = match point.function_code {
-            ModbusFunctionCode::ReadHoldingRegisters => {
-                if point.quantity <= 1 {
-                    ModbusFunctionCode::WriteSingleRegister
-                } else {
-                    ModbusFunctionCode::WriteMultipleRegisters
-                }
-            }
-            ModbusFunctionCode::ReadCoils => {
-                if point.quantity <= 1 {
-                    ModbusFunctionCode::WriteSingleCoil
-                } else {
-                    ModbusFunctionCode::WriteMultipleCoils
-                }
-            }
-            ModbusFunctionCode::ReadInputRegisters | ModbusFunctionCode::ReadDiscreteInputs => {
-                return Err(DriverError::ConfigurationError(format!(
-                    "Modbus function {:?} is read-only; write_point not supported",
-                    point.function_code
-                )));
-            }
-            ModbusFunctionCode::WriteSingleCoil
-            | ModbusFunctionCode::WriteMultipleCoils
-            | ModbusFunctionCode::WriteSingleRegister
-            | ModbusFunctionCode::WriteMultipleRegisters => point.function_code,
-        };
-
-        let ctx_arc = self.pick_ctx()?;
-        let slave = Slave(device.slave_id);
-        let address = point.address;
-
-        match write_fc {
-            ModbusFunctionCode::WriteSingleCoil | ModbusFunctionCode::WriteMultipleCoils => {
-                if point.wire_data_type() != DataType::Boolean {
-                    return Err(DriverError::ValidationError(format!(
-                        "coil write expects Boolean data_type, got {:?}",
-                        point.wire_data_type()
-                    )));
-                }
-                let target_len = Some(point.quantity.max(1) as usize);
-                let coils = ModbusCodec::encode_coils(value, target_len)?;
-                match write_fc {
-                    ModbusFunctionCode::WriteSingleCoil => {
-                        let bit = coils.first().copied().unwrap_or(false);
-                        let ctx = Arc::clone(&ctx_arc);
-                        self.run_op(ctx, effective_timeout_ms, "WriteSingleCoil", move |ctx| {
-                            Box::pin(async move {
-                                let mut guard = ctx.lock().await;
-                                guard.set_slave(slave);
-                                guard.write_single_coil(address, bit).await
-                            })
-                        })
-                        .await?;
-                    }
-                    ModbusFunctionCode::WriteMultipleCoils => {
-                        let ctx = Arc::clone(&ctx_arc);
-                        self.run_op(
-                            ctx,
-                            effective_timeout_ms,
-                            "WriteMultipleCoils",
-                            move |ctx| {
-                                Box::pin(async move {
-                                    let mut guard = ctx.lock().await;
-                                    guard.set_slave(slave);
-                                    guard.write_multiple_coils(address, &coils[..]).await
-                                })
-                            },
-                        )
-                        .await?;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            ModbusFunctionCode::WriteSingleRegister
-            | ModbusFunctionCode::WriteMultipleRegisters => {
-                let mut regs = ModbusCodec::encode_registers_from_value(
-                    value,
-                    point.wire_data_type(),
-                    self.inner.config.byte_order,
-                    self.inner.config.word_order,
-                    point.quantity.max(1),
-                )?;
-                match write_fc {
-                    ModbusFunctionCode::WriteSingleRegister => {
-                        if regs.is_empty() {
-                            return Err(DriverError::CodecError(
-                                "encoded register payload is empty".to_string(),
-                            ));
-                        }
-                        regs.truncate(1);
-                        let reg = regs[0];
-                        let ctx = Arc::clone(&ctx_arc);
-                        self.run_op(
-                            ctx,
-                            effective_timeout_ms,
-                            "WriteSingleRegister",
-                            move |ctx| {
-                                Box::pin(async move {
-                                    let mut guard = ctx.lock().await;
-                                    guard.set_slave(slave);
-                                    guard.write_single_register(address, reg).await
-                                })
-                            },
-                        )
-                        .await?;
-                    }
-                    ModbusFunctionCode::WriteMultipleRegisters => {
-                        let ctx = Arc::clone(&ctx_arc);
-                        self.run_op(
-                            ctx,
-                            effective_timeout_ms,
-                            "WriteMultipleRegisters",
-                            move |ctx| {
-                                Box::pin(async move {
-                                    let mut guard = ctx.lock().await;
-                                    guard.set_slave(slave);
-                                    guard.write_multiple_registers(address, &regs[..]).await
-                                })
-                            },
-                        )
-                        .await?;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            other => {
-                return Err(DriverError::ConfigurationError(format!(
-                    "Unsupported modbus write function: {other:?}"
-                )));
-            }
-        }
-
-        Ok(WriteResult {
-            outcome: WriteOutcome::Applied,
-            applied_value: Some(value.clone()),
-        })
-    }
-
-    async fn apply_runtime_delta(&self, _delta: RuntimeDelta) -> DriverResult<()> {
-        Ok(())
+        let device = device.downcast_ref::<ModbusDevice>().ok_or_else(|| {
+            DriverError::ConfigurationError("RuntimeDevice is not ModbusDevice".into())
+        })?;
+        let point = point.downcast_ref::<ModbusPoint>().ok_or_else(|| {
+            DriverError::ConfigurationError("RuntimePoint is not ModbusPoint".into())
+        })?;
+        let plan = crate::control::prepare_point(
+            point,
+            value,
+            self.inner.config.byte_order,
+            self.inner.config.word_order,
+        )?;
+        self.dispatch_writes(
+            Slave(device.slave_id),
+            vec![plan],
+            context,
+            ControlSendPhase::ParameterWrite,
+        )
+        .await
     }
 }
 

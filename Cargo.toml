@@ -12,9 +12,17 @@ members = [
   "ng-gateway-core",
   "ng-gateway-bench",
   "ng-gateway-sdk",
+  "ng-gateway-engineering/iec61850",
+  "ng-gateway-protocols/iec61850",
+  "ng-gateway-protocols/iec104",
+  "ng-gateway-protocols/s7",
+  "ng-gateway-protocols/mc",
+  "ng-gateway-protocols/dlt645",
+  "ng-gateway-protocols/cjt188",
   "ng-gateway-southward/dlt645",
   "ng-gateway-southward/opcua",
   "ng-gateway-southward/iec104",
+  "ng-gateway-southward/iec61850",
   "ng-gateway-southward/modbus",
   "ng-gateway-southward/s7",
   "ng-gateway-southward/mc",
@@ -26,10 +34,23 @@ members = [
   "ng-gateway-northward/pulsar",
   "ng-gateway-northward/kafka",
   "ng-gateway-xtask",
+  "third-party/async-opcua-types",
+  "third-party/async-opcua-macros",
+  "third-party/async-opcua-core-namespace",
+  "third-party/async-opcua-nodes",
   "third-party/async-opcua-core",
+  "third-party/async-opcua-client",
   "third-party/async-opcua-server",
 ]
+exclude = ["third-party/dnp3", "third-party/pulsar", "third-party/rust-ethernet-ip"]
 resolver = "2"
+
+[workspace.metadata.ng-plugin-build]
+# Existing, mandatory input roots. Adding a root changes this watched manifest.
+# Build outputs must stay outside these roots and every local package directory.
+inputs = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "Cross.toml", ".cargo"]
+# Explicit optional global native toolchain values; absence and empty values differ.
+env = ["CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "LDFLAGS", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
 
 [workspace.package]
 authors = ["shiyuecamus <shiyuecamus@gmail.com>"]
@@ -37,7 +58,7 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 repository = "https://github.com/shiyuecamus/ng-gateway"
-version = "0.1.0"
+version = "0.0.0-boot"
 # Minimum Supported Rust Version (MSRV).
 # Keep in sync with `rust-toolchain.toml` and the Dockerfile `ARG RUST_VERSION`.
 # Declaring this enables Cargo's MSRV-aware dependency resolver (Rust >= 1.84),
@@ -46,14 +67,27 @@ version = "0.1.0"
 rust-version = "1.95"
 
 [patch.crates-io]
+# Native values own Variant contracts and bounded decoded representations.
+async-opcua-types = { path = "./third-party/async-opcua-types" }
+async-opcua-macros = { path = "./third-party/async-opcua-macros" }
+async-opcua-core-namespace = { path = "./third-party/async-opcua-core-namespace" }
+async-opcua-nodes = { path = "./third-party/async-opcua-nodes" }
 # Force all workspace crates (including drivers) to use the local SDK during development.
 ng-gateway-sdk = { path = "./ng-gateway-sdk" }
 # Patch async-opcua-core so `SecurityMode=None` OpenSecureChannel responses
 # emit a null nonce, matching OPC UA Part 6 and strict clients such as KepServerEX.
 async-opcua-core = { path = "./third-party/async-opcua-core" }
+# Preserve one absolute control deadline through native OPC UA queueing and writes.
+async-opcua-client = { path = "./third-party/async-opcua-client" }
 # Patch async-opcua-server so NodePort / reverse-proxy deployments advertise
 # external endpoint URLs instead of the container-internal listener port.
 async-opcua-server = { path = "./third-party/async-opcua-server" }
+# Exact-topic construction prevents unbounded partition producer expansion.
+pulsar = { path = "./third-party/pulsar" }
+# Control writes use explicit single-attempt CIP transport selection.
+rust-ethernet-ip = { path = "./third-party/rust-ethernet-ip" }
+# Native DNP3 control phases and master-task completion are owned in-tree.
+dnp3 = { path = "./third-party/dnp3" }
 
 # External NG common api
 [workspace.dependencies.node-grove-common-api]
@@ -78,6 +112,13 @@ path = "./ng-gateway-common"
 path = "./ng-gateway-repository"
 [workspace.dependencies.ng-gateway-core]
 path = "./ng-gateway-core"
+[workspace.dependencies.ng-gateway-sdk]
+path = "./ng-gateway-sdk"
+
+# SCL tokenization uses an audited, already resolved XML reader without async/serde.
+[workspace.dependencies.quick-xml]
+version = "=0.39.3"
+default-features = false
 
 # Tracing
 [workspace.dependencies.tracing]
@@ -227,19 +268,6 @@ version = "0.4"
 features = ["tokio"]
 
 # Casbin
-[workspace.dependencies.casbin]
-default-features = false
-features = ["incremental", "cached", "runtime-tokio", "explain", "logging"]
-version = "2.7.0"
-[workspace.dependencies.actix-casbin]
-default-features = false
-features = ["runtime-tokio"]
-version = "1.1"
-[workspace.dependencies.actix-casbin-auth]
-default-features = false
-features = ["runtime-tokio"]
-version = "1.1"
-
 # WebSockets over Actix (for HTTP upgrade handling in ng-gateway-web)
 [workspace.dependencies.actix-ws]
 version = "0.4"
@@ -263,6 +291,12 @@ features = ["default", "pem", "x509-parser"]
 version = "0.14"
 [workspace.dependencies.rustls-pemfile]
 version = "2.2"
+[workspace.dependencies.tokio-rustls]
+version = "0.26.4"
+[workspace.dependencies.x509-parser]
+version = "0.18"
+[workspace.dependencies.zeroize]
+version = "1.8.2"
 
 # Database ORM and Migrations
 [workspace.dependencies.sea-orm]
@@ -277,9 +311,6 @@ features = [
   "sea-orm-internal",
   "sqlite-use-returning-for-3_35",
 ]
-version = "1.1"
-[workspace.dependencies.sea-orm-migration]
-features = ["runtime-tokio", "sqlx-sqlite", "with-chrono", "with-json"]
 version = "1.1"
 [workspace.dependencies.sea-query]
 version = "0.32"

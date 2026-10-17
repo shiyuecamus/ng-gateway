@@ -1,13 +1,17 @@
-mod codec;
-mod connector;
+mod connection;
+pub mod connector;
+mod control;
 mod converter;
 mod handle;
+mod layout;
 mod metadata;
 mod planner;
 mod session;
 pub mod types;
+mod value_codec;
+mod write;
 
-pub use connector::ModbusConnector;
+use connector::ModbusConnector;
 use converter::ModbusConverter;
 use metadata::build_metadata;
 use ng_gateway_sdk::ng_driver_factory;

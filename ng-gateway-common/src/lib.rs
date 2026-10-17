@@ -8,41 +8,33 @@
 //! - **Data Collection**: High-performance data collection and scheduling system
 //! - **Event Processing**: Event-driven architecture with built-in and custom events
 //! - **Metrics & Logging**: Comprehensive observability with structured logging
-pub mod casbin;
 pub mod event;
 pub mod log;
 pub mod metrics;
+pub mod permission;
 pub mod settings;
+mod shutdown;
 
 // Re-export error types
 pub use ng_gateway_error::{NGError, NGResult};
 
 // Legacy app context (keeping for backward compatibility)
 use log::Logger;
-use ng_gateway_models::constants::{
-    BUILTIN_DIR, CERT_DIR, CUSTOM_DIR, DATA_DIR, DRIVER_DIR, LOG_DIR, PKI_DIR, PLUGIN_DIR,
-};
 use ng_gateway_models::{
-    initializer::BuiltinSynchronizer, settings::Settings, CacheProvider, CasbinService, DbManager,
-    EventBus, Gateway, PermChecker, WebServer,
+    constants::{
+        BUILTIN_DIR, CERT_DIR, CUSTOM_DIR, DATA_DIR, DRIVER_DIR, LOG_DIR, PKI_DIR, PLUGIN_DIR,
+    },
+    settings::Settings,
+    CacheProvider, DbManager, EventBus, Gateway, PermChecker, WebServer,
 };
 use once_cell::sync::OnceCell;
-use std::{
-    env, fs,
-    future::Future,
-    path::Path,
-    process,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::{env, fs, future::Future, path::Path, sync::Arc, time::Duration};
 #[cfg(windows)]
 use tokio::signal::ctrl_c;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, instrument, span, Level};
 
 static APP_CONTEXT: OnceCell<RwLock<NGAppContext>> = OnceCell::new();
@@ -61,13 +53,12 @@ pub struct NGAppContext {
     /// Web server
     web_server: Option<Arc<dyn WebServer>>,
     /// Casbin service
-    casbin_service: Option<Arc<dyn CasbinService>>,
     /// Perm checker
     perm_checker: Option<Arc<dyn PermChecker>>,
     /// Northward manager
     gateway: Option<Arc<dyn Gateway>>,
-    /// Flag to prevent duplicate shutdowns
-    shutting_down: AtomicBool,
+    /// Serial shutdown retains failures and stage ordering across caller cancellation.
+    shutdown_progress: Mutex<shutdown::ShutdownProgress>,
     /// Shutdown token
     shutdown_token: CancellationToken,
 }
@@ -101,7 +92,7 @@ impl NGAppContext {
     ///
     /// # Returns
     /// * `NGResult<()>` - Indicates success or returns an error.
-    pub async fn init<E, D, P, W, G, C, S>(config: String) -> NGResult<()>
+    pub async fn init<E, D, P, W, G, C>(config: String) -> NGResult<()>
     where
         E: EventBus + 'static,
         D: DbManager + 'static,
@@ -109,7 +100,6 @@ impl NGAppContext {
         W: WebServer + 'static,
         G: Gateway + 'static,
         C: PermChecker + 'static,
-        S: CasbinService + 'static,
     {
         let mut logger = Logger::new(if cfg!(debug_assertions) {
             Some(Level::DEBUG)
@@ -138,7 +128,7 @@ impl NGAppContext {
         let event_bus = E::init(&settings).await;
 
         let mut ctx = NGAppContext {
-            shutting_down: AtomicBool::new(false),
+            shutdown_progress: Mutex::new(shutdown::ShutdownProgress::default()),
             shutdown_token,
             logger,
             settings: Some(settings),
@@ -146,7 +136,6 @@ impl NGAppContext {
             db_manager: None,
             cache_provider: None,
             web_server: None,
-            casbin_service: None,
             perm_checker: None,
             gateway: None,
         };
@@ -156,9 +145,6 @@ impl NGAppContext {
 
         // Initiates CacheProvider
         ctx.init_cache_provider::<P>().await?;
-
-        // Initiates Casbin Service
-        ctx.init_casbin_service::<S>().await?;
 
         // Initiates Perm Checker
         ctx.init_perm_checker::<C>();
@@ -178,10 +164,6 @@ impl NGAppContext {
     async fn init_db_manager<D: DbManager + 'static>(&mut self) -> NGResult<()> {
         let db_manager = D::init(self.settings()?).await?;
 
-        // Synchronize builtin artifacts (drivers, plugins) with the database
-        // This ensures that new artifacts in the image are registered in the DB
-        BuiltinSynchronizer::sync(&db_manager.get_connection()?).await?;
-
         self.db_manager = Some(db_manager);
         info!("Database initialized successfully.");
         Ok(())
@@ -197,14 +179,6 @@ impl NGAppContext {
         self.web_server =
             Some(W::init(self.settings()?, self.perm_checker()?, self.gateway()?).await?);
         info!("Web server initialized successfully.");
-        Ok(())
-    }
-
-    #[instrument(name = "init-casbin-service", skip(self))]
-    async fn init_casbin_service<S: CasbinService + 'static>(&mut self) -> NGResult<()> {
-        let db_manager = self.db_manager()?;
-        self.casbin_service = Some(S::init(db_manager.get_connection()?).await?);
-        info!("Casbin service initialized successfully.");
         Ok(())
     }
 
@@ -272,15 +246,6 @@ impl NGAppContext {
             .map(Arc::clone)
     }
 
-    /// Gets a reference to the casbin service
-    #[inline]
-    pub fn casbin_service(&self) -> NGResult<Arc<dyn CasbinService>> {
-        self.casbin_service
-            .as_ref()
-            .ok_or(NGError::from("Casbin service not initialized"))
-            .map(Arc::clone)
-    }
-
     #[inline]
     /// Gets a reference to the gateway
     pub fn gateway(&self) -> NGResult<Arc<dyn Gateway>> {
@@ -324,14 +289,10 @@ impl NGAppContext {
 
         #[cfg(unix)]
         {
-            let mut sigterm =
-                signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
-            let mut sigint =
-                signal(SignalKind::interrupt()).expect("failed to register SIGINT handler");
-            let mut sighup =
-                signal(SignalKind::hangup()).expect("failed to register SIGHUP handler");
-            let mut sigquit =
-                signal(SignalKind::quit()).expect("failed to register SIGQUIT handler");
+            let mut sigterm = signal(SignalKind::terminate())?;
+            let mut sigint = signal(SignalKind::interrupt())?;
+            let mut sighup = signal(SignalKind::hangup())?;
+            let mut sigquit = signal(SignalKind::quit())?;
 
             tokio::select! {
                 _ = sigterm.recv() => {
@@ -353,7 +314,8 @@ impl NGAppContext {
         #[cfg(windows)]
         {
             tokio::select! {
-                _ = ctrl_c() => {
+                result = ctrl_c() => {
+                    result?;
                     info!("Received ctrl-c signal");
                 }
                 _ = shutdown_token.cancelled() => {}
@@ -368,39 +330,35 @@ impl NGAppContext {
     #[instrument(name = "graceful-shutdown", skip_all)]
     /// Initiates a graceful shutdown process
     pub async fn graceful_shutdown(&self) -> NGResult<()> {
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-
         info!("🛑 Starting graceful shutdown...");
-
-        let tracker = TaskTracker::new();
-        // Shutdown components in reverse order of initialization
-        if let Some(gateway) = &self.gateway {
-            let gateway = Arc::clone(gateway);
-            tracker.spawn(async move {
-                let _ = gateway.stop().await;
-            });
-        }
-        if let Some(web_server) = &self.web_server {
-            let web_server = Arc::clone(web_server);
-            tracker.spawn(async move {
-                let _ = web_server.stop().await;
-            });
-        }
-        if let Some(db_manager) = &self.db_manager {
-            let db_manager = Arc::clone(db_manager);
-            tracker.spawn(async move {
-                let _ = db_manager.close().await;
-            });
-        }
-
-        info!("⏳ Waiting for all components to shutdown gracefully...");
-        tracker.close();
-        tracker.wait().await;
-
+        let budget = Duration::from_millis(self.settings()?.general.shutdown_timeout_ms);
+        self.shutdown_progress
+            .lock()
+            .await
+            .drain(
+                budget,
+                async {
+                    if let Some(web) = &self.web_server {
+                        web.stop().await?;
+                    }
+                    Ok(())
+                },
+                async {
+                    if let Some(gateway) = &self.gateway {
+                        gateway.stop().await?;
+                    }
+                    Ok(())
+                },
+                async {
+                    if let Some(database) = &self.db_manager {
+                        database.close().await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
         info!("✅ Graceful shutdown completed successfully");
-        process::exit(0);
+        Ok(())
     }
 }
 

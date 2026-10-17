@@ -1,43 +1,68 @@
 use super::{
-    protocol::{
-        Asdu, BitsString32CommandInfo, Cause, CauseOfTransmission, DoubleCommandInfo, ObjectQCC,
-        ObjectQOI, Session, SetPointCommandFloatInfo, SetPointCommandNormalInfo,
-        SetPointCommandScaledInfo, SingleCommandInfo, StepCommandInfo, TypeID,
+    connection::Connection,
+    types::{
+        Iec104Action, Iec104Channel, Iec104Device, Iec104Parameter, Iec104Point, TimeInterpretation,
     },
-    types::{Iec104Action, Iec104Channel, Iec104Device, Iec104Parameter, Iec104Point},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use ng_gateway_sdk::sample::time::SourceTimeStatus;
 use ng_gateway_sdk::{
-    downcast_parameters, supervision::ReconnectHandle, AccessMode, AttributeData, CollectItem,
-    DataPointType, DataType, DriverError, DriverResult, ExecuteOutcome, ExecuteResult, NGValue,
-    NGValueCastError, NorthwardData, NorthwardPublisher, PointValue, RuntimeAction, RuntimeDelta,
-    RuntimeDevice, RuntimeParameter, RuntimePoint, SouthwardHandle, SouthwardInitContext,
-    TelemetryData, Transform, ValueCodec, WriteOutcome, WriteResult,
+    control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlSendPhase},
+    control_binding::{ControlBinding, PhysicalAuthorityId},
+    error::{DriverError, DriverResult},
+    ingress::{IngressGeneration, SampleIngress},
+    northward::{
+        model::{AttributeData, TelemetryData},
+        NorthwardData,
+    },
+    sample::{PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality},
+    southward::{
+        codec::ValueCodec,
+        model::SouthwardInitContext,
+        supervised::SouthwardHandle,
+        types::{AccessMode, DataPointType, DataType},
+        validation::downcast_parameters,
+        CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    supervision::protocol::ReconnectHandle,
+    transform::Transform,
+    value::{NGValue, NGValueCastError},
 };
-use serde_json::json;
+use ng_proto_iec104::asdu::{Address, Asdu, TypeId};
+use ng_proto_iec104::{
+    asdu::{Cause, Transmission},
+    command::{
+        CounterQualifier, Double, InterrogationQualifier, Message as CommandMessage,
+        Object as CommandObject, OutputMode, Regulating, Request as CommandRequest,
+        SetpointQualifier, Single, StepDirection, SwitchState, Value as CommandValue,
+    },
+    information::{NormalizedValue, QualityDescriptor, QualityFlags},
+    monitoring::{Error as MonitoringError, Message, Value},
+};
 use std::{
-    collections::{HashMap, HashSet},
-    fmt::Display,
-    future::Future,
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
 };
-use tokio::time::Duration as TokioDuration;
 use tracing::instrument;
 
-/// Startup action item describing which interrogation(s) to trigger when session becomes Active.
-#[derive(Clone)]
-pub enum StartupAction {
-    /// Trigger Counter Interrogation with given QCC.
-    CounterInterrogation { ca: u16, qcc: u8 },
-    /// Trigger General Interrogation with given QOI.
-    GeneralInterrogation { ca: u16, qoi: u8 },
+/// A protocol owner and the exact host source generation installed with it.
+pub(crate) struct LiveSession {
+    pub(crate) protocol: Arc<Connection>,
+    pub(crate) generation: IngressGeneration,
+}
+
+/// Only qualified mapped process data can establish source activity.
+pub(crate) enum SourceActivity {
+    Ignored,
+    Observed,
+    Expired,
 }
 
 /// IEC 60870-5-104 data-plane handle (published when Connected/Ready).
@@ -49,11 +74,11 @@ pub struct Iec104Handle {
     /// Config
     inner: Arc<Iec104Channel>,
     /// Publisher for northward data
-    publisher: Arc<dyn NorthwardPublisher>,
+    pub(crate) ingress: Arc<dyn SampleIngress>,
     /// Current active protocol session (present only when Connected/Ready).
-    session: ArcSwapOption<crate::protocol::session::Session>,
+    session: ArcSwapOption<LiveSession>,
     /// Best-effort reconnect request handle (set on each attempt).
-    reconnect: ArcSwapOption<ng_gateway_sdk::supervision::ReconnectHandle>,
+    reconnect: ArcSwapOption<ng_gateway_sdk::supervision::protocol::ReconnectHandle>,
     /// CA -> CaSnapshot (supports multiple devices per CA)
     ca_to_snapshot: Arc<DashMap<u16, ArcSwap<CaSnapshot>>>,
     /// Metrics
@@ -71,7 +96,7 @@ struct PointMeta {
     device_name: Arc<str>,
     /// Stable point key within the device.
     ///
-    /// This is used to populate `PointValue.point_key` so northward plugins can avoid
+    /// This is used to populate `PointSample.point_key` so northward plugins can avoid
     /// repeated `point_id -> PointMeta` lookups.
     point_key: Arc<str>,
     data_type: DataType,
@@ -98,11 +123,11 @@ impl PointMeta {
     }
 }
 
-// Points keyed by packed u32: high 8 bits = type_id, low 16 bits = ioa
+// Points retain the complete low24bit IOA and high8bit type identity.
 type PointsMap = HashMap<u32, PointMeta>;
 
 // Device values map: device_id -> (device_name, telemetry_values, attribute_values)
-type DeviceValuesMap = HashMap<i32, (Arc<str>, Vec<PointValue>, Vec<PointValue>)>;
+type DeviceValuesMap = HashMap<i32, (Arc<str>, Vec<PointSample>, Vec<PointSample>)>;
 
 /// Diagnostic counters for a decoded ASDU.
 #[derive(Debug, Default)]
@@ -112,56 +137,186 @@ struct ExtractStats {
     /// Number of information objects that matched a configured `(type_id, ioa)` point.
     matched_infos: usize,
     /// A bounded sample of unmatched IOAs for quick troubleshooting.
-    unmatched_ioas: Vec<u16>,
+    unmatched_ioas: Vec<u32>,
 }
 
-#[inline]
-fn push_unmatched_ioa(stats: &mut ExtractStats, ioa: u16) {
+fn push_unmatched_ioa(stats: &mut ExtractStats, ioa: Address) {
+    let ioa = u32::from(ioa);
     if stats.unmatched_ioas.len() >= 8 || stats.unmatched_ioas.contains(&ioa) {
         return;
     }
     stats.unmatched_ioas.push(ioa);
 }
 
+#[derive(Clone, Copy)]
+struct SampleTime {
+    received_time: DateTime<Utc>,
+    source: Option<ng_proto_iec104::time::Source>,
+    interpretation: Option<TimeInterpretation>,
+    transmission: Transmission,
+}
+impl SampleTime {
+    fn quality(self, absolute_time_present: bool) -> Option<TimeQuality> {
+        let source = self.source?;
+        let (fields_valid, summer_time, substituted, bytes, protocol, bit_len) = match source {
+            ng_proto_iec104::time::Source::Partial(value) => (
+                value.valid(),
+                None,
+                value.substituted(),
+                Arc::<[u8]>::from(<[u8; 3]>::from(value)),
+                "iec104.cp24time2a",
+                24,
+            ),
+            ng_proto_iec104::time::Source::Full(value) => (
+                value.fields_valid(),
+                Some(value.fields().summer_time),
+                value.fields().substituted,
+                Arc::<[u8]>::from(<[u8; 7]>::from(value)),
+                "iec104.cp56time2a",
+                56,
+            ),
+        };
+        Some(TimeQuality {
+            validity: if !fields_valid {
+                QualityValidity::Invalid
+            } else if matches!(source, ng_proto_iec104::time::Source::Full(_)) {
+                if self.interpretation.is_none()
+                    || matches!(self.interpretation, Some(TimeInterpretation::Unknown {}))
+                    || matches!((source, self.interpretation),
+                    (ng_proto_iec104::time::Source::Full(value), Some(TimeInterpretation::Fixed {summer_offset_minutes:None,..})) if value.fields().summer_time)
+                {
+                    QualityValidity::Unknown
+                } else if absolute_time_present {
+                    QualityValidity::Good
+                } else {
+                    QualityValidity::Invalid
+                }
+            } else {
+                QualityValidity::Good
+            },
+            clock_failure: None,
+            clock_not_synchronized: None,
+            leap_seconds_known: None,
+            summer_time,
+            substituted: Some(substituted),
+            accuracy: None,
+            raw: Some(RawQuality {
+                protocol: Arc::from(protocol),
+                bit_len,
+                bytes,
+            }),
+        })
+    }
+}
+
 /// Push a decoded point value into the per-device buffer, respecting `DataPointType`.
 ///
-/// This helper eliminates the duplicated `PointValue` construction + match-on-kind
+/// This helper eliminates the duplicated `PointSample` construction + match-on-kind
 /// pattern across all IEC104 type branches.
-#[inline]
 fn push_point_value(
     per_device: &mut DeviceValuesMap,
     meta: &PointMeta,
     value: NGValue,
-    ts: Option<DateTime<Utc>>,
+    time: SampleTime,
+    source_quality: SourceQuality,
 ) {
     let entry = per_device.entry(meta.device_id).or_insert((
         Arc::clone(&meta.device_name),
         Vec::new(),
         Vec::new(),
     ));
-    let pv = PointValue {
-        point_id: meta.point_id,
-        point_key: Arc::clone(&meta.point_key),
+    let source_time = time
+        .source
+        .and_then(|value| crate::time::source_instant(value, time.interpretation));
+    let mut pv = PointSample::observed(
+        meta.point_id,
+        Arc::clone(&meta.point_key),
         value,
-        ts,
-    };
+        time.received_time,
+    )
+    .with_source_time(source_time);
+    if source_time.is_none() {
+        pv.source_time_status = match time.source {
+            None => SourceTimeStatus::NotProvided,
+            Some(ng_proto_iec104::time::Source::Partial(_)) => SourceTimeStatus::Partial,
+            Some(ng_proto_iec104::time::Source::Full(value)) if !value.fields_valid() => {
+                SourceTimeStatus::Invalid
+            }
+            Some(ng_proto_iec104::time::Source::Full(_))
+                if time.interpretation.is_none()
+                    || matches!(time.interpretation, Some(TimeInterpretation::Unknown {})) =>
+            {
+                SourceTimeStatus::Uninterpreted
+            }
+            Some(ng_proto_iec104::time::Source::Full(value))
+                if matches!(
+                    time.interpretation,
+                    Some(TimeInterpretation::Fixed {
+                        summer_offset_minutes: None,
+                        ..
+                    })
+                ) && value.fields().summer_time =>
+            {
+                SourceTimeStatus::Uninterpreted
+            }
+            Some(_) => SourceTimeStatus::Invalid,
+        };
+    }
+    pv.time_quality = time.quality(source_time.is_some());
+    pv.source_quality = source_quality;
+    pv.source_quality.test = Some(time.transmission.test);
+    if time.transmission.test && pv.source_quality.validity == QualityValidity::Good {
+        pv.source_quality.validity = QualityValidity::Questionable;
+    }
     match meta.kind {
         DataPointType::Telemetry => entry.1.push(pv),
         DataPointType::Attribute => entry.2.push(pv),
     }
 }
 
+/// Preserve the descriptor exactly and normalize only explicitly parsed quality flags.
+fn descriptor_quality(
+    protocol: &'static str,
+    invalid: bool,
+    questionable: bool,
+    raw: u8,
+) -> SourceQuality {
+    SourceQuality {
+        test: None,
+        validity: if invalid {
+            QualityValidity::Invalid
+        } else if questionable {
+            QualityValidity::Questionable
+        } else {
+            QualityValidity::Good
+        },
+        raw: Some(RawQuality {
+            protocol: Arc::from(protocol),
+            bytes: Arc::from([raw]),
+            bit_len: 8,
+        }),
+    }
+}
+
+fn qds_quality(quality: QualityDescriptor) -> SourceQuality {
+    let raw = u8::from(quality);
+    let flags = QualityFlags::from(raw);
+    descriptor_quality(
+        "iec104-qds",
+        flags.invalid,
+        flags.non_topical || flags.substituted || flags.blocked || quality.overflow(),
+        raw,
+    )
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CaSnapshot {
     /// Points map: (type_id, ioa) -> PointMeta
     points: PointsMap,
-    /// Point ID -> packed key mapping for efficient updates
-    id_index: HashMap<i32, u32>,
 }
 
-#[inline]
-fn pack_key(ioa: u16, type_id: u8) -> u32 {
-    ((type_id as u32) << 16) | (ioa as u32)
+fn pack_key(ioa: Address, type_id: u8) -> u32 {
+    (u32::from(type_id) << 24) | u32::from(ioa)
 }
 
 impl Iec104Handle {
@@ -172,12 +327,12 @@ impl Iec104Handle {
     /// - The active protocol session is attached/detached by the supervised session lifecycle.
     pub fn new(
         inner: Arc<Iec104Channel>,
-        publisher: Arc<dyn NorthwardPublisher>,
+        ingress: Arc<dyn SampleIngress>,
         ca_to_snapshot: Arc<DashMap<u16, ArcSwap<CaSnapshot>>>,
     ) -> Self {
         Self {
             inner,
-            publisher,
+            ingress,
             session: ArcSwapOption::from(None),
             reconnect: ArcSwapOption::from(None),
             ca_to_snapshot,
@@ -188,10 +343,62 @@ impl Iec104Handle {
         }
     }
 
-    /// Attach or detach the current active protocol session.
-    #[inline]
-    pub fn attach_session(&self, session: Option<Arc<Session>>) {
-        self.session.store(session);
+    /// Publish one protocol/generation pair without obtaining a later source fence.
+    pub(crate) fn bind_session(
+        &self,
+        protocol: Arc<Connection>,
+        generation: IngressGeneration,
+    ) -> DriverResult<()> {
+        if self.ingress.generation().ok() != Some(generation) {
+            return Err(DriverError::ServiceUnavailable);
+        }
+        self.session.store(Some(Arc::new(LiveSession {
+            protocol,
+            generation,
+        })));
+        if self.ingress.generation().ok() != Some(generation) {
+            self.unbind_session(generation);
+            return Err(DriverError::ServiceUnavailable);
+        }
+        Ok(())
+    }
+
+    /// Old cleanup cannot clear a replacement association's published source.
+    pub(crate) fn unbind_session(&self, generation: IngressGeneration) {
+        self.session.rcu(|current| {
+            if current
+                .as_ref()
+                .is_some_and(|live| live.generation == generation)
+            {
+                None
+            } else {
+                current.as_ref().map(Arc::clone)
+            }
+        });
+    }
+
+    /// Retain this exact native owner across an await and validate its source binding.
+    pub(crate) async fn live_session(&self) -> DriverResult<Arc<LiveSession>> {
+        let live = self
+            .session
+            .load_full()
+            .ok_or(DriverError::ServiceUnavailable)?;
+        if self.ingress.generation().ok() != Some(live.generation)
+            || !live.protocol.is_active().await
+        {
+            return Err(DriverError::ServiceUnavailable);
+        }
+        Ok(live)
+    }
+
+    /// Channel observation authority does not authorize probing unconfigured stations.
+    pub(crate) fn validate_interrogation_source(&self, ca: u16) -> DriverResult<()> {
+        if !self.ca_to_snapshot.contains_key(&ca) {
+            return Err(DriverError::ConfigurationError(
+                "Interrogation common address is not a configured channel source".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Set or clear the reconnect handle for this attempt.
@@ -201,7 +408,6 @@ impl Iec104Handle {
     }
 
     /// Best-effort request to reconnect the current attempt.
-    #[allow(unused)]
     #[inline]
     pub fn request_reconnect(&self, reason: impl Into<Arc<str>>) -> bool {
         self.reconnect
@@ -229,7 +435,6 @@ impl Iec104Handle {
         // Second pass: build snapshot for each CA, merging points from all devices
         for (ca, devices) in ca_devices {
             let mut points: PointsMap = HashMap::new();
-            let mut id_index: HashMap<i32, u32> = HashMap::new();
 
             for d in devices {
                 let dev_id = d.id;
@@ -261,68 +466,73 @@ impl Iec104Handle {
                                     kind: ip.r#type,
                                 },
                             );
-                            id_index.insert(p.id(), k);
                         }
                     }
                 }
             }
 
-            let snapshot = ArcSwap::from_pointee(CaSnapshot { points, id_index });
+            let snapshot = ArcSwap::from_pointee(CaSnapshot { points });
             ca_to_snapshot.insert(ca, snapshot);
         }
 
         ca_to_snapshot
     }
 
-    #[inline]
-    pub fn build_startup_actions(&self) -> Vec<StartupAction> {
-        let mut actions = Vec::new();
-        for kv in self.ca_to_snapshot.iter() {
-            let ca = *kv.key();
-            if self.inner.config.auto_startup_counter_interrogation {
-                actions.push(StartupAction::CounterInterrogation {
-                    ca,
-                    qcc: self.inner.config.startup_qcc,
-                });
+    /// Compile a deterministic, byte-bounded plan before opening a transport.
+    pub(crate) fn interrogation_targets(&self) -> DriverResult<Vec<crate::query::Target>> {
+        let config = &self.inner.config;
+        let general =
+            config.auto_startup_general_interrogation || config.periodic_gi_interval_secs > 0;
+        let counter =
+            config.auto_startup_counter_interrogation || config.periodic_ci_interval_secs > 0;
+        let count = self
+            .ca_to_snapshot
+            .len()
+            .checked_mul(usize::from(general) + usize::from(counter))
+            .ok_or_else(|| {
+                DriverError::ConfigurationError("Interrogation target count overflow".into())
+            })?;
+        let per_target = crate::session::Schedule::retained_bytes_per_target();
+        if count > config.send_queue_capacity
+            || count
+                .checked_mul(per_target)
+                .is_none_or(|bytes| bytes > config.max_pending_asdu_bytes)
+        {
+            return Err(DriverError::ConfigurationError(
+                "Interrogation scheduling metadata exceeds the configured count/byte budget".into(),
+            ));
+        }
+        let qoi = InterrogationQualifier::try_from(config.interrogation_qoi)
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+        let qcc = CounterQualifier::try_from(config.counter_group)
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+        let mut targets = Vec::new();
+        targets
+            .try_reserve_exact(count)
+            .map_err(|error| DriverError::ResourceExhausted {
+                resource: error.to_string(),
+            })?;
+        for ca in self.list_known_cas() {
+            if counter {
+                targets.push(crate::query::Target::Counter { ca, qcc });
             }
-            if self.inner.config.auto_startup_general_interrogation {
-                actions.push(StartupAction::GeneralInterrogation {
-                    ca,
-                    qoi: self.inner.config.startup_qoi,
-                });
+            if general {
+                targets.push(crate::query::Target::General { ca, qoi });
             }
         }
-        actions
-    }
-
-    pub(crate) async fn spawn_session_with_timeout<F, T, E>(
-        timeout_ms: u64,
-        fut: F,
-    ) -> DriverResult<T>
-    where
-        F: Future<Output = Result<T, E>> + Send + 'static,
-        T: Send + 'static,
-        E: Display + Send + 'static,
-    {
-        let timeout_duration = TokioDuration::from_millis(timeout_ms);
-
-        match tokio::time::timeout(timeout_duration, fut).await {
-            Ok(result) => match result {
-                Ok(value) => Ok(value),
-                Err(err) => Err(DriverError::ExecutionError(err.to_string())),
-            },
-            Err(_elapsed) => Err(DriverError::Timeout(timeout_duration)),
+        for &target in &targets {
+            Asdu::try_from(target)?;
         }
+        Ok(targets)
     }
 
-    #[inline]
-    fn configured_ioas_for_type(points_map: &PointsMap, type_id: u8, limit: usize) -> Vec<u16> {
+    fn configured_ioas_for_type(points_map: &PointsMap, type_id: u8, limit: usize) -> Vec<u32> {
         let mut ioas = points_map
             .keys()
             .filter_map(|key| {
-                let current_type_id = ((key >> 16) & 0xFF) as u8;
+                let current_type_id = (key >> 24) as u8;
                 if current_type_id == type_id {
-                    Some((key & 0xFFFF) as u16)
+                    Some(key & u32::from(Address::MAX))
                 } else {
                     None
                 }
@@ -344,180 +554,164 @@ impl Iec104Handle {
         cas
     }
 
-    #[inline]
+    /// Borrow validated protocol objects; value coercion and SDK projection stay in the adapter.
     fn extract_values_by_kind(
         points_map: &PointsMap,
-        asdu: &mut Asdu,
-    ) -> (DeviceValuesMap, ExtractStats) {
-        let mut per_device: DeviceValuesMap = HashMap::new();
+        asdu: &Asdu,
+        interpretation: Option<TimeInterpretation>,
+        received_time: DateTime<Utc>,
+    ) -> Result<(DeviceValuesMap, ExtractStats), MonitoringError> {
+        let mut per_device = DeviceValuesMap::new();
         let mut stats = ExtractStats::default();
-        let type_id_byte = asdu.identifier.type_id as u8;
-
-        match asdu.identifier.type_id {
-            TypeID::M_BO_NA_1 | TypeID::M_BO_TA_1 | TypeID::M_BO_TB_1 => {
-                if let Ok(infos) = asdu.get_bit_string() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            if let Some(value) = ValueCodec::coerce_u64_to_value(
-                                info.bsi as u64,
-                                meta.data_type,
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
-                    }
-                }
+        let type_id = u8::from(asdu.identifier.type_id);
+        let message = match Message::try_from((asdu.identifier, asdu.raw.as_ref())) {
+            Ok(message) => message,
+            // Commands/system responses have separate owners and are not telemetry.
+            Err(MonitoringError::Type(_)) => return Ok((per_device, stats)),
+            Err(error) => return Err(error),
+        };
+        for object in message {
+            // These wire formats are decoded by the kernel but have no admitted point projection.
+            if matches!(
+                object.value,
+                Value::ProtectionSingle { .. }
+                    | Value::ProtectionStart { .. }
+                    | Value::ProtectionOutput { .. }
+                    | Value::PackedStatus { .. }
+            ) {
+                continue;
             }
-            TypeID::M_ST_NA_1 | TypeID::M_ST_TA_1 | TypeID::M_ST_TB_1 => {
-                if let Ok(infos) = asdu.get_step_position() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            if let Some(value) = ValueCodec::coerce_i64_to_value(
-                                info.vti.value().get().value() as i64,
-                                meta.data_type,
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
-                    }
+            stats.total_infos += 1;
+            let Some(meta) = points_map.get(&pack_key(object.address, type_id)) else {
+                push_unmatched_ioa(&mut stats, object.address);
+                continue;
+            };
+            let (value, quality) = match object.value {
+                Value::Single(point) => {
+                    let raw = u8::from(point);
+                    let flags = QualityFlags::from(raw);
+                    (
+                        ValueCodec::coerce_bool_to_value(
+                            point.state(),
+                            meta.logical_data_type(),
+                            &meta.transform,
+                        ),
+                        descriptor_quality(
+                            "iec104-siq",
+                            flags.invalid,
+                            flags.non_topical || flags.substituted || flags.blocked,
+                            raw,
+                        ),
+                    )
                 }
-            }
-            TypeID::M_SP_NA_1 | TypeID::M_SP_TA_1 | TypeID::M_SP_TB_1 => {
-                if let Ok(infos) = asdu.get_single_point() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            if let Some(value) = ValueCodec::coerce_bool_to_value(
-                                info.siq.spi().get(),
-                                meta.logical_data_type(),
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
-                    }
+                Value::Double(point) => {
+                    let raw = u8::from(point);
+                    let flags = QualityFlags::from(raw);
+                    (
+                        ValueCodec::coerce_u64_to_value(
+                            u64::from(u8::from(point.state())),
+                            meta.data_type,
+                            &meta.transform,
+                        ),
+                        descriptor_quality(
+                            "iec104-diq",
+                            flags.invalid,
+                            flags.non_topical || flags.substituted || flags.blocked,
+                            raw,
+                        ),
+                    )
                 }
-            }
-            TypeID::M_DP_NA_1 | TypeID::M_DP_TA_1 | TypeID::M_DP_TB_1 => {
-                if let Ok(infos) = asdu.get_double_point() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            let v: u8 = info.diq.spi().get().value();
-                            if let Some(value) = ValueCodec::coerce_u64_to_value(
-                                v as u64,
-                                meta.data_type,
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
+                Value::Step { position, quality } => {
+                    let mut source_quality = qds_quality(quality);
+                    if position.transient() && source_quality.validity != QualityValidity::Invalid {
+                        source_quality.validity = QualityValidity::Questionable;
                     }
+                    source_quality.raw = Some(RawQuality {
+                        protocol: Arc::from("iec104-vti-qds"),
+                        bytes: Arc::from([u8::from(position), u8::from(quality)]),
+                        bit_len: 16,
+                    });
+                    (
+                        ValueCodec::coerce_i64_to_value(
+                            i64::from(position.position()),
+                            meta.data_type,
+                            &meta.transform,
+                        ),
+                        source_quality,
+                    )
                 }
-            }
-            TypeID::M_ME_NC_1 | TypeID::M_ME_TC_1 | TypeID::M_ME_TF_1 => {
-                if let Ok(infos) = asdu.get_measured_value_float() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            if let Some(value) = ValueCodec::coerce_f64_to_value(
-                                info.r as f64,
-                                meta.logical_data_type(),
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
-                    }
-                }
-            }
-            TypeID::M_ME_NA_1 | TypeID::M_ME_TA_1 | TypeID::M_ME_TD_1 | TypeID::M_ME_ND_1 => {
-                if let Ok(infos) = asdu.get_measured_value_normal() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            if let Some(value) = ValueCodec::coerce_f64_to_value(
-                                info.value(),
-                                meta.logical_data_type(),
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
-                    }
-                }
-            }
-            TypeID::M_ME_NB_1 | TypeID::M_ME_TB_1 | TypeID::M_ME_TE_1 => {
-                if let Ok(infos) = asdu.get_measured_value_scaled() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            if let Some(value) = ValueCodec::coerce_f64_to_value(
-                                info.sva as f64,
-                                meta.logical_data_type(),
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
-                    }
-                }
-            }
-            TypeID::M_IT_NA_1 | TypeID::M_IT_TA_1 | TypeID::M_IT_TB_1 => {
-                if let Ok(infos) = asdu.get_integrated_totals() {
-                    for mut info in infos {
-                        let ioa = info.ioa.addr().get();
-                        stats.total_infos += 1;
-                        if let Some(meta) = points_map.get(&pack_key(ioa, type_id_byte)) {
-                            if let Some(value) = ValueCodec::coerce_i64_to_value(
-                                info.bcr.value as i64,
-                                meta.logical_data_type(),
-                                &meta.transform,
-                            ) {
-                                push_point_value(&mut per_device, meta, value, info.time);
-                                stats.matched_infos += 1;
-                            }
-                        } else {
-                            push_unmatched_ioa(&mut stats, ioa);
-                        }
-                    }
-                }
-            }
-            _ => {}
+                Value::Bitstring { bits, quality } => (
+                    ValueCodec::coerce_u64_to_value(
+                        u64::from(bits),
+                        meta.data_type,
+                        &meta.transform,
+                    ),
+                    qds_quality(quality),
+                ),
+                Value::Normalized { value, quality } => (
+                    ValueCodec::coerce_f64_to_value(
+                        f64::from(value),
+                        meta.logical_data_type(),
+                        &meta.transform,
+                    ),
+                    quality.map(qds_quality).unwrap_or(SourceQuality {
+                        test: None,
+                        validity: QualityValidity::Unknown,
+                        raw: None,
+                    }),
+                ),
+                Value::Scaled { value, quality } => (
+                    ValueCodec::coerce_f64_to_value(
+                        f64::from(value),
+                        meta.logical_data_type(),
+                        &meta.transform,
+                    ),
+                    qds_quality(quality),
+                ),
+                Value::ShortFloat { bits, quality } => (
+                    ValueCodec::coerce_f64_to_value(
+                        f64::from(f32::from_bits(bits)),
+                        meta.logical_data_type(),
+                        &meta.transform,
+                    ),
+                    qds_quality(quality),
+                ),
+                Value::Integrated(counter) => (
+                    ValueCodec::coerce_i64_to_value(
+                        i64::from(counter.value()),
+                        meta.logical_data_type(),
+                        &meta.transform,
+                    ),
+                    descriptor_quality(
+                        "iec104-bcr",
+                        counter.invalid(),
+                        counter.adjusted(),
+                        counter.descriptor(),
+                    ),
+                ),
+                Value::ProtectionSingle { .. }
+                | Value::ProtectionStart { .. }
+                | Value::ProtectionOutput { .. }
+                | Value::PackedStatus { .. } => continue,
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            push_point_value(
+                &mut per_device,
+                meta,
+                value,
+                SampleTime {
+                    received_time,
+                    source: object.time,
+                    interpretation,
+                    transmission: asdu.identifier.transmission,
+                },
+                quality,
+            );
+            stats.matched_infos += 1;
         }
-        (per_device, stats)
+        Ok((per_device, stats))
     }
 
     /// Process a single incoming ASDU and publish northward data.
@@ -525,9 +719,15 @@ impl Iec104Handle {
     /// # Notes
     /// - This is part of the session `run()` receive loop (control-plane).
     /// - Publishing is best-effort; backpressure errors are accounted in metrics.
-    pub fn process_asdu(&self, asdu: &mut Asdu) {
+    pub fn process_asdu(
+        &self,
+        received: &crate::connection::ReceivedAsdu,
+        generation: IngressGeneration,
+        maximum_age: Option<std::time::Duration>,
+    ) -> SourceActivity {
+        let asdu = &received.asdu;
         let start_ts = Instant::now();
-        let ca = asdu.identifier.common_addr;
+        let ca = asdu.identifier.common_address;
         let type_id = asdu.identifier.type_id as u8;
         let Some(snapshot_swap) = self.ca_to_snapshot.get(&ca) else {
             tracing::warn!(
@@ -537,10 +737,22 @@ impl Iec104Handle {
                 known_cas = ?self.list_known_cas(),
                 "IEC104 received ASDU for unknown common address"
             );
-            return;
+            return SourceActivity::Ignored;
         };
         let snapshot = snapshot_swap.load();
-        let (per_device, stats) = Self::extract_values_by_kind(&snapshot.points, asdu);
+        let (per_device, stats) = match Self::extract_values_by_kind(
+            &snapshot.points,
+            asdu,
+            self.inner.config.source_time,
+            received.received_time,
+        ) {
+            Ok(values) => values,
+            Err(error) => {
+                tracing::warn!(channel_id = self.inner.id, ca, type_id, %error,
+                    "IEC104 rejected an invalid monitoring payload");
+                return SourceActivity::Ignored;
+            }
+        };
 
         if stats.total_infos > 0 {
             let configured_ioas = Self::configured_ioas_for_type(&snapshot.points, type_id, 8);
@@ -569,246 +781,43 @@ impl Iec104Handle {
             }
         }
 
-        let now = Utc::now();
+        if stats.matched_infos == 0 {
+            return SourceActivity::Ignored;
+        }
+        if maximum_age.is_some_and(|limit| received.received_at.elapsed() >= limit) {
+            return SourceActivity::Expired;
+        }
+
+        let now = received.received_time;
+        let mut batch = Vec::new();
         for (device_id, (device_name, telemetry_values, attribute_values)) in per_device {
             if !telemetry_values.is_empty() {
-                let data = NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                batch.push(NorthwardData::Telemetry(TelemetryData::new_with_ts(
                     device_id,
                     device_name.to_string(),
                     now,
                     telemetry_values,
-                ));
-                self.total_requests.fetch_add(1, Ordering::Relaxed);
-                match self.publisher.try_publish(Arc::new(data)) {
-                    Ok(()) => {
-                        self.successful_requests.fetch_add(1, Ordering::Relaxed);
-                        let prev = self.last_avg_response_time_ms.load(Ordering::Acquire);
-                        let elapsed_ms = start_ts.elapsed().as_millis() as u64;
-                        let new_avg = if prev == 0 {
-                            elapsed_ms
-                        } else {
-                            (prev.saturating_mul(9) + elapsed_ms) / 10
-                        };
-                        self.last_avg_response_time_ms
-                            .store(new_avg, Ordering::Release);
-                    }
-                    Err(_e) => {
-                        self.failed_requests.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                )));
             }
 
             if !attribute_values.is_empty() {
-                let data = NorthwardData::Attributes(AttributeData::new_client_attributes_with_ts(
-                    device_id,
-                    device_name.to_string(),
-                    now,
-                    attribute_values,
+                batch.push(NorthwardData::Attributes(
+                    AttributeData::new_client_attributes_with_ts(
+                        device_id,
+                        device_name.to_string(),
+                        now,
+                        attribute_values,
+                    ),
                 ));
-                self.total_requests.fetch_add(1, Ordering::Relaxed);
-                match self.publisher.try_publish(Arc::new(data)) {
-                    Ok(()) => {
-                        self.successful_requests.fetch_add(1, Ordering::Relaxed);
-                        let prev = self.last_avg_response_time_ms.load(Ordering::Acquire);
-                        let elapsed_ms = start_ts.elapsed().as_millis() as u64;
-                        let new_avg = if prev == 0 {
-                            elapsed_ms
-                        } else {
-                            (prev.saturating_mul(9) + elapsed_ms) / 10
-                        };
-                        self.last_avg_response_time_ms
-                            .store(new_avg, Ordering::Release);
-                    }
-                    Err(_e) => {
-                        self.failed_requests.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
             }
         }
-    }
-}
-
-#[async_trait]
-impl SouthwardHandle for Iec104Handle {
-    #[instrument(level = "debug", skip_all)]
-    async fn collect_data(&self, _items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>> {
-        // TODO: Report-only; collector shouldn't call into this for IEC104
-        Ok(Vec::new())
-    }
-
-    #[instrument(level = "debug", skip_all)]
-    async fn execute_action(
-        &self,
-        device: Arc<dyn RuntimeDevice>,
-        action: Arc<dyn RuntimeAction>,
-        parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult> {
-        let action =
-            action
-                .downcast_ref::<Iec104Action>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeAction is not Iec104Action".to_string(),
-                ))?;
-        let device =
-            device
-                .downcast_ref::<Iec104Device>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeDevice is not Iec104Device".to_string(),
-                ))?;
-
-        let resolved = downcast_parameters::<Iec104Parameter>(parameters)?;
-
-        let session = self
-            .session
-            .load_full()
-            .ok_or(DriverError::ServiceUnavailable)?;
-
-        // Common constants
-        let ca: u16 = device.ca;
-        let cot = CauseOfTransmission::new(false, false, Cause::Activation);
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-
-        for (p, value) in resolved.into_iter() {
-            // Validate IOA
-            let type_id = TypeID::try_from(p.type_id).map_err(|_| {
-                DriverError::ConfigurationError(format!("Unknown IEC104 type id: {}", p.type_id))
-            })?;
-
-            let start_ts = Instant::now();
-            let fut_res: DriverResult<()> = match type_id {
-                TypeID::C_SC_NA_1 | TypeID::C_SC_TA_1 => {
-                    let b: bool = (&value).try_into().map_err(|e: NGValueCastError| {
-                        DriverError::ConfigurationError(format!(
-                            "Expected boolean-compatible value for single command: {e}"
-                        ))
-                    })?;
-                    let info = SingleCommandInfo::new(p.ioa, b, false);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned.single_cmd(type_id, cot, ca, info).await
-                    })
-                    .await
-                }
-                TypeID::C_DC_NA_1 | TypeID::C_DC_TA_1 => {
-                    let v: u8 = (&value).try_into().map_err(|e: NGValueCastError| {
-                        DriverError::ConfigurationError(format!(
-                            "Expected numeric value for double command: {e}"
-                        ))
-                    })?;
-                    let info = DoubleCommandInfo::new(p.ioa, v, false);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned.double_cmd(type_id, cot, ca, info).await
-                    })
-                    .await
-                }
-                TypeID::C_RC_NA_1 | TypeID::C_RC_TA_1 => {
-                    let v: u8 = (&value).try_into().map_err(|e: NGValueCastError| {
-                        DriverError::ConfigurationError(format!(
-                            "Expected numeric value for step command: {e}"
-                        ))
-                    })?;
-                    let info = StepCommandInfo::new(p.ioa, v, false);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned.step_cmd(type_id, cot, ca, info).await
-                    })
-                    .await
-                }
-                TypeID::C_SE_NA_1 | TypeID::C_SE_TA_1 => {
-                    let v: i16 = (&value).try_into().map_err(|e: NGValueCastError| {
-                        DriverError::ConfigurationError(format!(
-                            "Expected numeric value for set point command normal: {e}"
-                        ))
-                    })?;
-                    let info = SetPointCommandNormalInfo::new(p.ioa, v);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned
-                            .set_point_cmd_normal(type_id, cot, ca, info)
-                            .await
-                    })
-                    .await
-                }
-                TypeID::C_SE_NB_1 | TypeID::C_SE_TB_1 => {
-                    let v: i16 = (&value).try_into().map_err(|e: NGValueCastError| {
-                        DriverError::ConfigurationError(format!(
-                            "Expected numeric value for set point command scaled: {e}"
-                        ))
-                    })?;
-                    let info = SetPointCommandScaledInfo::new(p.ioa, v);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned
-                            .set_point_cmd_scaled(type_id, cot, ca, info)
-                            .await
-                    })
-                    .await
-                }
-                TypeID::C_SE_NC_1 | TypeID::C_SE_TC_1 => {
-                    let v: f32 = (&value).try_into().map_err(|e: NGValueCastError| {
-                        DriverError::ConfigurationError(format!(
-                            "Expected numeric value for set point command float: {e}"
-                        ))
-                    })?;
-                    let info = SetPointCommandFloatInfo::new(p.ioa, v);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned
-                            .set_point_cmd_float(type_id, cot, ca, info)
-                            .await
-                    })
-                    .await
-                }
-                TypeID::C_BO_NA_1 | TypeID::C_BO_TA_1 => {
-                    let v: i32 = (&value).try_into().map_err(|e: NGValueCastError| {
-                        DriverError::ConfigurationError(format!(
-                            "Expected numeric value for bits string 32 command: {e}"
-                        ))
-                    })?;
-                    let info = BitsString32CommandInfo::new(p.ioa, v);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned
-                            .bits_string32_cmd(type_id, cot, ca, info)
-                            .await
-                    })
-                    .await
-                }
-                // Interrogation commands can be modeled as actions with no value; use config defaults
-                TypeID::C_IC_NA_1 => {
-                    // General Interrogation
-                    let qoi = ObjectQOI::new(self.inner.config.startup_qoi);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned.interrogation_cmd(cot, ca, qoi).await
-                    })
-                    .await
-                }
-                TypeID::C_CI_NA_1 => {
-                    // Counter Interrogation
-                    let qcc = ObjectQCC::new(self.inner.config.startup_qcc);
-                    let session_cloned = Arc::clone(&session);
-                    Self::spawn_session_with_timeout(timeout_ms, async move {
-                        session_cloned.counter_interrogation_cmd(cot, ca, qcc).await
-                    })
-                    .await
-                }
-                other => {
-                    return Err(DriverError::ConfigurationError(format!(
-                        "Unsupported IEC104 write type: {:?}",
-                        other
-                    )));
-                }
-            };
-
-            // Update metrics
+        if !batch.is_empty() {
             self.total_requests.fetch_add(1, Ordering::Relaxed);
-            let elapsed_ms = start_ts.elapsed().as_millis() as u64;
-            match fut_res {
+            match self.ingress.accept(generation, &batch) {
                 Ok(_) => {
                     self.successful_requests.fetch_add(1, Ordering::Relaxed);
                     let prev = self.last_avg_response_time_ms.load(Ordering::Acquire);
+                    let elapsed_ms = start_ts.elapsed().as_millis() as u64;
                     let new_avg = if prev == 0 {
                         elapsed_ms
                     } else {
@@ -817,17 +826,324 @@ impl SouthwardHandle for Iec104Handle {
                     self.last_avg_response_time_ms
                         .store(new_avg, Ordering::Release);
                 }
-                Err(e) => {
+                Err(error) => {
                     self.failed_requests.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
+                    tracing::warn!(channel_id = self.inner.id, envelopes = batch.len(), %error, "IEC104 ASDU admission rejected");
                 }
             }
         }
+        SourceActivity::Observed
+    }
+    /// Prepare the entire command before acquiring a durable send grant.
+    fn prepare_command(
+        &self,
+        type_id: TypeId,
+        ca: u16,
+        ioa: Address,
+        value: &NGValue,
+    ) -> DriverResult<Asdu> {
+        if matches!(
+            type_id,
+            TypeId::C_SC_NA_1
+                | TypeId::C_SC_TA_1
+                | TypeId::C_DC_NA_1
+                | TypeId::C_DC_TA_1
+                | TypeId::C_RC_NA_1
+                | TypeId::C_RC_TA_1
+                | TypeId::C_SE_NA_1
+                | TypeId::C_SE_TA_1
+                | TypeId::C_SE_NB_1
+                | TypeId::C_SE_TB_1
+                | TypeId::C_SE_NC_1
+                | TypeId::C_SE_TC_1
+                | TypeId::C_BO_NA_1
+                | TypeId::C_BO_TA_1
+        ) && !value.data_type().is_numeric()
+            && !(matches!(type_id, TypeId::C_SC_NA_1 | TypeId::C_SC_TA_1)
+                && matches!(value, NGValue::Boolean(_)))
+        {
+            return Err(DriverError::ValidationError(
+                "IEC104 process control requires numeric protocol units; Boolean is only valid for a single command".into(),
+            ));
+        }
+        let cot = Transmission {
+            test: false,
+            negative: false,
+            cause: Cause::Activation,
+        };
+        let time = if type_id.needs_time() {
+            Some(
+                crate::time::EncodeTime {
+                    instant: Utc::now(),
+                    interpretation: self.inner.config.source_time.ok_or_else(|| {
+                        DriverError::ConfigurationError(
+                            "IEC104 timed control requires explicit source time interpretation"
+                                .into(),
+                        )
+                    })?,
+                }
+                .encode()
+                .map_err(|error| DriverError::ValidationError(error.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let cast = |error: NGValueCastError| DriverError::ValidationError(error.to_string());
+        let fail = |error: ng_proto_iec104::command::Error| {
+            DriverError::ValidationError(error.to_string())
+        };
+        let state = |field: &'static str| -> DriverResult<u8> {
+            let numeric = f64::try_from(value).map_err(cast)?;
+            match numeric {
+                1.0 => Ok(1),
+                2.0 => Ok(2),
+                _ => Err(DriverError::ValidationError(format!(
+                    "IEC104 {field} requires exact state1or2, without rounding or modulo reduction"
+                ))),
+            }
+        };
+        let native = match type_id {
+            TypeId::C_SC_NA_1 | TypeId::C_SC_TA_1 => {
+                let numeric = f64::try_from(value).map_err(cast)?;
+                let state = match numeric {
+                    0.0 => false,
+                    1.0 => true,
+                    _ => {
+                        return Err(DriverError::ValidationError(
+                            "IEC104 single command requires Boolean or exact numeric0or1".into(),
+                        ))
+                    }
+                };
+                CommandValue::Single(Single::new(state, false, OutputMode::DeviceDefault))
+            }
+            TypeId::C_DC_NA_1 | TypeId::C_DC_TA_1 => CommandValue::Double(Double::new(
+                SwitchState::try_from(state("double command")?).map_err(fail)?,
+                false,
+                OutputMode::DeviceDefault,
+            )),
+            TypeId::C_RC_NA_1 | TypeId::C_RC_TA_1 => CommandValue::Regulating(Regulating::new(
+                StepDirection::try_from(state("regulating command")?).map_err(fail)?,
+                false,
+                OutputMode::DeviceDefault,
+            )),
+            TypeId::C_SE_NA_1 | TypeId::C_SE_TA_1 => CommandValue::Normalized {
+                value: NormalizedValue::try_from(f64::try_from(value).map_err(cast)?)
+                    .map_err(|error| DriverError::ValidationError(error.to_string()))?,
+                qualifier: SetpointQualifier::new(false, 0).map_err(fail)?,
+            },
+            TypeId::C_SE_NB_1 | TypeId::C_SE_TB_1 => CommandValue::Scaled {
+                value: {
+                    let numeric = f64::try_from(value).map_err(cast)?;
+                    if numeric.fract() != 0.0
+                        || !(f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&numeric)
+                    {
+                        return Err(DriverError::ValidationError(
+                            "IEC104 scaled command requires an exact16bit signed integer".into(),
+                        ));
+                    }
+                    numeric as i16
+                },
+                qualifier: SetpointQualifier::new(false, 0).map_err(fail)?,
+            },
+            TypeId::C_SE_NC_1 | TypeId::C_SE_TC_1 => CommandValue::ShortFloat {
+                bits: f32::try_from(value).map_err(cast)?.to_bits(),
+                qualifier: SetpointQualifier::new(false, 0).map_err(fail)?,
+            },
+            TypeId::C_BO_NA_1 | TypeId::C_BO_TA_1 => {
+                let numeric = f64::try_from(value).map_err(cast)?;
+                if !numeric.is_finite()
+                    || numeric.fract() != 0.0
+                    || !(0.0..=f64::from(u32::MAX)).contains(&numeric)
+                {
+                    return Err(DriverError::ValidationError(
+                        "IEC104 bitstring requires an exact32bit unsigned pattern".into(),
+                    ));
+                }
+                CommandValue::Bitstring(numeric as u32)
+            }
+            _ => {
+                return Err(DriverError::ValidationError(
+                    "unsupported IEC104 command type".into(),
+                ))
+            }
+        };
+        let message = CommandMessage::try_from((
+            ng_proto_iec104::asdu::Identifier {
+                type_id,
+                variable: ng_proto_iec104::asdu::VariableStructure::try_from((false, 1))
+                    .map_err(|error| DriverError::ValidationError(error.to_string()))?,
+                transmission: cot,
+                originator: 0,
+                common_address: ca,
+            },
+            CommandObject {
+                address: ioa,
+                value: native,
+                time,
+            },
+        ))
+        .map_err(fail)?;
+        let request = CommandRequest::try_from(message).map_err(fail)?;
+        Asdu::try_from(request).map_err(|error| DriverError::ValidationError(error.to_string()))
+    }
 
-        Ok(ExecuteResult {
-            outcome: ExecuteOutcome::Completed,
-            payload: Some(json!(format!("Action '{}' executed", action.name()))),
-        })
+    /// Point ownership and protocol units are proved before the physical claim; Core owns inverse mapping.
+    fn prepare_point_command(
+        &self,
+        device: &Iec104Device,
+        point: &Iec104Point,
+        value: &NGValue,
+    ) -> DriverResult<Asdu> {
+        if device.channel_id != self.inner.id
+            || point.device_id != device.id
+            || !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite)
+        {
+            return Err(DriverError::ValidationError(
+                "IEC104 writable point does not belong to this channel/device".into(),
+            ));
+        }
+        let type_id = TypeId::try_from(point.type_id)
+            .ok()
+            .and_then(|kind| kind.map_to_command())
+            .ok_or_else(|| {
+                DriverError::ValidationError("IEC104 point has no control command mapping".into())
+            })?;
+        // Core owns the inverse mapping; this adapter receives an already transformed protocol value.
+        self.prepare_command(type_id, device.ca, point.ioa, value)
+    }
+
+    async fn dispatch_commands(
+        &self,
+        commands: Vec<Asdu>,
+        context: ControlContext,
+        phase: ControlSendPhase,
+    ) -> DriverResult<ControlOutcome> {
+        let session = self.live_session().await?;
+        if session.generation != context.target().generation {
+            return Err(DriverError::InvalidStateError(
+                "IEC104 control refers to another protocol source generation".into(),
+            ));
+        }
+        let actual =
+            crate::control::binding_for_commands(context.target().binding.authority_id, &commands)?;
+        if !context.target().binding.covers(&actual) {
+            return Err(DriverError::ValidationError(
+                "IEC104 command footprint is outside the authorized physical binding".into(),
+            ));
+        }
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        let outcome = session
+            .protocol
+            .execute_control(commands, context, phase)
+            .await;
+        if matches!(&outcome, Ok(ControlOutcome::ProtocolSucceeded { .. })) {
+            self.successful_requests.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.failed_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+}
+
+#[async_trait]
+impl SouthwardHandle for Iec104Handle {
+    fn resolve_control_binding(
+        &self,
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        let commands = match request {
+            ControlBindingRequest::Point {
+                device,
+                point,
+                value,
+            } => {
+                let device = device.downcast_ref::<Iec104Device>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimeDevice is not Iec104Device".into())
+                })?;
+                let point = point.downcast_ref::<Iec104Point>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimePoint is not Iec104Point".into())
+                })?;
+                vec![self.prepare_point_command(device, point, value)?]
+            }
+            ControlBindingRequest::Action {
+                device,
+                action,
+                parameters,
+            } => {
+                let device = device.downcast_ref::<Iec104Device>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimeDevice is not Iec104Device".into())
+                })?;
+                let action = action.downcast_ref::<Iec104Action>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimeAction is not Iec104Action".into())
+                })?;
+                if device.channel_id != self.inner.id || action.device_id != device.id {
+                    return Err(DriverError::ValidationError(
+                        "IEC104 action does not belong to this channel/device".into(),
+                    ));
+                }
+                let mut commands = Vec::with_capacity(parameters.len());
+                for (parameter, value) in parameters {
+                    let parameter =
+                        parameter.downcast_ref::<Iec104Parameter>().ok_or_else(|| {
+                            DriverError::ConfigurationError(
+                                "RuntimeParameter is not Iec104Parameter".into(),
+                            )
+                        })?;
+                    let kind = TypeId::try_from(parameter.type_id).map_err(|_| {
+                        DriverError::ValidationError("unknown IEC104 command type".into())
+                    })?;
+                    commands.push(self.prepare_command(kind, device.ca, parameter.ioa, value)?);
+                }
+                commands
+            }
+        };
+        crate::control::binding_for_commands(authority_id, &commands)
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn collect_data(
+        &self,
+        _: &[CollectItem],
+        context: ng_gateway_sdk::collection::CollectionContext,
+    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        let data = context
+            .run(async {
+                // TODO: Report-only; collector shouldn't call into this for IEC104
+                Ok(Vec::new())
+            })
+            .await?;
+        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn execute_action(
+        &self,
+        device: Arc<dyn RuntimeDevice>,
+        action: Arc<dyn RuntimeAction>,
+        parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        action.downcast_ref::<Iec104Action>().ok_or_else(|| {
+            DriverError::ConfigurationError("RuntimeAction is not Iec104Action".into())
+        })?;
+        let device = device.downcast_ref::<Iec104Device>().ok_or_else(|| {
+            DriverError::ConfigurationError("RuntimeDevice is not Iec104Device".into())
+        })?;
+        let parameters = downcast_parameters::<Iec104Parameter>(parameters)?;
+        if parameters.is_empty() {
+            return Err(DriverError::ValidationError(
+                "IEC104 action has no commands".into(),
+            ));
+        }
+        let mut commands = Vec::with_capacity(parameters.len());
+        for (parameter, value) in &parameters {
+            let type_id = TypeId::try_from(parameter.type_id)
+                .map_err(|_| DriverError::ValidationError("unknown IEC104 command type".into()))?;
+            commands.push(self.prepare_command(type_id, device.ca, parameter.ioa, value)?);
+        }
+        self.dispatch_commands(commands, context, ControlSendPhase::Action)
+            .await
     }
 
     async fn write_point(
@@ -835,418 +1151,503 @@ impl SouthwardHandle for Iec104Handle {
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult> {
-        let device =
-            device
-                .downcast_ref::<Iec104Device>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeDevice is not Iec104Device for IEC104".to_string(),
-                ))?;
-        let point = point
-            .downcast_ref::<Iec104Point>()
-            .ok_or(DriverError::ConfigurationError(
-                "RuntimePoint is not Iec104Point for IEC104".to_string(),
-            ))?;
-
-        if !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite) {
-            return Err(DriverError::ValidationError(
-                "point is not writeable".to_string(),
-            ));
-        }
-
-        let point_type_id = TypeID::try_from(point.type_id).map_err(|_| {
-            DriverError::ConfigurationError(format!("Unknown IEC104 type id: {}", point.type_id))
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let device = device.downcast_ref::<Iec104Device>().ok_or_else(|| {
+            DriverError::ConfigurationError("RuntimeDevice is not Iec104Device".into())
         })?;
-        let cmd_type_id = point_type_id
-            .map_to_command()
-            .ok_or(DriverError::ConfigurationError(format!(
-                "IEC104 point type {:?} is not supported for write_point",
-                point_type_id
-            )))?;
+        let point = point.downcast_ref::<Iec104Point>().ok_or_else(|| {
+            DriverError::ConfigurationError("RuntimePoint is not Iec104Point".into())
+        })?;
+        let command = self.prepare_point_command(device, point, value)?;
+        self.dispatch_commands(vec![command], context, ControlSendPhase::ParameterWrite)
+            .await
+    }
+}
 
-        let effective_timeout_ms = timeout_ms
-            .unwrap_or(self.inner.connection_policy.write_timeout_ms)
-            .max(1);
+#[cfg(test)]
+mod sample_quality_tests {
+    use super::{descriptor_quality, pack_key, qds_quality, Iec104Handle, PointMeta, PointsMap};
+    use crate::types::TimeInterpretation;
+    use bytes::Bytes;
+    use ng_gateway_sdk::sample::QualityValidity;
+    use ng_gateway_sdk::{
+        southward::types::{DataPointType, DataType},
+        transform::Transform,
+        value::NGValue,
+    };
+    use ng_proto_iec104::asdu::{Address, Asdu, TypeId};
+    use ng_proto_iec104::information::{
+        OutputCircuits, QualityDescriptor, QualityFlags, StartEvents,
+    };
+    use std::{error::Error, sync::Arc};
 
-        let session = self
-            .session
-            .load_full()
-            .ok_or(DriverError::ServiceUnavailable)?;
-
-        // Common constants
-        let ca: u16 = device.ca;
-        let cot = CauseOfTransmission::new(false, false, Cause::Activation);
-        let time_opt = if cmd_type_id.needs_time() {
-            Some(Utc::now())
-        } else {
-            None
-        };
-
-        // Conversion policy is centralized in `ng_gateway_sdk::NGValue` via `TryFrom/TryInto`.
-        // Driver code should not re-implement numeric casting rules.
-
-        let start_ts = Instant::now();
-        let fut_res: DriverResult<()> = match cmd_type_id {
-            TypeID::C_SC_NA_1 | TypeID::C_SC_TA_1 => {
-                let b: bool = value.try_into().map_err(|e: NGValueCastError| {
-                    DriverError::ValidationError(format!("single command expects bool: {e}"))
-                })?;
-                let mut info = SingleCommandInfo::new(point.ioa, b, false);
-                info.time = time_opt;
-                let session_cloned = Arc::clone(&session);
-                Self::spawn_session_with_timeout(effective_timeout_ms, async move {
-                    session_cloned.single_cmd(cmd_type_id, cot, ca, info).await
-                })
-                .await
-            }
-            TypeID::C_DC_NA_1 | TypeID::C_DC_TA_1 => {
-                let v: u8 = value.try_into().map_err(|e: NGValueCastError| {
-                    DriverError::ValidationError(format!("double command expects u8: {e}"))
-                })?;
-                let mut info = DoubleCommandInfo::new(point.ioa, v, false);
-                info.time = time_opt;
-                let session_cloned = Arc::clone(&session);
-                Self::spawn_session_with_timeout(effective_timeout_ms, async move {
-                    session_cloned.double_cmd(cmd_type_id, cot, ca, info).await
-                })
-                .await
-            }
-            TypeID::C_RC_NA_1 | TypeID::C_RC_TA_1 => {
-                let v: u8 = value.try_into().map_err(|e: NGValueCastError| {
-                    DriverError::ValidationError(format!("step command expects u8: {e}"))
-                })?;
-                let mut info = StepCommandInfo::new(point.ioa, v, false);
-                info.time = time_opt;
-                let session_cloned = Arc::clone(&session);
-                Self::spawn_session_with_timeout(effective_timeout_ms, async move {
-                    session_cloned.step_cmd(cmd_type_id, cot, ca, info).await
-                })
-                .await
-            }
-            TypeID::C_SE_NA_1 | TypeID::C_SE_TA_1 => {
-                let v: i16 = value.try_into().map_err(|e: NGValueCastError| {
-                    DriverError::ValidationError(format!(
-                        "set point (normal) expects i16-compatible value: {e}"
-                    ))
-                })?;
-                let mut info = SetPointCommandNormalInfo::new(point.ioa, v);
-                info.time = time_opt;
-                let session_cloned = Arc::clone(&session);
-                Self::spawn_session_with_timeout(effective_timeout_ms, async move {
-                    session_cloned
-                        .set_point_cmd_normal(cmd_type_id, cot, ca, info)
-                        .await
-                })
-                .await
-            }
-            TypeID::C_SE_NB_1 | TypeID::C_SE_TB_1 => {
-                let v: i16 = value.try_into().map_err(|e: NGValueCastError| {
-                    DriverError::ValidationError(format!(
-                        "set point (scaled) expects i16-compatible value: {e}"
-                    ))
-                })?;
-                let mut info = SetPointCommandScaledInfo::new(point.ioa, v);
-                info.time = time_opt;
-                let session_cloned = Arc::clone(&session);
-                Self::spawn_session_with_timeout(effective_timeout_ms, async move {
-                    session_cloned
-                        .set_point_cmd_scaled(cmd_type_id, cot, ca, info)
-                        .await
-                })
-                .await
-            }
-            TypeID::C_SE_NC_1 | TypeID::C_SE_TC_1 => {
-                let v: f32 = value.try_into().map_err(|e: NGValueCastError| {
-                    DriverError::ValidationError(format!(
-                        "set point (float) expects f32-compatible value: {e}"
-                    ))
-                })?;
-                let mut info = SetPointCommandFloatInfo::new(point.ioa, v);
-                info.time = time_opt;
-                let session_cloned = Arc::clone(&session);
-                Self::spawn_session_with_timeout(effective_timeout_ms, async move {
-                    session_cloned
-                        .set_point_cmd_float(cmd_type_id, cot, ca, info)
-                        .await
-                })
-                .await
-            }
-            TypeID::C_BO_NA_1 | TypeID::C_BO_TA_1 => {
-                let v: i32 = value.try_into().map_err(|e: NGValueCastError| {
-                    DriverError::ValidationError(format!(
-                        "bits string 32 command expects i32-compatible value: {e}"
-                    ))
-                })?;
-                let mut info = BitsString32CommandInfo::new(point.ioa, v);
-                info.time = time_opt;
-                let session_cloned = Arc::clone(&session);
-                Self::spawn_session_with_timeout(effective_timeout_ms, async move {
-                    session_cloned
-                        .bits_string32_cmd(cmd_type_id, cot, ca, info)
-                        .await
-                })
-                .await
-            }
-            other => Err(DriverError::ConfigurationError(format!(
-                "Unsupported IEC104 write command type: {:?}",
-                other
-            ))),
-        };
-
-        // Metrics (align with execute_action)
-        self.total_requests.fetch_add(1, Ordering::Relaxed);
-        let elapsed_ms = start_ts.elapsed().as_millis() as u64;
-        match fut_res {
-            Ok(_) => {
-                self.successful_requests.fetch_add(1, Ordering::Relaxed);
-                let prev = self.last_avg_response_time_ms.load(Ordering::Acquire);
-                let new_avg = if prev == 0 {
-                    elapsed_ms
-                } else {
-                    (prev.saturating_mul(9) + elapsed_ms) / 10
-                };
-                self.last_avg_response_time_ms
-                    .store(new_avg, Ordering::Release);
-            }
-            Err(e) => {
-                self.failed_requests.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
-            }
-        }
-
-        Ok(WriteResult {
-            outcome: WriteOutcome::Applied,
-            applied_value: Some(value.clone()),
-        })
+    /// Independent protection masks cannot move into reserved bits.
+    #[test]
+    fn protection_masks_match_independent_original_assignments() -> Result<(), Box<dyn Error>> {
+        let start = StartEvents::from(0x01);
+        assert!(start.general(), "SPE general start belongs to bit0");
+        let output = OutputCircuits::from(0x01);
+        assert!(output.general(), "OCI general output belongs to bit0");
+        Ok(())
     }
 
-    #[inline]
-    async fn apply_runtime_delta(&self, delta: RuntimeDelta) -> DriverResult<()> {
-        match delta {
-            RuntimeDelta::DevicesChanged {
-                added,
-                updated,
-                removed,
-                status_changed: _,
-            } => {
-                // Collect distinct CAs for interrogation commands
-                let mut cas = HashSet::new();
-
-                // For added/updated devices: points will be updated via PointsChanged delta
-                // We just collect CAs for interrogation
-                for d in added
-                    .iter()
-                    .chain(updated.iter())
-                    .filter_map(|d| d.downcast_ref::<Iec104Device>())
-                {
-                    cas.insert(d.ca);
-                }
-
-                // Remove devices: remove all points belonging to these devices from their CA snapshots
-                for d in removed
-                    .iter()
-                    .filter_map(|d| d.downcast_ref::<Iec104Device>())
-                {
-                    let ca = d.ca;
-                    let device_id = d.id;
-
-                    if let Some(snapshot_swap) = self.ca_to_snapshot.get(&ca) {
-                        // Check if snapshot will be empty after removal
-                        let current_snapshot = snapshot_swap.load();
-                        let will_be_empty = current_snapshot
-                            .points
-                            .values()
-                            .all(|meta| meta.device_id == device_id);
-
-                        if will_be_empty {
-                            // Remove the entire CA entry if no points remain
-                            self.ca_to_snapshot.remove(&ca);
-                        } else {
-                            // Otherwise, update snapshot to remove this device's points
-                            snapshot_swap.rcu(|snap| {
-                                let mut new_snap = snap.as_ref().clone();
-                                // Remove all points belonging to this device
-                                new_snap
-                                    .points
-                                    .retain(|_, meta| meta.device_id != device_id);
-                                // Remove id_index entries for removed points
-                                new_snap
-                                    .id_index
-                                    .retain(|_, k| new_snap.points.contains_key(k));
-                                new_snap
-                            });
-                        }
-                    }
-                    cas.insert(ca);
-                }
-
-                // Trigger interrogation commands for affected CAs
-                if !cas.is_empty() {
-                    if let Some(session) = self.session.load_full() {
-                        let cot = CauseOfTransmission::new(false, false, Cause::Activation);
-                        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-
-                        for ca in cas {
-                            if self.inner.config.auto_startup_general_interrogation {
-                                let qoi = ObjectQOI::new(self.inner.config.startup_qoi);
-                                let session_cloned = Arc::clone(&session);
-                                let _ = Self::spawn_session_with_timeout(timeout_ms, async move {
-                                    session_cloned.interrogation_cmd(cot, ca, qoi).await
-                                })
-                                .await;
-                            }
-
-                            if self.inner.config.auto_startup_counter_interrogation {
-                                let qcc = ObjectQCC::new(self.inner.config.startup_qcc);
-                                let session_cloned = Arc::clone(&session);
-                                let _ = Self::spawn_session_with_timeout(timeout_ms, async move {
-                                    session_cloned.counter_interrogation_cmd(cot, ca, qcc).await
-                                })
-                                .await;
-                            }
-                        }
-                    }
-                }
-            }
-            RuntimeDelta::PointsChanged {
-                device,
-                added,
-                updated,
-                removed,
-            } => {
-                let (ca, device_id, device_name) =
-                    if let Some(dev) = device.downcast_ref::<Iec104Device>() {
-                        (dev.ca, dev.id, Arc::<str>::from(dev.device_name.clone()))
-                    } else {
-                        return Ok(());
-                    };
-
-                // Get or create snapshot for this CA
-                let snapshot_swap = self
-                    .ca_to_snapshot
-                    .entry(ca)
-                    .or_insert(ArcSwap::from_pointee(CaSnapshot {
-                        points: HashMap::new(),
-                        id_index: HashMap::new(),
-                    }));
-
-                snapshot_swap.rcu(|snap| {
-                  let mut new_snap = snap.as_ref().clone();
-
-                  // Add new points
-                  for p in added.iter().filter_map(|p| p.downcast_ref::<Iec104Point>()) {
-                      let k = pack_key(p.ioa, p.type_id);
-                      // Warn if duplicate (type_id, ioa) found for different devices
-                      if let Some(existing) = new_snap.points.get(&k) {
-                          if existing.device_id != device_id {
-                              tracing::warn!(
-                                  "Duplicate (type_id={}, ioa={}) found for CA {}: device {} vs device {}, keeping first",
-                                  p.type_id, p.ioa, ca, existing.device_id, device_id
-                              );
-                              continue; // Keep first, skip duplicate
-                          }
-                      }
-                      new_snap.points.insert(
-                          k,
-                          PointMeta {
-                              point_id: p.id(),
-                              device_id,
-                              device_name: device_name.clone(),
-                              point_key: Arc::<str>::from(p.key()),
-                              data_type: p.wire_data_type(),
-                              transform: p.transform,
-                              kind: p.r#type,
-                          },
-                      );
-                      new_snap.id_index.insert(p.id(), k);
-                  }
-
-                  // Update existing points
-                  for p in updated
-                      .iter()
-                      .filter_map(|p| p.downcast_ref::<Iec104Point>())
-                  {
-                      let new_k = pack_key(p.ioa, p.type_id);
-                      if let Some(old_k) = new_snap.id_index.get(&p.id()).copied() {
-                          if old_k != new_k {
-                              new_snap.points.remove(&old_k);
-                          }
-                      }
-                      // Warn if duplicate (type_id, ioa) found for different devices
-                      if let Some(existing) = new_snap.points.get(&new_k) {
-                          if existing.device_id != device_id {
-                              tracing::warn!(
-                                  "Duplicate (type_id={}, ioa={}) found for CA {}: device {} vs device {}, keeping first",
-                                  p.type_id, p.ioa, ca, existing.device_id, device_id
-                              );
-                              continue; // Keep first, skip duplicate
-                          }
-                      }
-                      new_snap.points.insert(
-                          new_k,
-                          PointMeta {
-                              point_id: p.id(),
-                              device_id,
-                              device_name: device_name.clone(),
-                              point_key: Arc::<str>::from(p.key()),
-                              data_type: p.wire_data_type(),
-                              transform: p.transform,
-                              kind: p.r#type,
-                          },
-                      );
-                      new_snap.id_index.insert(p.id(), new_k);
-                  }
-
-                  // Remove points
-                  for p in removed
-                      .iter()
-                      .filter_map(|p| p.downcast_ref::<Iec104Point>())
-                  {
-                      new_snap.id_index.remove(&p.id());
-                      let k = pack_key(p.ioa, p.type_id);
-                      // Only remove if it belongs to this device
-                      if let Some(meta) = new_snap.points.get(&k) {
-                          if meta.device_id == device_id {
-                              new_snap.points.remove(&k);
-                          }
-                      }
-                  }
-
-                  new_snap
-              });
-
-                // Trigger interrogation commands when points are added or updated
-                // to fetch initial/current values from the remote station
-                if !added.is_empty() || !updated.is_empty() {
-                    // Ensure session available
-                    if let Some(session) = self.session.load_full() {
-                        // Read channel config
-                        let cot = CauseOfTransmission::new(false, false, Cause::Activation);
-                        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-
-                        if self.inner.config.auto_startup_general_interrogation {
-                            let qoi = ObjectQOI::new(self.inner.config.startup_qoi);
-                            let session_cloned = Arc::clone(&session);
-                            let _ = Self::spawn_session_with_timeout(timeout_ms, async move {
-                                session_cloned.interrogation_cmd(cot, ca, qoi).await
-                            })
-                            .await;
-                        }
-
-                        if self.inner.config.auto_startup_counter_interrogation {
-                            let qcc = ObjectQCC::new(self.inner.config.startup_qcc);
-                            let session_cloned = Arc::clone(&session);
-                            let _ = Self::spawn_session_with_timeout(timeout_ms, async move {
-                                session_cloned.counter_interrogation_cmd(cot, ca, qcc).await
-                            })
-                            .await;
-                        }
-                    }
-                }
-            }
-            RuntimeDelta::ActionsChanged { .. } => {}
+    /// Negative positions survive typed sample projection; transient never changes their sign.
+    #[test]
+    fn signed_step_position_projection_preserves_value_and_quality() -> Result<(), Box<dyn Error>> {
+        let mut points = PointsMap::new();
+        for type_id in [5, 6, 32] {
+            points.insert(
+                pack_key(Address::from([7, 0, 1]), type_id),
+                PointMeta {
+                    point_id: 1,
+                    device_id: 1,
+                    device_name: Arc::from("device"),
+                    point_key: Arc::from("position"),
+                    data_type: DataType::Int8,
+                    transform: Transform::default(),
+                    kind: DataPointType::Telemetry,
+                },
+            );
         }
+        for (octet, position, quality, validity) in [
+            (0x3f, 63, 0, QualityValidity::Good),
+            (0x40, -64, 0, QualityValidity::Good),
+            (0x7f, -1, 0, QualityValidity::Good),
+            (0xc0, -64, 0, QualityValidity::Questionable),
+            (0xff, -1, 0, QualityValidity::Questionable),
+            (0xff, -1, 0x80, QualityValidity::Invalid),
+        ] {
+            for (type_id, time) in [
+                (5, &[][..]),
+                (6, &[0xd2, 4, 18][..]),
+                (32, &[0xd2, 4, 18, 3, 5, 6, 26][..]),
+            ] {
+                let mut wire = vec![type_id, 1, 3, 0, 1, 0, 7, 0, 1, octet, quality];
+                wire.extend_from_slice(time);
+                let asdu = Asdu::try_from(Bytes::from(wire))?;
+                let (values, stats) = Iec104Handle::extract_values_by_kind(
+                    &points,
+                    &asdu,
+                    None,
+                    chrono::DateTime::from_timestamp(946684800, 123456789)
+                        .ok_or("captured time absent")?,
+                )?;
+                assert_eq!(stats.matched_infos, 1);
+                let sample = &values.get(&1).ok_or("step sample absent")?.1[0];
+                assert_eq!(
+                    sample.received_time,
+                    chrono::DateTime::from_timestamp(946684800, 123456789)
+                );
+                // The unadmitted observation starts at reception; Core owns the publication clock.
+                assert_eq!(
+                    sample.state_changed_at,
+                    sample.received_time.ok_or("receipt absent")?
+                );
+                assert_eq!(sample.value, Some(NGValue::Int8(position)));
+                assert_eq!(sample.source_quality.validity, validity);
+                assert_eq!(sample.source_quality.test, Some(false));
+                assert_eq!(sample.source_time, None);
+                assert_eq!(
+                    sample
+                        .source_quality
+                        .raw
+                        .as_ref()
+                        .ok_or("VTI/QDS evidence absent")?
+                        .bytes
+                        .as_ref(),
+                    &[octet, quality],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// COT Test and raw invalid/source-clock facts cannot turn into ordinary current valid telemetry.
+    #[test]
+    fn source_time_projection_keeps_test_invalid_and_unknown_clock_facts(
+    ) -> Result<(), Box<dyn Error>> {
+        let mut points = PointsMap::new();
+        points.insert(
+            pack_key(Address::from([7, 0, 0]), 30),
+            PointMeta {
+                point_id: 1,
+                device_id: 1,
+                device_name: Arc::from("device"),
+                point_key: Arc::from("point"),
+                data_type: DataType::Boolean,
+                transform: Transform::default(),
+                kind: DataPointType::Telemetry,
+            },
+        );
+        for (flags, interpretation, expected_time, expected_validity) in [
+            (18, None, false, QualityValidity::Unknown),
+            (
+                18,
+                Some(TimeInterpretation::Utc { century: 2000 }),
+                true,
+                QualityValidity::Good,
+            ),
+            (
+                0x92,
+                Some(TimeInterpretation::Utc { century: 2000 }),
+                false,
+                QualityValidity::Invalid,
+            ),
+        ] {
+            let asdu = Asdu::try_from(Bytes::from(vec![
+                30, 1, 0x83, 0, 1, 0, 7, 0, 0, 1, 0xd2, 4, flags, 3, 5, 6, 26,
+            ]))?;
+            let (values, stats) = Iec104Handle::extract_values_by_kind(
+                &points,
+                &asdu,
+                interpretation,
+                chrono::Utc::now(),
+            )?;
+            assert_eq!(stats.matched_infos, 1);
+            let sample = &values.get(&1).ok_or("sample absent")?.1[0];
+            assert_eq!(sample.source_quality.test, Some(true));
+            assert_eq!(
+                sample.source_quality.validity,
+                QualityValidity::Questionable
+            );
+            assert_eq!(sample.source_time.is_some(), expected_time);
+            let time = sample
+                .time_quality
+                .as_ref()
+                .ok_or("raw source time absent")?;
+            assert_eq!(time.validity, expected_validity);
+            assert_eq!(time.clock_failure, None);
+            assert_eq!(time.clock_not_synchronized, None);
+            assert_eq!(time.leap_seconds_known, None);
+            assert_eq!(
+                time.raw.as_ref().ok_or("raw bytes absent")?.bytes.as_ref(),
+                &[0xd2, 4, flags, 3, 5, 6, 26]
+            );
+        }
+        Ok(())
+    }
+
+    /// Real decoded telemetry cannot alias two wire addresses with identical low16bits.
+    #[test]
+    fn complete_address_projection_and_sq_crossing_preserve_sample_owners(
+    ) -> Result<(), Box<dyn Error>> {
+        for (bytes, addresses) in [
+            (
+                vec![1, 2, 3, 0, 1, 0, 7, 0, 0, 0, 7, 0, 1, 1],
+                [7, 0x010007],
+            ),
+            (
+                vec![1, 0x82, 3, 0, 1, 0, 0xff, 0xff, 0, 0, 1],
+                [0xffff, 0x010000],
+            ),
+        ] {
+            let mut points = PointsMap::new();
+            for (index, address) in addresses.into_iter().enumerate() {
+                points.insert(
+                    pack_key(Address::try_from(address)?, u8::from(TypeId::M_SP_NA_1)),
+                    PointMeta {
+                        point_id: i32::try_from(index + 1)?,
+                        device_id: 1,
+                        device_name: Arc::from("device"),
+                        point_key: Arc::from(format!("point-{address}")),
+                        data_type: DataType::Boolean,
+                        transform: Transform::default(),
+                        kind: DataPointType::Telemetry,
+                    },
+                );
+            }
+            let asdu = Asdu::try_from(Bytes::from(bytes))?;
+            let (values, stats) =
+                Iec104Handle::extract_values_by_kind(&points, &asdu, None, chrono::Utc::now())?;
+            assert_eq!(stats.total_infos, 2);
+            assert_eq!(stats.matched_infos, 2);
+            let (_, samples, attributes) = values.get(&1).ok_or("device samples absent")?;
+            assert!(attributes.is_empty());
+            assert_eq!(samples.len(), 2);
+            assert_eq!(samples[0].point_id, 1);
+            assert_eq!(samples[1].point_id, 2);
+            assert_eq!(samples[0].value, Some(NGValue::Boolean(false)));
+            assert_eq!(samples[1].value, Some(NGValue::Boolean(true)));
+            assert_eq!(
+                Iec104Handle::configured_ioas_for_type(&points, 1, 8),
+                addresses
+            );
+        }
+        let overflow = Asdu::try_from(Bytes::from_static(&[
+            1, 0x82, 3, 0, 1, 0, 0xff, 0xff, 0xff, 0, 1,
+        ]));
+        assert!(
+            matches!(overflow, Err(error) if error == ng_proto_iec104::asdu::Error::Address(0x01000000))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_and_blocked_descriptors_preserve_all_wire_bits() {
+        let invalid = qds_quality(QualityDescriptor::new(
+            QualityFlags {
+                invalid: true,
+                non_topical: true,
+                substituted: true,
+                blocked: true,
+            },
+            true,
+        ));
+        assert_eq!(invalid.validity, QualityValidity::Invalid);
+        assert_eq!(
+            invalid.raw.as_ref().map(|raw| raw.bytes.as_ref()),
+            Some(&[0xf1][..])
+        );
+        let blocked = descriptor_quality("iec104-siq", false, true, 0x11);
+        assert_eq!(blocked.validity, QualityValidity::Questionable);
+        assert_eq!(
+            blocked.raw.as_ref().map(|raw| raw.bytes.as_ref()),
+            Some(&[0x11][..])
+        );
+    }
+
+    /// Missing QDS stays Unknown and a truncated second object cannot produce partial success.
+    #[test]
+    fn absent_quality_and_invalid_payload_do_not_claim_good_or_partial_success(
+    ) -> Result<(), Box<dyn Error>> {
+        let mut points = PointsMap::new();
+        points.insert(
+            pack_key(Address::from([7, 0, 1]), 21),
+            PointMeta {
+                point_id: 1,
+                device_id: 1,
+                device_name: Arc::from("device"),
+                point_key: Arc::from("normalized"),
+                data_type: DataType::Float64,
+                transform: Transform::default(),
+                kind: DataPointType::Telemetry,
+            },
+        );
+        let asdu = Asdu::try_from(Bytes::from_static(&[21, 1, 3, 0, 1, 0, 7, 0, 1, 0, 0x80]))?;
+        let (values, stats) =
+            Iec104Handle::extract_values_by_kind(&points, &asdu, None, chrono::Utc::now())?;
+        assert_eq!(stats.matched_infos, 1);
+        let sample = &values.get(&1).ok_or("normalized sample absent")?.1[0];
+        assert_eq!(sample.value, Some(NGValue::Float64(-1.0)));
+        assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
+        assert_eq!(sample.source_quality.raw, None);
+        let mut invalid = asdu;
+        invalid.identifier.variable =
+            ng_proto_iec104::asdu::VariableStructure::try_from((false, 2))?;
+        invalid.raw = Bytes::from_static(&[7, 0, 1, 0, 0x80, 8, 0, 1, 0]);
+        assert!(matches!(
+            Iec104Handle::extract_values_by_kind(&points, &invalid, None, chrono::Utc::now()),
+            Err(ng_proto_iec104::monitoring::Error::Asdu(
+                ng_proto_iec104::asdu::Error::Payload
+            ))
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/handle.rs"]
+mod command_tests;
+
+#[cfg(test)]
+mod source_reception_tests {
+    use super::{pack_key, CaSnapshot, Iec104Handle, PointMeta, PointsMap, SourceActivity};
+    use crate::{connection::ReceivedAsdu, types::Iec104Channel};
+    use arc_swap::ArcSwap;
+    use bytes::Bytes;
+    use chrono::{DateTime, Utc};
+    use dashmap::DashMap;
+    use ng_gateway_sdk::{
+        ingress::{
+            IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+            TimedIngressReceipt,
+        },
+        northward::{model::TelemetryData, NorthwardData},
+        southward::{
+            model::ConnectionPolicy,
+            types::{CollectionType, DataPointType, DataType, ReportType, Status},
+        },
+        transform::Transform,
+        value::NGValue,
+    };
+    use ng_proto_iec104::asdu::Address;
+    use ng_proto_iec104::asdu::Asdu;
+    use std::{
+        error::Error,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    const GENERATION: IngressGeneration = IngressGeneration {
+        config_epoch: 1,
+        session_epoch: 8,
+    };
+
+    /// Observe the driver-to-host admission boundary with one bounded sample slot.
+    /// The real host and browser gates independently verify authoritative Current state.
+    #[derive(Debug, Default)]
+    struct AdmissionProbe(Mutex<Option<(IngressGeneration, TelemetryData)>>);
+
+    impl SampleIngress for AdmissionProbe {
+        fn generation(&self) -> Result<IngressGeneration, IngressError> {
+            Ok(GENERATION)
+        }
+
+        fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+            Err(IngressError::RetirementUnconfirmed)
+        }
+
+        fn accept(
+            &self,
+            generation: IngressGeneration,
+            data: &[NorthwardData],
+        ) -> Result<IngressReceipt, IngressError> {
+            let [NorthwardData::Telemetry(data)] = data else {
+                return Err(IngressError::UnsupportedEnvelope);
+            };
+            if data.values.len() != 1 {
+                return Err(IngressError::UnsupportedEnvelope);
+            }
+            let mut slot = self.0.lock().map_err(|_| IngressError::Unavailable)?;
+            if slot.is_some() {
+                return Err(IngressError::BudgetExceeded {
+                    scope: "test observation slot",
+                    limit: 1,
+                });
+            }
+            *slot = Some((generation, data.clone()));
+            Ok(IngressReceipt {
+                accepted_samples: 1,
+                changed_samples: 1,
+            })
+        }
+
+        fn accept_before(
+            &self,
+            _: IngressGeneration,
+            _: &[NorthwardData],
+            _: Instant,
+        ) -> Result<TimedIngressReceipt, IngressError> {
+            Err(IngressError::Unavailable)
+        }
+
+        fn accept_patches(
+            &self,
+            _: IngressGeneration,
+            _: &[PointPatch],
+        ) -> Result<IngressReceipt, IngressError> {
+            Err(IngressError::UnsupportedEnvelope)
+        }
+    }
+
+    /// System/unmapped/malformed traffic cannot renew process activity. A qualified
+    /// but expired queued observation must never reach host latest-state admission;
+    /// a fresh one retains its original receipt and captured producer generation.
+    #[test]
+    fn queued_source_age_and_activity_are_qualified_before_host_admission(
+    ) -> Result<(), Box<dyn Error>> {
+        let channel = Arc::new(Iec104Channel {
+            id: 1,
+            name: "source-reception".into(),
+            driver_id: 1,
+            collection_type: CollectionType::Report,
+            report_type: ReportType::Change,
+            period: None,
+            status: Status::Enabled,
+            connection_policy: ConnectionPolicy::default(),
+            config: serde_json::from_value(serde_json::json!({"host":"127.0.0.1"}))?,
+        });
+        let mut points = PointsMap::new();
+        points.insert(
+            pack_key(Address::from([7, 0, 1]), 1),
+            PointMeta {
+                point_id: 1,
+                device_id: 1,
+                device_name: Arc::from("source"),
+                point_key: Arc::from("pulse"),
+                data_type: DataType::Boolean,
+                transform: Transform::default(),
+                kind: DataPointType::Telemetry,
+            },
+        );
+        let sources = Arc::new(DashMap::new());
+        sources.insert(1, ArcSwap::from_pointee(CaSnapshot { points }));
+        let probe = Arc::new(AdmissionProbe::default());
+        let handle = Iec104Handle::new(
+            channel,
+            Arc::clone(&probe) as Arc<dyn SampleIngress>,
+            sources,
+        );
+        let received_time = DateTime::<Utc>::from_timestamp(946684800, 123456789)
+            .ok_or("original wall-clock receipt absent")?;
+        let maximum_age = Duration::from_secs(30);
+        let stale = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .ok_or("original monotonic receipt absent")?;
+        for wire in [
+            vec![70, 1, 4, 0, 1, 0, 0, 0, 0, 0],
+            vec![1, 1, 3, 0, 1, 0, 8, 0, 1, 1],
+            vec![1, 1, 3, 0, 2, 0, 7, 0, 1, 1],
+        ] {
+            let received = ReceivedAsdu {
+                asdu: Asdu::try_from(Bytes::from(wire))?,
+                received_at: stale,
+                received_time,
+            };
+            assert!(matches!(
+                handle.process_asdu(&received, GENERATION, Some(maximum_age)),
+                SourceActivity::Ignored
+            ));
+        }
+        let asdu = Asdu::try_from(Bytes::from_static(&[1, 1, 3, 0, 1, 0, 7, 0, 1, 1]))?;
+        // Deliberately damage an adapter payload after native construction to
+        // verify that a faulty producer still cannot claim qualified activity.
+        let malformed = ReceivedAsdu {
+            asdu: Asdu {
+                identifier: asdu.identifier,
+                raw: Bytes::from_static(&[7, 0, 1]),
+            },
+            received_at: stale,
+            received_time,
+        };
+        assert!(matches!(
+            handle.process_asdu(&malformed, GENERATION, Some(maximum_age)),
+            SourceActivity::Ignored
+        ));
+        let mut received = ReceivedAsdu {
+            asdu,
+            received_at: stale,
+            received_time,
+        };
+        assert!(matches!(
+            handle.process_asdu(&received, GENERATION, Some(maximum_age)),
+            SourceActivity::Expired
+        ));
+        assert!(probe
+            .0
+            .lock()
+            .map_err(|_| "observation probe poisoned")?
+            .is_none());
+        received.received_at = Instant::now();
+        assert!(matches!(
+            handle.process_asdu(&received, GENERATION, Some(maximum_age)),
+            SourceActivity::Observed
+        ));
+        let (generation, admitted) = probe
+            .0
+            .lock()
+            .map_err(|_| "observation probe poisoned")?
+            .take()
+            .ok_or("fresh source observation never reached host admission")?;
+        assert_eq!(generation, GENERATION);
+        assert_eq!(admitted.timestamp, received_time);
+        let [sample] = admitted.values.as_slice() else {
+            return Err("one mapped source sample required".into());
+        };
+        assert_eq!(sample.received_time, Some(received_time));
+        assert_eq!(sample.value, Some(NGValue::Boolean(true)));
+        assert_eq!(sample.point_id, 1);
         Ok(())
     }
 }

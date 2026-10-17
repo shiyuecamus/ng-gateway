@@ -35,24 +35,29 @@ use std::{
 };
 use tokio::process::Command;
 use tracing::{debug, info, warn};
-use windows::core::PCWSTR;
-use windows::Win32::{
-    Foundation::{ERROR_SUCCESS, HANDLE},
-    NetworkManagement::{
-        IpHelper::{GetAdaptersAddresses, GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH},
-        Ndis::IF_OPER_STATUS,
-        WiFi::{
-            WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces,
-            WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfileList, WlanOpenHandle,
-            WlanQueryInterface, DOT11_AUTH_ALGORITHM, DOT11_AUTH_ALGO_80211_OPEN,
-            DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA,
-            DOT11_AUTH_ALGO_WPA3, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_WPA_PSK,
-            DOT11_BSS_TYPE, DOT11_SSID, WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_LIST,
-            WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE, WLAN_CONNECTION_PARAMETERS,
-            WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE, WLAN_PROFILE_INFO_LIST,
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::{ERROR_SUCCESS, HANDLE},
+        NetworkManagement::{
+            IpHelper::{
+                GetAdaptersAddresses, GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH,
+            },
+            Ndis::IF_OPER_STATUS,
+            WiFi::{
+                WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect,
+                WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
+                WlanGetProfileList, WlanOpenHandle, WlanQueryInterface, DOT11_AUTH_ALGORITHM,
+                DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK,
+                DOT11_AUTH_ALGO_WPA, DOT11_AUTH_ALGO_WPA3, DOT11_AUTH_ALGO_WPA3_SAE,
+                DOT11_AUTH_ALGO_WPA_PSK, DOT11_BSS_TYPE, DOT11_SSID, WLAN_AVAILABLE_NETWORK,
+                WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE,
+                WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE,
+                WLAN_PROFILE_INFO_LIST,
+            },
         },
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
     },
-    Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
 };
 
 /// Windows network manager backed by Native Wifi API + IP Helper API.

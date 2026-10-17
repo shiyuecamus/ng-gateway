@@ -3,7 +3,7 @@
 本目录用于管理 NG Gateway 的 **Homebrew（macOS）发布** 相关资源，目标是实现：
 
 - **用户侧安装简单**：`brew install <tap>/ng-gateway`
-- **运行即用**：默认提供 `gateway.toml`、内置 drivers/plugins；SQLite DB 在首次启动时自动创建与迁移
+- **运行即用**：默认提供 `gateway.toml`、内置 drivers/plugins；SQLite DB 在首次启动时按 `boot` 基线一次性初始化
 - **单机分发友好**：支持 `ui-embedded`（将 `ui-dist.zip` 内嵌到二进制），避免用户装 Node/pnpm
 
 ---
@@ -30,7 +30,7 @@ deploy/homebrew/
 在仓库根目录执行：
 
 ```bash
-VERSION=v1.2.3 ./deploy/homebrew/scripts/package-tarball.sh
+VERSION=0.0.0-boot ./deploy/homebrew/scripts/package-tarball.sh
 ```
 
 产物：
@@ -51,10 +51,9 @@ VERSION=v1.2.3 ./deploy/homebrew/scripts/package-tarball.sh
 ### 3) 生成 Homebrew Formula（Tap 仓库使用）
 
 ```bash
-VERSION=v1.2.3 \
-URL_ARM64="https://github.com/<org>/<repo>/releases/download/v1.2.3/ng-gateway-v1.2.3-darwin-arm64.tar.gz" \
+URL_ARM64="https://github.com/<org>/<repo>/releases/download/0.0.0-boot/ng-gateway-0.0.0-boot-darwin-arm64.tar.gz" \
 SHA256_ARM64="<sha256_arm64>" \
-URL_AMD64="https://github.com/<org>/<repo>/releases/download/v1.2.3/ng-gateway-v1.2.3-darwin-amd64.tar.gz" \
+URL_AMD64="https://github.com/<org>/<repo>/releases/download/0.0.0-boot/ng-gateway-0.0.0-boot-darwin-amd64.tar.gz" \
 SHA256_AMD64="<sha256_amd64>" \
 ./deploy/homebrew/scripts/generate-formula.sh
 ```
@@ -170,6 +169,12 @@ tail -n 200 "$(brew --prefix)/var/log/ng-gateway.error.log"
 
 ---
 
+## IEC 61850 原件校验器
+
+tarball 携带固定 libxml2 2.15.4 的自包含 `libexec/xmllint`、版权与 build manifest。打包需要 Python 3、CMake 和目标 C 工具链；官方原包必须通过固定 SHA-256。跨架构构建须提供 `XSD_VALIDATOR_CMAKE_TOOLCHAIN`，离线原包可通过 `XSD_VALIDATOR_SOURCE_ARCHIVE` 指定；实际 Mach-O 架构必须匹配目标，不会代用宿主制品。
+
+Formula 在初次安装的配置中写入该包的绝对校验器路径。既有用户配置保持原值，升级后需将 `[general.engineering].validator_path` 明确设置为 Formula 的 `libexec/libexec/xmllint`，或用既有 `NG__GENERAL__ENGINEERING__VALIDATOR_PATH` 覆盖。原系统 `/usr/bin/xmllint` 的 2.9.x 不能通过原版 schema 的 whitespace／角色能力探针，会显示工程校验不可用；原件不会被改写或宽松解析。
+
 ## 卸载与数据清理（重要）
 
 Homebrew 的惯例是：**卸载软件不自动删除 `var/` 下的用户数据**（避免误删）。  
@@ -191,5 +196,4 @@ rm -rf "$(brew --prefix)/var/lib/ng-gateway"
 rm -f "$(brew --prefix)/var/log/ng-gateway.log" \
       "$(brew --prefix)/var/log/ng-gateway.error.log"
 ```
-
 

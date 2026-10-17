@@ -1,8 +1,8 @@
 //! OPC UA Server northward plugin configuration.
 //!
 //! # Production-defaulted
-//! - Security defaults to `SignAndEncrypt + Basic256Sha256` plus an anonymous
-//!   `None` endpoint for first-run development convenience.
+//! - Security defaults to `SignAndEncrypt + Basic256Sha256`; an anonymous
+//!   `None` endpoint requires an explicit operator setting.
 //! - Update queue defaults favor real-time freshness (`discard_oldest`).
 //! - The TCP bind address is decoupled from the advertised endpoint URLs:
 //!   * `bind_addr` controls the local socket (typically `0.0.0.0:port` for
@@ -12,24 +12,22 @@
 //!     (KEPServerEX, UaExpert) reject any endpoint whose host is a wildcard
 //!     such as `0.0.0.0` or `::`, so this field MUST contain at least one
 //!     concrete hostname or IP that the client can reach.
-//! - Certificate lifecycle: the plugin self-manages the application instance
-//!   certificate (see `pki` module). Configuration drift (changes to
-//!   `application_uri` or the `advertised_endpoints` host list) automatically
-//!   triggers regeneration with the old certificate archived.
+//! - Certificate lifecycle is explicit and operator controlled (see `pki`).
 
-use ng_gateway_sdk::PluginConfig;
-use serde::{Deserialize, Deserializer, Serialize};
+use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
+    northward::PluginConfig,
+};
+use serde::{Deserialize, Serialize};
 
 /// OPC UA Server northward plugin configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpcuaServerPluginConfig {
     /// TCP socket bind address in `host:port` form (e.g. `0.0.0.0:4840`).
     ///
-    /// Wildcards `0.0.0.0` / `[::]` are explicitly allowed here so the same
-    /// gateway image works in:
-    /// - bare-metal `.deb` deployments (multi-interface listening),
-    /// - Docker `--network host` (multi-interface),
-    /// - Docker bridge (`-p 4840:4840`, container internal still 0.0.0.0).
+    /// Wildcards `0.0.0.0` / `[::]` are allowed for the target Ubuntu
+    /// appliance, which can listen on several physical interfaces.
     ///
     /// The advertised endpoint URL is independently configured via
     /// `advertised_endpoints` and never derived from this field.
@@ -50,14 +48,11 @@ pub struct OpcuaServerPluginConfig {
     ///
     /// The first entry seeds `ServerBuilder.host()` / `port()` (used internally
     /// by `async-opcua-server` to render its `EndpointDescription.endpointUrl`).
-    /// To cover multi-homed reachability (LAN IP + DNS + alias, multiple NICs,
-    /// reverse-proxy hostname, etc.) simply add every URL clients will use.
+    /// To cover multi-homed reachability (LAN IP, DNS alias, 10GE and onboard
+    /// interfaces), add every URL clients will use.
     ///
     /// # Typical filling
-    /// - bare-metal: `["opc.tcp://192.168.1.10:4840/", "opc.tcp://gateway.local:4840/"]`
-    /// - Docker bridge `-p 4840:4840`: `["opc.tcp://<host_ip>:4840/"]`
-    /// - K8s NodePort 30840: `["opc.tcp://<node_ip>:30840/"]`
-    #[serde(deserialize_with = "deserialize_string_array_lenient")]
+    /// - Ubuntu appliance: `["opc.tcp://192.168.1.10:4840/", "opc.tcp://gateway.local:4840/"]`
     pub advertised_endpoints: Vec<String>,
 
     /// OPC UA application URI (must be stable), e.g. `urn:ng:opcua-server`.
@@ -79,8 +74,13 @@ pub struct OpcuaServerPluginConfig {
     /// Materialized into the plugin PKI trust store under `pki/.../trusted/`
     /// at startup so `async-opcua-server` validates secure channels using its
     /// native logic.
-    #[serde(default, deserialize_with = "deserialize_string_array_lenient")]
+    #[serde(default)]
     pub trusted_client_certs: Vec<String>,
+
+    /// Expose an OPC UA SecurityPolicy=None endpoint for explicitly approved
+    /// no-certificate site networks. The secure endpoint remains available.
+    #[serde(default)]
+    pub allow_no_security_endpoint: bool,
 
     /// Update queue capacity (batches).
     #[serde(default = "OpcuaServerPluginConfig::default_update_queue_capacity")]
@@ -96,6 +96,16 @@ pub struct OpcuaServerPluginConfig {
     #[serde(default = "OpcuaServerPluginConfig::default_write_timeout_ms")]
     pub write_timeout_ms: u64,
 
+    /// Outstanding host requests across all sessions, including abandoned client waiters.
+    #[serde(default = "OpcuaServerPluginConfig::default_write_max_pending")]
+    pub write_max_pending: usize,
+    /// Total retained value bytes reserved until a host response releases each request.
+    #[serde(default = "OpcuaServerPluginConfig::default_write_max_pending_value_bytes")]
+    pub write_max_pending_value_bytes: usize,
+    /// Maximum input value size before copying or converting an OPC UA value.
+    #[serde(default = "OpcuaServerPluginConfig::default_write_max_value_bytes")]
+    pub write_max_value_bytes: usize,
+
     /// Days-to-expiry threshold below which the certificate-expiry monitor
     /// emits a `Warning` log; below 3 days it escalates to `Critical`.
     #[serde(default = "OpcuaServerPluginConfig::default_cert_expiry_warn_days")]
@@ -103,6 +113,33 @@ pub struct OpcuaServerPluginConfig {
 }
 
 impl OpcuaServerPluginConfig {
+    /// Validate control admission before creating any listener or PKI background work.
+    pub fn validate_write_limits(&self) -> NorthwardResult<()> {
+        if self.write_timeout_ms == 0
+            || self.write_timeout_ms > 600_000
+            || self.write_max_pending == 0
+            || self.write_max_pending > 4096
+            || self.write_max_value_bytes < 16
+            || self.write_max_value_bytes > 1024 * 1024
+            || self.write_max_pending_value_bytes < self.write_max_value_bytes
+            || self.write_max_pending_value_bytes > 256 * 1024 * 1024
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message: "Invalid OPC UA write count, value-byte or deadline budget".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn default_write_max_pending() -> usize {
+        64
+    }
+    fn default_write_max_pending_value_bytes() -> usize {
+        4 * 1024 * 1024
+    }
+    fn default_write_max_value_bytes() -> usize {
+        64 * 1024
+    }
     fn default_bind_addr() -> String {
         "0.0.0.0:4840".to_string()
     }
@@ -134,9 +171,13 @@ impl Default for OpcuaServerPluginConfig {
             product_uri: "urn:ng:opcua-server".to_string(),
             namespace_uri: "urn:ng:ng-gateway".to_string(),
             trusted_client_certs: Vec::new(),
+            allow_no_security_endpoint: false,
             update_queue_capacity: Self::default_update_queue_capacity(),
             drop_policy: DropPolicy::DiscardOldest,
             write_timeout_ms: Self::default_write_timeout_ms(),
+            write_max_pending: Self::default_write_max_pending(),
+            write_max_pending_value_bytes: Self::default_write_max_pending_value_bytes(),
+            write_max_value_bytes: Self::default_write_max_value_bytes(),
             cert_expiry_warn_days: Self::default_cert_expiry_warn_days(),
         }
     }
@@ -151,90 +192,6 @@ pub enum DropPolicy {
     DiscardOldest,
     DiscardNewest,
     BlockWithTimeout,
-}
-
-/// Deserialize a `Vec<String>` field that tolerates a JSON-encoded string in
-/// addition to a real array.
-///
-/// # Why we need this
-/// The dynamic-schema UI renders `UiDataType::Any` fields with `json-editor-vue`,
-/// whose upstream default `stringified: true` causes the form value to be
-/// shipped as a JSON-encoded string (e.g. `"[\"opc.tcp://...\"]"`) rather than
-/// a real array. The frontend has been patched to disable that default, but
-/// the same plugin config might also be loaded from:
-/// - operator-supplied YAML / JSON files where someone hand-wrote a string,
-/// - upstream tools that don't share our dynamic-schema patch,
-/// - older saved configs persisted before the frontend patch.
-///
-/// Accepting both shapes makes the config robust against any of these without
-/// surfacing a confusing "invalid type: string … expected a sequence" error.
-///
-/// # Accepted inputs
-/// - `["opc.tcp://...", "opc.tcp://..."]` — canonical array
-/// - `"[\"opc.tcp://...\"]"`              — JSON-array-as-string
-/// - `null`                               — equivalent to empty array
-fn deserialize_string_array_lenient<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    use serde::de::Error;
-    let value = serde_json::Value::deserialize(deserializer)?;
-    match value {
-        serde_json::Value::Null => Ok(Vec::new()),
-        serde_json::Value::Array(arr) => arr
-            .into_iter()
-            .map(|v| match v {
-                serde_json::Value::String(s) => Ok(s),
-                other => Err(D::Error::custom(format!(
-                    "expected string element, got {}",
-                    json_kind(&other)
-                ))),
-            })
-            .collect(),
-        serde_json::Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(Vec::new());
-            }
-            let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-                D::Error::custom(format!(
-                    "expected an array or a JSON-array-encoded string, got {trimmed:?}: {e}"
-                ))
-            })?;
-            match parsed {
-                serde_json::Value::Array(arr) => arr
-                    .into_iter()
-                    .map(|v| match v {
-                        serde_json::Value::String(s) => Ok(s),
-                        other => Err(D::Error::custom(format!(
-                            "expected string element inside JSON-array-encoded string, got {}",
-                            json_kind(&other)
-                        ))),
-                    })
-                    .collect(),
-                other => Err(D::Error::custom(format!(
-                    "expected JSON-array-encoded string, got {}",
-                    json_kind(&other)
-                ))),
-            }
-        }
-        other => Err(D::Error::custom(format!(
-            "expected an array or a JSON-array-encoded string, got {}",
-            json_kind(&other)
-        ))),
-    }
-}
-
-#[inline]
-fn json_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
 }
 
 #[cfg(test)]
@@ -258,61 +215,34 @@ mod tests {
     }
 
     #[test]
-    fn config_accepts_stringified_array_for_advertised_endpoints() {
-        let json = serde_json::json!({
-            "bind_addr": "0.0.0.0:4840",
-            "advertised_endpoints": "[\n  \"opc.tcp://192.168.66.124:4840/\"\n]",
-            "application_uri": "urn:test",
-            "product_uri": "urn:test",
-            "namespace_uri": "urn:test:ns",
-        });
-        let cfg: OpcuaServerPluginConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(
-            cfg.advertised_endpoints,
-            vec!["opc.tcp://192.168.66.124:4840/".to_string()]
-        );
-    }
-
-    #[test]
-    fn config_accepts_stringified_array_for_trusted_client_certs() {
-        let json = serde_json::json!({
+    fn config_rejects_noncanonical_certificate_configuration() {
+        let base = serde_json::json!({
             "bind_addr": "0.0.0.0:4840",
             "advertised_endpoints": ["opc.tcp://gateway.local:4840/"],
-            "trusted_client_certs": "[\"-----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----\"]",
             "application_uri": "urn:test",
             "product_uri": "urn:test",
             "namespace_uri": "urn:test:ns",
         });
-        let cfg: OpcuaServerPluginConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(cfg.trusted_client_certs.len(), 1);
-        assert!(cfg.trusted_client_certs[0].contains("BEGIN CERTIFICATE"));
-    }
-
-    #[test]
-    fn config_accepts_empty_string_as_empty_array() {
-        let json = serde_json::json!({
-            "bind_addr": "0.0.0.0:4840",
-            "advertised_endpoints": "",
-            "application_uri": "urn:test",
-            "product_uri": "urn:test",
-            "namespace_uri": "urn:test:ns",
-        });
-        let cfg: OpcuaServerPluginConfig = serde_json::from_value(json).unwrap();
-        assert!(cfg.advertised_endpoints.is_empty());
-    }
-
-    #[test]
-    fn config_accepts_null_for_optional_arrays() {
-        let json = serde_json::json!({
-            "bind_addr": "0.0.0.0:4840",
-            "advertised_endpoints": ["opc.tcp://gateway.local:4840/"],
-            "trusted_client_certs": null,
-            "application_uri": "urn:test",
-            "product_uri": "urn:test",
-            "namespace_uri": "urn:test:ns",
-        });
-        let cfg: OpcuaServerPluginConfig = serde_json::from_value(json).unwrap();
-        assert!(cfg.trusted_client_certs.is_empty());
+        for (field, value) in [
+            (
+                "advertised_endpoints",
+                serde_json::json!("[\"opc.tcp://gateway.local:4840/\"]"),
+            ),
+            ("advertised_endpoints", serde_json::Value::Null),
+            (
+                "trusted_client_certs",
+                serde_json::json!("[\"certificate\"]"),
+            ),
+            ("trusted_client_certs", serde_json::Value::Null),
+            (
+                "legacy_certificate_list",
+                serde_json::json!(["certificate"]),
+            ),
+        ] {
+            let mut invalid = base.clone();
+            invalid[field] = value;
+            assert!(serde_json::from_value::<OpcuaServerPluginConfig>(invalid).is_err());
+        }
     }
 
     #[test]
@@ -324,12 +254,11 @@ mod tests {
             "product_uri": "urn:test",
             "namespace_uri": "urn:test:ns",
         });
-        let err = serde_json::from_value::<OpcuaServerPluginConfig>(json).unwrap_err();
-        assert!(err.to_string().contains("expected string"));
+        assert!(serde_json::from_value::<OpcuaServerPluginConfig>(json).is_err());
     }
 
     #[test]
-    fn config_rejects_arbitrary_non_json_string() {
+    fn config_rejects_arbitrary_string_instead_of_endpoints() {
         let json = serde_json::json!({
             "bind_addr": "0.0.0.0:4840",
             "advertised_endpoints": "not json",
@@ -338,6 +267,6 @@ mod tests {
             "namespace_uri": "urn:test:ns",
         });
         let err = serde_json::from_value::<OpcuaServerPluginConfig>(json).unwrap_err();
-        assert!(err.to_string().contains("JSON-array-encoded string"));
+        assert!(err.to_string().contains("expected a sequence"));
     }
 }

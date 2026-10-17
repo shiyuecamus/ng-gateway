@@ -1,17 +1,30 @@
-use crate::protocol::{ChannelRuntime, PointsByDevice};
-use crate::publisher::NullPublisher;
+use crate::{
+    ingress::ReadBenchmarkIngress,
+    protocol::{ChannelRuntime, PointsByDevice},
+};
 use ng_driver_modbus::{
+    connector::ModbusConnector,
     types::{
         Endianness, ModbusChannel, ModbusChannelConfig, ModbusConnection, ModbusDevice,
         ModbusFunctionCode, ModbusPoint,
     },
-    ModbusConnector,
 };
 use ng_gateway_sdk::{
-    supervision::{Connector, NoopObserverFactory, SupervisorLoop, SupervisorParams},
-    AccessMode, CollectionType, CollectorConcurrencyProfile, ConnectionPolicy, DataPointType,
-    DataType, Driver, DriverResult, NoopSouthwardTransportMeter, ReportType, RuntimeChannel,
-    RuntimeDevice, RuntimePoint, SouthwardInitContext, Status, SupervisedDriver, Transform,
+    error::DriverResult,
+    southward::{
+        concurrency::CollectorConcurrencyProfile,
+        model::{ConnectionPolicy, SouthwardInitContext},
+        supervised::SupervisedDriver,
+        transport::noop::NoopSouthwardTransportMeter,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        Driver, RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::{
+        observer::NoopObserverFactory,
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
+    transform::Transform,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -82,11 +95,15 @@ pub async fn build_modbus_channel_runtime(
             max_gap_registers: 1,
             max_batch_bits: 2000,
             max_gap_bits: 500,
-            max_timeouts: 3,
+            max_planning_inputs: 4096,
+            max_planning_references: 65536,
+            max_collection_bytes: 16 * 1024 * 1024,
+            max_pending_operations: 32,
+            max_pending_bytes: 32 * 1024 * 1024,
         },
     });
 
-    let publisher = Arc::new(NullPublisher::default());
+    let ingress = Arc::new(ReadBenchmarkIngress);
 
     let mut devices: Vec<Arc<dyn RuntimeDevice>> = Vec::with_capacity(args.devices_per_channel);
     let mut points_by_device: HashMap<i32, Vec<Arc<dyn RuntimePoint>>> =
@@ -150,17 +167,11 @@ pub async fn build_modbus_channel_runtime(
 
     // Convert points_by_device into driver expected shape.
     let mut collect_items: PointsByDevice = Vec::with_capacity(devices.len());
-    let mut downlink_points: Vec<Arc<dyn RuntimePoint>> = Vec::new();
 
     for dev in devices.iter() {
         let dev_id = dev.id();
         let pts = points_by_device.get(&dev_id).cloned().unwrap_or_default();
         let pts_arc: Arc<[Arc<dyn RuntimePoint>]> = Arc::from(pts.into_boxed_slice());
-
-        if downlink_points.is_empty() {
-            // Store a cheap subset for write tests (first device only).
-            downlink_points = pts_arc.iter().take(200).cloned().collect();
-        }
 
         collect_items.push((Arc::clone(dev), pts_arc));
     }
@@ -168,23 +179,35 @@ pub async fn build_modbus_channel_runtime(
     let channel_id = runtime_channel.id();
 
     let ctx = SouthwardInitContext {
+        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            64 * 1024 * 1024,
+        )),
+        prepared: None,
+        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        ethernet_captures:
+            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
+                16,
+                64 * 1024 * 1024,
+            )?,
         devices: devices.clone(),
         points_by_device: collect_items
             .iter()
             .map(|(d, pts)| (d.id(), pts.to_vec()))
             .collect(),
         runtime_channel: runtime_channel as Arc<dyn RuntimeChannel>,
-        publisher,
+        ingress,
         channel_id,
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         observer_factory: Arc::new(NoopObserverFactory),
     };
 
+    let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <ModbusConnector as Connector>::new(ctx).await?;
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
         tracing::Span::current(),
+        Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<ModbusConnector> = SupervisedDriver::new_with_concurrency_profile(
         loop_,
@@ -197,7 +220,6 @@ pub async fn build_modbus_channel_runtime(
         driver,
         devices,
         points_by_device: collect_items,
-        downlink_points,
     })
 }
 

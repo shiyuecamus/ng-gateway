@@ -1,448 +1,301 @@
-use crate::{DriverError, DriverResult, NGValue, RuntimeParameter};
-use std::{any, sync::Arc};
+use crate::{
+    error::{DriverError, DriverResult},
+    southward::{types::DataType, RuntimeParameter},
+    value::NGValue,
+};
+use std::{
+    any,
+    collections::HashSet,
+    io::{self, Write},
+    sync::Arc,
+};
 
-/// Validate action parameters including required presence and numeric ranges.
-///
-/// This is the canonical validation used across the gateway and all drivers.
-/// It ensures that required parameters exist with the correct container shape
-/// and validates numeric values against `min_value` and `max_value` when
-/// applicable. Error messages are human-readable and intended for RPC responses.
-pub fn validate_action_parameters(
-    inputs: &[Arc<dyn RuntimeParameter>],
-    params: &Option<serde_json::Value>,
-) -> DriverResult<()> {
-    let params_value = params.as_ref();
-    let params_obj = params_value.and_then(|v| v.as_object());
-    let inputs_len = inputs.len();
+/// Explicit count and canonical resolved-input byte admission. Defaults consume
+/// the same limit as supplied values; no implicit process-wide limit is guessed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionInputLimits {
+    max_parameters: usize,
+    max_bytes: usize,
+}
 
-    // Required presence check
-    let required_keys: Vec<String> = inputs
-        .iter()
-        .filter(|input| input.required())
-        .map(|input| input.key().to_string())
-        .collect();
-
-    if !required_keys.is_empty() {
-        if required_keys.len() == 1 {
-            if params_value.is_none() {
-                return Err(DriverError::ValidationError(
-                    "Parameters is required for required parameters".to_string(),
-                ));
-            }
-            // Single-parameter actions allow scalar input; do NOT return early here because
-            // we still want to perform range checks below when configured.
-        } else if params_obj.is_none() {
-            return Err(DriverError::ValidationError(
-                "Parameters must be a JSON object for required parameters".to_string(),
+impl ActionInputLimits {
+    /// Admit meaningful limits before retaining parameter/value ownership.
+    pub fn new(max_parameters: usize, max_bytes: usize) -> DriverResult<Self> {
+        if max_parameters == 0 || max_bytes < 2 {
+            return Err(DriverError::ConfigurationError(
+                "Action input count and byte limits must be positive and fit an empty object"
+                    .into(),
             ));
         }
-    }
-
-    let missing_required: Vec<String> = match params_obj {
-        Some(map) => required_keys
-            .iter()
-            .filter(|key| !map.contains_key(key.as_str()))
-            .cloned()
-            .collect(),
-        None => {
-            if inputs_len == 1 {
-                match inputs.first() {
-                    Some(input) if input.required() && params_value.is_none() => {
-                        vec![input.key().to_string()]
-                    }
-                    _ => Vec::new(),
-                }
-            } else {
-                required_keys
-            }
-        }
-    };
-
-    if !missing_required.is_empty() {
-        return Err(DriverError::ValidationError(format!(
-            "Missing required parameters: {}",
-            missing_required.join(",")
-        )));
-    }
-
-    // Numeric range validation
-    let mut errors: Vec<String> = Vec::new();
-    for input in inputs.iter() {
-        let key = input.key();
-        let value_opt: Option<&serde_json::Value> = match params_obj {
-            Some(map) => map.get(key),
-            None => {
-                if inputs_len == 1 {
-                    params_value
-                } else {
-                    None
-                }
-            }
-        };
-
-        let Some(value) = value_opt else { continue };
-
-        // Numeric-like types only
-        let expected = input.logical_data_type();
-        if !expected.is_numeric() {
-            continue;
-        }
-
-        let numeric_value: Option<f64> = value
-            .as_f64()
-            .or(value.as_i64().map(|v| v as f64))
-            .or(value.as_u64().map(|v| v as f64))
-            .or(value.as_str().and_then(|s| s.parse::<f64>().ok()));
-
-        match numeric_value {
-            Some(v) => {
-                if let Some(min) = input.min_value() {
-                    if v < min {
-                        errors.push(format!("{key} < min_value ({min})"));
-                    }
-                }
-                if let Some(max) = input.max_value() {
-                    if v > max {
-                        errors.push(format!("{key} > max_value ({max})"));
-                    }
-                }
-            }
-            None => {
-                errors.push(format!("{key} is not a numeric value"));
-            }
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(DriverError::ValidationError(format!(
-            "Parameter validation failed: {}",
-            errors.join("; ")
-        )))
+        Ok(Self {
+            max_parameters,
+            max_bytes,
+        })
     }
 }
 
-/// Resolve input parameter values with defaulting semantics (unchecked variant).
-///
-/// This function assumes the caller has validated presence and container shape.
-/// Optional parameters must supply `default_value()`, otherwise this function
-/// returns a `ConfigurationError`.
-pub fn resolve_action_inputs_typed<P>(
-    inputs: &[Arc<dyn RuntimeParameter>],
-    parameters: &Option<serde_json::Value>,
-) -> DriverResult<Vec<(Arc<P>, serde_json::Value)>>
-where
-    P: RuntimeParameter + 'static,
-{
-    let total = inputs.len();
-    let mut out: Vec<(Arc<P>, serde_json::Value)> = Vec::with_capacity(total);
+/// One source selected exactly once from immutable runtime metadata and input.
+struct SelectedInput<'a> {
+    parameter: &'a Arc<dyn RuntimeParameter>,
+    source: &'a serde_json::Value,
+    expected: DataType,
+}
 
-    let required_keys: Vec<String> = inputs
-        .iter()
-        .filter(|input| input.required())
-        .map(|input| input.key().to_string())
-        .collect();
+/// Borrowed, fully admitted action inputs. No default JSON or native value is
+/// copied until all selected keys/values pass the original explicit capacities.
+pub struct ActionInputs<'a> {
+    selected: Vec<SelectedInput<'a>>,
+}
 
-    let params_obj = parameters.as_ref().and_then(|v| v.as_object());
-
-    for param in inputs.iter() {
-        let required = param.required();
-        let value: serde_json::Value = if !required {
-            match params_obj {
-                Some(map) => match map.get(param.key()) {
-                    Some(v) => v.clone(),
-                    None => match param.default_value() {
-                        Some(v) => v,
-                        None => {
-                            return Err(DriverError::ConfigurationError(format!(
-                                "Optional parameter '{}' missing default value",
-                                param.key()
-                            )));
-                        }
-                    },
-                },
-                None => match param.default_value() {
-                    Some(v) => v,
-                    None => {
-                        return Err(DriverError::ConfigurationError(format!(
-                            "Optional parameter '{}' missing default value",
-                            param.key()
-                        )));
-                    }
-                },
+impl<'a> ActionInputs<'a> {
+    /// Validate shape/defaults and complete byte/count admission before conversion.
+    pub fn new(
+        inputs: &'a [Arc<dyn RuntimeParameter>],
+        params: Option<&'a serde_json::Value>,
+        limits: ActionInputLimits,
+    ) -> DriverResult<Self> {
+        let total = inputs.len();
+        if total > limits.max_parameters {
+            return Err(DriverError::ResourceExhausted {
+                resource: "action input parameter count".into(),
+            });
+        }
+        let mut budget = InputBytes {
+            used: 2,
+            limit: limits.max_bytes,
+            exceeded: false,
+        };
+        let mut keys = HashSet::with_capacity(total);
+        for (index, input) in inputs.iter().enumerate() {
+            let key = input.key();
+            budget.count_text(key)?;
+            if !keys.insert(key) {
+                return Err(DriverError::ConfigurationError(
+                    "Action input keys must be unique".into(),
+                ));
             }
-        } else if total == 1 || required_keys.len() == 1 {
-            match params_obj {
-                Some(map) => match map.get(param.key()) {
-                    Some(v) => v.clone(),
-                    None => match parameters.as_ref() {
-                        Some(v) => v.clone(),
-                        None => {
-                            return Err(DriverError::ConfigurationError(
-                                "Missing parameters for required input".to_string(),
-                            ));
-                        }
-                    },
-                },
-                None => match parameters.as_ref() {
-                    Some(v) => v.clone(),
-                    None => {
-                        return Err(DriverError::ConfigurationError(
-                            "Missing parameters for required input".to_string(),
-                        ));
-                    }
-                },
+            budget.count_json(key)?;
+            budget.add(1 + usize::from(index > 0))?;
+        }
+        let object = params.and_then(serde_json::Value::as_object);
+        let required_keys = inputs
+            .iter()
+            .filter(|input| input.required())
+            .map(|input| input.key())
+            .collect::<Vec<_>>();
+        if !required_keys.is_empty() {
+            if required_keys.len() == 1 {
+                if params.is_none() {
+                    return Err(DriverError::ValidationError(
+                        "Parameters is required for required parameters".into(),
+                    ));
+                }
+            } else if object.is_none() {
+                return Err(DriverError::ValidationError(
+                    "Parameters must be a JSON object for required parameters".into(),
+                ));
             }
-        } else {
-            match params_obj.and_then(|m| m.get(param.key())) {
-                Some(v) => v.clone(),
-                None => {
+        }
+        let missing = match object {
+            Some(map) => required_keys
+                .iter()
+                .copied()
+                .filter(|key| !map.contains_key(*key))
+                .collect::<Vec<_>>(),
+            None if total == 1 => inputs
+                .first()
+                .filter(|input| input.required() && params.is_none())
+                .map(|input| vec![input.key()])
+                .unwrap_or_default(),
+            None => required_keys.clone(),
+        };
+        if !missing.is_empty() {
+            return Err(DriverError::ValidationError(format!(
+                "Missing required parameters: {}",
+                missing.join(",")
+            )));
+        }
+        let mut selected = Vec::with_capacity(total);
+        for parameter in inputs {
+            let key = parameter.key();
+            let supplied = match object {
+                Some(map) => map.get(key),
+                None if total == 1 => params,
+                None => None,
+            };
+            let (source, default) = if !parameter.required() {
+                match supplied {
+                    Some(value) => (value, false),
+                    None => (
+                        parameter.default_value().ok_or_else(|| {
+                            DriverError::ConfigurationError(format!(
+                                "Optional parameter '{key}' missing default value"
+                            ))
+                        })?,
+                        true,
+                    ),
+                }
+            } else {
+                let source = if total == 1 || required_keys.len() == 1 {
+                    object
+                        .and_then(|map| map.get(key))
+                        .or(params)
+                        .ok_or_else(|| {
+                            DriverError::ConfigurationError(
+                                "Missing parameters for required input".into(),
+                            )
+                        })?
+                } else {
+                    object.and_then(|map| map.get(key)).ok_or_else(|| {
+                        DriverError::ConfigurationError(format!(
+                            "Missing value for required parameter '{key}'"
+                        ))
+                    })?
+                };
+                (source, false)
+            };
+            if source.is_null() {
+                return Err(DriverError::ValidationError(format!(
+                    "Parameter '{key}'{} is null",
+                    if default { " default value" } else { "" }
+                )));
+            }
+            if source.is_array() || source.is_object() {
+                return Err(DriverError::ValidationError(format!(
+                    "Parameter '{key}'{} must be a JSON scalar",
+                    if default { " default value" } else { "" }
+                )));
+            }
+            if let serde_json::Value::String(text) = source {
+                budget.count_text(text)?;
+            }
+            budget.count_json(source)?;
+            selected.push(SelectedInput {
+                parameter,
+                source,
+                expected: parameter.logical_data_type(),
+            });
+        }
+        Ok(Self { selected })
+    }
+
+    /// Convert only sources already admitted as a complete stable ordered set.
+    pub fn resolve(self) -> DriverResult<Vec<(Arc<dyn RuntimeParameter>, NGValue)>> {
+        let mut out = Vec::with_capacity(self.selected.len());
+        let mut range_errors = Vec::new();
+        for selected in self.selected {
+            let param = selected.parameter;
+            let key = param.key();
+            let expected = selected.expected;
+            let ng = NGValue::try_from_json_scalar(expected, selected.source).ok_or_else(|| {
+                DriverError::ValidationError(format!(
+                    "Parameter '{key}' type conversion failed (expected {expected:?})"
+                ))
+            })?;
+            // Numeric range checks (only when declared on the parameter).
+            let need_range = param.min_value().is_some() || param.max_value().is_some();
+            if need_range {
+                if matches!(
+                    ng,
+                    NGValue::Int64(_) | NGValue::UInt64(_) | NGValue::Int128(_)
+                ) {
                     return Err(DriverError::ConfigurationError(format!(
-                        "Missing value for required parameter '{}'",
-                        param.key()
-                    )));
+                    "Parameter '{key}' cannot use floating-point range bounds with a wide integer"
+                )));
+                }
+                let numeric_value: Option<f64> = match &ng {
+                    NGValue::Int8(v) => Some(*v as f64),
+                    NGValue::UInt8(v) => Some(*v as f64),
+                    NGValue::Int16(v) => Some(*v as f64),
+                    NGValue::UInt16(v) => Some(*v as f64),
+                    NGValue::Int32(v) => Some(*v as f64),
+                    NGValue::UInt32(v) => Some(*v as f64),
+                    NGValue::Float32(v) => Some(*v as f64),
+                    NGValue::Float64(v) => Some(*v),
+                    NGValue::Timestamp(ms) => Some(*ms as f64),
+                    _ => None,
+                };
+
+                if let Some(v) = numeric_value {
+                    if let Some(min) = param.min_value() {
+                        if v < min {
+                            range_errors.push(format!("{key} < min_value ({min})"));
+                        }
+                    }
+                    if let Some(max) = param.max_value() {
+                        if v > max {
+                            range_errors.push(format!("{key} > max_value ({max})"));
+                        }
+                    }
                 }
             }
-        };
 
-        let p = match Arc::clone(param).downcast_arc::<P>() {
-            Ok(p) => p,
-            Err(_) => {
-                return Err(DriverError::ConfigurationError(format!(
-                    "Parameter type mismatch for key '{}' (expected {})",
-                    param.key(),
-                    any::type_name::<P>()
-                )));
-            }
-        };
-
-        out.push((p, value));
+            out.push((Arc::clone(param), ng));
+        }
+        if range_errors.is_empty() {
+            Ok(out)
+        } else {
+            Err(DriverError::ValidationError(format!(
+                "Parameter validation failed: {}",
+                range_errors.join("; ")
+            )))
+        }
     }
-
-    Ok(out)
 }
 
-/// Validate, default and resolve action inputs into strongly-typed `NGValue`s.
-///
-/// This is the **single gateway entrypoint** for execute_action input handling:
-/// - Compatible shape semantics:
-///   - multi-parameter: `params` must be JSON object
-///   - single-parameter: allow scalar or object containing the key
-/// - Required checks and default-value fill
-/// - Lenient scalar conversion (numeric strings, 0x hex, bool strings, RFC3339 timestamps, base64/hex binary)
-/// - Stable output order: follows `inputs` order
-pub fn validate_and_resolve_action_inputs(
-    inputs: &[Arc<dyn RuntimeParameter>],
-    params: &Option<serde_json::Value>,
-) -> DriverResult<Vec<(Arc<dyn RuntimeParameter>, NGValue)>> {
-    let total = inputs.len();
-    let mut out: Vec<(Arc<dyn RuntimeParameter>, NGValue)> = Vec::with_capacity(total);
-
-    let params_value = params.as_ref();
-    let params_obj = params_value.and_then(|v| v.as_object());
-
-    // Reuse existing required presence semantics to preserve behavior.
-    let required_keys: Vec<String> = inputs
-        .iter()
-        .filter(|input| input.required())
-        .map(|input| input.key().to_string())
-        .collect();
-
-    if !required_keys.is_empty() {
-        if required_keys.len() == 1 {
-            if params_value.is_none() {
-                return Err(DriverError::ValidationError(
-                    "Parameters is required for required parameters".to_string(),
-                ));
-            }
-        } else if params_obj.is_none() {
-            return Err(DriverError::ValidationError(
-                "Parameters must be a JSON object for required parameters".to_string(),
-            ));
+/// Counting serializer stops before owning normalized values. Raw UTF8 length
+/// is a constant-time lower bound that prevents scanning an oversized default.
+struct InputBytes {
+    used: usize,
+    limit: usize,
+    exceeded: bool,
+}
+impl InputBytes {
+    fn add(&mut self, bytes: usize) -> DriverResult<()> {
+        self.used = self
+            .used
+            .checked_add(bytes)
+            .filter(|next| *next <= self.limit)
+            .ok_or_else(|| DriverError::ResourceExhausted {
+                resource: "action resolved input bytes".into(),
+            })?;
+        Ok(())
+    }
+    fn count_text(&self, text: &str) -> DriverResult<()> {
+        if text.len() > self.limit - self.used {
+            return Err(DriverError::ResourceExhausted {
+                resource: "action resolved input bytes".into(),
+            });
+        }
+        Ok(())
+    }
+    fn count_json(&mut self, value: &(impl serde::Serialize + ?Sized)) -> DriverResult<()> {
+        match serde_json::to_writer(&mut *self, value) {
+            Ok(()) => Ok(()),
+            Err(_) if self.exceeded => Err(DriverError::ResourceExhausted {
+                resource: "action resolved input bytes".into(),
+            }),
+            Err(error) => Err(DriverError::ValidationError(format!(
+                "Cannot encode action input: {error}"
+            ))),
         }
     }
-
-    let missing_required: Vec<String> = match params_obj {
-        Some(map) => required_keys
-            .iter()
-            .filter(|key| !map.contains_key(key.as_str()))
-            .cloned()
-            .collect(),
-        None => {
-            if total == 1 {
-                match inputs.first() {
-                    Some(input) if input.required() && params_value.is_none() => {
-                        vec![input.key().to_string()]
-                    }
-                    _ => Vec::new(),
-                }
-            } else {
-                required_keys.clone()
-            }
-        }
-    };
-
-    if !missing_required.is_empty() {
-        return Err(DriverError::ValidationError(format!(
-            "Missing required parameters: {}",
-            missing_required.join(",")
-        )));
-    }
-
-    // Range validation is aggregated to preserve error style.
-    let mut range_errors: Vec<String> = Vec::new();
-
-    for param in inputs.iter() {
-        let required = param.required();
-        let key = param.key();
-
-        // Resolve JSON source value (borrowed) or default (owned for optional).
-        let value_ref: Option<&serde_json::Value> = match params_obj {
-            Some(map) => map.get(key),
-            None => {
-                if total == 1 {
-                    params_value
-                } else {
-                    None
-                }
-            }
+}
+impl Write for InputBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(next) = self
+            .used
+            .checked_add(bytes.len())
+            .filter(|next| *next <= self.limit)
+        else {
+            self.exceeded = true;
+            return Err(io::Error::other("action resolved input byte limit"));
         };
-        let expected = param.logical_data_type();
-
-        let ng: NGValue = if !required {
-            match value_ref {
-                Some(v) => {
-                    if v.is_null() {
-                        return Err(DriverError::ValidationError(format!(
-                            "Parameter '{}' is null",
-                            key
-                        )));
-                    }
-                    if v.is_array() || v.is_object() {
-                        return Err(DriverError::ValidationError(format!(
-                            "Parameter '{}' must be a JSON scalar",
-                            key
-                        )));
-                    }
-                    NGValue::try_from_json_scalar(expected, v).ok_or(
-                        DriverError::ValidationError(format!(
-                            "Parameter '{}' type conversion failed (expected {:?})",
-                            key, expected
-                        )),
-                    )?
-                }
-                None => {
-                    let dv = param
-                        .default_value()
-                        .ok_or(DriverError::ConfigurationError(format!(
-                            "Optional parameter '{}' missing default value",
-                            key
-                        )))?;
-                    if dv.is_null() {
-                        return Err(DriverError::ValidationError(format!(
-                            "Parameter '{}' default value is null",
-                            key
-                        )));
-                    }
-                    if dv.is_array() || dv.is_object() {
-                        return Err(DriverError::ValidationError(format!(
-                            "Parameter '{}' default value must be a JSON scalar",
-                            key
-                        )));
-                    }
-                    NGValue::try_from_json_scalar(expected, &dv).ok_or(
-                        DriverError::ValidationError(format!(
-                            "Parameter '{}' type conversion failed (expected {:?})",
-                            key, expected
-                        )),
-                    )?
-                }
-            }
-        } else {
-            let chosen: &serde_json::Value = if total == 1 || required_keys.len() == 1 {
-                match params_obj {
-                    Some(map) => match map.get(key) {
-                        Some(v) => v,
-                        None => params_value.ok_or(DriverError::ConfigurationError(
-                            "Missing parameters for required input".to_string(),
-                        ))?,
-                    },
-                    None => params_value.ok_or(DriverError::ConfigurationError(
-                        "Missing parameters for required input".to_string(),
-                    ))?,
-                }
-            } else {
-                params_obj
-                    .and_then(|m| m.get(key))
-                    .ok_or(DriverError::ConfigurationError(format!(
-                        "Missing value for required parameter '{}'",
-                        key
-                    )))?
-            };
-
-            if chosen.is_null() {
-                return Err(DriverError::ValidationError(format!(
-                    "Parameter '{}' is null",
-                    key
-                )));
-            }
-            if chosen.is_array() || chosen.is_object() {
-                return Err(DriverError::ValidationError(format!(
-                    "Parameter '{}' must be a JSON scalar",
-                    key
-                )));
-            }
-            NGValue::try_from_json_scalar(expected, chosen).ok_or(DriverError::ValidationError(
-                format!(
-                    "Parameter '{}' type conversion failed (expected {:?})",
-                    key, expected
-                ),
-            ))?
-        };
-
-        // Numeric range checks (only when declared on the parameter).
-        let need_range = param.min_value().is_some() || param.max_value().is_some();
-        if need_range {
-            let numeric_value: Option<f64> = match &ng {
-                NGValue::Int8(v) => Some(*v as f64),
-                NGValue::UInt8(v) => Some(*v as f64),
-                NGValue::Int16(v) => Some(*v as f64),
-                NGValue::UInt16(v) => Some(*v as f64),
-                NGValue::Int32(v) => Some(*v as f64),
-                NGValue::UInt32(v) => Some(*v as f64),
-                NGValue::Int64(v) => Some(*v as f64),
-                NGValue::UInt64(v) => Some(*v as f64),
-                NGValue::Float32(v) => Some(*v as f64),
-                NGValue::Float64(v) => Some(*v),
-                NGValue::Timestamp(ms) => Some(*ms as f64),
-                _ => None,
-            };
-
-            if let Some(v) = numeric_value {
-                if let Some(min) = param.min_value() {
-                    if v < min {
-                        range_errors.push(format!("{key} < min_value ({min})"));
-                    }
-                }
-                if let Some(max) = param.max_value() {
-                    if v > max {
-                        range_errors.push(format!("{key} > max_value ({max})"));
-                    }
-                }
-            }
-        }
-
-        out.push((Arc::clone(param), ng));
+        self.used = next;
+        Ok(bytes.len())
     }
-
-    if range_errors.is_empty() {
-        Ok(out)
-    } else {
-        Err(DriverError::ValidationError(format!(
-            "Parameter validation failed: {}",
-            range_errors.join("; ")
-        )))
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -463,4 +316,281 @@ pub fn downcast_parameters<P: RuntimeParameter + 'static>(
         out.push((p, v));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{southward::types::DataType, transform::Transform};
+    use serde_json::{json, Value};
+
+    #[derive(Debug)]
+    struct Parameter {
+        key: &'static str,
+        required: bool,
+        default_value: Option<Value>,
+        data_type: DataType,
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+        transform: Transform,
+    }
+
+    impl Parameter {
+        fn new(data_type: DataType, minimum: Option<f64>, maximum: Option<f64>) -> Self {
+            Self {
+                key: "setpoint",
+                required: true,
+                default_value: None,
+                data_type,
+                minimum,
+                maximum,
+                transform: Transform::default(),
+            }
+        }
+    }
+
+    impl RuntimeParameter for Parameter {
+        fn name(&self) -> &str {
+            "physical setpoint"
+        }
+        fn key(&self) -> &str {
+            self.key
+        }
+        fn data_type(&self) -> DataType {
+            self.data_type
+        }
+        fn required(&self) -> bool {
+            self.required
+        }
+        fn default_value(&self) -> Option<&Value> {
+            self.default_value.as_ref()
+        }
+        fn min_value(&self) -> Option<f64> {
+            self.minimum
+        }
+        fn max_value(&self) -> Option<f64> {
+            self.maximum
+        }
+        fn transform(&self) -> &Transform {
+            &self.transform
+        }
+    }
+
+    #[test]
+    fn wide_integer_controls_cannot_bypass_bounds_through_f64_rounding() {
+        let boundary = 9_007_199_254_740_992.0;
+        for (data_type, value, minimum, maximum) in [
+            (
+                DataType::UInt64,
+                json!((9_007_199_254_740_993_u64).to_string()),
+                None,
+                Some(boundary),
+            ),
+            (
+                DataType::Int64,
+                json!((9_007_199_254_740_993_i64).to_string()),
+                None,
+                Some(boundary),
+            ),
+            (
+                DataType::Int64,
+                json!((-9_007_199_254_740_993_i64).to_string()),
+                Some(-boundary),
+                None,
+            ),
+            (
+                DataType::UInt64,
+                json!((u64::MAX).to_string()),
+                None,
+                Some(u64::MAX as f64),
+            ),
+            (
+                DataType::Int64,
+                json!((i64::MIN).to_string()),
+                Some(i64::MIN as f64),
+                None,
+            ),
+            (
+                DataType::Int128,
+                json!(i128::MAX.to_string()),
+                Some(0.0),
+                None,
+            ),
+            // A small current value does not make an imprecise configuration safe.
+            (
+                DataType::UInt64,
+                json!((1_u64).to_string()),
+                Some(0.0),
+                Some(10.0),
+            ),
+        ] {
+            let parameter: Arc<dyn RuntimeParameter> =
+                Arc::new(Parameter::new(data_type, minimum, maximum));
+            for params in [value.clone(), json!({"setpoint":value})] {
+                let result = ActionInputs::new(
+                    &[Arc::clone(&parameter)],
+                    Some(&params),
+                    ActionInputLimits::new(64, 65536).expect("valid test limits"),
+                )
+                .and_then(ActionInputs::resolve);
+                assert!(
+                    matches!(result, Err(DriverError::ConfigurationError(_))),
+                    "wide bound accepted for {data_type:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unbounded_wide_values_retain_their_exact_native_integer_value() -> DriverResult<()> {
+        for (data_type, json, expected) in [
+            (
+                DataType::UInt64,
+                json!((u64::MAX).to_string()),
+                NGValue::UInt64(u64::MAX),
+            ),
+            (
+                DataType::Int64,
+                json!((i64::MIN).to_string()),
+                NGValue::Int64(i64::MIN),
+            ),
+            (
+                DataType::Int128,
+                json!(i128::MAX.to_string()),
+                NGValue::Int128(i128::MAX),
+            ),
+        ] {
+            let parameter: Arc<dyn RuntimeParameter> =
+                Arc::new(Parameter::new(data_type, None, None));
+            let resolved = ActionInputs::new(
+                &[parameter],
+                Some(&json),
+                ActionInputLimits::new(64, 65536)?,
+            )?
+            .resolve()?;
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].1, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exactly_representable_bounds_continue_to_enforce_both_endpoints() -> DriverResult<()> {
+        let parameter: Arc<dyn RuntimeParameter> =
+            Arc::new(Parameter::new(DataType::Int32, Some(10.0), Some(20.0)));
+        for value in [10_i32, 20] {
+            let resolved = ActionInputs::new(
+                &[Arc::clone(&parameter)],
+                Some(&json!({"setpoint":value})),
+                ActionInputLimits::new(64, 65536)?,
+            )?
+            .resolve()?;
+            assert_eq!(resolved[0].1, NGValue::Int32(value));
+        }
+        for value in [9, 21] {
+            assert!(matches!(
+                ActionInputs::new(
+                    &[Arc::clone(&parameter)],
+                    Some(&json!({"setpoint":value})),
+                    ActionInputLimits::new(64, 65536)?
+                )
+                .and_then(ActionInputs::resolve),
+                Err(DriverError::ValidationError(_))
+            ));
+        }
+        Ok(())
+    }
+    #[test]
+    fn resolved_defaults_cannot_materialize_past_the_existing_control_request_admission(
+    ) -> DriverResult<()> {
+        let mut first = Parameter::new(DataType::String, None, None);
+        first.key = "first";
+        first.required = false;
+        first.default_value = Some(json!("a".repeat(48 * 1024)));
+        let mut second = Parameter::new(DataType::String, None, None);
+        second.key = "second";
+        second.required = false;
+        second.default_value = Some(json!("b".repeat(48 * 1024)));
+        let inputs: Vec<Arc<dyn RuntimeParameter>> = vec![Arc::new(first), Arc::new(second)];
+        let result = ActionInputs::new(&inputs, None, ActionInputLimits::new(2, 65536)?);
+        assert!(
+            matches!(result, Err(DriverError::ResourceExhausted { .. })),
+            "default expansion bypassed original admission"
+        );
+        Ok(())
+    }
+    #[test]
+    fn default_sources_are_borrowed_once_and_escaped_bytes_are_admitted_exactly() -> DriverResult<()>
+    {
+        let mut configured = Parameter::new(DataType::String, None, None);
+        configured.required = false;
+        configured.default_value = Some(json!("\0"));
+        let inputs: Vec<Arc<dyn RuntimeParameter>> = vec![Arc::new(configured)];
+        let admitted = ActionInputs::new(&inputs, None, ActionInputLimits::new(1, 21)?)?;
+        assert!(std::ptr::eq(
+            admitted.selected[0].source,
+            inputs[0].default_value().expect("configured default")
+        ));
+        assert!(matches!(
+            ActionInputs::new(&inputs, None, ActionInputLimits::new(1, 20)?),
+            Err(DriverError::ResourceExhausted { .. })
+        ));
+        let output = admitted.resolve()?;
+        assert_eq!(output[0].1, NGValue::String(Arc::from("\0")));
+        Ok(())
+    }
+
+    #[test]
+    fn unused_large_defaults_are_not_copied_or_charged_and_duplicate_definitions_are_denied(
+    ) -> DriverResult<()> {
+        let mut configured = Parameter::new(DataType::String, None, None);
+        configured.required = false;
+        configured.default_value = Some(json!("x".repeat(1024 * 1024)));
+        let input: Arc<dyn RuntimeParameter> = Arc::new(configured);
+        let inputs = [Arc::clone(&input)];
+        let supplied = json!("ok");
+        let output = ActionInputs::new(&inputs, Some(&supplied), ActionInputLimits::new(1, 32)?)?
+            .resolve()?;
+        assert_eq!(output[0].1, NGValue::String(Arc::from("ok")));
+        assert!(matches!(
+            ActionInputs::new(
+                &[Arc::clone(&input), input],
+                None,
+                ActionInputLimits::new(2, 2 * 1024 * 1024)?
+            ),
+            Err(DriverError::ConfigurationError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn count_admission_precedes_default_resolution_and_required_errors_remain_specific(
+    ) -> DriverResult<()> {
+        let inputs: Vec<Arc<dyn RuntimeParameter>> = vec![
+            Arc::new(Parameter::new(DataType::Int32, None, None)),
+            Arc::new(Parameter::new(DataType::Int32, None, None)),
+        ];
+        assert!(matches!(
+            ActionInputs::new(&inputs, None, ActionInputLimits::new(1, 64)?),
+            Err(DriverError::ResourceExhausted { .. })
+        ));
+        let single = [Arc::clone(&inputs[0])];
+        assert!(matches!(
+            ActionInputs::new(&single, None, ActionInputLimits::new(1, 64)?),
+            Err(DriverError::ValidationError(_))
+        ));
+        Ok(())
+    }
+    #[test]
+    fn metadata_key_byte_admission_precedes_duplicate_definition_work() -> DriverResult<()> {
+        let inputs: Vec<Arc<dyn RuntimeParameter>> = vec![
+            Arc::new(Parameter::new(DataType::Int32, None, None)),
+            Arc::new(Parameter::new(DataType::Int32, None, None)),
+        ];
+        assert!(matches!(
+            ActionInputs::new(&inputs, None, ActionInputLimits::new(2, 20)?),
+            Err(DriverError::ResourceExhausted { .. })
+        ));
+        Ok(())
+    }
 }

@@ -132,11 +132,6 @@ impl CommonImpl {
                     #create_table_fn(backend)
                 }
 
-                fn to_drop_table_stmt(&self, _: sea_orm::DatabaseBackend) -> sea_orm::sea_query::TableDropStatement {
-                    use sea_orm_migration::prelude::*;
-                    Table::drop().table(Self::Table).if_exists().to_owned()
-                }
-
                 fn to_create_indexes_stmt(
                     &self,
                     backend: sea_orm::DatabaseBackend,

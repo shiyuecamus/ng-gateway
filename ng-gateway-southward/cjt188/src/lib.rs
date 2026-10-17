@@ -1,13 +1,17 @@
-pub mod codec;
-mod connector;
+mod bus;
+pub mod connector;
+mod control;
 mod converter;
+mod error;
+mod framing;
 mod handle;
 mod metadata;
-pub mod protocol;
 mod session;
+mod time;
 pub mod types;
+mod value_codec;
 
-pub use connector::Cjt188Connector;
+use connector::Cjt188Connector;
 use converter::Cjt188Converter;
 use metadata::build_metadata;
 use ng_gateway_sdk::ng_driver_factory;

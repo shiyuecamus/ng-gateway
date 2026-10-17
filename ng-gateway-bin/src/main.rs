@@ -20,13 +20,8 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-use casbin::CachedEnforcer;
 use clap::Parser;
-use ng_gateway_common::{
-    casbin::{service::NGCasbinService, NGPermChecker},
-    event::NGEventBus,
-    NGAppContext,
-};
+use ng_gateway_common::{event::NGEventBus, permission::NGPermChecker, NGAppContext};
 use ng_gateway_core::NGGateway;
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{constants::DEFAULT_CONFIG_FILE_NAME, event::ApplicationReady, EventBus};
@@ -87,7 +82,6 @@ async fn main() -> NGResult<()> {
         NGWebServer,
         NGGateway,
         NGPermChecker,
-        NGCasbinService<CachedEnforcer>,
     >(config_path_str)
     .await?;
 

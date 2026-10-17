@@ -1,40 +1,53 @@
-//! Southward data bus (collector/southward -> gateway forwarding).
+//! Coalesced notifications for authoritative southward state.
 //!
-//! This module provides a swappable sender handle so we can adjust the outbound queue capacity
-//! at runtime without restarting the whole process.
+//! No point value lives in this bus. Notify retains one wake permit while the
+//! forwarder is busy; periodic reconciliation also retries sink admission.
 
-use arc_swap::ArcSwap;
-use ng_gateway_common::metrics::channel::InstrumentedSender;
-use ng_gateway_sdk::NorthwardData;
-use std::sync::Arc;
+use ng_gateway_sdk::ingress::IngressError;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::Notify;
 
-/// A swappable southward outbound sender shared by all producers.
-///
-/// # Design
-/// - Producers hold an `Arc<SouthwardDataBus>` and load the current sender per send.
-/// - On capacity change, the gateway swaps to a new sender; old senders naturally drain.
-#[derive(Debug)]
+/// A bounded wake permit and the host configuration generation allocator.
+#[derive(Debug, Default)]
 pub struct SouthwardDataBus {
-    sender: ArcSwap<InstrumentedSender<Arc<NorthwardData>>>,
+    notify: Notify,
+    next_configuration: AtomicU64,
+    lifecycle_dirty: AtomicBool,
 }
 
 impl SouthwardDataBus {
-    #[inline]
-    pub fn new(sender: InstrumentedSender<Arc<NorthwardData>>) -> Self {
-        Self {
-            sender: ArcSwap::from_pointee(sender),
-        }
+    /// Create a wake bus without a second copy of latest point values.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Load the current sender (cheap Arc clone).
-    #[inline]
-    pub fn sender(&self) -> Arc<InstrumentedSender<Arc<NorthwardData>>> {
-        self.sender.load_full()
+    /// Coalesce concurrent notifications into one pending wake.
+    pub fn notify(&self) {
+        self.notify.notify_one();
     }
 
-    /// Swap the sender to a new instrumented channel.
-    #[inline]
-    pub fn swap_sender(&self, sender: InstrumentedSender<Arc<NorthwardData>>) {
-        self.sender.store(Arc::new(sender));
+    /// Await a change, then rescan authoritative state.
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    /// Request topology/lifecycle reconciliation without retaining event payloads.
+    pub(crate) fn notify_lifecycle(&self) {
+        self.lifecycle_dirty.store(true, Ordering::Release);
+        self.notify();
+    }
+
+    /// Consume the coalesced control-plane scan request.
+    pub(crate) fn take_lifecycle_dirty(&self) -> bool {
+        self.lifecycle_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn next_configuration_epoch(&self) -> Result<u64, IngressError> {
+        self.next_configuration
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map(|previous| previous + 1)
+            .map_err(|_| IngressError::RevisionExhausted)
     }
 }

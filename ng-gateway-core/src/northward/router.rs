@@ -6,8 +6,10 @@
 use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
 use ng_gateway_models::entities::prelude::AppSubModel;
+use ng_gateway_sdk::northward::runtime_api::ScopeChange;
 use once_cell::sync::Lazy;
 use std::{cmp::Ordering, sync::Arc};
+use tokio::sync::broadcast;
 use tracing::{debug, info};
 
 type AppId = i32;
@@ -77,6 +79,9 @@ pub struct SubscriptionRouter {
     /// App ID -> Subscription info
     /// For management operations (update, remove)
     app_subscriptions: Arc<DashMap<i32, SubscriptionInfo>>,
+
+    /// Bounded control-plane hint; lagged plugins rescan their scoped metadata.
+    scope_changes: broadcast::Sender<ScopeChange>,
 }
 
 /// Iterator merging per-device and all-devices subscriptions without allocating.
@@ -152,12 +157,27 @@ impl Default for SubscriptionRouter {
 impl SubscriptionRouter {
     /// Create a new empty router
     pub fn new() -> Self {
+        let (scope_changes, _) = broadcast::channel(256);
         Self {
             device_subscriptions: Arc::new(DashMap::new()),
             all_devices_apps: Arc::new(DashMap::new()),
             all_devices_sorted: Arc::new(ArcSwap::from_pointee(Vec::new())),
             app_subscriptions: Arc::new(DashMap::new()),
+            scope_changes,
         }
+    }
+
+    /// Exact application/device scope without merging every application's route.
+    #[inline]
+    pub fn permits(&self, app_id: i32, device_id: i32) -> bool {
+        self.app_subscriptions.get(&app_id).is_some_and(|entry| {
+            entry.all_devices || entry.device_ids.binary_search(&device_id).is_ok()
+        })
+    }
+
+    /// Subscribe before reading the initial scope; a lagged consumer rescans.
+    pub fn subscribe_scope_changes(&self) -> broadcast::Receiver<ScopeChange> {
+        self.scope_changes.subscribe()
     }
 
     /// Resolve which apps should receive data from a device
@@ -187,7 +207,7 @@ impl SubscriptionRouter {
     /// The subscription should already be persisted in the database.
     pub fn update(&self, app_id: i32, sub: AppSubModel) {
         // Remove old subscriptions first
-        self.remove(app_id);
+        self.remove_without_notice(app_id);
 
         if sub.all_devices {
             // Subscribe to all devices
@@ -208,7 +228,10 @@ impl SubscriptionRouter {
             );
         } else if let Some(device_ids) = sub.device_ids {
             // Subscribe to specific devices (deduplicated)
-            for device_id in &device_ids.0 {
+            let mut device_ids = device_ids.0;
+            device_ids.sort_unstable();
+            device_ids.dedup();
+            for device_id in &device_ids {
                 self.upsert_device_subscription(*device_id, app_id, sub.priority);
             }
 
@@ -217,21 +240,28 @@ impl SubscriptionRouter {
                 SubscriptionInfo {
                     app_id,
                     all_devices: false,
-                    device_ids: device_ids.0,
+                    device_ids,
                     priority: sub.priority,
                 },
             );
         }
+        let _ = self.scope_changes.send(ScopeChange::App(app_id));
     }
 
     /// Remove all subscriptions for an app
     pub fn remove(&self, app_id: i32) {
+        if self.remove_without_notice(app_id) {
+            let _ = self.scope_changes.send(ScopeChange::App(app_id));
+        }
+    }
+
+    fn remove_without_notice(&self, app_id: i32) -> bool {
         // Get subscription info
         let sub_info = match self.app_subscriptions.remove(&app_id) {
             Some((_, info)) => info,
             None => {
                 debug!("App {} has no subscriptions to remove", app_id);
-                return;
+                return false;
             }
         };
 
@@ -251,6 +281,7 @@ impl SubscriptionRouter {
                 sub_info.device_ids.len()
             );
         }
+        true
     }
 
     /// Check if an app has any subscriptions
@@ -289,6 +320,7 @@ impl SubscriptionRouter {
         self.all_devices_apps.clear();
         self.all_devices_sorted.store(Arc::new(Vec::new()));
         self.app_subscriptions.clear();
+        let _ = self.scope_changes.send(ScopeChange::All);
         info!("Cleared all subscriptions");
     }
 
@@ -333,5 +365,55 @@ impl SubscriptionRouter {
 
         // Order is preserved, no need to re-sort.
         *entry = Arc::new(vec);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ng_gateway_models::entities::prelude::AppSubIds;
+
+    #[test]
+    fn scoped_metadata_revisions_follow_exact_app_membership() {
+        let router = SubscriptionRouter::new();
+        let mut changes = router.subscribe_scope_changes();
+        assert!(!router.permits(7, 3));
+        router.update(
+            7,
+            AppSubModel {
+                id: 1,
+                app_id: 7,
+                all_devices: false,
+                device_ids: Some(AppSubIds(vec![9, 3, 9])),
+                priority: 0,
+            },
+        );
+        assert_eq!(changes.try_recv().ok(), Some(ScopeChange::App(7)));
+        assert!(router.permits(7, 3));
+        assert!(router.permits(7, 9));
+        assert!(!router.permits(7, 4));
+        assert!(!router.permits(8, 3));
+        assert_eq!(
+            router.get_subscription_info(7).map(|info| info.device_ids),
+            Some(vec![3, 9])
+        );
+        router.remove(7);
+        assert_eq!(changes.try_recv().ok(), Some(ScopeChange::App(7)));
+        assert!(!router.permits(7, 3));
+        router.update(
+            7,
+            AppSubModel {
+                id: 1,
+                app_id: 7,
+                all_devices: true,
+                device_ids: None,
+                priority: 0,
+            },
+        );
+        assert_eq!(changes.try_recv().ok(), Some(ScopeChange::App(7)));
+        assert!(router.permits(7, 4));
+        router.clear();
+        assert_eq!(changes.try_recv().ok(), Some(ScopeChange::All));
+        assert!(!router.permits(7, 4));
     }
 }

@@ -8,10 +8,9 @@
 //! - `RuntimePublisher` — control-plane channel exposed to the inspector. Each
 //!   attempt's session republishes its live runtime metadata via a RAII guard
 //!   (see `crate::publication`).
-//! - `OpcuaServerInspector` — handles `inspector:v1` capability calls.
-//! - **Cert-expiry monitor** — spawned during construction; it runs until the
-//!   connector's `monitor_lifecycle` RAII guard drops (when the last `Arc`
-//!   strong count for that guard reaches zero).
+//! - `OpcuaServerInspector` — handles `inspector:boot` capability calls.
+//! - **Cert-expiry monitor** — spawned during construction and joined during
+//!   connector shutdown.
 //!
 //! # Why not let the session own the inspector?
 //! Inspector calls must succeed in any phase (pre-connect, connecting,
@@ -24,21 +23,17 @@
 //! `NG_RUNTIME` (the SDK FFI wrapper guarantees this hop). This unlocks
 //! three correctness improvements over the previous design:
 //!
-//! 1.  **PKI bootstrap on the plugin's blocking pool** —
+//! 1.  **Bounded PKI bootstrap on the plugin runtime** —
 //!     `pki::prepare_for_runtime` may take O(seconds) on a fresh app
-//!     because of RSA-2048 keygen. We push it onto
-//!     [`tokio::task::spawn_blocking`] so that work runs on the plugin's
-//!     dedicated blocking pool instead of monopolising any tokio worker.
+//!     because of RSA-2048 keygen. A semaphore bounds concurrent work and
+//!     `block_in_place` ensures construction cancellation cannot detach a
+//!     still-mutating PKI task.
 //! 2.  **Eager monitor spawn** —
 //!     The cert-expiry monitor is spawned right here in construction with
 //!     `tokio::spawn`, eliminating the previous `AtomicBool` lazy-spawn
 //!     dance inside `connect()`.
-//! 3.  **Cancel-safe construction** —
-//!     If the host drops the construction future (API timeout, parent
-//!     cancellation), the SDK wrapper aborts this future at its next
-//!     `.await` point. Any partial state we already built (the spawned
-//!     monitor task, the publisher channel, …) is owned by `MonitorLifecycle`
-//!     and `Self`, both of which are RAII-clean.
+//! 3.  **Owned monitor completion** — connector shutdown cancels and joins
+//!     the monitor; caller cancellation retains the same join handle.
 
 use super::{
     config::OpcuaServerPluginConfig,
@@ -49,36 +44,62 @@ use super::{
     protocol::validate_advertised_endpoints,
     publication::{self, RuntimePublisher},
     queue::create_update_queue,
-    server::{OpcuaServerRuntime, OpcuaServerRuntimeStartParams},
+    server::{materialize_trusted_client_certs, OpcuaServerRuntime, OpcuaServerRuntimeStartParams},
     session::OpcuaServerSession,
     write_dispatch::WriteDispatcher,
 };
 use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
-    northward::opcua_server::CAPABILITY_INSPECTOR_V1,
-    supervision::{Connector, FailureKind, FailurePhase, Session, SessionContext},
-    NorthwardError, NorthwardEvent, NorthwardInitContext, NorthwardResult, NorthwardRuntimeApi,
+    northward::{
+        opcua_server::{CAPABILITY_INSPECTOR_BOOT, CAPABILITY_PUBLIC_CERTIFICATE_BOOT},
+        runtime_api::NorthwardRuntimeApi,
+        NorthwardInitContext,
+    },
+    supervision::{
+        protocol::{Connector, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
 };
 use std::{path::PathBuf, sync::Arc, time::Instant};
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, Mutex, Semaphore},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, Instrument};
 
-/// RAII guard for connector-scoped background tasks (currently the
-/// cert-expiry monitor).
-///
-/// The guard is held by the connector inside an [`Arc`]; it cancels its
-/// [`CancellationToken`] when the **last clone** of the connector goes
-/// away (i.e. when the supervisor loop shuts down). The spawned monitor
-/// task observes the cancellation through a child token and exits cleanly.
-///
-/// Keeping the lifecycle separate from the rest of the connector makes
-/// the cancellation contract explicit, makes the connector trivially
-/// `Clone`-friendly, and removes the need for any atomic guard around
-/// "did I spawn the monitor yet?" — that is now a static fact of
-/// construction.
+/// One PKI mutation at a time per plugin image. A second construction waits
+/// before touching the same app directory after a cancelled first attempt.
+static PKI_BOOTSTRAP: Semaphore = Semaphore::const_new(1);
+
+enum MonitorCompletion {
+    Running(JoinHandle<()>),
+    Finished(Result<(), String>),
+}
+
+/// Connector-scoped owner for the certificate expiry monitor.
 struct MonitorLifecycle {
     token: CancellationToken,
+    completion: Mutex<MonitorCompletion>,
+}
+
+impl MonitorLifecycle {
+    async fn shutdown(&self) -> NorthwardResult<()> {
+        self.token.cancel();
+        let mut completion = self.completion.lock().await;
+        let result = match &mut *completion {
+            MonitorCompletion::Running(task) => {
+                let result = task
+                    .await
+                    .map_err(|error| format!("certificate monitor task failed: {error}"));
+                *completion = MonitorCompletion::Finished(result.clone());
+                result
+            }
+            MonitorCompletion::Finished(result) => result.clone(),
+        };
+        result.map_err(|reason| NorthwardError::ShutdownIncomplete { reason })
+    }
 }
 
 impl Drop for MonitorLifecycle {
@@ -88,13 +109,13 @@ impl Drop for MonitorLifecycle {
 }
 
 /// OPC UA Server connector — connector-level ownership of long-lived resources.
-#[derive(Clone)]
 pub struct OpcuaServerConnector {
     config: Arc<OpcuaServerPluginConfig>,
     runtime: Arc<dyn NorthwardRuntimeApi>,
     /// App id (for log attribution and per-app overrides).
     app_id: i32,
-    events_tx: mpsc::Sender<NorthwardEvent>,
+    /// One request budget and reply owner survives listener/session replacement.
+    write_dispatch: Arc<WriteDispatcher>,
     /// Connector-owned NodeId cache, shared across supervision attempts.
     node_cache: Arc<NodeCache>,
     /// Publisher half of the runtime-publication channel; shared with sessions.
@@ -104,30 +125,18 @@ pub struct OpcuaServerConnector {
     /// PKI directory used by both the connector (for the expiry monitor) and
     /// the runtime start sequence.
     pki_dir: PathBuf,
-    /// Live application instance certificate summary, materialised once during
-    /// construction.
+    cert_intent: CertIntent,
+    /// Active application instance fingerprint and startup summary.
     ///
-    /// This is **the** authoritative description of the on-disk certificate
-    /// the OPC UA server will load. It is kept at connector scope so:
+    /// The fingerprint pins the certificate loaded by this connector. It is
+    /// kept at connector scope so:
     /// - reconnect attempts reuse it without re-running the synchronous PKI
     ///   reconcile pipeline,
     /// - the supervision `connect()` path stays cheap and well within the
     ///   host-side `start_timeout_ms` budget,
-    /// - the inspector capability can surface a stable summary regardless of
-    ///   whether the runtime is currently bound or rebinding.
+    /// - exports can fence the active fingerprint and recompute current validity.
     cert_summary: Arc<CertSummary>,
-    /// **Mandatory retention (do not remove).** Holds one strong reference to
-    /// [`MonitorLifecycle`] so the parent [`CancellationToken`] outlives
-    /// construction and is only dropped when this connector (and any
-    /// [`Clone`]s sharing the same `Arc`) are released. The monitor task uses
-    /// [`CancellationToken::child_token`]; when this guard triggers
-    /// [`MonitorLifecycle::drop`], the monitor exits its loop.
-    ///
-    /// This field is never read by methods; it exists solely for ownership and
-    /// `Drop` order. `#[allow(dead_code)]` keeps the intent explicit for
-    /// reviewers—this is not dead code.
-    #[allow(dead_code)]
-    monitor_lifecycle: Arc<MonitorLifecycle>,
+    monitor_lifecycle: MonitorLifecycle,
 }
 
 impl OpcuaServerConnector {
@@ -142,23 +151,17 @@ impl OpcuaServerConnector {
     /// 1. Downcasts and validates the configuration (cheap, sync).
     /// 2. Validates the advertised-endpoint list and derives the
     ///    [`CertIntent`] (cheap, sync).
-    /// 3. **Off-loads** the entire PKI reconcile/generate/load pipeline to
-    ///    [`tokio::task::spawn_blocking`] — this is the work that may take
-    ///    O(seconds) on a fresh `app_id` because of RSA-2048 keygen.
+    /// 3. Runs the PKI reconcile/generate/load pipeline within a bounded
+    ///    `block_in_place` region so cancellation cannot orphan a mutation.
     /// 4. Materialises the connector-scoped resources (`NodeCache`,
     ///    publisher channel, inspector).
-    /// 5. **Spawns** the cert-expiry monitor on the plugin runtime, bound
-    ///    to a [`MonitorLifecycle`] RAII guard so the task is cancelled
-    ///    automatically when the connector is dropped.
+    /// 5. Spawns the cert-expiry monitor on the plugin runtime and retains its
+    ///    join handle until explicit connector shutdown.
     ///
     /// # Cancellation
-    /// Cancel-safe at every `.await`:
-    /// - If we are aborted before `spawn_blocking` returns, the blocking
-    ///   task continues to completion in the background but its result is
-    ///   discarded (acceptable: PKI work is idempotent).
-    /// - If we are aborted after spawning the monitor, dropping the
-    ///   half-built connector also drops `MonitorLifecycle`, which cancels
-    ///   the monitor task cleanly.
+    /// Cancellation before the semaphore is acquired performs no PKI work.
+    /// Once the synchronous mutation starts it finishes before this future can
+    /// be cancelled. No `.await` occurs between monitor spawn and ownership.
     pub async fn from_init(ctx: NorthwardInitContext) -> NorthwardResult<Self> {
         let config = ctx
             .config
@@ -166,6 +169,7 @@ impl OpcuaServerConnector {
             .map_err(|_| NorthwardError::ConfigurationError {
                 message: "Failed to downcast to OpcuaServerPluginConfig".to_string(),
             })?;
+        config.validate_write_limits()?;
 
         // Validate the advertised-endpoint list and derive the certificate
         // intent. Failing here surfaces misconfiguration BEFORE the
@@ -179,39 +183,50 @@ impl OpcuaServerConnector {
         let app_name_for_cert = format!("NG-Gateway OPC UA Server (app {})", ctx.app_id);
         let app_id = ctx.app_id;
 
-        // Off-load the synchronous PKI reconcile/generate/load pipeline to
-        // the plugin's blocking pool. RSA-2048 keygen + X509 self-sign
-        // takes O(seconds) on weak hardware / debug builds; we MUST NOT
-        // hold a tokio worker for that duration.
-        //
-        // Subsequent calls (reconnects, restarts) hit the `KeepExisting`
-        // fast path and complete in milliseconds — but we still pay the
-        // (small) `spawn_blocking` overhead, which is negligible compared
-        // to the rest of the supervision lifecycle.
+        // `spawn_blocking` cannot be aborted once started. Its detached work
+        // could archive the same PKI files after a replacement constructor
+        // begins. `block_in_place` hands other work off the worker thread but
+        // keeps the mutation inside this construction task until completion.
+        let pki_permit =
+            PKI_BOOTSTRAP
+                .acquire()
+                .await
+                .map_err(|error| NorthwardError::RuntimeError {
+                    reason: format!("PKI bootstrap semaphore unavailable: {error}"),
+                })?;
+        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+            NorthwardError::RuntimeError {
+                reason: format!("OPC UA PKI bootstrap requires the plugin runtime: {error}"),
+            }
+        })?;
+        if !matches!(
+            runtime.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            return Err(NorthwardError::RuntimeError {
+                reason: "OPC UA PKI bootstrap requires a multithreaded plugin runtime".into(),
+            });
+        }
         let cert_summary = {
             let pki_dir = pki_dir.clone();
             let product_uri = config.product_uri.clone();
+            let trusted_client_certs = config.trusted_client_certs.clone();
             let warn_days = config.cert_expiry_warn_days;
             let intent = intent.clone();
-            tokio::task::spawn_blocking(move || {
-                pki::prepare_for_runtime(
+            tokio::task::block_in_place(move || {
+                let summary = pki::prepare_for_runtime(
                     &pki_dir,
                     &app_name_for_cert,
                     &product_uri,
                     &intent,
                     warn_days,
                     app_id,
-                )
-            })
-            .await
-            .map_err(|join_err| NorthwardError::RuntimeError {
-                reason: if join_err.is_panic() {
-                    format!("PKI bootstrap task panicked: {join_err}")
-                } else {
-                    format!("PKI bootstrap task cancelled: {join_err}")
-                },
-            })??
+                )?;
+                materialize_trusted_client_certs(&pki_dir, &trusted_client_certs)?;
+                Ok::<_, NorthwardError>(summary)
+            })?
         };
+        drop(pki_permit);
 
         let node_cache = Arc::new(NodeCache::new());
         let (publisher, subscriber) = publication::channel();
@@ -222,9 +237,14 @@ impl OpcuaServerConnector {
             subscriber,
         ));
 
-        // Spawn the cert-expiry monitor right here. The lifecycle guard
-        // cancels the parent token on `Drop`, which propagates to the
-        // child token held by the spawned task.
+        let write_dispatch = Arc::new(WriteDispatcher::new(
+            Arc::clone(&config),
+            Arc::clone(&ctx.runtime),
+            Arc::clone(&node_cache),
+            ctx.events_tx,
+        )?);
+
+        // There are no fallible operations or awaits after spawning this task.
         let monitor_token = CancellationToken::new();
         let monitor_span = tracing::info_span!(
             target: log_fields::TARGET_PLUGIN,
@@ -233,7 +253,7 @@ impl OpcuaServerConnector {
             plugin_type = "opcua-server",
             app_id = i64::from(app_id),
         );
-        tokio::spawn(
+        let monitor_task = tokio::spawn(
             pki::run_expiry_monitor(
                 pki_dir.clone(),
                 config.application_uri.clone(),
@@ -248,15 +268,17 @@ impl OpcuaServerConnector {
             config,
             runtime: ctx.runtime,
             app_id,
-            events_tx: ctx.events_tx,
+            write_dispatch,
             node_cache,
             publisher,
             inspector,
             pki_dir,
+            cert_intent: intent,
             cert_summary: Arc::new(cert_summary),
-            monitor_lifecycle: Arc::new(MonitorLifecycle {
+            monitor_lifecycle: MonitorLifecycle {
                 token: monitor_token,
-            }),
+                completion: Mutex::new(MonitorCompletion::Running(monitor_task)),
+            },
         })
     }
 }
@@ -279,7 +301,7 @@ impl Connector for OpcuaServerConnector {
         &self,
         ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
-        let _enter = ctx.span.enter();
+        let connect_span_guard = ctx.span.enter();
         let t0 = Instant::now();
         info!(
             target: log_fields::TARGET_PLUGIN,
@@ -305,20 +327,14 @@ impl Connector for OpcuaServerConnector {
             Arc::clone(&self.node_cache),
             node_build_tx,
             update_tx,
-            Arc::new(WriteDispatcher::new(
-                Arc::clone(&self.config),
-                Arc::clone(&self.runtime),
-                Arc::clone(&self.node_cache),
-                self.events_tx.clone(),
-            )),
+            Arc::clone(&self.write_dispatch),
         ));
 
         let t_server = Instant::now();
+        drop(connect_span_guard);
         let server = OpcuaServerRuntime::start(OpcuaServerRuntimeStartParams {
             app_id: self.app_id,
             config: Arc::clone(&self.config),
-            runtime: Arc::clone(&self.runtime),
-            node_cache: Arc::clone(&self.node_cache),
             write_dispatch: Arc::clone(&handle.write_dispatch),
             cert_summary: Arc::clone(&self.cert_summary),
             pki_dir: self.pki_dir.clone(),
@@ -326,6 +342,7 @@ impl Connector for OpcuaServerConnector {
         })
         .await?;
 
+        let ready_span_guard = ctx.span.enter();
         info!(
             target: log_fields::TARGET_PLUGIN,
             attempt = ctx.attempt,
@@ -336,8 +353,10 @@ impl Connector for OpcuaServerConnector {
             total_connect_ms = t0.elapsed().as_millis() as u64,
             "opcua-server connect: runtime ready"
         );
+        drop(ready_span_guard);
 
         Ok(OpcuaServerSession::new(
+            self.app_id,
             handle,
             server,
             node_build_rx,
@@ -346,13 +365,32 @@ impl Connector for OpcuaServerConnector {
         ))
     }
 
+    async fn shutdown(&self) -> NorthwardResult<()> {
+        self.monitor_lifecycle.shutdown().await
+    }
+
     async fn invoke_capability(
         &self,
         capability_id: &str,
         request: serde_json::Value,
     ) -> NorthwardResult<serde_json::Value> {
         match capability_id {
-            CAPABILITY_INSPECTOR_V1 => self.inspector.handle(request).await,
+            CAPABILITY_INSPECTOR_BOOT => self.inspector.handle(request).await,
+            CAPABILITY_PUBLIC_CERTIFICATE_BOOT if request.is_null() => {
+                let certificate = pki::read_public_certificate(
+                    &self.pki_dir,
+                    &self.cert_summary,
+                    &self.cert_intent,
+                    self.config.cert_expiry_warn_days,
+                )
+                .await?;
+                serde_json::to_value(certificate).map_err(|error| NorthwardError::RuntimeError {
+                    reason: format!("public certificate response cannot be encoded: {error}"),
+                })
+            }
+            CAPABILITY_PUBLIC_CERTIFICATE_BOOT => Err(NorthwardError::ConfigurationError {
+                message: "public certificate capability expects a null request".into(),
+            }),
             other => Err(NorthwardError::CapabilityNotSupported {
                 capability_id: other.to_string(),
             }),
@@ -361,12 +399,81 @@ impl Connector for OpcuaServerConnector {
 
     fn classify_error(
         &self,
-        _phase: FailurePhase,
+        _: FailurePhase,
         err: &<Self::Session as Session>::Error,
     ) -> FailureKind {
         match err {
+            NorthwardError::ShutdownIncomplete { .. } => FailureKind::ShutdownIncomplete,
             NorthwardError::ConfigurationError { .. } => FailureKind::Fatal,
             _ => FailureKind::Retryable,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MonitorCompletion, MonitorLifecycle};
+    use tokio::{
+        sync::Mutex,
+        time::{timeout, Duration},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn monitor_shutdown_retains_join_after_caller_cancellation(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let token = CancellationToken::new();
+        let child = token.child_token();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let task_release = std::sync::Arc::clone(&release);
+        let task = tokio::spawn(async move {
+            let _ = started.send(());
+            child.cancelled().await;
+            if let Ok(permit) = task_release.acquire().await {
+                permit.forget();
+            }
+        });
+        ready.await?;
+        let lifecycle = std::sync::Arc::new(MonitorLifecycle {
+            token,
+            completion: Mutex::new(MonitorCompletion::Running(task)),
+        });
+        let waiter_lifecycle = std::sync::Arc::clone(&lifecycle);
+        let waiter = tokio::spawn(async move { waiter_lifecycle.shutdown().await });
+        timeout(Duration::from_secs(1), lifecycle.token.cancelled()).await?;
+        waiter.abort();
+        assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
+        assert!(timeout(Duration::from_millis(20), lifecycle.shutdown())
+            .await
+            .is_err());
+        release.add_permits(1);
+        timeout(Duration::from_secs(1), lifecycle.shutdown()).await??;
+        lifecycle.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monitor_join_failure_is_sticky() {
+        let lifecycle = MonitorLifecycle {
+            token: CancellationToken::new(),
+            completion: Mutex::new(MonitorCompletion::Running(tokio::spawn(async {
+                panic!("fixture monitor failed");
+            }))),
+        };
+        let first = lifecycle
+            .shutdown()
+            .await
+            .err()
+            .map(|error| error.to_string());
+        let second = lifecycle
+            .shutdown()
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert!(first
+            .as_deref()
+            .is_some_and(|error| error.contains("fixture monitor failed")));
+        assert_eq!(first, second);
     }
 }

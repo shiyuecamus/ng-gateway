@@ -28,8 +28,9 @@ class NgGateway < Formula
     # - Homebrew MUST stage into that directory so buildpath contains:
     #   - gateway.toml
     #   - bin/ng-gateway-bin
-    odie "Invalid tarball layout: missing gateway.toml or bin/ng-gateway-bin in buildpath" unless
-      (buildpath/"gateway.toml").exist? && (buildpath/"bin/ng-gateway-bin").exist?
+    odie "Invalid tarball layout: missing gateway.toml, gateway binary or pinned XSD backend" unless
+      (buildpath/"gateway.toml").exist? && (buildpath/"bin/ng-gateway-bin").exist? &&
+      (buildpath/"libexec/xmllint").exist? && (buildpath/"libexec/xsd-validator-manifest.json").exist?
 
     libexec.install Dir["*"]
 
@@ -38,9 +39,10 @@ class NgGateway < Formula
 
     # Copy default config + bundled resources into runtime dir on first install.
     # Users can edit files under var/ without being overwritten by upgrades.
-    (runtime_dir/"gateway.toml").write (libexec/"gateway.toml").read unless (runtime_dir/"gateway.toml").exist?
+    default_config = (libexec/"gateway.toml").read.gsub("{{XSD_VALIDATOR_PATH}}", "#{libexec}/libexec/xmllint")
+    (runtime_dir/"gateway.toml").write default_config unless (runtime_dir/"gateway.toml").exist?
 
-    # SQLite database is created automatically on first start (auto_create + migrations).
+    # SQLite database is created automatically from the boot baseline on first start.
     # We only ensure the default data directory exists for the default config:
     # - data dir is `./data` (relative to runtime_dir)
     (runtime_dir/"data").mkpath
@@ -126,4 +128,3 @@ class NgGateway < Formula
     assert_match "NG Gateway", shell_output("#{opt_bin}/ng-gateway --help", 0)
   end
 end
-

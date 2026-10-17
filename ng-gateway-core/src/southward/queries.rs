@@ -10,7 +10,10 @@ use super::{
 use chrono::{DateTime, Utc};
 use dashmap::mapref::one::Ref;
 use ng_gateway_models::core::metrics::DeviceStatsSnapshot;
-use ng_gateway_sdk::{PointMeta, RuntimePoint, Status};
+use ng_gateway_sdk::{
+    northward::model::PointMeta,
+    southward::{types::Status, RuntimePoint},
+};
 use std::{collections::HashSet, sync::Arc};
 
 impl NGSouthwardManager {

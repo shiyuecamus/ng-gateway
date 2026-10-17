@@ -4,8 +4,9 @@ use crate::session::{
 };
 use opcua_crypto::random;
 use opcua_nodes::ParsedContentFilter;
+use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
-    AttributeId, ByteString, ExpandedNodeId, NodeTypeDescription, NumericRange, ParsingResult,
+    AttributeId, ByteString, ExpandedNodeId, NodeTypeDescription, ParsingResult,
     QueryDataDescription, QueryDataSet, RelativePath, StatusCode,
 };
 
@@ -39,7 +40,11 @@ impl ParsedQueryDataDescription {
         Ok(Self {
             relative_path: desc.relative_path,
             attribute_id,
-            index_range: desc.index_range,
+            index_range: desc
+                .index_range
+                .as_ref()
+                .parse::<NumericRange>()
+                .map_err(StatusCode::from)?,
         })
     }
 }

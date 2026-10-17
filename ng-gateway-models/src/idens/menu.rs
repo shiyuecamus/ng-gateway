@@ -1,3 +1,4 @@
+use super::pk_auto;
 use crate::{
     domain::prelude::NewMenuWithId,
     enums::{common::Status, menu::MenuType},
@@ -7,8 +8,9 @@ use crate::{
     DEFAULT_ROOT_TREE_ID,
 };
 use ng_gateway_macros::SeedableInitializer;
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, SeedableInitializer)]
 #[seedable(meta(
@@ -42,7 +44,6 @@ pub enum Menu {
 fn create_menu_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Menu::Table)
-        .if_not_exists()
         .col(pk_auto(Menu::Id))
         .col(
             ColumnDef::new(Menu::Name)

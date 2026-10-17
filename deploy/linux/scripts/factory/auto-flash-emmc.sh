@@ -21,7 +21,7 @@ set -euo pipefail
 #   sudo bash auto-flash-emmc.sh [--force]
 #
 # Image search path: /opt/ng-images/*.img.zst  (or .img.gz, .img)
-# The newest image (by filename sort) is selected automatically.
+# The selected image must carry the boot manifest and matching SHA-256 records.
 
 SCRIPT_NAME="$(basename "$0")"
 LOG_TAG="[auto-flash]"
@@ -189,7 +189,6 @@ log ""
 log "Searching for golden image in ${IMAGE_DIR}/..."
 
 IMAGE_FILE=""
-MANIFEST_FILE=""
 
 # Priority: .img.zst > .img.gz > .img — pick the newest by name sort.
 for ext in img.zst img.gz img; do
@@ -207,31 +206,19 @@ IMAGE_SIZE=$(stat -c%s "${IMAGE_FILE}" 2>/dev/null || stat -f%z "${IMAGE_FILE}" 
 log "Image size:            $(( IMAGE_SIZE / 1048576 )) MB"
 
 # Locate manifest and sha256 alongside the image.
-IMAGE_BASE="${IMAGE_FILE}"
-IMAGE_BASE="${IMAGE_BASE%.zst}"
-IMAGE_BASE="${IMAGE_BASE%.gz}"
-IMAGE_BASE="${IMAGE_BASE%.img}"
-[[ -f "${IMAGE_BASE}.manifest.json" ]] && MANIFEST_FILE="${IMAGE_BASE}.manifest.json"
+MANIFEST_FILE="$(boot_manifest_path "${IMAGE_FILE}")"
 
 # ─────────────────────────────────────────────
 # Step 4: Verify checksum
 # ─────────────────────────────────────────────
 
-SHA256_FILE="${IMAGE_FILE}.sha256"
-if [[ -f "${SHA256_FILE}" ]]; then
-  log ""
-  log "Verifying SHA256 checksum..."
-  EXPECTED=$(awk '{print $1}' "${SHA256_FILE}")
-  ACTUAL=$(sha256sum "${IMAGE_FILE}" | awk '{print $1}')
-  if [[ "${EXPECTED}" == "${ACTUAL}" ]]; then
-    log "  Checksum OK: ${ACTUAL}"
-  else
-    signal_failure
-    die "Checksum MISMATCH! Expected: ${EXPECTED}  Actual: ${ACTUAL}"
-  fi
-else
-  warn "No .sha256 file found — skipping checksum verification"
+if ! (verify_boot_image_artifact "${IMAGE_FILE}" "${MANIFEST_FILE}"); then
+  signal_failure
+  die "Boot image verification failed"
 fi
+log "Boot manifest and SHA-256 verified"
+ROOT_PARTNUM=$(jq -er '.root_partnum' "${MANIFEST_FILE}")
+SUNXI_NEEDED=$(jq -r '.sunxi_bootloader // false' "${MANIFEST_FILE}")
 
 # ─────────────────────────────────────────────
 # Step 5: Flash image to eMMC
@@ -265,12 +252,6 @@ log "  Flash completed in ${FLASH_DURATION}s"
 # ─────────────────────────────────────────────
 # Step 6: Reinforce Allwinner bootloader
 # ─────────────────────────────────────────────
-
-SUNXI_NEEDED="false"
-
-if [[ -n "${MANIFEST_FILE}" ]] && command -v jq >/dev/null 2>&1; then
-  SUNXI_NEEDED=$(jq -r '.sunxi_bootloader // false' "${MANIFEST_FILE}" 2>/dev/null || echo "false")
-fi
 
 if [[ "${SUNXI_NEEDED}" != "true" ]]; then
   # Fall back to platform / device detection.
@@ -309,13 +290,6 @@ partprobe "${EMMC_DEVICE}" 2>/dev/null || true
 sleep 1
 
 # Quick fsck on rootfs.
-ROOT_PARTNUM=""
-if [[ -n "${MANIFEST_FILE}" ]] && command -v jq >/dev/null 2>&1; then
-  ROOT_PARTNUM=$(jq -r '.root_partnum // empty' "${MANIFEST_FILE}" 2>/dev/null || true)
-fi
-if [[ -z "${ROOT_PARTNUM}" ]] && detect_disk_layout "${EMMC_DEVICE}" 2>/dev/null; then
-  ROOT_PARTNUM="${_DL_ROOT_PARTNUM}"
-fi
 
 if [[ -n "${ROOT_PARTNUM}" ]]; then
   ROOT_PART=$(partition_path "${EMMC_DEVICE}" "${ROOT_PARTNUM}")

@@ -1,10 +1,9 @@
-use crate::{
-    types::{DataBits, Dl645FunctionCode, Dl645Parity, StopBits},
-    Dl645Version,
-};
+use crate::types::{DataBits, Dl645FunctionCode, Dl645Parity, Dl645Version, StopBits};
 use ng_gateway_sdk::{
-    ui_text, DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, UiProps, Union,
-    UnionCase,
+    ui_schema::{
+        DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, Union, UnionCase,
+    },
+    ui_text,
 };
 use serde_json::json;
 
@@ -252,35 +251,37 @@ fn build_channel_nodes() -> Vec<Node> {
             ],
         }),
         // Advanced settings
-        Node::Group(ng_gateway_sdk::Group {
+        Node::Group(ng_gateway_sdk::ui_schema::Group {
             id: "advanced".into(),
             label: ui_text!(en = "Advanced Settings", zh = "高级设置"),
             description: None,
             collapsible: true,
             order: Some(6),
             children: vec![
-                Node::Field(Box::new(Field {
-                    path: "maxTimeouts".into(),
-                    label: ui_text!(
-                        en = "Max Timeouts",
-                        zh = "最大超时数"
-                    ),
-                    data_type: UiDataType::Integer,
-                    default_value: Some(json!(3)),
-                    order: Some(4),
-                    ui: Some(UiProps {
-                        help: Some(ui_text!(
-                            en = "Continuous timeouts exceeding this value will automatically trigger a reconnection",
-                            zh = "连续超时超过此数值将会自动触发重连"
-                        )),
-                        ..Default::default()
-                    }),
-                    rules: Some(Rules {
-                        min: Some(RuleValue::Value(0.0)),
-                        ..Default::default()
-                    }),
-                    when: None,
-                })),
+                resource_field(
+                    "maxResponseFrames",
+                    ui_text!(en = "Logical Response Frames", zh = "逻辑响应帧数上限"),
+                    8,
+                    256,
+                ),
+                resource_field(
+                    "maxResponseBytes",
+                    ui_text!(en = "Logical Value Bytes", zh = "逻辑响应字节上限"),
+                    1600,
+                    51200,
+                ),
+                resource_field(
+                    "maxNoiseBytes",
+                    ui_text!(en = "Discarded Noise Bytes", zh = "累计噪声字节上限"),
+                    1024,
+                    65536,
+                ),
+                resource_field(
+                    "maxPendingRequests",
+                    ui_text!(en = "Pending Bus Requests", zh = "总线等待请求数上限"),
+                    32,
+                    1024,
+                ),
                 Node::Field(Box::new(Field {
                     path: "wakeupPreamble".into(),
                     label: ui_text!(en = "Wakeup Preamble", zh = "前置唤醒码"),
@@ -337,10 +338,10 @@ fn build_device_nodes() -> Vec<Node> {
                     message: Some(ui_text!(en = "Password is required", zh = "密码是必填项")),
                 }),
                 pattern: Some(RuleValue::WithMessage {
-                    value: "^[0-9A-Fa-f]{1,16}$".to_string(),
+                    value: "^[0-9A-Fa-f]{8}$".to_string(),
                     message: Some(ui_text!(
-                        en = "Password must be hex digits",
-                        zh = "密码必须是十六进制数字"
+                        en = "Password requires PA/P0/P1/P2 as eight hex digits in transmission order",
+                        zh = "密码须按PA/P0/P1/P2传输顺序填写8位十六进制数字"
                     )),
                 }),
                 ..Default::default()
@@ -356,10 +357,10 @@ fn build_device_nodes() -> Vec<Node> {
             ui: None,
             rules: Some(Rules {
                 pattern: Some(RuleValue::WithMessage {
-                    value: "^[0-9A-Fa-f]{1,16}$".to_string(),
+                    value: "^[0-9A-Fa-f]{8}$".to_string(),
                     message: Some(ui_text!(
-                        en = "Operator code must be hex digits",
-                        zh = "操作员代码必须是十六进制数字"
+                        en = "Operator code requires C0/C1/C2/C3 as eight hex digits",
+                        zh = "操作员代码须按C0/C1/C2/C3顺序填写8位十六进制数字"
                     )),
                 }),
                 ..Default::default()
@@ -384,10 +385,10 @@ fn build_point_nodes() -> Vec<Node> {
                     message: Some(ui_text!(en = "DI is required", zh = "DI 是必填项")),
                 }),
                 pattern: Some(RuleValue::WithMessage {
-                    value: "^[0-9A-Fa-f]{8}$".to_string(),
+                    value: "^(?:[0-9A-Fa-f]{4}|[0-9A-Fa-f]{8})$".to_string(),
                     message: Some(ui_text!(
-                        en = "DI must be 8 hex characters",
-                        zh = "DI 必须为 8 位十六进制数"
+                        en = "DI must be 4 or 8 hex characters",
+                        zh = "DI 必须为 4 或 8 位十六进制数"
                     )),
                 }),
                 ..Default::default()
@@ -400,6 +401,25 @@ fn build_point_nodes() -> Vec<Node> {
             data_type: UiDataType::Integer,
             default_value: Some(json!(2)),
             order: Some(2),
+            ui: None,
+            rules: None,
+            when: None,
+        })),
+        resource_field(
+            "bcdBytes",
+            ui_text!(
+                en = "Native BCD Bytes (Required for Numeric Writes)",
+                zh = "BCD字节数（数值写入必填）"
+            ),
+            4,
+            8,
+        ),
+        Node::Field(Box::new(Field {
+            path: "bcdSigned".into(),
+            label: ui_text!(en = "Native BCD Sign Bit", zh = "BCD最高字节包含符号位"),
+            data_type: UiDataType::Boolean,
+            default_value: Some(json!(false)),
+            order: Some(5),
             ui: None,
             rules: None,
             when: None,
@@ -419,20 +439,8 @@ fn build_action_nodes() -> Vec<Node> {
                         label: ui_text!(en = "Write Data", zh = "写数据"),
                     },
                     EnumItem {
-                        key: json!(Dl645FunctionCode::BroadcastTimeSync as i16),
-                        label: ui_text!(en = "Broadcast Time Sync", zh = "广播校时"),
-                    },
-                    EnumItem {
-                        key: json!(Dl645FunctionCode::WriteAddress as i16),
-                        label: ui_text!(en = "Write Address", zh = "写通信地址"),
-                    },
-                    EnumItem {
                         key: json!(Dl645FunctionCode::Freeze as i16),
                         label: ui_text!(en = "Freeze", zh = "冻结"),
-                    },
-                    EnumItem {
-                        key: json!(Dl645FunctionCode::UpdateBaudRate as i16),
-                        label: ui_text!(en = "Update Baud Rate", zh = "更改波特率"),
                     },
                     EnumItem {
                         key: json!(Dl645FunctionCode::ClearMaxDemand as i16),
@@ -448,7 +456,7 @@ fn build_action_nodes() -> Vec<Node> {
                     },
                 ],
             },
-            default_value: Some(json!(Dl645FunctionCode::ReadData as i16)),
+            default_value: Some(json!(Dl645FunctionCode::WriteData as i16)),
             order: Some(1),
             ui: None,
             rules: Some(Rules {
@@ -466,10 +474,10 @@ fn build_action_nodes() -> Vec<Node> {
             ui: None,
             rules: Some(Rules {
                 pattern: Some(RuleValue::WithMessage {
-                    value: "^[0-9A-Fa-f]{8}$".to_string(),
+                    value: "^(?:[0-9A-Fa-f]{4}|[0-9A-Fa-f]{8})$".to_string(),
                     message: Some(ui_text!(
-                        en = "DI must be 8 hex characters",
-                        zh = "DI 必须为 8 位十六进制数"
+                        en = "DI must be 4 or 8 hex characters",
+                        zh = "DI 必须为 4 或 8 位十六进制数"
                     )),
                 }),
                 ..Default::default()
@@ -486,5 +494,46 @@ fn build_action_nodes() -> Vec<Node> {
             rules: None,
             when: None,
         })),
+        resource_field(
+            "bcdBytes",
+            ui_text!(
+                en = "Native BCD Bytes (Required for Numeric Writes)",
+                zh = "BCD字节数（数值写入必填）"
+            ),
+            4,
+            8,
+        ),
+        Node::Field(Box::new(Field {
+            path: "bcdSigned".into(),
+            label: ui_text!(en = "Native BCD Sign Bit", zh = "BCD最高字节包含符号位"),
+            data_type: UiDataType::Boolean,
+            default_value: Some(json!(false)),
+            order: Some(5),
+            ui: None,
+            rules: None,
+            when: None,
+        })),
     ]
+}
+
+fn resource_field(
+    path: &str,
+    label: ng_gateway_sdk::ui_schema::UiText,
+    default: usize,
+    maximum: usize,
+) -> Node {
+    Node::Field(Box::new(Field {
+        path: path.into(),
+        label,
+        data_type: UiDataType::Integer,
+        default_value: Some(json!(default)),
+        order: None,
+        ui: None,
+        rules: Some(Rules {
+            min: Some(RuleValue::Value(1.0)),
+            max: Some(RuleValue::Value(maximum as f64)),
+            ..Default::default()
+        }),
+        when: None,
+    }))
 }

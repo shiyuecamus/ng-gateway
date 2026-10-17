@@ -4,16 +4,21 @@
 //! - `Iec104Connector`: implements SDK `Connector` and is constructed via `Iec104Connector::new(ctx)`.
 //! - `Iec104Session`: implements SDK `Session` lifecycle (init/run) and publishes `Iec104Handle`.
 use super::{
+    connection::{state::ConnectionConfig, Connection},
     handle::Iec104Handle,
-    protocol::session::{create_with_stream, SessionConfig},
     session::Iec104Session,
     types::Iec104Channel,
 };
 use ng_gateway_sdk::{
-    connect_tcp_metered_with_timeout,
-    supervision::{Connector, Session, SessionContext},
-    DriverError, DriverResult, FailureKind, FailurePhase, SouthwardInitContext,
-    SouthwardTransportMeter,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::SouthwardInitContext,
+        transport::{connect_tcp_metered_with_timeout, SouthwardTransportMeter},
+    },
+    supervision::{
+        protocol::{Connector, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -23,6 +28,7 @@ pub struct Iec104Connector {
     handle: Arc<Iec104Handle>,
     channel: Arc<Iec104Channel>,
     transport_meter: Arc<dyn SouthwardTransportMeter>,
+    targets: Arc<[crate::query::Target]>,
 }
 
 impl Iec104Connector {
@@ -35,14 +41,27 @@ impl Iec104Connector {
         let ca_to_snapshot = Iec104Handle::build_mappings(&ctx);
         let handle = Arc::new(Iec104Handle::new(
             Arc::clone(&channel),
-            Arc::clone(&ctx.publisher),
+            Arc::clone(&ctx.ingress),
             ca_to_snapshot,
         ));
 
+        let read_timeout =
+            std::time::Duration::from_millis(channel.connection_policy.read_timeout_ms);
+        if read_timeout.is_zero()
+            || std::time::Instant::now()
+                .checked_add(read_timeout)
+                .is_none()
+        {
+            return Err(DriverError::ConfigurationError(
+                "IEC104 read timeout must be positive and fit the monotonic clock range".into(),
+            ));
+        }
+        let targets = handle.interrogation_targets()?.into();
         Ok(Self {
             handle,
             channel,
             transport_meter: ctx.transport_meter,
+            targets,
         })
     }
 
@@ -55,9 +74,8 @@ impl Iec104Connector {
     }
 
     #[inline]
-    fn build_session_config(&self) -> SessionConfig {
-        SessionConfig {
-            connection_timeout_ms: self.channel.connection_policy.connect_timeout_ms,
+    fn build_session_config(&self) -> ConnectionConfig {
+        ConnectionConfig {
             t0_ms: self.channel.config.t0_ms as u64,
             t1_ms: self.channel.config.t1_ms as u64,
             t2_ms: self.channel.config.t2_ms as u64,
@@ -83,6 +101,19 @@ impl Connector for Iec104Connector {
     type Handle = Iec104Handle;
     type Session = Iec104Session;
 
+    fn driver_capabilities() -> &'static [ng_gateway_sdk::southward::capability::Definition] {
+        crate::query::DEFINITIONS
+    }
+
+    async fn invoke_driver_capability(
+        &self,
+        id: &str,
+        payload: bytes::Bytes,
+        context: ng_gateway_sdk::southward::capability::Context,
+    ) -> DriverResult<ng_gateway_sdk::southward::capability::Reply> {
+        self.handle.query(id, payload, context).await
+    }
+
     #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
@@ -101,7 +132,9 @@ impl Connector for Iec104Connector {
         let connect_fut = connect_tcp_metered_with_timeout(
             socket_addr,
             Arc::clone(&self.transport_meter),
-            config.connection_timeout_ms,
+            config
+                .t0_ms
+                .min(self.channel.connection_policy.connect_timeout_ms),
         );
 
         let stream = tokio::select! {
@@ -112,9 +145,7 @@ impl Connector for Iec104Connector {
         };
 
         let _ = stream.inner_ref().set_nodelay(config.tcp_nodelay);
-        let (proto_session, event_loop) = create_with_stream(socket_addr, config.clone(), stream);
-
-        let startup_actions = self.handle.build_startup_actions();
+        let (proto_session, event_loop) = Connection::with_stream(config.clone(), stream);
 
         Ok(Iec104Session {
             handle: Arc::clone(&self.handle),
@@ -123,7 +154,9 @@ impl Connector for Iec104Connector {
             event_loop: Some(event_loop),
             event_loop_cancel: None,
             event_loop_join: None,
-            startup_actions,
+            shutdown_failure: None,
+            targets: Arc::clone(&self.targets),
+            generation: None,
         })
     }
 

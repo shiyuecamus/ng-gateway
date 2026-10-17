@@ -5,7 +5,10 @@ use ng_gateway_models::{
     entities::prelude::{
         Relation, RelationColumn, Role, RoleActiveModel, RoleColumn, RoleModel, User, UserModel,
     },
-    enums::{common::EntityType, relation::RelationType},
+    enums::{
+        common::{EntityType, Status},
+        relation::RelationType,
+    },
 };
 use sea_orm::{
     prelude::Expr, sea_query::Query, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
@@ -110,6 +113,7 @@ impl RoleRepository {
     pub async fn find_user_role_infos(user_id: i32) -> StorageResult<Option<Vec<RoleInfo>>> {
         let db = get_db_connection().await?;
         let roles = Role::find()
+            .filter(RoleColumn::Status.eq(Status::Enabled))
             .filter(
                 RoleColumn::Id.in_subquery(
                     Query::select()

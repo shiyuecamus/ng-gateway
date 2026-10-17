@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// # Composition
 /// - **Persistence metadata**: fields taken from [`crate::domain::app::AppInfo`]
 ///   and [`crate::domain::plugin::PluginInfo`] (name, type, version).
-/// - **Live snapshot**: the `inspector:v1` capability payload
+/// - **Live snapshot**: the `inspector:boot` capability payload
 ///   ([`OpcuaServerRuntimeSnapshot`]), where the plugin is the sole authority
 ///   for OPC UA wire-format strings inside [`OpcuaServerRuntimeSnapshot::materialized`].
 ///

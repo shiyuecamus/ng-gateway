@@ -1,0 +1,23 @@
+//! Host-owned offline engineering, immutable assets and bounded validation jobs.
+
+mod assets;
+mod browse;
+mod capture;
+mod comparison;
+mod goose;
+mod goose_mapping;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod goose_publication_fixture;
+mod input;
+mod mapping;
+mod namespace;
+mod observed;
+pub(crate) mod publication;
+pub mod service;
+mod validator;
+mod value_type;
+mod view;
+
+#[cfg(test)]
+mod tests;

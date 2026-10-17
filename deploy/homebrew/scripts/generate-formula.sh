@@ -4,16 +4,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HB_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="${VERSION:-}"
+readonly VERSION="0.0.0-boot"
 URL_ARM64="${URL_ARM64:-${URL:-}}"
 SHA256_ARM64="${SHA256_ARM64:-${SHA256:-}}"
 URL_AMD64="${URL_AMD64:-${URL:-}}"
 SHA256_AMD64="${SHA256_AMD64:-${SHA256:-}}"
 
-if [[ -z "$VERSION" ]]; then
-  echo "错误: 缺少 VERSION，例如 VERSION=v1.2.3"
-  exit 1
-fi
 if [[ -z "$URL_ARM64" || -z "$URL_AMD64" ]]; then
   echo "错误: 缺少 URL（tarball 的可下载地址）。可用以下任一方式："
   echo "  - 同时提供 URL_ARM64 / URL_AMD64"
@@ -46,5 +42,4 @@ sed \
 
 mv "$tmp_out" "$out"
 echo "[ok] generated: ${out}"
-
 

@@ -18,11 +18,12 @@ use crate::{
         ServerContext, SyncSampler,
     },
 };
+use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
     AccessLevelExType, AccessRestrictionType, AttributeId, BrowseDirection, DataTypeId, DataValue,
-    DateTime, ExpandedNodeId, ExtensionObject, IdType, LocalizedText, NodeClass, NodeId,
-    NumericRange, ObjectId, ObjectTypeId, QualifiedName, ReferenceDescription, ReferenceTypeId,
-    RolePermissionType, StatusCode, TimestampsToReturn, VariableTypeId, Variant,
+    DateTime, ExpandedNodeId, ExtensionObject, IdType, LocalizedText, NodeClass, NodeId, ObjectId,
+    ObjectTypeId, QualifiedName, ReferenceDescription, ReferenceTypeId, RolePermissionType,
+    StatusCode, TimestampsToReturn, VariableTypeId, Variant,
 };
 
 /// Node manager handling nodes in the server hierarchy that are not part of the

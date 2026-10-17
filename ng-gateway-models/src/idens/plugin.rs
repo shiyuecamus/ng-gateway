@@ -1,3 +1,4 @@
+use super::pk_auto;
 use crate::{
     domain::prelude::NewPlugin,
     enums::common::{OsArch, OsType, SourceType},
@@ -6,8 +7,9 @@ use crate::{
     },
 };
 use ng_gateway_macros::SeedableInitializer;
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, SeedableInitializer)]
 #[allow(clippy::enum_variant_names)]
@@ -26,7 +28,7 @@ pub enum Plugin {
     PluginType,
     Source,
     Version,
-    ApiVersion,
+    BootContract,
     SdkVersion,
     OsType,
     OsArch,
@@ -41,7 +43,6 @@ pub enum Plugin {
 fn create_plugin_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Plugin::Table)
-        .if_not_exists()
         .col(pk_auto(Plugin::Id))
         .col(
             ColumnDef::new(Plugin::Name)
@@ -74,10 +75,11 @@ fn create_plugin_table(_: DatabaseBackend) -> TableCreateStatement {
                 .comment("Version"),
         )
         .col(
-            ColumnDef::new(Plugin::ApiVersion)
-                .unsigned()
+            ColumnDef::new(Plugin::BootContract)
+                .string_len(16)
                 .not_null()
-                .comment("API version"),
+                .check(Expr::col(Plugin::BootContract).eq("boot"))
+                .comment("Boot contract"),
         )
         .col(
             ColumnDef::new(Plugin::SdkVersion)
@@ -141,22 +143,19 @@ fn create_plugin_table(_: DatabaseBackend) -> TableCreateStatement {
 fn create_plugin_indexes(_: DatabaseBackend) -> Option<Vec<IndexCreateStatement>> {
     Some(vec![
         Index::create()
-            .name("idx_nw_plugin_type")
+            .name("ux_nw_plugin_type_version_platform")
             .table(Plugin::Table)
             .col(Plugin::PluginType)
+            .col(Plugin::Version)
+            .col(Plugin::OsType)
+            .col(Plugin::OsArch)
+            .unique()
             .to_owned(),
         Index::create()
             .name("idx_nw_plugin_arch")
             .table(Plugin::Table)
             .col(Plugin::OsType)
             .col(Plugin::OsArch)
-            .to_owned(),
-        Index::create()
-            .name("ux_nw_plugin_name_version")
-            .table(Plugin::Table)
-            .col(Plugin::Name)
-            .col(Plugin::Version)
-            .unique()
             .to_owned(),
     ])
 }

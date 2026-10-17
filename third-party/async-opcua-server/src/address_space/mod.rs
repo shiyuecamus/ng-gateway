@@ -509,10 +509,11 @@ mod tests {
         ObjectTypeBuilder, Variable, VariableBuilder,
     };
     use opcua_nodes::{DefaultTypeTree, NamespaceMap, TypeTree};
+    use opcua_types::numeric_range::NumericRange;
     use opcua_types::{
-        argument::Argument, Array, BrowseDirection, DataTypeId, LocalizedText, NodeClass, NodeId,
-        NumericRange, ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId, TimestampsToReturn,
-        UAString, Variant, VariantScalarTypeId,
+        argument::Argument, BrowseDirection, DataTypeId, LocalizedText, NodeClass, NodeId,
+        ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId, TimestampsToReturn, UAString,
+        Variant,
     };
 
     use super::AddressSpace;
@@ -888,11 +889,12 @@ mod tests {
     #[test]
     fn array_as_variable() {
         // 1 dimensional array with 100 element
-        let values = (0..100).map(Variant::Int32).collect::<Vec<Variant>>();
+        let values = (0..100_i32).collect::<Vec<_>>();
 
         // Get the variable node back from the address space, ensure that the ValueRank and ArrayDimensions are correct
         let node_id = NodeId::new(2, 1);
-        let v = Variable::new(&node_id, "x", "x", (VariantScalarTypeId::Int32, values));
+        let value = Variant::from(values);
+        let v = Variable::new(&node_id, "x", "x", value);
 
         let value_rank = v.value_rank();
         assert_eq!(value_rank, 1);
@@ -906,9 +908,9 @@ mod tests {
     fn multi_dimension_array_as_variable() {
         // 2 dimensional array with 10x10 elements
 
-        let values = (0..100).map(Variant::Int32).collect::<Vec<Variant>>();
-        let mda = Array::new_multi(VariantScalarTypeId::Int32, values, vec![10u32, 10u32]).unwrap();
-        assert!(mda.is_valid());
+        let values = (0..100_i32).collect::<Vec<_>>();
+        let mda = Variant::try_from((values, vec![10_u32, 10_u32]))
+            .expect("valid 10 by 10 Int32 matrix fixture");
 
         // Get the variable node back from the address space, ensure that the ValueRank and ArrayDimensions are correct
         let node_id = NodeId::new(2, 1);
@@ -1038,7 +1040,7 @@ mod tests {
         assert_eq!(
             v.value(
                 TimestampsToReturn::Neither,
-                &NumericRange::None,
+                &NumericRange::default(),
                 &opcua_types::DataEncoding::Binary,
                 0.0
             )
@@ -1121,26 +1123,31 @@ mod tests {
             let v = v
                 .value(
                     TimestampsToReturn::Neither,
-                    &NumericRange::None,
+                    &NumericRange::default(),
                     &opcua_types::DataEncoding::Binary,
                     0.0,
                 )
                 .value
                 .unwrap();
             if let Variant::Array(array) = v {
-                let v = array.values;
-                assert_eq!(v.len(), 1);
-                let v = v.first().unwrap().clone();
-                if let Variant::ExtensionObject(v) = v {
+                if let opcua_types::array::values::Values::ExtensionObject(values) = array.values()
+                {
+                    assert_eq!(values.len(), 1);
                     // deserialize the Argument here
-                    let argument = v.inner_as::<Argument>().unwrap();
+                    let argument = values
+                        .first()
+                        .and_then(|value| value.inner_as::<Argument>())
+                        .expect("single native Argument extension object fixture");
                     assert_eq!(argument.name, UAString::from("Result"));
                     assert_eq!(argument.data_type, DataTypeId::String);
                     assert_eq!(argument.value_rank, -1);
                     assert_eq!(argument.array_dimensions, None);
                     assert_eq!(argument.description, LocalizedText::null());
                 } else {
-                    panic!("Variant was expected to be extension object, was {v:?}");
+                    panic!(
+                        "Expected an ExtensionObject array, got {:?}",
+                        array.values()
+                    );
                 }
             } else {
                 panic!("Variant was expected to be array, was {v:?}");

@@ -1,442 +1,1083 @@
-//! Southward topology initialization.
+//! Strict configuration validation and fenced channel-generation activation.
 //!
-//! This module owns the topology bootstrap paths for `NGSouthwardManager`:
-//! - initialize channels with full topology context (devices/points/actions)
-//! - populate runtime indexes from assembled topology
-//! - create channel driver instances with correct init contexts
-//!
-//! # Performance notes
-//! - Topology initialization is control-plane; allocations are acceptable but should still be bounded.
-//! - The per-channel initialization is run concurrently, while per-channel device/point/action conversion
-//!   is kept sequential to reuse `DriverFactory` and reduce contention.
+//! Validation is synchronous and performs no driver initialization. A gateway
+//! coordinator commits desired state, revokes and stops every affected channel,
+//! prepares drivers, installs the complete batch, then awaits real readiness.
 
 use super::{
-    super::southward::{ChannelInitEntry, DeviceInitTriple, SouthwardDataBus},
+    bus::SouthwardDataBus,
+    ingress::ChannelSampleIngress,
     observer::{ChannelBoundTransportMeter, SouthwardChannelObserverFactory},
-    publisher::MpscNorthwardPublisher,
-    ChannelInstance, DeviceInstance, NGSouthwardManager,
+    ChannelInstance, DeviceInitTriple, DeviceInstance, NGSouthwardManager,
 };
+use crate::lifecycle::StartPolicy;
 use chrono::Utc;
-use futures::stream::{self, StreamExt};
-use ng_gateway_common::metrics::southward::SouthwardChannelMetricHandles;
-use ng_gateway_error::{NGError, NGResult};
+use dashmap::{mapref::entry::Entry, DashMap};
+use ng_gateway_error::{material::MaterialError, NGError, NGResult};
 use ng_gateway_models::entities::prelude::ChannelModel;
 use ng_gateway_sdk::{
-    ConnectionState, DeviceState, Driver, Phase, RuntimeAction, RuntimeChannel, RuntimeDevice,
-    RuntimePoint, SouthwardInitContext,
-};
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+    southward::{
+        model::SouthwardInitContext,
+        types::{DeviceState, Status},
+        Driver, DriverFactory, RuntimeAction, RuntimeChannel, RuntimeDelta, RuntimeDevice,
+        RuntimePoint,
     },
+    supervision::state::{ConnectionState, FailureKind, FailurePhase, FailureReport, Phase},
 };
-use tracing::{error, info};
+use std::{collections::HashSet, sync::Arc};
+
+/// Runtime ownership survives the activation coordinator's cancellation.
+pub(crate) enum ChannelCandidateState {
+    /// Factory creation has not returned an owned driver yet.
+    Preparing,
+    /// A created driver remains owned until installed or its shutdown is confirmed.
+    Owned {
+        instance: Box<ChannelInstance>,
+        quarantined: bool,
+    },
+}
+
+/// Exactly one reservation exists per configured channel and activation attempt.
+/// Dropping a prepared batch fences its candidate without losing driver ownership.
+struct CandidateReservation {
+    channel_id: i32,
+    registry: Arc<DashMap<i32, ChannelCandidateState>>,
+    released: bool,
+}
+
+impl CandidateReservation {
+    fn acquire(
+        channel_id: i32,
+        registry: &Arc<DashMap<i32, ChannelCandidateState>>,
+    ) -> NGResult<Self> {
+        match registry.entry(channel_id) {
+            Entry::Occupied(_) => Err(NGError::ShutdownError(format!(
+                "Channel {channel_id} still owns a prepared or quarantined candidate"
+            ))),
+            Entry::Vacant(entry) => {
+                entry.insert(ChannelCandidateState::Preparing);
+                Ok(Self {
+                    channel_id,
+                    registry: Arc::clone(registry),
+                    released: false,
+                })
+            }
+        }
+    }
+
+    fn retain(&self, instance: &ChannelInstance) {
+        self.registry.insert(
+            self.channel_id,
+            ChannelCandidateState::Owned {
+                instance: Box::new(instance.clone()),
+                quarantined: false,
+            },
+        );
+    }
+
+    fn release(&mut self) {
+        self.registry.remove(&self.channel_id);
+        self.released = true;
+    }
+}
+
+impl Drop for CandidateReservation {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        match self.registry.entry(self.channel_id) {
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                ChannelCandidateState::Preparing => {
+                    entry.remove();
+                }
+                ChannelCandidateState::Owned { quarantined, .. } => *quarantined = true,
+            },
+            Entry::Vacant(_) => {}
+        }
+    }
+}
+
+struct ValidatedDeviceConfiguration {
+    device: Arc<dyn RuntimeDevice>,
+    points: Vec<Arc<dyn RuntimePoint>>,
+    actions: Vec<Arc<dyn RuntimeAction>>,
+}
+
+/// Purely converted configuration. No driver has been created or connected.
+pub(crate) struct ValidatedChannelConfiguration {
+    factory: Arc<dyn DriverFactory>,
+    prepared: Option<ng_gateway_sdk::southward::preparation::Prepared>,
+    artifact: ng_gateway_models::domain::driver::DriverArtifactIdentity,
+    channel: Arc<dyn RuntimeChannel>,
+    devices: Vec<ValidatedDeviceConfiguration>,
+}
+
+impl ValidatedChannelConfiguration {
+    /// Attach only resources whose immutable policy exactly matches the converted topology.
+    pub(crate) fn attach_materials(
+        &mut self,
+        value: Option<ng_gateway_sdk::southward::preparation::Prepared>,
+    ) -> NGResult<()> {
+        let required = self
+            .factory
+            .preparation_bytes(self.channel.as_ref())
+            .map_err(driver_error)?;
+        match &value {
+            Some(value) if required > 0 && value.resources().accepts(self.channel.as_ref()) => {}
+            None if required == 0 => {}
+            _ => {
+                return Err(invalid(
+                    "compiled resources do not match committed channel material policy",
+                ))
+            }
+        }
+        self.prepared = value;
+        Ok(())
+    }
+    /// Channel whose desired configuration this value represents.
+    pub(crate) fn channel_id(&self) -> i32 {
+        self.channel.id()
+    }
+}
+
+/// A new inactive binding, ready for installation after old sources stop.
+pub(crate) struct PreparedChannelActivation {
+    instance: ChannelInstance,
+    devices: Vec<ValidatedDeviceConfiguration>,
+    reservation: CandidateReservation,
+}
+
+impl PreparedChannelActivation {
+    /// Channel that will be replaced by this prepared generation.
+    pub(crate) fn channel_id(&self) -> i32 {
+        self.instance.config.id()
+    }
+}
+
+/// A batch whose stopped-source and identity checks have all succeeded.
+pub(crate) struct ValidatedChannelInstallation {
+    channels: Vec<PreparedChannelActivation>,
+}
+
+/// Failed preflight retains ownership so the coordinator can stop candidates.
+pub(crate) struct ChannelInstallRejection {
+    pub error: NGError,
+    pub prepared: Vec<PreparedChannelActivation>,
+}
+
+/// Successful activation states; failures remain structured errors to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelActivationState {
+    /// Configuration is installed, but the channel is intentionally disabled.
+    Disabled,
+    /// The new supervisor actually reached Connected after initialization.
+    Ready,
+}
 
 impl NGSouthwardManager {
-    /// Initialize manager from a fully assembled topology in a single high-performance pass.
-    ///
-    /// Best-effort behavior: channel/device/point/action failures are isolated and logged; others continue.
-    /// Concurrency model: per-channel tasks run concurrently; within each task, devices/points/actions are processed sequentially
-    /// to leverage a shared `DriverFactory` and avoid contention. This minimizes allocations and roundtrips.
-    pub async fn initialize_topology(
+    /// Convert every entity before changing desired or runtime state. Conversion
+    /// failures, identity changes and duplicate bindings reject the whole input.
+    pub(crate) fn validate_channel_configuration(
         &self,
-        topology: Vec<ChannelInitEntry>,
-        southward_data_bus: &Arc<SouthwardDataBus>,
-    ) -> NGResult<()> {
-        let successful_channels = Arc::new(AtomicUsize::new(0));
-        let failed_channels = Arc::new(AtomicUsize::new(0));
-        let total_devices_ok = Arc::new(AtomicUsize::new(0));
-        let total_points_ok = Arc::new(AtomicUsize::new(0));
-        let total_actions_ok = Arc::new(AtomicUsize::new(0));
-
-        // Run per-channel concurrently while reusing extracted initializer APIs.
-        stream::iter(topology)
-            .for_each_concurrent(None, |(channel_config, dev_triples)| async {
-                let outbound = Arc::clone(southward_data_bus);
-                // Initialize channel with full topology context and commit.
-                match self
-                    .initialize_channel_with_topology(channel_config, &dev_triples, &outbound)
-                    .await
-                {
-                    Ok(_) => {
-                        successful_channels.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Failed to initialize channel");
-                        failed_channels.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                }
-
-                // Populate runtime indexes from topology without notifying driver (already configured via init context).
-                let (d_ok, p_ok, a_ok) = self
-                    .populate_indexes_from_topology(dev_triples)
-                    .unwrap_or((0, 0, 0));
-                total_devices_ok.fetch_add(d_ok, Ordering::Relaxed);
-                total_points_ok.fetch_add(p_ok, Ordering::Relaxed);
-                total_actions_ok.fetch_add(a_ok, Ordering::Relaxed);
-            })
-            .await;
-
-        let sc = successful_channels.load(Ordering::Relaxed);
-        let fc = failed_channels.load(Ordering::Relaxed);
-        let d_ok = total_devices_ok.load(Ordering::Relaxed);
-        let p_ok = total_points_ok.load(Ordering::Relaxed);
-        let a_ok = total_actions_ok.load(Ordering::Relaxed);
-
-        info!(
-            "Topology initialization completed: {sc} channels ok, {fc} failed; {d_ok} devices, {p_ok} points, {a_ok} actions"
-        );
-
-        if sc == 0 && fc > 0 {
-            return Err(NGError::InitializationError(
-                "No channels were successfully initialized".to_string(),
+        channel: &ChannelModel,
+        topology: &[DeviceInitTriple],
+    ) -> NGResult<ValidatedChannelConfiguration> {
+        let registration = self
+            .southward_registry
+            .get(&channel.driver_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or_else(|| {
+                NGError::DriverError(format!("Unknown driver id: {}", channel.driver_id))
+            })?;
+        let factory = Arc::clone(registration.factory());
+        let artifact = registration.identity().clone();
+        let runtime_channel = factory
+            .convert_runtime_channel(channel.clone().into())
+            .map_err(driver_error)?;
+        if runtime_channel.id() != channel.id
+            || runtime_channel.driver_id() != channel.driver_id
+            || runtime_channel.status() != channel.status.into()
+        {
+            return Err(invalid(
+                "channel converter changed its identity or enabled status",
             ));
         }
-
-        // Refresh manager-level snapshot state in the hub after topology initialization.
-        self.refresh_manager_snapshot_from_index().await;
-
-        Ok(())
-    }
-
-    /// Initialize a single channel using full topology to build the driver's init context.
-    /// Then insert the channel into indexes. Devices/points/actions will be populated into
-    /// indexes separately without driver deltas.
-    async fn initialize_channel_with_topology(
-        &self,
-        config: ChannelModel,
-        dev_triples: &[DeviceInitTriple],
-        southward_data_bus: &Arc<SouthwardDataBus>,
-    ) -> NGResult<()> {
-        let instance = self
-            .create_channel_instance_with_topology(&config, dev_triples, southward_data_bus)
-            .await?;
-        self.runtime
-            .index
-            .channels
-            .insert(instance.config.id(), instance);
-        Ok(())
-    }
-
-    /// Create a single channel instance with driver (uninitialized).
-    ///
-    /// The driver is created but not initialized. Call `start_channel` to connect it.
-    pub async fn create_channel_instance(
-        &self,
-        config: &ChannelModel,
-        southward_data_bus: &Arc<SouthwardDataBus>,
-    ) -> NGResult<ChannelInstance> {
-        // Get driver factory by driver_id.
-        let driver_factory = self
-            .southward_registry
-            .get(&config.driver_id)
-            .map(|entry| entry.value().clone())
-            .ok_or(NGError::DriverError(format!(
-                "Unknown driver id: {}",
-                config.driver_id
-            )))?;
-
-        // Build runtime channel first (needed for driver context).
-        let config = driver_factory
-            .convert_runtime_channel(config.clone().into())
-            .map_err(|e| NGError::DriverError(e.to_string()))?;
-
-        // Register metrics handles early so transport metering can be bound without lookups.
-        let driver_label: Arc<str> = Arc::<str>::from(config.driver_id().to_string());
-        let prom = self
-            .metrics_hub
-            .register_southward_channel_metrics(config.id(), Arc::clone(&driver_label))?;
-
-        // Build init context with best-effort preload from current indexes.
-        let ctx = self.build_channel_runtime_context(
-            Arc::clone(&config),
-            Arc::clone(&prom),
-            southward_data_bus,
-        );
-
-        // Create driver (Box) and convert to Arc.
-        //
-        // # Async runtime semantics
-        //
-        // `DriverFactory::create_driver` is now `async` and runs entirely
-        // on the driver's own `NG_RUNTIME`. The `cdylib`-side
-        // `RuntimeAwareDriverFactory` wrapper performs the runtime hop
-        // (spawn-onto-driver-runtime + `AbortOnDropHandle`-guarded await),
-        // so this call is host-side cancel-safe.
-        let driver = driver_factory
-            .create_driver(ctx)
-            .await
-            .map_err(|e| NGError::DriverError(e.to_string()))?;
-        let driver: Arc<dyn Driver> = Arc::from(driver);
-
-        // Defer connection to the unified start phase after devices/points are loaded.
-        let connection_state = ConnectionState::arc_now(Phase::Disconnected, 0);
-
-        let now = Utc::now();
-        let status = config.status();
-        Ok(ChannelInstance {
-            driver,
-            driver_factory,
-            config,
-            state: connection_state,
-            status,
-            prom,
-            driver_label,
-            created_at: now,
-            last_activity: now,
-        })
-    }
-
-    /// Create a channel instance where the driver is initialized with full topology context.
-    pub async fn create_channel_instance_with_topology(
-        &self,
-        config: &ChannelModel,
-        dev_triples: &[DeviceInitTriple],
-        southward_data_bus: &Arc<SouthwardDataBus>,
-    ) -> NGResult<ChannelInstance> {
-        // Get driver factory by driver_id.
-        let driver_factory = self
-            .southward_registry
-            .get(&config.driver_id)
-            .map(|entry| entry.value().clone())
-            .ok_or(NGError::DriverError(format!(
-                "Unknown driver id: {}",
-                config.driver_id
-            )))?;
-
-        // Build runtime channel first (needed for driver context).
-        let runtime_channel = driver_factory
-            .convert_runtime_channel(config.clone().into())
-            .map_err(|e| NGError::DriverError(e.to_string()))?;
-
-        // Register metrics handles early so transport metering can be bound without lookups.
-        let driver_label: Arc<str> = Arc::<str>::from(runtime_channel.driver_id().to_string());
-        let prom = self
-            .metrics_hub
-            .register_southward_channel_metrics(config.id, Arc::clone(&driver_label))?;
-
-        // Convert devices and points from the provided topology into runtime forms
-        // to supply a complete init context without relying on runtime indexes.
-        let mut devices: Vec<Arc<dyn RuntimeDevice>> = Vec::with_capacity(dev_triples.len());
-        let mut points_by_device: HashMap<i32, Vec<Arc<dyn RuntimePoint>>> =
-            HashMap::with_capacity(dev_triples.len());
-        for (dev, pts, _acts) in dev_triples.iter() {
-            // Only include devices that belong to this channel.
-            if dev.channel_id != config.id {
-                continue;
+        let mut device_ids = HashSet::new();
+        let mut point_ids = HashSet::new();
+        let mut action_ids = HashSet::new();
+        let mut device_names = HashSet::new();
+        let mut devices = Vec::with_capacity(topology.len());
+        for (device, points, actions) in topology {
+            if device.channel_id != channel.id || !device_ids.insert(device.id) {
+                return Err(invalid(
+                    "device belongs to another channel or is duplicated",
+                ));
             }
-            if let Ok(rdev) = driver_factory.convert_runtime_device(dev.clone().into()) {
-                let device_id = rdev.id();
-                // Convert points for this device.
-                let rpoints = pts
-                    .iter()
-                    .filter_map(
-                        |p| match driver_factory.convert_runtime_point(p.clone().into()) {
-                            Ok(p) => Some(p),
-                            Err(e) => {
-                                tracing::error!("Error converting point: {:?}", e);
-                                None
-                            }
-                        },
-                    )
-                    .collect::<Vec<Arc<dyn RuntimePoint>>>();
-                points_by_device.insert(device_id, rpoints);
-                devices.push(rdev);
+            let runtime_device = factory
+                .convert_runtime_device(device.clone().into())
+                .map_err(driver_error)?;
+            if runtime_device.id() != device.id
+                || runtime_device.channel_id() != channel.id
+                || runtime_device.status() != device.status.into()
+            {
+                return Err(invalid("device converter changed its binding"));
             }
-        }
-
-        let ctx = SouthwardInitContext {
-            devices,
-            points_by_device,
-            runtime_channel: Arc::clone(&runtime_channel),
-            publisher: Arc::new(MpscNorthwardPublisher::new(
-                Arc::clone(southward_data_bus),
-                Arc::clone(&prom),
-            )),
-            channel_id: runtime_channel.id(),
-            transport_meter: Arc::new(ChannelBoundTransportMeter::new(Arc::clone(&prom))),
-            observer_factory: Arc::new(SouthwardChannelObserverFactory::new(
-                runtime_channel.id(),
-                Arc::clone(&prom),
-                Arc::clone(&self.metrics_hub),
-                Arc::clone(&self.runtime.index),
-                Arc::clone(southward_data_bus),
-            )),
-        };
-
-        // Create driver and wrap.
-        //
-        // See `create_channel_instance` for the async runtime semantics
-        // (the wrapper performs the cross-runtime hop and host-side
-        // cancellation propagation).
-        let driver = driver_factory
-            .create_driver(ctx)
-            .await
-            .map_err(|e| NGError::DriverError(e.to_string()))?;
-        let driver: Arc<dyn Driver> = Arc::from(driver);
-
-        // Defer connection; status/state copied from channel config.
-        let connection_state = ConnectionState::arc_now(Phase::Disconnected, 0);
-        let now = Utc::now();
-        let status = runtime_channel.status();
-        Ok(ChannelInstance {
-            driver,
-            driver_factory,
-            config: runtime_channel,
-            state: connection_state,
-            status,
-            prom,
-            driver_label,
-            created_at: now,
-            last_activity: now,
-        })
-    }
-
-    /// Populate runtime indexes from a channel's topology triples without applying driver deltas.
-    /// Assumes the channel instance is already inserted into `index.channels`.
-    fn populate_indexes_from_topology(
-        &self,
-        dev_triples: Vec<DeviceInitTriple>,
-    ) -> NGResult<(usize, usize, usize)> {
-        let mut devices_ok = 0usize;
-        let mut points_ok = 0usize;
-        let mut actions_ok = 0usize;
-
-        for (dev, pts, acts) in dev_triples.into_iter() {
-            // Get channel instance to obtain factory and driver binding.
-            let channel = match self.runtime.index.channels.get(&dev.channel_id) {
-                Some(c) => c,
-                None => continue,
-            };
-
-            // Convert runtime device and bind to channel driver.
-            let runtime_device = match channel.driver_factory.convert_runtime_device(dev.into()) {
-                Ok(rd) => rd,
-                Err(_) => continue,
-            };
-            let device_id = runtime_device.id();
-            let device_name: Arc<str> = Arc::from(runtime_device.device_name());
-            let instance = DeviceInstance {
-                config: Arc::clone(&runtime_device),
-                state: DeviceState::Active,
-                status: runtime_device.status(),
-                driver: Arc::clone(&channel.driver),
-                last_collection: None,
-                last_data_change: None,
-                created_at: Utc::now(),
-            };
-
-            // Insert device + mappings.
-            self.runtime.index.devices.insert(device_id, instance);
-            self.runtime
-                .index
-                .add_device_to_channel(channel.config.id(), device_id);
-            self.runtime
-                .index
-                .device_name_index
-                .insert(Arc::clone(&device_name), device_id);
-            devices_ok += 1;
-
-            // Convert and insert points.
-            if !pts.is_empty() {
-                let channel_name = channel.config.name();
-                let mut rpoints = Vec::with_capacity(pts.len());
-                for p in pts.into_iter() {
-                    match channel.driver_factory.convert_runtime_point(p.into()) {
-                        Ok(rp) => {
-                            // Build unified point entry (point + meta) indexes.
-                            self.runtime.index.upsert_point_entry(
-                                channel_name,
-                                &runtime_device,
-                                &rp,
-                                None,
-                            );
-                            rpoints.push(rp);
-                        }
-                        Err(e) => {
-                            tracing::error!("Error converting point: {:?}", e);
-                        }
+            if !device_names.insert(runtime_device.device_name().to_string()) {
+                return Err(invalid("duplicate device name"));
+            }
+            let mut point_keys = HashSet::new();
+            let mut runtime_points = Vec::with_capacity(points.len());
+            for point in points {
+                if point.device_id != device.id || !point_ids.insert(point.id) {
+                    return Err(invalid("point belongs to another device or is duplicated"));
+                }
+                let runtime_point = factory
+                    .convert_runtime_point(point.clone().into())
+                    .map_err(driver_error)?;
+                if runtime_point.id() != point.id || runtime_point.device_id() != device.id {
+                    return Err(invalid("point converter changed its binding"));
+                }
+                if runtime_point.data_type() != point.data_type.into()
+                    || runtime_point.access_mode() != point.access_mode.into()
+                {
+                    return Err(invalid(
+                        "point converter changed its declared type or access mode",
+                    ));
+                }
+                if matches!(
+                    runtime_point.logical_data_type(),
+                    ng_gateway_sdk::southward::types::DataType::Int64
+                        | ng_gateway_sdk::southward::types::DataType::UInt64
+                        | ng_gateway_sdk::southward::types::DataType::Int128
+                ) && (runtime_point.min_value().is_some() || runtime_point.max_value().is_some())
+                {
+                    return Err(invalid(
+                        "Wide integer points cannot use floating-point min/max bounds",
+                    ));
+                }
+                if !point_keys.insert(runtime_point.key().to_string()) {
+                    return Err(invalid("duplicate point key in device"));
+                }
+                runtime_points.push(runtime_point);
+            }
+            let mut runtime_actions = Vec::with_capacity(actions.len());
+            for action in actions {
+                if action.device_id != device.id || !action_ids.insert(action.id) {
+                    return Err(invalid("action belongs to another device or is duplicated"));
+                }
+                let runtime_action = factory
+                    .convert_runtime_action(action.clone().into())
+                    .map_err(driver_error)?;
+                if runtime_action.id() != action.id || runtime_action.device_id() != device.id {
+                    return Err(invalid("action converter changed its binding"));
+                }
+                for parameter in runtime_action.input_parameters() {
+                    if matches!(
+                        parameter.logical_data_type(),
+                        ng_gateway_sdk::southward::types::DataType::Int64
+                            | ng_gateway_sdk::southward::types::DataType::UInt64
+                            | ng_gateway_sdk::southward::types::DataType::Int128
+                    ) && (parameter.min_value().is_some() || parameter.max_value().is_some())
+                    {
+                        return Err(invalid("Wide integer action parameters cannot use floating-point min/max bounds"));
+                    }
+                    if matches!(
+                        parameter.logical_data_type(),
+                        ng_gateway_sdk::southward::types::DataType::Int64
+                            | ng_gateway_sdk::southward::types::DataType::UInt64
+                            | ng_gateway_sdk::southward::types::DataType::Int128
+                    ) && parameter.default_value().is_some_and(|value| {
+                        ng_gateway_sdk::value::NGValue::try_from_json_scalar(
+                            parameter.logical_data_type(),
+                            value,
+                        )
+                        .is_none()
+                    }) {
+                        return Err(invalid(
+                            "Wide integer action defaults require canonical decimal strings",
+                        ));
                     }
                 }
-                if !rpoints.is_empty() {
-                    points_ok += rpoints.len();
-                    self.runtime.index.set_device_points(device_id, rpoints);
-                }
+                runtime_actions.push(runtime_action);
             }
-
-            // Convert and insert actions.
-            if !acts.is_empty() {
-                let ractions = acts
-                    .into_iter()
-                    .filter_map(
-                        |a| match channel.driver_factory.convert_runtime_action(a.into()) {
-                            Ok(a) => Some(a),
-                            Err(e) => {
-                                tracing::error!("Error converting action: {:?}", e);
-                                None
-                            }
-                        },
-                    )
-                    .collect::<Vec<Arc<dyn RuntimeAction>>>();
-                if !ractions.is_empty() {
-                    actions_ok += ractions.len();
-                    self.runtime.index.set_device_actions(device_id, ractions);
-                }
-            }
+            devices.push(ValidatedDeviceConfiguration {
+                device: runtime_device,
+                points: runtime_points,
+                actions: runtime_actions,
+            });
         }
-
-        Ok((devices_ok, points_ok, actions_ok))
+        Ok(ValidatedChannelConfiguration {
+            factory,
+            prepared: None,
+            artifact,
+            channel: runtime_channel,
+            devices,
+        })
     }
 
-    /// Build init context using a prepared runtime channel (not yet committed).
-    /// This allows preloading devices/points when initializing channels at gateway boot.
-    #[inline]
-    fn build_channel_runtime_context(
+    /// Compile exact resources before any configuration SQL writer opens a transaction.
+    pub(crate) async fn prepare_channel_materials(
         &self,
-        runtime_channel: Arc<dyn RuntimeChannel>,
-        prom: Arc<SouthwardChannelMetricHandles>,
-        southward_data_bus: &Arc<SouthwardDataBus>,
-    ) -> SouthwardInitContext {
-        let channel_id = runtime_channel.id();
-        // Collect device ids already bound to this channel in indexes (if any).
-        let device_ids: Vec<i32> = self.runtime.index.channel_device_ids(channel_id);
+        channel: &ChannelModel,
+        deadline: std::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> NGResult<Option<ng_gateway_sdk::southward::preparation::Prepared>> {
+        let validated = self
+            .validate_channel_configuration(channel, &[])
+            .map_err(|error| invalid(&error.to_string()))?;
+        let bytes = validated
+            .factory
+            .preparation_bytes(validated.channel.as_ref())
+            .map_err(material_error)?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let _compiling = Arc::clone(&self.runtime.material_compiling)
+            .try_acquire_owned()
+            .map_err(|_| {
+                NGError::Material(MaterialError::Capacity("material compilation".into()))
+            })?;
+        let mut reservation = Arc::clone(&self.runtime.material_bytes)
+            .try_acquire_many_owned(
+                u32::try_from(bytes).map_err(|_| invalid("material byte reservation overflow"))?,
+            )
+            .map_err(|_| {
+                NGError::Material(MaterialError::Capacity("retained material bytes".into()))
+            })?;
+        let context = ng_gateway_sdk::southward::preparation::Context {
+            originals: Arc::clone(&self.runtime.originals),
+            channel: Arc::clone(&validated.channel),
+            revocations: Arc::clone(&self.runtime.revocations),
+            deadline,
+            cancel,
+        };
+        context.check().map_err(material_error)?;
+        let resource = validated
+            .factory
+            .prepare_configuration(context.clone())
+            .await
+            .map_err(material_error)?
+            .ok_or_else(|| {
+                invalid("material compiler returned no resources for a positive reservation")
+            })?;
+        context.check().map_err(material_error)?;
+        if !resource.accepts(validated.channel.as_ref()) {
+            return Err(invalid("material compiler changed its channel policy"));
+        }
+        let retained_bytes = resource.retained_bytes();
+        if retained_bytes == 0 || retained_bytes > bytes {
+            return Err(invalid(
+                "material compiler exceeded its reserved resource envelope",
+            ));
+        }
+        let retained = reservation
+            .split(retained_bytes)
+            .ok_or_else(|| invalid("material byte reservation cannot be retained"))?;
+        // Completion releases excess staging; immutable state retains the actual
+        // original-byte envelope and its bounded future verification allowance.
+        drop(reservation);
+        Ok(Some(ng_gateway_sdk::southward::preparation::Prepared::new(
+            resource,
+            Arc::new(retained),
+        )))
+    }
 
-        let mut devices = Vec::with_capacity(device_ids.len());
-        let mut points_by_device = HashMap::with_capacity(device_ids.len());
+    /// Retain compiled crypto state while checking exact originals immediately before SQL.
+    pub(crate) async fn verify_channel_materials(
+        &self,
+        channel: &ChannelModel,
+        value: &ng_gateway_sdk::southward::preparation::Prepared,
+        deadline: std::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> NGResult<()> {
+        let validated = self
+            .validate_channel_configuration(channel, &[])
+            .map_err(|error| invalid(&error.to_string()))?;
+        if !value.resources().accepts(validated.channel.as_ref()) {
+            return Err(invalid(
+                "compiled resources do not match reviewed material policy",
+            ));
+        }
+        let _checking = Arc::clone(&self.runtime.material_compiling)
+            .try_acquire_owned()
+            .map_err(|_| {
+                NGError::Material(MaterialError::Capacity("material verification".into()))
+            })?;
+        validated
+            .factory
+            .verify_configuration(
+                Arc::clone(value.resources()),
+                ng_gateway_sdk::southward::preparation::Context {
+                    originals: Arc::clone(&self.runtime.originals),
+                    channel: validated.channel,
+                    revocations: Arc::clone(&self.runtime.revocations),
+                    deadline,
+                    cancel,
+                },
+            )
+            .await
+            .map_err(material_error)
+    }
 
-        for id in device_ids.into_iter() {
-            if let Some(dev) = self.runtime.index.devices.get(&id) {
-                devices.push(Arc::clone(&dev.config));
-                let points_vec = self
-                    .runtime
-                    .index
-                    .device_points_slice(id)
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
-                points_by_device.insert(id, points_vec);
+    /// Construct a driver only after the caller committed desired state and
+    /// revoked the old source. Do not call this across a database transaction.
+    pub(crate) async fn prepare_channel_activation(
+        &self,
+        validated: ValidatedChannelConfiguration,
+        desired_revision: u64,
+        bus: &Arc<SouthwardDataBus>,
+    ) -> NGResult<PreparedChannelActivation> {
+        if desired_revision == 0 {
+            return Err(invalid("desired configuration revision must be positive"));
+        }
+        let channel_id = validated.channel_id();
+        let previous_ingress = self
+            .runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .map(|channel| Arc::clone(&channel.ingress));
+        if let Some(existing) = previous_ingress {
+            if !existing.is_revoked().map_err(ingress_error)? {
+                return Err(invalid(
+                    "old channel ingress must be revoked before driver preparation",
+                ));
             }
         }
-
-        SouthwardInitContext {
-            devices,
-            points_by_device,
-            runtime_channel,
-            publisher: Arc::new(MpscNorthwardPublisher::new(
-                Arc::clone(southward_data_bus),
-                Arc::clone(&prom),
-            )),
+        let reservation = CandidateReservation::acquire(channel_id, &self.runtime.candidates)?;
+        let driver_label: Arc<str> = Arc::from(validated.channel.driver_id().to_string());
+        let prom = self
+            .metrics_hub
+            .register_southward_channel_metrics(channel_id, Arc::clone(&driver_label))?;
+        let ingress = ChannelSampleIngress::new(
+            &self.runtime,
+            Arc::clone(bus),
+            Arc::clone(&prom),
+            channel_id,
+        )
+        .map_err(ingress_error)?;
+        let ctx = SouthwardInitContext {
+            pending_ingress: Arc::clone(&self.runtime.pending_ingress_budget),
+            prepared: validated.prepared,
+            revocations: Arc::clone(&self.runtime.revocations),
+            ethernet_captures: Arc::clone(&self.runtime.ethernet_captures),
+            devices: validated
+                .devices
+                .iter()
+                .map(|device| Arc::clone(&device.device))
+                .collect(),
+            points_by_device: validated
+                .devices
+                .iter()
+                .map(|device| (device.device.id(), device.points.clone()))
+                .collect(),
+            runtime_channel: Arc::clone(&validated.channel),
+            ingress: Arc::clone(&ingress) as Arc<dyn ng_gateway_sdk::ingress::SampleIngress>,
             channel_id,
             transport_meter: Arc::new(ChannelBoundTransportMeter::new(Arc::clone(&prom))),
             observer_factory: Arc::new(SouthwardChannelObserverFactory::new(
                 channel_id,
                 Arc::clone(&prom),
                 Arc::clone(&self.metrics_hub),
-                Arc::clone(&self.runtime.index),
-                Arc::clone(southward_data_bus),
+                Arc::clone(&ingress),
             )),
+        };
+        let driver: Arc<dyn Driver> = match validated.factory.create_driver(ctx).await {
+            Ok(driver) => Arc::from(driver),
+            Err(error) => {
+                self.unregister_candidate_metrics(channel_id, &driver_label);
+                return Err(driver_error(error));
+            }
+        };
+        let now = Utc::now();
+        let instance = ChannelInstance {
+            configuration_revision: desired_revision,
+            ingress,
+            driver,
+            driver_factory: validated.factory,
+            driver_artifact: validated.artifact,
+            status: validated.channel.status(),
+            config: validated.channel,
+            state: ConnectionState::arc_now(Phase::Disconnected, 0),
+            prom,
+            driver_label,
+            created_at: now,
+            last_activity: now,
+        };
+        reservation.retain(&instance);
+        Ok(PreparedChannelActivation {
+            instance,
+            devices: validated.devices,
+            reservation,
+        })
+    }
+
+    /// Permanently close source admission and the host write gate before any
+    /// new configuration becomes visible. The coordinator then stops I/O.
+    pub(crate) fn revoke_channel_ingress(&self, channel_id: i32) -> NGResult<()> {
+        let ingress = self
+            .runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .map(|entry| Arc::clone(&entry.ingress));
+        if let Some(ingress) = ingress {
+            if ingress.revoke().map_err(ingress_error)? {
+                self.metrics_hub.dec_southward_connected_channels();
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop a revoked source and propagate its real shutdown result to the
+    /// activation coordinator. An ignored stop error must not permit install.
+    pub(crate) async fn stop_revoked_channel(&self, channel_id: i32) -> NGResult<()> {
+        let Some((driver, ingress)) = self
+            .runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .map(|channel| (Arc::clone(&channel.driver), Arc::clone(&channel.ingress)))
+        else {
+            return Ok(());
+        };
+        if !ingress.is_revoked().map_err(ingress_error)? {
+            return Err(invalid(
+                "channel ingress must be revoked before activation shutdown",
+            ));
+        }
+        driver.stop().await.map_err(driver_error)?;
+        let state = driver.subscribe_connection_state();
+        if !matches!(state.borrow().phase, Phase::Disconnected | Phase::Failed) {
+            return Err(invalid("previous driver did not finish stopping"));
+        }
+        ingress.confirm_shutdown().map_err(ingress_error)?;
+        Ok(())
+    }
+
+    /// Remove only permanently revoked and stopped channels after their desired
+    /// configuration was deleted. Source evidence and quota leases are dropped
+    /// with the registered points; northward model consumers receive removals.
+    pub(crate) fn remove_revoked_channels(&self, channel_ids: &[i32]) -> NGResult<()> {
+        let affected = channel_ids.iter().copied().collect::<HashSet<_>>();
+        for channel_id in &affected {
+            if self.runtime.candidates.contains_key(channel_id) {
+                return Err(NGError::ShutdownError(format!(
+                    "Channel {channel_id} still owns an uninstalled candidate"
+                )));
+            }
+            let previous = self
+                .runtime
+                .index
+                .channels
+                .get(channel_id)
+                .map(|channel| (Arc::clone(&channel.ingress), Arc::clone(&channel.driver)));
+            if let Some((ingress, driver)) = previous {
+                if !ingress.is_revoked().map_err(ingress_error)? {
+                    return Err(invalid("channel removal requires revoked ingress"));
+                }
+                if !ingress.shutdown_confirmed().map_err(ingress_error)? {
+                    return Err(invalid(
+                        "channel removal requires confirmed driver shutdown",
+                    ));
+                }
+                let state = driver.subscribe_connection_state();
+                if !matches!(state.borrow().phase, Phase::Disconnected | Phase::Failed) {
+                    return Err(invalid(
+                        "channel removal requires the previous driver to stop",
+                    ));
+                }
+            }
+        }
+        let device_ids = self
+            .runtime
+            .index
+            .devices
+            .iter()
+            .filter(|device| affected.contains(&device.config.channel_id()))
+            .map(|device| *device.key())
+            .collect::<Vec<_>>();
+        let mut removed = Vec::new();
+        for device_id in device_ids {
+            if let Some((_, device)) = self.runtime.index.devices.remove(&device_id) {
+                self.runtime
+                    .index
+                    .device_name_index
+                    .remove_if(device.config.device_name(), |_, id| *id == device_id);
+                if let Some((_, points)) = self.runtime.index.device_points.remove(&device_id) {
+                    for point in points.iter() {
+                        self.runtime.index.remove_point_entry_by_id(point.id());
+                    }
+                    let _ = self
+                        .runtime
+                        .index
+                        .runtime_delta_tx
+                        .send(RuntimeDelta::PointsChanged {
+                            device: Arc::clone(&device.config),
+                            added: Vec::new(),
+                            updated: Vec::new(),
+                            removed: points.iter().cloned().collect(),
+                        });
+                }
+                if let Some((_, actions)) = self.runtime.index.device_actions.remove(&device_id) {
+                    let _ =
+                        self.runtime
+                            .index
+                            .runtime_delta_tx
+                            .send(RuntimeDelta::ActionsChanged {
+                                device: Arc::clone(&device.config),
+                                added: Vec::new(),
+                                updated: Vec::new(),
+                                removed: actions.iter().cloned().collect(),
+                            });
+                }
+                self.runtime.device_snapshots.remove(&device_id);
+                removed.push(device.config);
+            }
+        }
+        for channel_id in affected {
+            self.runtime.index.channel_devices.remove(&channel_id);
+            if let Some((_, channel)) = self.runtime.index.channels.remove(&channel_id) {
+                self.metrics_hub
+                    .unregister_southward_channel_metrics(channel_id, &channel.driver_label);
+                self.metrics_hub
+                    .unregister_control_channel_metrics(channel_id, &channel.driver_label);
+                channel.ingress.notify();
+            }
+        }
+        let _ = self
+            .runtime
+            .index
+            .runtime_delta_tx
+            .send(RuntimeDelta::DevicesChanged {
+                added: Vec::new(),
+                updated: Vec::new(),
+                removed,
+                status_changed: Vec::new(),
+            });
+        Ok(())
+    }
+
+    /// Replace complete affected channel topologies while every source/write
+    /// gate is closed. Removal of all old bindings precedes every insertion, so
+    /// moving a device or point across channels cannot delete its new binding.
+    /// Ordinary index readers may observe this inactive installation phase;
+    /// this method does not claim a transaction spanning independent DashMaps.
+    fn check_install_batch(&self, prepared: &[PreparedChannelActivation]) -> NGResult<()> {
+        let affected = prepared
+            .iter()
+            .map(PreparedChannelActivation::channel_id)
+            .collect::<HashSet<_>>();
+        if affected.len() != prepared.len() {
+            return Err(invalid("duplicate channel in activation batch"));
+        }
+        let mut device_ids = HashSet::new();
+        let mut device_names = HashSet::new();
+        let mut point_ids = HashSet::new();
+        for channel in prepared {
+            let channel_id = channel.channel_id();
+            let previous = self
+                .runtime
+                .index
+                .channels
+                .get(&channel_id)
+                .map(|channel| (Arc::clone(&channel.ingress), Arc::clone(&channel.driver)));
+            if let Some((ingress, driver)) = previous {
+                if !ingress.is_revoked().map_err(ingress_error)? {
+                    return Err(invalid("activation requires a revoked old ingress"));
+                }
+                if !ingress.shutdown_confirmed().map_err(ingress_error)? {
+                    return Err(invalid("activation requires confirmed driver shutdown"));
+                }
+                let state = driver.subscribe_connection_state();
+                if !matches!(state.borrow().phase, Phase::Disconnected | Phase::Failed) {
+                    return Err(invalid(
+                        "activation requires the previous driver to be stopped",
+                    ));
+                }
+            }
+            for device in &channel.devices {
+                let device_id = device.device.id();
+                if !device_ids.insert(device_id)
+                    || !device_names.insert(device.device.device_name().to_string())
+                {
+                    return Err(invalid("duplicate device binding in activation batch"));
+                }
+                if self
+                    .runtime
+                    .index
+                    .devices
+                    .get(&device_id)
+                    .is_some_and(|old| !affected.contains(&old.config.channel_id()))
+                {
+                    return Err(invalid("device move omitted its previous channel"));
+                }
+                if let Some(old_id) = self
+                    .runtime
+                    .index
+                    .device_name_index
+                    .get(device.device.device_name())
+                    .map(|entry| *entry.value())
+                {
+                    if self
+                        .runtime
+                        .index
+                        .devices
+                        .get(&old_id)
+                        .is_some_and(|old| !affected.contains(&old.config.channel_id()))
+                    {
+                        return Err(invalid("device name conflicts with an unaffected channel"));
+                    }
+                }
+                for point in &device.points {
+                    if !point_ids.insert(point.id()) {
+                        return Err(invalid("duplicate point in activation batch"));
+                    }
+                    if self
+                        .runtime
+                        .index
+                        .point_entries_by_id
+                        .get(&point.id())
+                        .is_some_and(|old| !affected.contains(&old.meta.channel_id))
+                    {
+                        return Err(invalid("point move omitted its previous channel"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pure preflight. Rejection hands candidate ownership back for cleanup.
+    pub(crate) fn validate_install_batch(
+        &self,
+        prepared: Vec<PreparedChannelActivation>,
+    ) -> Result<ValidatedChannelInstallation, Box<ChannelInstallRejection>> {
+        match self.check_install_batch(&prepared) {
+            Ok(()) => Ok(ValidatedChannelInstallation { channels: prepared }),
+            Err(error) => Err(Box::new(ChannelInstallRejection { error, prepared })),
         }
     }
+
+    /// Confirm cleanup before releasing candidates. Failed or cancelled cleanup
+    /// leaves the runtime's unique candidate slot occupied and quarantined.
+    pub(crate) async fn discard_prepared_channel_activations(
+        &self,
+        prepared: Vec<PreparedChannelActivation>,
+    ) -> NGResult<()> {
+        let mut failures = Vec::new();
+        for mut candidate in prepared {
+            let channel_id = candidate.channel_id();
+            match stop_candidate(&candidate.instance).await {
+                Ok(()) => {
+                    candidate.reservation.release();
+                    self.unregister_candidate_metrics(channel_id, &candidate.instance.driver_label);
+                }
+                Err(error) => failures.push(format!("channel {channel_id}: {error}")),
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(NGError::ShutdownError(failures.join("; ")))
+        }
+    }
+
+    /// Explicit shutdown retries only quarantined candidates. An active
+    /// preparation remains owned by its coordinator and blocks full shutdown.
+    pub(super) async fn stop_quarantined_candidates(&self) -> NGResult<()> {
+        let mut failures = Vec::new();
+        let mut candidates = Vec::new();
+        for entry in self.runtime.candidates.iter() {
+            match entry.value() {
+                ChannelCandidateState::Owned {
+                    instance,
+                    quarantined: true,
+                } => candidates.push((**instance).clone()),
+                _ => failures.push(format!(
+                    "channel {}: candidate preparation is still in progress",
+                    entry.key()
+                )),
+            }
+        }
+        for candidate in candidates {
+            let channel_id = candidate.config.id();
+            match stop_candidate(&candidate).await {
+                Ok(()) => {
+                    self.runtime.candidates.remove_if(&channel_id, |_, state| {
+                        matches!(state, ChannelCandidateState::Owned { instance, quarantined: true }
+                            if Arc::ptr_eq(&instance.driver, &candidate.driver))
+                    });
+                    self.unregister_candidate_metrics(channel_id, &candidate.driver_label);
+                }
+                Err(error) => failures.push(format!("channel {channel_id}: {error}")),
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(NGError::ShutdownError(failures.join("; ")))
+        }
+    }
+
+    fn unregister_candidate_metrics(&self, channel_id: i32, driver_label: &Arc<str>) {
+        let shared_with_installed = self
+            .runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .is_some_and(|channel| channel.driver_label == *driver_label);
+        if !shared_with_installed {
+            self.metrics_hub
+                .unregister_southward_channel_metrics(channel_id, driver_label);
+            self.metrics_hub
+                .unregister_control_channel_metrics(channel_id, driver_label);
+        }
+    }
+
+    /// Install a preflighted batch with all source and write gates closed.
+    pub(crate) fn install_channel_activations(
+        &self,
+        validated: ValidatedChannelInstallation,
+    ) -> Vec<i32> {
+        let prepared = validated.channels;
+        let affected = prepared
+            .iter()
+            .map(PreparedChannelActivation::channel_id)
+            .collect::<HashSet<_>>();
+        let old_device_ids = self
+            .runtime
+            .index
+            .devices
+            .iter()
+            .filter(|entry| affected.contains(&entry.config.channel_id()))
+            .map(|entry| *entry.key())
+            .collect::<Vec<_>>();
+        let mut removed_devices = Vec::with_capacity(old_device_ids.len());
+        let mut removals = Vec::new();
+        for device_id in old_device_ids {
+            if let Some((_, old)) = self.runtime.index.devices.remove(&device_id) {
+                self.runtime
+                    .index
+                    .device_name_index
+                    .remove_if(old.config.device_name(), |_, id| *id == device_id);
+                if let Some((_, points)) = self.runtime.index.device_points.remove(&device_id) {
+                    for point in points.iter() {
+                        self.runtime.index.remove_point_entry_by_id(point.id());
+                    }
+                    removals.push(RuntimeDelta::PointsChanged {
+                        device: Arc::clone(&old.config),
+                        added: Vec::new(),
+                        updated: Vec::new(),
+                        removed: points.iter().cloned().collect(),
+                    });
+                }
+                if let Some((_, actions)) = self.runtime.index.device_actions.remove(&device_id) {
+                    removals.push(RuntimeDelta::ActionsChanged {
+                        device: Arc::clone(&old.config),
+                        added: Vec::new(),
+                        updated: Vec::new(),
+                        removed: actions.iter().cloned().collect(),
+                    });
+                }
+                self.runtime.device_snapshots.remove(&device_id);
+                removed_devices.push(old.config);
+            }
+        }
+        for channel_id in &affected {
+            self.runtime.index.channel_devices.remove(channel_id);
+            self.runtime.index.channels.remove(channel_id);
+        }
+        let mut additions = Vec::new();
+        let mut added_devices = Vec::new();
+        let mut installed = Vec::with_capacity(prepared.len());
+        for mut prepared in prepared {
+            let channel_id = prepared.channel_id();
+            let channel_name = prepared.instance.config.name().to_string();
+            let driver = Arc::clone(&prepared.instance.driver);
+            let notify = Arc::clone(&prepared.instance.ingress);
+            for device in prepared.devices {
+                let id = device.device.id();
+                self.runtime.index.devices.insert(
+                    id,
+                    DeviceInstance {
+                        status: device.device.status(),
+                        config: Arc::clone(&device.device),
+                        state: DeviceState::Inactive,
+                        driver: Arc::clone(&driver),
+                        last_collection: None,
+                        last_data_change: None,
+                        created_at: Utc::now(),
+                    },
+                );
+                self.runtime
+                    .index
+                    .device_name_index
+                    .insert(Arc::from(device.device.device_name()), id);
+                self.runtime.index.add_device_to_channel(channel_id, id);
+                for point in &device.points {
+                    self.runtime.index.upsert_point_entry(
+                        &channel_name,
+                        &device.device,
+                        point,
+                        None,
+                    );
+                }
+                additions.push(RuntimeDelta::PointsChanged {
+                    device: Arc::clone(&device.device),
+                    added: device.points.clone(),
+                    updated: Vec::new(),
+                    removed: Vec::new(),
+                });
+                additions.push(RuntimeDelta::ActionsChanged {
+                    device: Arc::clone(&device.device),
+                    added: device.actions.clone(),
+                    updated: Vec::new(),
+                    removed: Vec::new(),
+                });
+                self.runtime.index.set_device_points(id, device.points);
+                self.runtime.index.set_device_actions(id, device.actions);
+                added_devices.push(device.device);
+            }
+            self.runtime
+                .index
+                .channels
+                .insert(channel_id, prepared.instance);
+            prepared.reservation.release();
+            installed.push(channel_id);
+            notify.notify();
+        }
+        // RuntimeDelta now informs read-only northward model consumers only.
+        // No old southward driver receives a mutable configuration delta.
+        let _ = self
+            .runtime
+            .index
+            .runtime_delta_tx
+            .send(RuntimeDelta::DevicesChanged {
+                added: Vec::new(),
+                updated: Vec::new(),
+                removed: removed_devices,
+                status_changed: Vec::new(),
+            });
+        for delta in removals {
+            let _ = self.runtime.index.runtime_delta_tx.send(delta);
+        }
+        let _ = self
+            .runtime
+            .index
+            .runtime_delta_tx
+            .send(RuntimeDelta::DevicesChanged {
+                added: added_devices,
+                updated: Vec::new(),
+                removed: Vec::new(),
+                status_changed: Vec::new(),
+            });
+        for delta in additions {
+            let _ = self.runtime.index.runtime_delta_tx.send(delta);
+        }
+        installed
+    }
+
+    /// Await real protocol initialization. Failure permanently fences and stops
+    /// the candidate, preventing a late Ready after an activation error.
+    pub(crate) async fn start_activated_channel(
+        &self,
+        channel_id: i32,
+        timeout_ms: u64,
+    ) -> NGResult<ChannelActivationState> {
+        let (enabled, ingress) = self
+            .runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .map(|channel| {
+                (
+                    channel.status == Status::Enabled,
+                    Arc::clone(&channel.ingress),
+                )
+            })
+            .ok_or_else(|| invalid("activation channel is absent"))?;
+        if !enabled {
+            return Ok(ChannelActivationState::Disabled);
+        }
+        let result = self
+            .start_channel(channel_id, StartPolicy::SyncWaitConnected { timeout_ms })
+            .await;
+        if let Err(error) = result {
+            self.revoke_channel_ingress(channel_id)?;
+            let stop_result = self.stop_revoked_channel(channel_id).await;
+            let failure = Arc::new(FailureReport {
+                phase: FailurePhase::Init,
+                kind: FailureKind::Fatal,
+                summary: Arc::from(error.to_string()),
+                code: Some(Arc::from("configuration_activation_failed")),
+            });
+            if let Some(mut channel) = self.runtime.index.channels.get_mut(&channel_id) {
+                channel.state =
+                    ConnectionState::arc_now_with_failure(Phase::Failed, 0, Some(failure));
+            }
+            ingress.mark_stale().map_err(ingress_error)?;
+            ingress.notify();
+            if let Err(stop_error) = stop_result {
+                return Err(NGError::DriverError(format!(
+                    "activation failed: {error}; stopping candidate failed: {stop_error}"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(ChannelActivationState::Ready)
+    }
+}
+
+/// Bound candidate cleanup while retaining the owner if the future is cancelled.
+async fn stop_candidate(instance: &ChannelInstance) -> NGResult<()> {
+    let timeout_ms = instance
+        .config
+        .connection_policy()
+        .connect_timeout_ms
+        .max(1);
+    tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        instance.driver.stop(),
+    )
+    .await
+    .map_err(|_| {
+        NGError::ShutdownError(format!(
+            "Candidate shutdown timed out after {timeout_ms} ms"
+        ))
+    })?
+    .map_err(|error| NGError::ShutdownError(error.to_string()))?;
+    let state = instance.driver.subscribe_connection_state();
+    if !matches!(state.borrow().phase, Phase::Disconnected | Phase::Failed) {
+        return Err(NGError::ShutdownError(
+            "Candidate did not reach a stopped connection state".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> NGError {
+    NGError::ConfigurationError(message.to_string())
+}
+fn material_error(error: ng_gateway_sdk::error::DriverError) -> NGError {
+    let error = match error {
+        ng_gateway_sdk::error::DriverError::ConfigurationError(message)
+        | ng_gateway_sdk::error::DriverError::ValidationError(message) => {
+            MaterialError::Invalid(message)
+        }
+        ng_gateway_sdk::error::DriverError::ResourceExhausted { resource } => {
+            MaterialError::Capacity(resource)
+        }
+        ng_gateway_sdk::error::DriverError::Timeout(_) => MaterialError::Deadline,
+        ng_gateway_sdk::error::DriverError::ServiceUnavailable => MaterialError::Unavailable,
+        other => MaterialError::Native(other.to_string()),
+    };
+    error.into()
+}
+fn driver_error(error: ng_gateway_sdk::error::DriverError) -> NGError {
+    NGError::DriverError(error.to_string())
+}
+fn ingress_error(error: ng_gateway_sdk::ingress::IngressError) -> NGError {
+    NGError::InvalidStateError(error.to_string())
 }

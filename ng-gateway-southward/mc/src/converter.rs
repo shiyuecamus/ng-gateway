@@ -7,16 +7,19 @@
 //! - Conversions MUST be deterministic.
 //! - Conversions MUST NOT perform any network or blocking I/O.
 
-use super::{
-    protocol::frame::addr::McLogicalAddress,
-    types::{McAction, McAddress, McChannel, McChannelConfig, McDevice, McParameter, McPoint},
+use super::types::{
+    McAction, McAddress, McChannel, McChannelConfig, McDevice, McParameter, McPoint,
 };
 use ng_gateway_sdk::{
-    supervision::converter::SouthwardModelConverter, ActionModel, ChannelModel, DeviceModel,
-    DriverError, DriverResult, PointModel, RuntimeAction, RuntimeChannel, RuntimeDevice,
-    RuntimePoint,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::{ActionModel, ChannelModel, DeviceModel, PointModel},
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::converter::SouthwardModelConverter,
 };
-use std::sync::Arc;
+use ng_proto_mc::device::Address;
+use std::{str::FromStr, sync::Arc};
 use tracing::info;
 
 /// Default model converter for the MC driver.
@@ -28,7 +31,7 @@ impl SouthwardModelConverter for McConverter {
         &self,
         channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
-        info!("Converting MC channel: {:?}", channel);
+        info!(channel_id = channel.id, "Converting MC channel");
 
         let config: McChannelConfig =
             serde_json::from_value(channel.driver_config).map_err(|e| {
@@ -36,6 +39,8 @@ impl SouthwardModelConverter for McConverter {
                     "Failed to deserialize McChannelConfig: {e}"
                 ))
             })?;
+
+        config.limits()?;
 
         Ok(Arc::new(McChannel {
             id: channel.id,
@@ -51,7 +56,7 @@ impl SouthwardModelConverter for McConverter {
     }
 
     fn convert_runtime_device(&self, device: DeviceModel) -> DriverResult<Arc<dyn RuntimeDevice>> {
-        info!("Converting MC device: {:?}", device);
+        info!(device_id = device.id, "Converting MC device");
 
         Ok(Arc::new(McDevice {
             id: device.id,
@@ -63,7 +68,7 @@ impl SouthwardModelConverter for McConverter {
     }
 
     fn convert_runtime_point(&self, point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
-        info!("Converting MC point: {:?}", point);
+        info!(point_id = point.id, "Converting MC point");
 
         let raw_address = point
             .driver_config
@@ -72,7 +77,7 @@ impl SouthwardModelConverter for McConverter {
             .unwrap_or_default()
             .to_string();
 
-        let logical = McLogicalAddress::parse(&raw_address).map_err(|e| {
+        let logical = Address::from_str(&raw_address).map_err(|e| {
             DriverError::ConfigurationError(format!("Invalid MC address '{raw_address}': {e}"))
         })?;
 
@@ -97,13 +102,16 @@ impl SouthwardModelConverter for McConverter {
             string_len_bytes: point
                 .driver_config
                 .get("stringLenBytes")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u16),
+                .map(|value| serde_json::from_value::<u16>(value.clone()))
+                .transpose()
+                .map_err(|error| {
+                    DriverError::ConfigurationError(format!("Invalid MC string length: {error}"))
+                })?,
         }))
     }
 
     fn convert_runtime_action(&self, action: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
-        info!("Converting MC action: {:?}", action);
+        info!(action_id = action.id, "Converting MC action");
         let inputs = action
             .inputs
             .into_iter()
@@ -118,7 +126,7 @@ impl SouthwardModelConverter for McConverter {
                     )))?
                     .to_string();
 
-                let logical = McLogicalAddress::parse(&raw_address).map_err(|e| {
+                let logical = Address::from_str(&raw_address).map_err(|e| {
                     DriverError::ConfigurationError(format!(
                         "Invalid MC address '{raw_address}' for action parameter '{}': {e}",
                         input.name
@@ -133,8 +141,13 @@ impl SouthwardModelConverter for McConverter {
                 let string_len_bytes = input
                     .driver_config
                     .get("stringLenBytes")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u16);
+                    .map(|value| serde_json::from_value::<u16>(value.clone()))
+                    .transpose()
+                    .map_err(|error| {
+                        DriverError::ConfigurationError(format!(
+                            "Invalid MC string length: {error}"
+                        ))
+                    })?;
 
                 Ok(McParameter {
                     name: input.name,
@@ -156,7 +169,12 @@ impl SouthwardModelConverter for McConverter {
             device_id: action.device_id,
             name: action.name,
             command: action.command,
-            input_parameters: inputs,
+            input_parameters: inputs
+                .into_iter()
+                .map(|parameter| {
+                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
+                })
+                .collect(),
         }))
     }
 }

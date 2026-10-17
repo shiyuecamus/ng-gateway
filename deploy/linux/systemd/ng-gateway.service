@@ -9,6 +9,7 @@ Type=simple
 # We intentionally run as root (per project decision).
 User=root
 Group=root
+UMask=0077
 
 # Optional env overrides (e.g. `NG__GENERAL__RUNTIME_DIR=`).
 # Note: for non-default runtime_dir you may need to adjust hardening settings (ReadWritePaths).
@@ -31,4 +32,3 @@ ReadWritePaths=/var/lib/ng-gateway
 
 [Install]
 WantedBy=multi-user.target
-

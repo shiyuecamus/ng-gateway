@@ -30,21 +30,37 @@
 //!     actor (`RuntimeAwareDriver` / `RuntimeAwarePlugin`) that owns a
 //!     bounded mailbox. All `Driver` / `Plugin` calls from the host are
 //!     forwarded across the mailbox into the plugin runtime, so the
-//!     `cdylib` never executes user code on a host worker.
+//!     protocol operations run on the plugin runtime. Host-polled admission and
+//!     capability futures explicitly enter that runtime on every poll via TokioContext.
 
 use crate::{
-    export::serde_json, northward::PluginFactory, southward::DriverFactory, CollectItem, Driver,
-    DriverError, DriverResult, ExecuteResult, NGValue, NorthwardData, NorthwardError,
-    NorthwardInitContext, NorthwardResult, Plugin, PluginConfig, RuntimeAction, RuntimeChannel,
-    RuntimeDelta, RuntimeDevice, RuntimeParameter, RuntimePoint, SouthwardInitContext, WriteResult,
+    collection::{CollectionContext, CollectionOutcome},
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
+    control_binding::{ControlBinding, PhysicalAuthorityId},
+    delivery::{DeliveryRequest, DeliveryTicket},
+    error::{DriverError, DriverResult, NorthwardError, NorthwardResult},
+    northward::{NorthwardInitContext, Plugin, PluginConfig, PluginFactory},
+    southward::{
+        model::SouthwardInitContext, CollectItem, Driver, DriverFactory, RuntimeAction,
+        RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    value::NGValue,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, Semaphore},
+    task::{JoinHandle, JoinSet},
 };
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::{context::TokioContext, sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, info_span, warn, Instrument};
+
+#[cfg(test)]
+#[path = "runtime_aware_tests.rs"]
+mod tests;
 
 // --------------------------------------------------------------------------
 // Southward driver factory wrapper
@@ -88,6 +104,34 @@ impl RuntimeAwareDriverFactory {
 
 #[async_trait::async_trait]
 impl DriverFactory for RuntimeAwareDriverFactory {
+    fn capabilities(&self) -> &'static [crate::southward::capability::Definition] {
+        self.inner.capabilities()
+    }
+    fn preparation_bytes(&self, channel: &dyn RuntimeChannel) -> DriverResult<usize> {
+        self.inner.preparation_bytes(channel)
+    }
+    async fn prepare_configuration(
+        &self,
+        context: crate::southward::preparation::Context,
+    ) -> DriverResult<Option<Arc<dyn crate::southward::preparation::Resources>>> {
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or(DriverError::ServiceUnavailable)?;
+        // The host owns this future; never spawn an abort-on-drop IO owner here.
+        TokioContext::new(self.inner.prepare_configuration(context), handle).await
+    }
+    async fn verify_configuration(
+        &self,
+        resources: Arc<dyn crate::southward::preparation::Resources>,
+        context: crate::southward::preparation::Context,
+    ) -> DriverResult<()> {
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or(DriverError::ServiceUnavailable)?;
+        TokioContext::new(self.inner.verify_configuration(resources, context), handle).await
+    }
     async fn create_driver(&self, ctx: SouthwardInitContext) -> DriverResult<Box<dyn Driver>> {
         let handle = self
             .rt_handle
@@ -135,55 +179,53 @@ impl DriverFactory for RuntimeAwareDriverFactory {
 
     fn convert_runtime_channel(
         &self,
-        channel: crate::ChannelModel,
+        channel: crate::southward::model::ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
         self.inner.convert_runtime_channel(channel)
     }
 
     fn convert_runtime_device(
         &self,
-        device: crate::DeviceModel,
+        device: crate::southward::model::DeviceModel,
     ) -> DriverResult<Arc<dyn RuntimeDevice>> {
         self.inner.convert_runtime_device(device)
     }
 
     fn convert_runtime_point(
         &self,
-        point: crate::PointModel,
+        point: crate::southward::model::PointModel,
     ) -> DriverResult<Arc<dyn RuntimePoint>> {
         self.inner.convert_runtime_point(point)
     }
 
     fn convert_runtime_action(
         &self,
-        action: crate::ActionModel,
+        action: crate::southward::model::ActionModel,
     ) -> DriverResult<Arc<dyn RuntimeAction>> {
         self.inner.convert_runtime_action(action)
     }
 }
 
-/// Control-plane messages used by the runtime-aware driver actor.
-enum DriverMessage {
+/// Calls that may run concurrently within the configured actor budget.
+enum DriverCall {
     Collect {
         items: Arc<[CollectItem]>,
-        reply: oneshot::Sender<DriverResult<Vec<NorthwardData>>>,
+        context: CollectionContext,
+        reply: oneshot::Sender<DriverResult<CollectionOutcome>>,
     },
     Execute {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-        reply: oneshot::Sender<DriverResult<ExecuteResult>>,
+        context: ControlContext,
+        reply: oneshot::Sender<DriverResult<ControlOutcome>>,
     },
     Write {
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: NGValue,
-        timeout_ms: Option<u64>,
-        reply: oneshot::Sender<DriverResult<WriteResult>>,
-    },
-    ApplyDelta {
-        delta: RuntimeDelta,
-        reply: oneshot::Sender<DriverResult<()>>,
+        context: ControlContext,
+        reply: oneshot::Sender<DriverResult<ControlOutcome>>,
     },
 }
 
@@ -192,13 +234,20 @@ enum DriverMessage {
 /// This isolates the `cdylib` driver execution on the `cdylib` runtime and
 /// keeps host calls lightweight.
 struct RuntimeAwareDriver {
+    worker: tokio::sync::Mutex<DriverShutdown>,
     inner: Arc<Box<dyn Driver>>,
-    tx: mpsc::Sender<DriverMessage>,
+    tx: mpsc::Sender<DriverCall>,
     cancel_token: CancellationToken,
     channel_id: i32,
     collect_sem: Arc<Semaphore>,
-    rx: Mutex<Option<mpsc::Receiver<DriverMessage>>>,
+    rx: Mutex<Option<mpsc::Receiver<DriverCall>>>,
     rt_handle: Option<Handle>,
+}
+
+#[derive(Default)]
+struct DriverShutdown {
+    task: Option<JoinHandle<DriverResult<()>>>,
+    result: Option<Result<(), String>>,
 }
 
 impl RuntimeAwareDriver {
@@ -212,6 +261,7 @@ impl RuntimeAwareDriver {
         // Bounded actor mailbox. Backpressure is applied at the API boundary.
         let (tx, rx) = mpsc::channel(mailbox_capacity);
         Self {
+            worker: tokio::sync::Mutex::new(DriverShutdown::default()),
             inner: Arc::new(inner),
             tx,
             cancel_token: CancellationToken::new(),
@@ -223,7 +273,7 @@ impl RuntimeAwareDriver {
     }
 
     #[inline]
-    fn take_rx(&self) -> DriverResult<mpsc::Receiver<DriverMessage>> {
+    fn take_rx(&self) -> DriverResult<mpsc::Receiver<DriverCall>> {
         let mut guard = self.rx.lock().map_err(|_| {
             DriverError::ExecutionError("Driver runtime mutex poisoned".to_string())
         })?;
@@ -231,11 +281,73 @@ impl RuntimeAwareDriver {
             "Driver already started".to_string(),
         ))
     }
+
+    /// Preserve the authenticated operation and its one absolute deadline through
+    /// mailbox backpressure; neither queueing nor waiting grants a new timeout.
+    async fn dispatch_control(
+        &self,
+        context: &ControlContext,
+        call: DriverCall,
+        result: oneshot::Receiver<DriverResult<ControlOutcome>>,
+    ) -> DriverResult<ControlOutcome> {
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or_else(|| DriverError::ExecutionError("Driver runtime not available".into()))?;
+        // Host polling does not enter the statically linked plugin Tokio context.
+        // Bind every poll, including timer construction, without spawning an extra owner.
+        TokioContext::new(async {
+        context.remaining()?;
+        let admission = tokio::select! {
+            biased;
+            _ = self.cancel_token.cancelled() => return Err(DriverError::Unreachable("Driver is stopping".into())),
+            _ = context.cancellation().cancelled() => return Err(DriverError::InvalidStateError("Control was cancelled before admission".into())),
+            result = tokio::time::timeout_at(context.deadline().into(), self.tx.send(call)) => result,
+        };
+        admission
+            .map_err(|_| DriverError::Timeout(std::time::Duration::ZERO))?
+            .map_err(|_| DriverError::Unreachable("Driver mailbox closed".into()))?;
+        // Admission has transferred ownership. The original deadline controls
+        // sending, not collection of already observed completion evidence.
+        result
+            .await
+            .map_err(|_| DriverError::ExecutionError("Driver control owner stopped".into()))?
+        }, handle).await
+    }
 }
 
 #[async_trait::async_trait]
 impl Driver for RuntimeAwareDriver {
+    async fn invoke_capability(
+        &self,
+        capability_id: &str,
+        request: bytes::Bytes,
+        context: crate::southward::capability::Context,
+    ) -> DriverResult<crate::southward::capability::Reply> {
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or(DriverError::ServiceUnavailable)?;
+        TokioContext::new(
+            self.inner
+                .invoke_capability(capability_id, request, context),
+            handle,
+        )
+        .await
+    }
+
+    fn resolve_control_binding(
+        &self,
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        self.inner.resolve_control_binding(authority_id, request)
+    }
     async fn start(&self) -> DriverResult<()> {
+        let mut shutdown = self.worker.lock().await;
+        if self.cancel_token.is_cancelled() {
+            return Err(DriverError::Unreachable("Driver has been stopped".into()));
+        }
         let handle = self.rt_handle.clone().ok_or(DriverError::ExecutionError(
             "Driver runtime not available".to_string(),
         ))?;
@@ -244,13 +356,14 @@ impl Driver for RuntimeAwareDriver {
         let cancel_token = self.cancel_token.clone();
         let collect_sem = Arc::clone(&self.collect_sem);
         let channel_id = self.channel_id;
+        let max_inflight = self.tx.max_capacity();
         let mut rx = self.take_rx()?;
 
         let (tx_res, rx_res) = oneshot::channel();
 
         // Use i64 so log bridge layers can capture reliably.
         let actor_span = info_span!("driver-actor", channel_id = i64::from(channel_id));
-        handle.spawn(async move {
+        let worker = handle.spawn(async move {
             let start_span = info_span!("driver-start", channel_id = i64::from(channel_id));
             let inner_start = Arc::clone(&inner);
             if let Err(e) = async move { inner_start.start().await }
@@ -258,7 +371,7 @@ impl Driver for RuntimeAwareDriver {
                 .await
             {
                 let _ = tx_res.send(Err(e));
-                return;
+                return inner.stop().await;
             }
             let _ = tx_res.send(Ok(()));
 
@@ -274,47 +387,105 @@ impl Driver for RuntimeAwareDriver {
                 profile
             );
 
+            let mut collections = JoinSet::new();
+            let mut controls = JoinSet::new();
+            let mut control_cancellations = HashMap::new();
+            let mut control_owner_failure = None;
             loop {
+                let can_receive = collections.len() + controls.len() < max_inflight;
                 tokio::select! {
-                    _ = cancel_token.cancelled() => {
-                        break;
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    result = controls.join_next(), if !controls.is_empty() => {
+                        match result {
+                            Some(Ok(id)) => { control_cancellations.remove(&id); },
+                            Some(Err(error)) => { control_owner_failure = Some(format!("Driver control owner failed: {error}")); break; },
+                            None => {},
+                        }
                     }
-                    maybe_msg = rx.recv() => {
+                    result = collections.join_next(), if !collections.is_empty() => {
+                        if let Some(Err(error)) = result { warn!(%error, "Driver collection task failed"); }
+                    }
+                    maybe_msg = rx.recv(), if can_receive => {
                         let Some(msg) = maybe_msg else { break; };
                         let inner = Arc::clone(&inner);
-                        let collect_sem = Arc::clone(&collect_sem);
-                        // Preserve current span (contains `channel_id`) for per-message execution.
-                        tokio::spawn(async move {
-                            match msg {
-                                DriverMessage::Collect { items, reply } => {
-                                    // Bound collect inflight further.
-                                    let _permit = collect_sem.acquire_owned().await;
-                                    let res = inner.collect_data(items.as_ref()).await;
-                                    let _ = reply.send(res);
+                        match msg {
+                            DriverCall::Collect { items, context, reply } => {
+                                let collect_sem = Arc::clone(&collect_sem);
+                                collections.spawn(async move {
+                                    let result = context.run(async {
+                                        let collection_permit = collect_sem.acquire_owned().await.map_err(|_| DriverError::Unreachable("Driver collection budget closed".into()))?;
+                                        if reply.is_closed() { return Err(DriverError::ServiceUnavailable); }
+                                        let result = inner.collect_data(items.as_ref(), context.clone()).await;
+                                        drop(collection_permit);
+                                        result
+                                    }).await;
+                                    let _ = reply.send(result);
+                                }.in_current_span());
+                            }
+                            DriverCall::Execute { device, action, parameters, context, reply } => {
+                                if reply.is_closed() { continue; }
+                                let id = context.identity().operation_id;
+                                if control_cancellations.contains_key(&id) {
+                                    let _ = reply.send(Err(DriverError::InvalidStateError("duplicate active control operation".into())));
+                                    continue;
                                 }
-                                DriverMessage::Execute { device, action, parameters, reply } => {
-                                    let res = inner.execute_action(device, action, parameters).await;
-                                    let _ = reply.send(res);
+                                control_cancellations.insert(id, context.cancellation().clone());
+                                controls.spawn(async move {
+                                    let result = match context.remaining() {
+                                        Ok(_) => inner.execute_action(device, action, parameters, context).await,
+                                        Err(error) => Err(error),
+                                    };
+                                    let _ = reply.send(result);
+                                    id
+                                }.in_current_span());
+                            }
+                            DriverCall::Write { device, point, value, context, reply } => {
+                                if reply.is_closed() { continue; }
+                                let id = context.identity().operation_id;
+                                if control_cancellations.contains_key(&id) {
+                                    let _ = reply.send(Err(DriverError::InvalidStateError("duplicate active control operation".into())));
+                                    continue;
                                 }
-                                DriverMessage::Write { device, point, value, timeout_ms, reply } => {
-                                    let res = inner.write_point(device, point, &value, timeout_ms).await;
-                                    let _ = reply.send(res);
-                                }
-                                DriverMessage::ApplyDelta { delta, reply } => {
-                                    let res = inner.apply_runtime_delta(delta).await;
-                                    let _ = reply.send(res);
-                                }
+                                control_cancellations.insert(id, context.cancellation().clone());
+                                controls.spawn(async move {
+                                    let result = match context.remaining() {
+                                        Ok(_) => inner.write_point(device, point, &value, context).await,
+                                        Err(error) => Err(error),
+                                    };
+                                    let _ = reply.send(result);
+                                    id
+                                }.in_current_span());
                             }
                         }
-                        .in_current_span());
                     }
                 }
             }
-
+            rx.close();
+            while let Ok(call) = rx.try_recv() {
+                let error = DriverError::Unreachable("Driver stopped before queued call began".into());
+                match call {
+                    DriverCall::Collect { reply, .. } => { let _ = reply.send(Err(error)); },
+                    DriverCall::Execute { reply, .. } | DriverCall::Write { reply, .. } => { let _ = reply.send(Err(error)); },
+                }
+            }
+            for cancellation in control_cancellations.values() { cancellation.cancel(); }
+            collections.shutdown().await;
+            // Control futures own observed evidence and native cleanup. They are
+            // never aborted merely because the sending budget or stop expired.
+            while let Some(result) = controls.join_next().await {
+                if let Err(error) = result { control_owner_failure = Some(format!("Driver control cleanup owner failed: {error}")); }
+            }
             debug!("Driver actor loop stopped");
-            let _ = inner.stop().await;
+            let stopped = inner.stop().await;
+            match control_owner_failure {
+                Some(reason) => Err(DriverError::ShutdownIncomplete { reason }),
+                None => stopped,
+            }
         }
         .instrument(actor_span));
+        shutdown.task = Some(worker);
+        drop(shutdown);
 
         match rx_res.await {
             Ok(result) => result,
@@ -326,30 +497,75 @@ impl Driver for RuntimeAwareDriver {
 
     async fn stop(&self) -> DriverResult<()> {
         self.cancel_token.cancel();
-        Ok(())
+        let mut shutdown = self.worker.lock().await;
+        if shutdown.result.is_none() {
+            if shutdown.task.is_none() {
+                let handle = self.rt_handle.clone().ok_or_else(|| {
+                    DriverError::ExecutionError("Driver runtime not available".into())
+                })?;
+                let inner = Arc::clone(&self.inner);
+                shutdown.task = Some(handle.spawn(async move { inner.stop().await }));
+            }
+            let result = match shutdown.task.as_mut() {
+                Some(task) => match task.await {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(error) => Err(format!("Driver owner did not stop safely: {error}")),
+                },
+                None => Err("Driver shutdown owner missing".into()),
+            };
+            shutdown.task = None;
+            shutdown.result = Some(result);
+        }
+        match shutdown.result.as_ref() {
+            Some(Err(reason)) => Err(DriverError::ShutdownIncomplete {
+                reason: reason.clone(),
+            }),
+            _ => Ok(()),
+        }
     }
 
-    async fn collect_data(&self, items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>> {
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         let (tx, rx) = oneshot::channel();
         let items: Arc<[CollectItem]> = Arc::from(items);
-        self.tx
-            .send(DriverMessage::Collect { items, reply: tx })
-            .await
-            .map_err(|_| DriverError::Unreachable("Driver mailbox closed".to_string()))?;
-        rx.await
-            .map_err(|_| DriverError::ExecutionError("Driver collect cancelled".to_string()))?
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or(DriverError::ServiceUnavailable)?;
+        TokioContext::new(
+            context.run(async {
+                self.tx
+                    .send(DriverCall::Collect {
+                        items,
+                        context: context.clone(),
+                        reply: tx,
+                    })
+                    .await
+                    .map_err(|_| DriverError::Unreachable("Driver mailbox closed".to_string()))?;
+                rx.await.map_err(|_| {
+                    DriverError::ExecutionError("Driver collect cancelled".to_string())
+                })?
+            }),
+            handle,
+        )
+        .await
     }
 
     #[inline]
     fn collection_group_key(
         &self,
         device: &dyn RuntimeDevice,
-    ) -> Option<crate::CollectionGroupKey> {
+    ) -> Option<crate::southward::CollectionGroupKey> {
         self.inner.collection_group_key(device)
     }
 
     #[inline]
-    fn collector_concurrency_profile(&self) -> crate::CollectorConcurrencyProfile {
+    fn collector_concurrency_profile(
+        &self,
+    ) -> crate::southward::concurrency::CollectorConcurrencyProfile {
         self.inner.collector_concurrency_profile()
     }
 
@@ -358,19 +574,17 @@ impl Driver for RuntimeAwareDriver {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(DriverMessage::Execute {
-                device,
-                action,
-                parameters,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| DriverError::Unreachable("Driver mailbox closed".to_string()))?;
-        rx.await
-            .map_err(|_| DriverError::ExecutionError("Driver execute cancelled".to_string()))?
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let (reply, result) = oneshot::channel();
+        let call = DriverCall::Execute {
+            device,
+            action,
+            parameters,
+            context: context.clone(),
+            reply,
+        };
+        self.dispatch_control(&context, call, result).await
     }
 
     async fn write_point(
@@ -378,38 +592,22 @@ impl Driver for RuntimeAwareDriver {
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult> {
-        let value = value.clone();
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(DriverMessage::Write {
-                device,
-                point,
-                value,
-                timeout_ms,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| DriverError::Unreachable("Driver mailbox closed".to_string()))?;
-        rx.await
-            .map_err(|_| DriverError::ExecutionError("Driver write cancelled".to_string()))?
-    }
-
-    async fn apply_runtime_delta(&self, delta: RuntimeDelta) -> DriverResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(DriverMessage::ApplyDelta { delta, reply: tx })
-            .await
-            .map_err(|_| DriverError::Unreachable("Driver mailbox closed".to_string()))?;
-        rx.await.map_err(|_| {
-            DriverError::ExecutionError("Driver apply_runtime_delta cancelled".to_string())
-        })?
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let (reply, result) = oneshot::channel();
+        let call = DriverCall::Write {
+            device,
+            point,
+            value: value.clone(),
+            context: context.clone(),
+            reply,
+        };
+        self.dispatch_control(&context, call, result).await
     }
 
     fn subscribe_connection_state(
         &self,
-    ) -> tokio::sync::watch::Receiver<Arc<crate::ConnectionState>> {
+    ) -> tokio::sync::watch::Receiver<Arc<crate::supervision::state::ConnectionState>> {
         self.inner.subscribe_connection_state()
     }
 }
@@ -489,6 +687,7 @@ impl PluginFactory for RuntimeAwarePluginFactory {
             cancel_token: CancellationToken::new(),
             rx: Mutex::new(Some(rx)),
             rt_handle: self.rt_handle.clone(),
+            actor_shutdown: tokio::sync::Mutex::new(PluginShutdown::default()),
         }))
     }
 
@@ -498,20 +697,50 @@ impl PluginFactory for RuntimeAwarePluginFactory {
     ) -> NorthwardResult<Arc<dyn PluginConfig>> {
         self.inner.convert_plugin_config(config)
     }
+
+    fn validate_config_transition(
+        &self,
+        previous: &dyn PluginConfig,
+        candidate: &dyn PluginConfig,
+    ) -> NorthwardResult<()> {
+        self.inner.validate_config_transition(previous, candidate)
+    }
 }
+
+struct PluginDelivery {
+    request: DeliveryRequest,
+    reply: oneshot::Sender<NorthwardResult<DeliveryTicket>>,
+}
+
+/// Cancellation-safe ownership of the native actor and its terminal stop result.
+#[derive(Default)]
+struct PluginShutdown {
+    join: Option<JoinHandle<NorthwardResult<()>>>,
+    result: Option<Result<(), String>>,
+}
+
+#[cfg(test)]
+#[path = "runtime_aware_plugin_tests.rs"]
+mod plugin_tests;
 
 struct RuntimeAwarePlugin {
     inner: Arc<Box<dyn Plugin>>,
     app_id: i32,
-    tx: mpsc::Sender<Arc<NorthwardData>>,
+    tx: mpsc::Sender<PluginDelivery>,
     cancel_token: CancellationToken,
-    rx: Mutex<Option<mpsc::Receiver<Arc<NorthwardData>>>>,
+    rx: Mutex<Option<mpsc::Receiver<PluginDelivery>>>,
     rt_handle: Option<Handle>,
+    actor_shutdown: tokio::sync::Mutex<PluginShutdown>,
 }
 
 #[async_trait::async_trait]
 impl Plugin for RuntimeAwarePlugin {
     async fn start(&self) -> NorthwardResult<()> {
+        let mut shutdown = self.actor_shutdown.lock().await;
+        if self.cancel_token.is_cancelled() || shutdown.result.is_some() || shutdown.join.is_some()
+        {
+            return Err(NorthwardError::NotConnected);
+        }
         let handle = self.rt_handle.clone().ok_or(NorthwardError::RuntimeError {
             reason: "Plugin runtime not available".to_string(),
         })?;
@@ -532,11 +761,11 @@ impl Plugin for RuntimeAwarePlugin {
 
         // Use i64 so log bridge layers can capture reliably.
         let actor_span = info_span!("plugin-actor", app_id = i64::from(app_id));
-        handle.spawn(
+        let actor_join = handle.spawn(
             async move {
                 if let Err(e) = inner.start().await {
                     let _ = tx_res.send(Err(e));
-                    return;
+                    return inner.stop().await;
                 }
                 let _ = tx_res.send(Ok(()));
 
@@ -546,10 +775,15 @@ impl Plugin for RuntimeAwarePlugin {
                         _ = cancel_token.cancelled() => break,
                         maybe_msg = rx.recv() => {
                             match maybe_msg {
-                                Some(data) => {
-                                    if let Err(e) = inner.process_data(data).await {
-                                        warn!("Error processing northward data: {}", e);
-                                    }
+                                Some(message) => {
+                                    if message.reply.is_closed() { continue; }
+                                    let deadline = message.request.deadline;
+                                    let result = tokio::select! {
+                                        _ = cancel_token.cancelled() => Err(NorthwardError::NotConnected),
+                                        result = tokio::time::timeout_at(deadline.into(), inner.submit_delivery(message.request)) => result
+                                            .unwrap_or(Err(NorthwardError::Timeout { timeout_ms: 0, operation: "delivery admission".to_string() })),
+                                    };
+                                    let _ = message.reply.send(result);
                                 }
                                 None => break,
                             }
@@ -557,11 +791,13 @@ impl Plugin for RuntimeAwarePlugin {
                     }
                 }
                 debug!("Plugin actor loop stopped");
-                let _ = inner.stop().await;
+                inner.stop().await
             }
             .instrument(actor_span),
         );
 
+        shutdown.join = Some(actor_join);
+        drop(shutdown);
         match rx_res.await {
             Ok(result) => result,
             Err(_) => Err(NorthwardError::RuntimeError {
@@ -570,16 +806,39 @@ impl Plugin for RuntimeAwarePlugin {
         }
     }
 
-    async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()> {
-        self.tx
-            .send(data)
-            .await
-            .map_err(|_| NorthwardError::NotConnected)
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or_else(|| NorthwardError::RuntimeError {
+                reason: "Plugin runtime not available".into(),
+            })?;
+        TokioContext::new(
+            async {
+                let deadline = request.deadline;
+                let (reply, result) = oneshot::channel();
+                self.tx
+                    .try_send(PluginDelivery { request, reply })
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
+                        mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+                    })?;
+                tokio::time::timeout_at(deadline.into(), result)
+                    .await
+                    .map_err(|_| NorthwardError::Timeout {
+                        timeout_ms: 0,
+                        operation: "delivery admission".to_string(),
+                    })?
+                    .map_err(|_| NorthwardError::NotConnected)?
+            },
+            handle,
+        )
+        .await
     }
 
     fn subscribe_connection_state(
         &self,
-    ) -> tokio::sync::watch::Receiver<Arc<crate::ConnectionState>> {
+    ) -> tokio::sync::watch::Receiver<Arc<crate::supervision::state::ConnectionState>> {
         self.inner.subscribe_connection_state()
     }
 
@@ -588,11 +847,60 @@ impl Plugin for RuntimeAwarePlugin {
         capability_id: &str,
         request: serde_json::Value,
     ) -> NorthwardResult<serde_json::Value> {
-        self.inner.invoke_capability(capability_id, request).await
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or_else(|| NorthwardError::RuntimeError {
+                reason: "Plugin runtime not available".into(),
+            })?;
+        TokioContext::new(
+            async { self.inner.invoke_capability(capability_id, request).await },
+            handle,
+        )
+        .await
     }
 
     async fn stop(&self) -> NorthwardResult<()> {
-        self.cancel_token.cancel();
-        Ok(())
+        let handle = self
+            .rt_handle
+            .clone()
+            .ok_or_else(|| NorthwardError::RuntimeError {
+                reason: "Plugin runtime not available".into(),
+            })?;
+        let task_handle = handle.clone();
+        TokioContext::new(
+            async {
+                self.cancel_token.cancel();
+                let mut shutdown = self.actor_shutdown.lock().await;
+                if let Some(result) = &shutdown.result {
+                    return result
+                        .clone()
+                        .map_err(|reason| NorthwardError::ShutdownIncomplete { reason });
+                }
+                if shutdown.join.is_none() {
+                    let inner = Arc::clone(&self.inner);
+                    shutdown.join = Some(task_handle.spawn(async move { inner.stop().await }));
+                }
+                if let Some(join) = shutdown.join.as_mut() {
+                    let completed = tokio::time::timeout(std::time::Duration::from_secs(10), join)
+                        .await
+                        .map_err(|_| NorthwardError::ShutdownIncomplete {
+                            reason: "plugin actor shutdown still pending after 10 seconds".into(),
+                        })?;
+                    let result = match completed {
+                        Ok(result) => result.map_err(|error| error.to_string()),
+                        Err(error) => Err(format!("plugin actor shutdown failed: {error}")),
+                    };
+                    shutdown.join = None;
+                    shutdown.result = Some(result.clone());
+                    return result.map_err(|reason| NorthwardError::ShutdownIncomplete { reason });
+                }
+                Err(NorthwardError::ShutdownIncomplete {
+                    reason: "plugin shutdown owner missing".into(),
+                })
+            },
+            handle,
+        )
+        .await
     }
 }

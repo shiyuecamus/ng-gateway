@@ -1,6 +1,9 @@
 use ng_gateway_sdk::{
-    ui_text, EnumItem, Field, Group, Node, Operator, PluginConfigSchemas, RuleValue, Rules,
-    UiDataType, UiProps, UiText, Union, UnionCase, When, WhenEffect,
+    ui_schema::{
+        EnumItem, Field, Group, Node, Operator, PluginConfigSchemas, RuleValue, Rules, UiDataType,
+        UiProps, UiText, Union, UnionCase, When, WhenEffect,
+    },
+    ui_text,
 };
 use serde_json::json;
 
@@ -176,126 +179,65 @@ fn build_uplink_producer_group() -> Node {
                 ]),
             })),
             Node::Field(Box::new(Field {
-                path: "uplink.producer.batchingEnabled".into(),
-                label: ui_text!(en = "Batching Enabled", zh = "启用批量发送"),
-                data_type: UiDataType::Boolean,
-                default_value: Some(json!(true)),
+                path: "uplink.producer.maxCachedTopics".into(),
+                label: ui_text!(
+                    en = "Maximum logical topic routes",
+                    zh = "逻辑主题路由数上限"
+                ),
+                data_type: UiDataType::Integer,
+                default_value: Some(json!(256)),
                 order: Some(2),
                 ui: None,
                 rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
+                    min: Some(RuleValue::Value(1.0)),
                     ..Default::default()
                 }),
-                when: Some(vec![
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(false),
-                        effect: WhenEffect::Invisible,
-                    },
-                ]),
+                when: None,
             })),
             Node::Field(Box::new(Field {
-                path: "uplink.producer.batchingMaxMessages".into(),
-                label: ui_text!(en = "Batch Max Messages", zh = "批量最大消息数"),
+                path: "uplink.producer.maxPhysicalProducers".into(),
+                label: ui_text!(en = "Maximum physical producers", zh = "物理生产者数量上限"),
                 data_type: UiDataType::Integer,
-                default_value: Some(json!(1000)),
+                default_value: Some(json!(256)),
                 order: Some(3),
                 ui: None,
                 rules: Some(Rules {
                     min: Some(RuleValue::Value(1.0)),
                     ..Default::default()
                 }),
-                when: Some(vec![
-                    When {
-                        target: "uplink.producer.batchingEnabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(false),
-                        effect: WhenEffect::Invisible,
-                    },
-                ]),
+                when: None,
             })),
             Node::Field(Box::new(Field {
-                path: "uplink.producer.batchingMaxBytes".into(),
-                label: ui_text!(en = "Batch Max Bytes", zh = "批量最大字节数"),
+                path: "uplink.producer.maxCachedTopicBytes".into(),
+                label: ui_text!(
+                    en = "Maximum topic identity bytes",
+                    zh = "主题标识总字节上限"
+                ),
                 data_type: UiDataType::Integer,
-                default_value: Some(json!(131072)),
+                default_value: Some(json!(262144)),
                 order: Some(4),
                 ui: None,
                 rules: Some(Rules {
                     min: Some(RuleValue::Value(1.0)),
                     ..Default::default()
                 }),
-                when: Some(vec![
-                    When {
-                        target: "uplink.producer.batchingEnabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(false),
-                        effect: WhenEffect::Invisible,
-                    },
-                ]),
+                when: None,
             })),
             Node::Field(Box::new(Field {
-                path: "uplink.producer.batchingMaxPublishDelayMs".into(),
-                label: ui_text!(en = "Batch Max Delay (ms)", zh = "批量最大延迟(ms)"),
+                path: "uplink.producer.closeTimeoutMs".into(),
+                label: ui_text!(
+                    en = "Native close timeout (ms)",
+                    zh = "原生生产者关闭超时(ms)"
+                ),
                 data_type: UiDataType::Integer,
-                default_value: Some(json!(10)),
-                order: Some(5),
+                default_value: Some(json!(10000)),
+                order: Some(4),
                 ui: None,
                 rules: Some(Rules {
                     min: Some(RuleValue::Value(1.0)),
                     ..Default::default()
                 }),
-                when: Some(vec![
-                    When {
-                        target: "uplink.producer.batchingEnabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(false),
-                        effect: WhenEffect::Invisible,
-                    },
-                ]),
+                when: None,
             })),
         ],
     })
@@ -440,16 +382,16 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
     let failure_policy_path = format!("downlink.{group_key}.failurePolicy");
 
     let placeholder_help = ui_text!(
-        en = "Exact Pulsar topic to subscribe. Templates/wildcards/regex are NOT supported. Put request_id in key/properties/payload, not in topic.",
-        zh = "订阅的 Pulsar 精确 Topic（Exact）。不支持模板/通配符/正则。request_id 请放在 key/properties/payload，不要放在 topic。"
+        en = "Exact Pulsar subscription topic; templates and wildcards are unsupported. Control payloads must include a caller-owned idempotencyKey, independent of requestId/correlationId; broker message IDs are not business identities.",
+        zh = "订阅 Pulsar 精确 Topic，不支持模板或通配符。控制负载必须包含调用方持久保留的 idempotencyKey，与 requestId/correlationId 分离；消息中间件的消息编号不是业务身份。"
     );
 
     Node::Group(Group {
         id: format!("downlink.{group_key}"),
         label,
         description: Some(ui_text!(
-            en = "event_kind is fixed by the mapping slot.",
-            zh = "event_kind 由映射槽位固定决定。"
+            en = "event_kind is fixed by this slot. V2 command control uses correlationId and idempotencyKey; write control uses requestId, idempotencyKey and valueType. Keep the original business key and parameters on retries.",
+            zh = "event_kind 由映射槽位固定决定。V2 命令控制使用 correlationId 和 idempotencyKey；写点使用 requestId、idempotencyKey 和 valueType。重试必须保留原业务键与参数。"
         )),
         collapsible: true,
         order: Some(order),
@@ -608,8 +550,8 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                                 order: Some(1),
                                 ui: Some(UiProps {
                                     help: Some(ui_text!(
-                                        en = "JSON object mapping: out_path -> expression. Example: {\"payload.data.point_id\":\"$.payload.data.pointId\"}",
-                                        zh = "JSON 对象映射：out_path -> expression。示例：{\"payload.data.point_id\":\"$.payload.data.pointId\"}"
+                                        en = "JSON object mapping: out_path -> expression. Example: {\"requestId\":\"header.requestId\",\"idempotencyKey\":\"header.idempotencyKey\",\"pointId\":\"body.pointId\",\"valueType\":\"body.valueType\",\"value\":\"body.value\",\"timestamp\":\"header.timestamp\"}",
+                                        zh = "JSON 对象映射：out_path -> expression。示例：{\"requestId\":\"header.requestId\",\"idempotencyKey\":\"header.idempotencyKey\",\"pointId\":\"body.pointId\",\"valueType\":\"body.valueType\",\"value\":\"body.value\",\"timestamp\":\"header.timestamp\"}"
                                     )),
                                     ..Default::default()
                                 }),
@@ -916,8 +858,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     let allow_kv_ts_rows = matches!(group_key, "telemetry" | "attributes");
 
     let placeholder_help = ui_text!(
-        en = "Handlebars vars: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{ts_ms}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}",
-        zh = "Handlebars 变量：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{ts_ms}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}"
+        en = "Stable route fields only: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}",
+        zh = "路由仅支持固定标识字段：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}"
     );
 
     let mut payload_mode_items: Vec<EnumItem> = vec![EnumItem {
@@ -958,8 +900,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
                     order: Some(1),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "When enabled, kv values become objects: values.{key} = { value, data_type }.",
-                            zh = "开启后，kv 的 values 会变为对象：values.{key} = { value, data_type }。"
+                            en = "Values always contain complete sample metadata. This adds the configured point DataType.",
+                            zh = "值始终包含完整样本元数据；开启后额外附带点位配置中的 DataType。"
                         )),
                         ..Default::default()
                     }),
@@ -1007,8 +949,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
                     order: Some(1),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "When enabled, each row includes DataType.",
-                            zh = "开启后，每一行会附带DataType。"
+                            en = "Rows always contain complete sample metadata. This adds the configured point DataType.",
+                            zh = "每行始终包含完整样本元数据；开启后额外附带点位配置中的 DataType。"
                         )),
                         ..Default::default()
                     }),
@@ -1056,8 +998,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
             order: Some(1),
             ui: Some(UiProps {
                 help: Some(ui_text!(
-                    en = "JSON object mapping: out_path -> expression. Example: {\"payload.data.device_id\":\"$.device_id\"}",
-                    zh = "JSON 对象映射：out_path -> expression。示例：{\"payload.data.device_id\":\"$.device_id\"}"
+                    en = "JSON mapping: out_path -> expression. Telemetry/attributes are wrapped in {mapped,samples,sampleContract:boot}; complete sample metadata is retained.",
+                    zh = "JSON 映射：out_path -> expression。遥测/属性输出使用 {mapped,samples,sampleContract:boot} 外层，始终保留完整样本元数据。"
                 )),
                 ..Default::default()
             }),
@@ -1098,8 +1040,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
         id: format!("uplink.{group_key}"),
         label,
         description: Some(ui_text!(
-            en = "event_kind is fixed by the mapping slot.",
-            zh = "event_kind 由映射槽位固定决定。"
+            en = "event_kind is fixed by this slot. V2 command control uses correlationId and idempotencyKey; write control uses requestId, idempotencyKey and valueType. Keep the original business key and parameters on retries.",
+            zh = "event_kind 由映射槽位固定决定。V2 命令控制使用 correlationId 和 idempotencyKey；写点使用 requestId、idempotencyKey 和 valueType。重试必须保留原业务键与参数。"
         )),
         collapsible: true,
         order: Some(order),
@@ -1190,8 +1132,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
                 order: Some(3),
                 ui: Some(UiProps {
                     help: Some(ui_text!(
-                        en = "Used as Pulsar partition_key. Default keeps per-device ordering.",
-                        zh = "作为 Pulsar partition_key。默认保证同设备有序。"
+                        en = "A nonempty stable key selects one physical partition for this connection attempt.",
+                        zh = "必须使用非空固定标识键，在一次连接中为设备数据流选择同一物理分区。"
                     )),
                     ..Default::default()
                 }),

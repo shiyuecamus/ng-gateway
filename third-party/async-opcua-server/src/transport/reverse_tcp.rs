@@ -1,6 +1,9 @@
 use std::{net::SocketAddr, time::Instant};
 
-use opcua_core::comms::{tcp_codec::TcpCodec, tcp_types::ReverseHelloMessage};
+use opcua_core::comms::{
+    tcp_codec::{FrameSizeLimit, TcpCodec},
+    tcp_types::ReverseHelloMessage,
+};
 use opcua_types::{DecodingOptions, Error, StatusCode};
 use tokio::{
     io::{AsyncWriteExt, ReadHalf, WriteHalf},
@@ -51,6 +54,8 @@ impl ReverseTcpConnector {
         ),
         Error,
     > {
+        let frame_limit = FrameSizeLimit::try_from(self.config.receive_buffer_size)
+            .map_err(|status| Error::new(status, "Invalid local receive-frame size"))?;
         let stream = TcpStream::connect(self.target).await.map_err(|e| {
             Error::new(
                 StatusCode::BadCommunicationError,
@@ -59,7 +64,10 @@ impl ReverseTcpConnector {
         })?;
 
         let (read_half, mut write_half) = tokio::io::split(stream);
-        let read = FramedRead::new(read_half, TcpCodec::new(self.decoding_options.clone()));
+        let read = FramedRead::new(
+            read_half,
+            TcpCodec::new(self.decoding_options.clone(), frame_limit),
+        );
 
         let reverse_hello =
             ReverseHelloMessage::new(self.server_uri.as_ref(), self.endpoint_url.as_ref());
@@ -96,7 +104,6 @@ impl Connector for ReverseTcpConnector {
                             read,
                             write,
                             self.config,
-                            self.decoding_options
                         );
                         inner.connect(info, token).await
                     }

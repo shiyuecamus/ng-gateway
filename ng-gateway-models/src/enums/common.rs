@@ -1,6 +1,6 @@
 use ng_gateway_error::NGError;
 use ng_gateway_macros::IntoActiveValue;
-use ng_gateway_sdk::{BinaryArch, BinaryOsType};
+use ng_gateway_sdk::bin_inspect::{BinaryArch, BinaryOsType};
 use once_cell::sync::Lazy;
 use sea_orm::{ActiveValue, DeriveActiveEnum, EnumIter, IntoActiveValue};
 use sea_query::StringLen;
@@ -36,20 +36,20 @@ pub enum Status {
     Disabled = 1,
 }
 
-impl From<Status> for ng_gateway_sdk::Status {
+impl From<Status> for ng_gateway_sdk::southward::types::Status {
     fn from(value: Status) -> Self {
         match value {
-            Status::Enabled => ng_gateway_sdk::Status::Enabled,
-            Status::Disabled => ng_gateway_sdk::Status::Disabled,
+            Status::Enabled => ng_gateway_sdk::southward::types::Status::Enabled,
+            Status::Disabled => ng_gateway_sdk::southward::types::Status::Disabled,
         }
     }
 }
 
-impl From<ng_gateway_sdk::Status> for Status {
-    fn from(value: ng_gateway_sdk::Status) -> Self {
+impl From<ng_gateway_sdk::southward::types::Status> for Status {
+    fn from(value: ng_gateway_sdk::southward::types::Status) -> Self {
         match value {
-            ng_gateway_sdk::Status::Enabled => Status::Enabled,
-            ng_gateway_sdk::Status::Disabled => Status::Disabled,
+            ng_gateway_sdk::southward::types::Status::Enabled => Status::Enabled,
+            ng_gateway_sdk::southward::types::Status::Disabled => Status::Disabled,
         }
     }
 }
@@ -340,11 +340,13 @@ impl IntoActiveValue<CollectionType> for CollectionType {
     }
 }
 
-impl From<CollectionType> for ng_gateway_sdk::CollectionType {
+impl From<CollectionType> for ng_gateway_sdk::southward::types::CollectionType {
     fn from(value: CollectionType) -> Self {
         match value {
-            CollectionType::Report => ng_gateway_sdk::CollectionType::Report,
-            CollectionType::Collection => ng_gateway_sdk::CollectionType::Collection,
+            CollectionType::Report => ng_gateway_sdk::southward::types::CollectionType::Report,
+            CollectionType::Collection => {
+                ng_gateway_sdk::southward::types::CollectionType::Collection
+            }
         }
     }
 }
@@ -367,11 +369,11 @@ impl IntoActiveValue<ReportType> for ReportType {
     }
 }
 
-impl From<ReportType> for ng_gateway_sdk::ReportType {
+impl From<ReportType> for ng_gateway_sdk::southward::types::ReportType {
     fn from(value: ReportType) -> Self {
         match value {
-            ReportType::Change => ng_gateway_sdk::ReportType::Change,
-            ReportType::Always => ng_gateway_sdk::ReportType::Always,
+            ReportType::Change => ng_gateway_sdk::southward::types::ReportType::Change,
+            ReportType::Always => ng_gateway_sdk::southward::types::ReportType::Always,
         }
     }
 }
@@ -396,6 +398,8 @@ pub enum DataType {
     String = 11,
     Binary = 12,
     Timestamp = 13,
+    /// Exact signed 128-bit integer represented as a decimal string.
+    Int128 = 14,
 }
 
 impl TryFrom<i16> for DataType {
@@ -411,6 +415,7 @@ impl TryFrom<i16> for DataType {
             5 => Ok(DataType::Int32),
             6 => Ok(DataType::UInt32),
             7 => Ok(DataType::Int64),
+            14 => Ok(DataType::Int128),
             8 => Ok(DataType::UInt64),
             9 => Ok(DataType::Float32),
             10 => Ok(DataType::Float64),
@@ -428,44 +433,46 @@ impl IntoActiveValue<DataType> for DataType {
     }
 }
 
-impl From<DataType> for ng_gateway_sdk::DataType {
+impl From<DataType> for ng_gateway_sdk::southward::types::DataType {
     fn from(value: DataType) -> Self {
         match value {
-            DataType::Boolean => ng_gateway_sdk::DataType::Boolean,
-            DataType::Int8 => ng_gateway_sdk::DataType::Int8,
-            DataType::UInt8 => ng_gateway_sdk::DataType::UInt8,
-            DataType::Int16 => ng_gateway_sdk::DataType::Int16,
-            DataType::UInt16 => ng_gateway_sdk::DataType::UInt16,
-            DataType::Int32 => ng_gateway_sdk::DataType::Int32,
-            DataType::UInt32 => ng_gateway_sdk::DataType::UInt32,
-            DataType::Int64 => ng_gateway_sdk::DataType::Int64,
-            DataType::UInt64 => ng_gateway_sdk::DataType::UInt64,
-            DataType::Float32 => ng_gateway_sdk::DataType::Float32,
-            DataType::Float64 => ng_gateway_sdk::DataType::Float64,
-            DataType::String => ng_gateway_sdk::DataType::String,
-            DataType::Binary => ng_gateway_sdk::DataType::Binary,
-            DataType::Timestamp => ng_gateway_sdk::DataType::Timestamp,
+            DataType::Boolean => ng_gateway_sdk::southward::types::DataType::Boolean,
+            DataType::Int8 => ng_gateway_sdk::southward::types::DataType::Int8,
+            DataType::UInt8 => ng_gateway_sdk::southward::types::DataType::UInt8,
+            DataType::Int16 => ng_gateway_sdk::southward::types::DataType::Int16,
+            DataType::UInt16 => ng_gateway_sdk::southward::types::DataType::UInt16,
+            DataType::Int32 => ng_gateway_sdk::southward::types::DataType::Int32,
+            DataType::UInt32 => ng_gateway_sdk::southward::types::DataType::UInt32,
+            DataType::Int64 => ng_gateway_sdk::southward::types::DataType::Int64,
+            DataType::Int128 => ng_gateway_sdk::southward::types::DataType::Int128,
+            DataType::UInt64 => ng_gateway_sdk::southward::types::DataType::UInt64,
+            DataType::Float32 => ng_gateway_sdk::southward::types::DataType::Float32,
+            DataType::Float64 => ng_gateway_sdk::southward::types::DataType::Float64,
+            DataType::String => ng_gateway_sdk::southward::types::DataType::String,
+            DataType::Binary => ng_gateway_sdk::southward::types::DataType::Binary,
+            DataType::Timestamp => ng_gateway_sdk::southward::types::DataType::Timestamp,
         }
     }
 }
 
-impl From<ng_gateway_sdk::DataType> for DataType {
-    fn from(value: ng_gateway_sdk::DataType) -> Self {
+impl From<ng_gateway_sdk::southward::types::DataType> for DataType {
+    fn from(value: ng_gateway_sdk::southward::types::DataType) -> Self {
         match value {
-            ng_gateway_sdk::DataType::Boolean => DataType::Boolean,
-            ng_gateway_sdk::DataType::Int8 => DataType::Int8,
-            ng_gateway_sdk::DataType::UInt8 => DataType::UInt8,
-            ng_gateway_sdk::DataType::Int16 => DataType::Int16,
-            ng_gateway_sdk::DataType::UInt16 => DataType::UInt16,
-            ng_gateway_sdk::DataType::Int32 => DataType::Int32,
-            ng_gateway_sdk::DataType::UInt32 => DataType::UInt32,
-            ng_gateway_sdk::DataType::Int64 => DataType::Int64,
-            ng_gateway_sdk::DataType::UInt64 => DataType::UInt64,
-            ng_gateway_sdk::DataType::Float32 => DataType::Float32,
-            ng_gateway_sdk::DataType::Float64 => DataType::Float64,
-            ng_gateway_sdk::DataType::String => DataType::String,
-            ng_gateway_sdk::DataType::Binary => DataType::Binary,
-            ng_gateway_sdk::DataType::Timestamp => DataType::Timestamp,
+            ng_gateway_sdk::southward::types::DataType::Boolean => DataType::Boolean,
+            ng_gateway_sdk::southward::types::DataType::Int8 => DataType::Int8,
+            ng_gateway_sdk::southward::types::DataType::UInt8 => DataType::UInt8,
+            ng_gateway_sdk::southward::types::DataType::Int16 => DataType::Int16,
+            ng_gateway_sdk::southward::types::DataType::UInt16 => DataType::UInt16,
+            ng_gateway_sdk::southward::types::DataType::Int32 => DataType::Int32,
+            ng_gateway_sdk::southward::types::DataType::UInt32 => DataType::UInt32,
+            ng_gateway_sdk::southward::types::DataType::Int64 => DataType::Int64,
+            ng_gateway_sdk::southward::types::DataType::Int128 => DataType::Int128,
+            ng_gateway_sdk::southward::types::DataType::UInt64 => DataType::UInt64,
+            ng_gateway_sdk::southward::types::DataType::Float32 => DataType::Float32,
+            ng_gateway_sdk::southward::types::DataType::Float64 => DataType::Float64,
+            ng_gateway_sdk::southward::types::DataType::String => DataType::String,
+            ng_gateway_sdk::southward::types::DataType::Binary => DataType::Binary,
+            ng_gateway_sdk::southward::types::DataType::Timestamp => DataType::Timestamp,
         }
     }
 }
@@ -498,22 +505,22 @@ impl IntoActiveValue<AccessMode> for AccessMode {
     }
 }
 
-impl From<AccessMode> for ng_gateway_sdk::AccessMode {
+impl From<AccessMode> for ng_gateway_sdk::southward::types::AccessMode {
     fn from(value: AccessMode) -> Self {
         match value {
-            AccessMode::Read => ng_gateway_sdk::AccessMode::Read,
-            AccessMode::Write => ng_gateway_sdk::AccessMode::Write,
-            AccessMode::ReadWrite => ng_gateway_sdk::AccessMode::ReadWrite,
+            AccessMode::Read => ng_gateway_sdk::southward::types::AccessMode::Read,
+            AccessMode::Write => ng_gateway_sdk::southward::types::AccessMode::Write,
+            AccessMode::ReadWrite => ng_gateway_sdk::southward::types::AccessMode::ReadWrite,
         }
     }
 }
 
-impl From<ng_gateway_sdk::AccessMode> for AccessMode {
-    fn from(value: ng_gateway_sdk::AccessMode) -> Self {
+impl From<ng_gateway_sdk::southward::types::AccessMode> for AccessMode {
+    fn from(value: ng_gateway_sdk::southward::types::AccessMode) -> Self {
         match value {
-            ng_gateway_sdk::AccessMode::Read => AccessMode::Read,
-            ng_gateway_sdk::AccessMode::Write => AccessMode::Write,
-            ng_gateway_sdk::AccessMode::ReadWrite => AccessMode::ReadWrite,
+            ng_gateway_sdk::southward::types::AccessMode::Read => AccessMode::Read,
+            ng_gateway_sdk::southward::types::AccessMode::Write => AccessMode::Write,
+            ng_gateway_sdk::southward::types::AccessMode::ReadWrite => AccessMode::ReadWrite,
         }
     }
 }
@@ -547,20 +554,20 @@ impl IntoActiveValue<DataPointType> for DataPointType {
     }
 }
 
-impl From<DataPointType> for ng_gateway_sdk::DataPointType {
+impl From<DataPointType> for ng_gateway_sdk::southward::types::DataPointType {
     fn from(value: DataPointType) -> Self {
         match value {
-            DataPointType::Attribute => ng_gateway_sdk::DataPointType::Attribute,
-            DataPointType::Telemetry => ng_gateway_sdk::DataPointType::Telemetry,
+            DataPointType::Attribute => ng_gateway_sdk::southward::types::DataPointType::Attribute,
+            DataPointType::Telemetry => ng_gateway_sdk::southward::types::DataPointType::Telemetry,
         }
     }
 }
 
-impl From<ng_gateway_sdk::DataPointType> for DataPointType {
-    fn from(value: ng_gateway_sdk::DataPointType) -> Self {
+impl From<ng_gateway_sdk::southward::types::DataPointType> for DataPointType {
+    fn from(value: ng_gateway_sdk::southward::types::DataPointType) -> Self {
         match value {
-            ng_gateway_sdk::DataPointType::Attribute => DataPointType::Attribute,
-            ng_gateway_sdk::DataPointType::Telemetry => DataPointType::Telemetry,
+            ng_gateway_sdk::southward::types::DataPointType::Attribute => DataPointType::Attribute,
+            ng_gateway_sdk::southward::types::DataPointType::Telemetry => DataPointType::Telemetry,
         }
     }
 }

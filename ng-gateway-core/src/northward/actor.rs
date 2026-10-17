@@ -1,12 +1,11 @@
-//! AppActor: Independent runtime for each northward app
-//!
-//! Each AppActor manages a single northward app with:
-//! - Independent data queue (Gateway -> Plugin)
-//! - Independent events channel (Plugin -> Gateway)
-//! - Own worker task with CancellationToken control
-//! - Lock-free metrics and config hot-reload
+//! Per-app event ordering and latest-state delivery with independently polled receipts.
 
-use super::observer::ConnectionStateCell;
+use super::{
+    bus::NorthwardEventsBus,
+    latest_delivery::{is_lifecycle, CompletionOutcome, DeliveryFailure, LatestDelivery},
+    observer::ConnectionStateCell,
+};
+use crate::southward::snapshot_cache::{SnapshotDispatch, SnapshotScope};
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ng_gateway_common::metrics::{
@@ -18,11 +17,20 @@ use ng_gateway_common::metrics::{
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::core::metrics::{AppActorState, NorthwardAppMetricsSnapshot};
 use ng_gateway_sdk::{
-    ConnectionState, DropPolicy, NorthwardData, NorthwardEvent, Phase, Plugin, PluginConfig,
-    QueuePolicy,
+    delivery::{DeliveryConfirmation, DeliveryError, DeliveryReceipt, DeliveryRequest},
+    error::NorthwardError,
+    northward::{
+        model::{
+            ClientRpcResponse, QueuePolicy, WritePointError, WritePointErrorKind,
+            WritePointResponse,
+        },
+        types::DropPolicy,
+        NorthwardData, NorthwardEvent, Plugin, PluginConfig,
+    },
+    supervision::state::{ConnectionState, Phase},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc, Mutex,
@@ -30,47 +38,73 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::mpsc::{
-        self,
-        error::{SendTimeoutError, TrySendError},
+    sync::{
+        mpsc::{
+            self,
+            error::{SendTimeoutError, TrySendError},
+        },
+        watch, Mutex as AsyncMutex, Notify,
     },
-    time::timeout,
+    task::{Id, JoinSet},
+    time::{interval, timeout, timeout_at, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument, Span};
+use uuid::Uuid;
 
-/// Type alias for buffer queue storing (data, timestamp) pairs
-///
-/// Used to buffer data when plugin is not connected.
-/// Data is flushed when connection is established.
-pub(crate) type BufferQueue = Arc<Mutex<VecDeque<(Arc<NorthwardData>, Instant)>>>;
+pub(crate) type BufferQueue = Arc<BufferedEvents>;
 
-/// Pre-built per-app I/O and metric handles.
-///
-/// This is created by the host (northward manager) so it can be shared with:
-/// - the AppActor (data-plane send/buffer paths)
-/// - the supervision Observer (control-plane flush/metrics paths)
+/// The disconnected event queue shares its byte reservations with the delivery ledger.
+pub(crate) struct BufferedEvents {
+    queue: Mutex<VecDeque<(Arc<NorthwardData>, Instant)>>,
+    ledger: Arc<Mutex<LatestDelivery>>,
+    notify: Arc<Notify>,
+}
+
+/// Roll back admission if an awaiting caller is cancelled before enqueueing.
+struct EventReservation {
+    buffer: BufferQueue,
+    data: Arc<NorthwardData>,
+    committed: bool,
+}
+
+impl Drop for EventReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        match self.buffer.ledger.lock() {
+            Ok(mut ledger) => {
+                if let Err(error) = ledger.release_event(&self.data, false) {
+                    error!(%error, "Cancelled event admission reservation could not be released");
+                }
+            }
+            Err(_) => error!("Cancelled event admission found a poisoned delivery ledger"),
+        }
+        self.buffer.notify.notify_one();
+    }
+}
+
+/// Per-app transport queues and metrics shared with the supervision observer.
 pub struct AppIo {
     pub prom: Arc<NorthwardAppMetricHandles>,
     pub data_tx: InstrumentedSender<Arc<NorthwardData>>,
     pub data_rx: InstrumentedReceiver<Arc<NorthwardData>>,
-    pub buffer_queue: BufferQueue,
+    pub(crate) buffer_queue: BufferQueue,
     pub buffer_observer: QueueObserver,
-    /// Host-owned app connection state snapshot (updated by observer).
-    pub conn_state: ConnectionStateCell,
+    pub(crate) conn_state: ConnectionStateCell,
 }
 
 impl AppIo {
-    /// Create all per-app metric handles and bounded queues.
-    ///
-    /// # Notes
-    /// This is NOT a hot-path function; it runs during app bootstrap.
     pub(crate) fn new(
         metrics_hub: &NGMetricsHub,
         app_id: i32,
         plugin_id: i32,
         queue_policy: QueuePolicy,
     ) -> NGResult<Self> {
+        queue_policy
+            .validate()
+            .map_err(|error| NGError::Error(error.to_string()))?;
         let prom = metrics_hub.register_northward_app_metrics(app_id, plugin_id)?;
         let (data_tx, data_rx) = bounded(
             metrics_hub,
@@ -86,8 +120,12 @@ impl AppIo {
             prom,
             data_tx,
             data_rx,
-            buffer_queue: Arc::new(Mutex::new(VecDeque::new())),
             buffer_observer,
+            buffer_queue: Arc::new(BufferedEvents {
+                queue: Mutex::new(VecDeque::new()),
+                ledger: Arc::new(Mutex::new(LatestDelivery::new(queue_policy))),
+                notify: Arc::new(Notify::new()),
+            }),
             conn_state: Arc::new(ArcSwap::from_pointee(ConnectionState::now(
                 Phase::Disconnected,
                 0,
@@ -96,111 +134,58 @@ impl AppIo {
     }
 }
 
-/// Independent actor for each northward app
-///
-/// Design principles:
-/// - Per-app isolation: Each app has independent channels, state, metrics
-/// - Lock-free hot path: Config uses ArcSwap, metrics use Atomic
-/// - CancellationToken-only control: No JoinHandle stored, clean shutdown
-/// - Gateway-managed events: events_rx is taken by Gateway for bridge task
+/// A single app owns all submission and receipt tasks until shutdown joins them.
 pub struct AppActor {
-    // === Basic identity ===
+    host_runtime: tokio::runtime::Handle,
     app_id: i32,
     app_name: String,
     plugin_id: i32,
-    /// Per-app tracing span to make per-app log overrides reliable.
     span: Span,
-
-    // === Plugin instance ===
     plugin: Arc<dyn Plugin>,
-
-    // === Connection state snapshot (host-owned, observer-updated) ===
     conn_state: ConnectionStateCell,
-
-    // === Configuration (hot-reloadable, lock-free reads) ===
     config: Arc<dyn PluginConfig>,
-
-    // === Policy configuration (immutable after creation) ===
     queue_policy: QueuePolicy,
-
-    // === Data queue (Gateway -> Plugin) ===
     data_tx: InstrumentedSender<Arc<NorthwardData>>,
-    /// Receiver is taken once on start() and moved into worker task
     data_rx: Mutex<Option<InstrumentedReceiver<Arc<NorthwardData>>>>,
-
-    // === Events channel (Plugin -> Gateway) ===
-    /// Gateway takes this via take_events_rx() to start bridge task
     events_rx: Mutex<Option<mpsc::Receiver<NorthwardEvent>>>,
-
-    // === Control (CancellationToken-only design) ===
     shutdown_token: CancellationToken,
-
-    // === State (atomic) ===
-    state: AtomicU8,
-
-    // === Metrics ===
-    /// Prometheus metric handles (pre-resolved) owned by `NGMetricsHub`.
+    state: Arc<AtomicU8>,
+    shutdown_failure: Mutex<Option<String>>,
     prom: Arc<NorthwardAppMetricHandles>,
-
-    // === Buffer queue for unconnected state ===
-    /// Buffer queue: (data, timestamp) pairs
-    /// Data is buffered here when plugin is not connected and flushed when connected
     buffer_queue: BufferQueue,
-    /// Buffer queue observer for Prometheus queue metrics.
     buffer_observer: QueueObserver,
-
-    // === Timestamps ===
+    tasks: AsyncMutex<JoinSet<()>>,
+    lifecycle: AsyncMutex<()>,
     created_at: DateTime<Utc>,
 }
 
-/// Parameters required to construct an `AppActor`.
-///
-/// # Rationale
-/// This bundles construction inputs to keep `AppActor::new` ergonomic and
-/// to satisfy `clippy::too_many_arguments` under `-D warnings`.
+/// Construction inputs supplied by the northward topology owner.
 pub struct AppActorParams {
-    /// Application ID.
+    pub host_runtime: tokio::runtime::Handle,
     pub app_id: i32,
-    /// Application name.
     pub app_name: String,
-    /// Plugin ID.
     pub plugin_id: i32,
-    /// Plugin instance (already initialized, will be wrapped in `Arc`).
     pub plugin: Box<dyn Plugin>,
-    /// Events receiver from the plugin.
     pub events_rx: mpsc::Receiver<NorthwardEvent>,
-    /// Plugin configuration.
     pub config: Arc<dyn PluginConfig>,
-    /// Queue policy for backpressure handling.
     pub queue_policy: QueuePolicy,
-    /// Cancellation token (usually a child token from Gateway).
     pub shutdown_token: CancellationToken,
-    /// Pre-built per-app I/O bundle.
     pub io: AppIo,
 }
 
 impl AppActor {
-    /// Create a new AppActor
-    ///
-    /// # Arguments
-    /// * `app_id` - Application ID
-    /// * `app_name` - Application name
-    /// * `plugin_id` - Plugin ID
-    /// * `plugin` - Plugin instance (already initialized, will be wrapped in Arc)
-    /// * `events_rx` - Events receiver from the plugin
-    /// * `config` - Plugin configuration
-    /// * `queue_policy` - Queue policy for handling backpressure
-    /// * `retry_policy` - Retry policy for failed sends
-    /// * `shutdown_token` - Cancellation token (usually a child token from Gateway)
-    ///
-    /// # Returns
-    /// Returns NGResult<Self> - currently always succeeds but returns Result for future extensibility
-    ///
-    /// # Notes
-    /// The plugin must be initialized (init() called) before passing to this constructor,
-    /// as this function wraps it in Arc, making mutable access impossible.
-    pub fn new(params: AppActorParams) -> Self {
-        Self {
+    pub fn new(params: AppActorParams) -> NGResult<Self> {
+        params
+            .queue_policy
+            .validate()
+            .map_err(|error| NGError::Error(error.to_string()))?;
+        if params.queue_policy.delivery_max_in_flight < 2 {
+            return Err(NGError::Error(
+                "at least two delivery slots are required to reserve event capacity".into(),
+            ));
+        }
+        Ok(Self {
+            host_runtime: params.host_runtime,
             app_id: params.app_id,
             app_name: params.app_name,
             plugin_id: params.plugin_id,
@@ -217,338 +202,286 @@ impl AppActor {
             data_rx: Mutex::new(Some(params.io.data_rx)),
             events_rx: Mutex::new(Some(params.events_rx)),
             shutdown_token: params.shutdown_token,
-            state: AtomicU8::new(AppActorState::Uninitialized as u8),
+            state: Arc::new(AtomicU8::new(AppActorState::Uninitialized as u8)),
+            shutdown_failure: Mutex::new(None),
             prom: params.io.prom,
             buffer_queue: params.io.buffer_queue,
             buffer_observer: params.io.buffer_observer,
+            tasks: AsyncMutex::new(JoinSet::new()),
+            lifecycle: AsyncMutex::new(()),
             created_at: Utc::now(),
-        }
+        })
     }
 
-    /// Get a consistent northward metrics snapshot for REST/WS.
-    #[inline]
     pub fn metrics_snapshot(&self) -> NorthwardAppMetricsSnapshot {
         self.prom.snapshot()
     }
+    /// Revoke accepted control operations when this exact application instance stops.
+    pub(crate) fn control_cancellation(&self) -> CancellationToken {
+        self.shutdown_token.child_token()
+    }
 
-    // === Accessors ===
-
-    #[inline]
     pub fn app_id(&self) -> i32 {
         self.app_id
     }
-
-    #[inline]
     pub fn app_name(&self) -> String {
         self.app_name.clone()
     }
-
-    #[inline]
     pub fn plugin_id(&self) -> i32 {
         self.plugin_id
     }
-
-    #[inline]
     pub fn state(&self) -> AppActorState {
         AppActorState::from(self.state.load(Ordering::Acquire))
     }
-
-    #[inline]
     pub fn created_at(&self) -> DateTime<Utc> {
         self.created_at
     }
-
-    /// Get current configuration (lock-free)
-    #[inline]
     pub fn get_config(&self) -> Arc<dyn PluginConfig> {
         Arc::clone(&self.config)
     }
-
-    /// Hot-reload configuration (lock-free write)
-    ///
-    /// The new config will be picked up by the worker task on next iteration
     pub fn update_config(&mut self, new_config: Arc<dyn PluginConfig>) {
-        self.config = Arc::clone(&new_config);
+        self.config = new_config;
+        // Topology configuration changes normally replace the actor. An explicit
+        // local repair also permits blocked latest values to be attempted again.
+        match self.buffer_queue.ledger.lock() {
+            Ok(mut ledger) => {
+                if let Err(error) = ledger.repair_configuration(Instant::now()) {
+                    error!(app_id = self.app_id, %error, "Delivery configuration repair failed");
+                }
+            }
+            Err(_) => error!(
+                app_id = self.app_id,
+                "Cannot repair poisoned delivery ledger"
+            ),
+        }
+        self.buffer_queue.notify.notify_one();
     }
 
-    // === Events channel management ===
-
-    /// Gateway calls this to take ownership of events_rx for bridge task
-    ///
-    /// Can only be called once. Returns None if already taken.
-    pub fn take_events_rx(&self) -> Option<mpsc::Receiver<NorthwardEvent>> {
-        self.events_rx.lock().unwrap().take()
+    /// Own the only plugin-to-gateway bridge before or after actor startup.
+    pub(crate) async fn attach_event_bridge(
+        self: &Arc<Self>,
+        metrics_hub: Arc<NGMetricsHub>,
+        events_bus: Arc<NorthwardEventsBus>,
+    ) -> NGResult<()> {
+        let lifecycle_guard = self.lifecycle.lock().await;
+        if self.shutdown_token.is_cancelled() {
+            return Err(NGError::InvalidStateError(
+                "app event bridge is stopped".into(),
+            ));
+        }
+        let mut events = self
+            .events_rx
+            .lock()
+            .map_err(|_| poisoned())?
+            .take()
+            .ok_or_else(|| {
+                NGError::InvalidStateError("app event bridge already owns the receiver".into())
+            })?;
+        let token = self.shutdown_token.clone();
+        let state = Arc::clone(&self.state);
+        let app_id = self.app_id;
+        let source = Arc::downgrade(self);
+        self.tasks.lock().await.spawn_on(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    event = events.recv() => {
+                        let Some(event) = event else { break; };
+                        metrics_hub.inc_northward_events_received();
+                        if AppActorState::from(state.load(Ordering::Acquire)) != AppActorState::Running {
+                            debug!(app_id, "Ignored command from an inactive app instance");
+                            continue;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => break,
+                            result = events_bus.submit(app_id, source.clone(), event) => {
+                                if let Err(rejected) = result {
+                                    warn!(app_id, reason = %rejected.reason, "Northward event admission rejected");
+                                    let Some(response) = rejected_event_response(rejected.event, rejected.reason) else { continue; };
+                                    let Some(actor) = source.upgrade() else { break; };
+                                    tokio::select! {
+                                        biased;
+                                        _ = token.cancelled() => break,
+                                        result = actor.send_data(Arc::new(response)) => match result {
+                                            Ok(true) => {},
+                                            Ok(false) => warn!(app_id, "Northward event rejection response could not be admitted"),
+                                            Err(error) => warn!(app_id, %error, "Northward event rejection response failed"),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }.instrument(self.span.clone()), &self.host_runtime);
+        drop(lifecycle_guard);
+        Ok(())
     }
 
-    // === Data sending with queue_policy-based backpressure ===
+    /// Atomic latest replacement; successful admission is not destination confirmation.
+    pub(crate) async fn send_snapshot(&self, dispatch: SnapshotDispatch) -> NGResult<bool> {
+        self.ensure_running()?;
+        let accepted = {
+            let mut ledger = self.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
+            self.ensure_running()?;
+            ledger.admit(dispatch, Instant::now())?
+        };
+        if accepted {
+            self.buffer_queue.notify.notify_one();
+        }
+        Ok(accepted)
+    }
 
-    /// Send data to this app with backpressure handling and connection state check
-    ///
-    /// Applies the configured queue_policy to handle queue overflow:
-    /// - `DropPolicy::Discard`: Drop current item if queue is full (non-blocking)
-    /// - `DropPolicy::Block`: Block until space is available or timeout expires
-    ///
-    /// If buffer is enabled and plugin is not connected, data will be buffered
-    /// and flushed when connection is established.
-    ///
-    /// Note: Change detection filtering is now handled at the routing level in NGNorthwardManager.
-    ///
-    /// # Returns
-    /// - `Ok(true)` if data was sent successfully or buffered
-    /// - `Ok(false)` if data was dropped (Discard policy)
-    /// - `Err` if app is not running or channel closed
-    pub async fn send_data(&self, data: Arc<NorthwardData>) -> NGResult<bool> {
-        let _enter = self.span.enter();
-        let state = self.state();
-        if state != AppActorState::Running {
+    pub(crate) fn retain_snapshot_devices(&self, devices: &HashSet<i32>) -> NGResult<()> {
+        self.buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .retain_devices(devices);
+        self.buffer_queue.notify.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn retain_snapshot_points(
+        &self,
+        device_id: i32,
+        points: &HashSet<(SnapshotScope, i32)>,
+    ) -> NGResult<()> {
+        self.buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .retain_points(device_id, points);
+        self.buffer_queue.notify.notify_one();
+        Ok(())
+    }
+
+    fn ensure_running(&self) -> NGResult<()> {
+        if self.state() != AppActorState::Running || self.shutdown_token.is_cancelled() {
             return Err(NGError::InvalidStateError(format!(
-                "App {} is not running (state: {:?})",
-                self.app_id, state
+                "App {} is not running",
+                self.app_id
             )));
         }
+        Ok(())
+    }
 
-        // Check connection state (host-owned snapshot, observer-updated).
-        //
-        // Rationale:
-        // - Avoids repeatedly creating `watch::Receiver` instances on the hot path.
-        // - Keeps a single source of truth for UI/REST/metrics and routing decisions.
-        let is_connected = self.conn_state.load_full().is_connected();
-
-        // If not connected and buffer is enabled, buffer the data
-        if !is_connected && self.queue_policy.buffer_enabled {
-            return self.buffer_data(data).await;
-        }
-
-        // If not connected and buffer is disabled, drop the data
-        if !is_connected {
-            debug!(
-                app_id = self.app_id,
-                "Data dropped: plugin not connected and buffer disabled"
-            );
+    /// Admit an independent RPC/lifecycle/alarm event without coalescing its meaning.
+    pub async fn send_data(&self, data: Arc<NorthwardData>) -> NGResult<bool> {
+        self.ensure_running()?;
+        let connected = self.conn_state.load().is_connected();
+        if !connected && !self.queue_policy.buffer_enabled {
             self.prom.record_uplink_dropped();
             return Ok(false);
         }
-
-        match self.queue_policy.drop_policy {
-            DropPolicy::Discard => {
-                // Non-blocking: drop current item if queue is full
-                match self.data_tx.try_send(data) {
-                    Ok(_) => Ok(true),
-                    Err(TrySendError::Full(_)) => {
-                        // Queue full, discard current item
-                        debug!(
-                            app_id = self.app_id,
-                            capacity = self.queue_policy.capacity,
-                            "Data dropped: queue full (policy: Discard)"
-                        );
-                        self.prom.record_uplink_dropped();
-                        Ok(false)
-                    }
-                    Err(TrySendError::Closed(_)) => {
-                        error!("App {} data channel closed", self.app_id);
-                        Err(NGError::Error(format!(
-                            "App {} data channel closed",
-                            self.app_id
-                        )))
-                    }
-                }
+        if !self
+            .buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .reserve_event(&data)?
+        {
+            self.prom.record_uplink_dropped();
+            return Ok(false);
+        }
+        let mut reservation = EventReservation {
+            buffer: Arc::clone(&self.buffer_queue),
+            data: Arc::clone(&data),
+            committed: false,
+        };
+        let result = if !connected {
+            let mut queue = self.buffer_queue.queue.lock().map_err(|_| poisoned())?;
+            if self.shutdown_token.is_cancelled() {
+                Err(NGError::InvalidStateError("app is stopping".into()))
+            } else if queue.len() >= self.queue_policy.buffer_capacity as usize {
+                self.buffer_observer.dropped(DropReason::BufferFull);
+                Ok(false)
+            } else {
+                queue.push_back((Arc::clone(&data), Instant::now()));
+                self.buffer_observer.inc();
+                Ok(true)
             }
-            DropPolicy::Block => {
-                // Blocking with timeout: wait for space or drop after timeout
-                let timeout_duration = Duration::from_millis(self.queue_policy.block_duration);
-
-                match self.data_tx.send_timeout(data, timeout_duration).await {
+        } else {
+            match self.queue_policy.drop_policy {
+                DropPolicy::Discard => match self.data_tx.try_send(Arc::clone(&data)) {
                     Ok(()) => Ok(true),
-                    Err(SendTimeoutError::Timeout(_)) => {
-                        warn!(
-                            app_id = self.app_id,
-                            timeout_ms = self.queue_policy.block_duration,
-                            capacity = self.queue_policy.capacity,
-                            "Data dropped: send timeout (policy: Block)"
-                        );
-                        self.prom.record_uplink_dropped();
-                        Ok(false)
+                    Err(TrySendError::Full(_)) => Ok(false),
+                    Err(TrySendError::Closed(_)) => {
+                        Err(NGError::Error("app event channel closed".into()))
                     }
-                    Err(SendTimeoutError::Closed(_)) => {
-                        error!("App {} data channel closed", self.app_id);
-                        Err(NGError::Error(format!(
-                            "App {} data channel closed",
-                            self.app_id
-                        )))
+                },
+                DropPolicy::Block => tokio::select! {
+                    biased;
+                    _ = self.shutdown_token.cancelled() => Err(NGError::InvalidStateError("app is stopping".into())),
+                    result = self.data_tx.send_timeout(Arc::clone(&data), Duration::from_millis(self.queue_policy.block_duration)) => match result {
+                        Ok(()) => Ok(true),
+                        Err(SendTimeoutError::Timeout(_)) => Ok(false),
+                        Err(SendTimeoutError::Closed(_)) => Err(NGError::Error("app event channel closed".into())),
                     }
-                }
+                },
             }
-        }
-    }
-
-    /// Buffer data when plugin is not connected
-    ///
-    /// # Returns
-    /// - `Ok(true)` if data was buffered successfully
-    /// - `Ok(false)` if buffer is full and oldest item was dropped (FIFO)
-    async fn buffer_data(&self, data: Arc<NorthwardData>) -> NGResult<bool> {
-        let _enter = self.span.enter();
-        let mut buffer = self.buffer_queue.lock().unwrap();
-        let now = Instant::now();
-
-        // If buffer is enabled but capacity is zero, drop immediately to avoid unbounded growth.
-        if self.queue_policy.buffer_capacity == 0 {
-            self.buffer_observer.dropped(DropReason::BufferFull);
-            self.prom.record_uplink_dropped();
-            return Ok(false);
-        }
-
-        // Check buffer capacity
-        if buffer.len() >= self.queue_policy.buffer_capacity as usize {
-            // Buffer full: remove oldest item (FIFO)
-            if buffer.pop_front().is_some() {
-                self.buffer_observer.dec();
-            }
-            debug!(
-                app_id = self.app_id,
-                buffer_capacity = self.queue_policy.buffer_capacity,
-                "Buffer full: dropped oldest item (FIFO)"
-            );
-            self.buffer_observer.dropped(DropReason::BufferFull);
+        };
+        if matches!(result, Ok(true)) {
+            reservation.committed = true;
+        } else {
             self.prom.record_uplink_dropped();
         }
-
-        // Add new data to buffer
-        buffer.push_back((data, now));
-        self.buffer_observer.inc();
-        debug!(
-            app_id = self.app_id,
-            buffer_size = buffer.len(),
-            "Data buffered (plugin not connected)"
-        );
-
-        Ok(true)
+        self.buffer_queue.notify.notify_one();
+        result
     }
 
-    /// Internal helper function to flush buffered data to queue
-    ///
-    /// Removes expired items and sends remaining data to queue.
-    /// This is a static function that can be called from both instance methods
-    /// and async tasks that have moved ownership of the required fields.
-    ///
-    /// # Arguments
-    /// * `buffer_queue` - Shared buffer queue
-    /// * `data_tx` - Data channel sender
-    /// * `queue_policy` - Queue policy configuration
-    /// * `app_id` - Application ID for logging
-    /// * `metrics` - Metrics instance for tracking
-    ///
-    /// # Returns
-    /// * `Ok(flushed_count)` if flush completed successfully
-    /// * `Err` if data channel was closed during flush
+    /// Flush independent events without allowing later events to overtake a full head.
     pub(crate) fn flush_buffer(
         buffer_queue: &BufferQueue,
         data_tx: &InstrumentedSender<Arc<NorthwardData>>,
-        queue_policy: QueuePolicy,
+        policy: QueuePolicy,
         app_id: i32,
         prom: &Arc<NorthwardAppMetricHandles>,
-        buffer_observer: &QueueObserver,
-    ) -> Result<usize, NGError> {
-        let mut buffer = buffer_queue.lock().unwrap();
-        let now = Instant::now();
-        let expire_duration = if queue_policy.buffer_expire_ms > 0 {
-            Some(Duration::from_millis(queue_policy.buffer_expire_ms))
-        } else {
-            None
-        };
-
+        observer: &QueueObserver,
+    ) -> NGResult<usize> {
+        let mut queue = buffer_queue.queue.lock().map_err(|_| poisoned())?;
         let mut flushed = 0;
-        let mut to_send = Vec::new();
-        let mut channel_closed = false;
-        let mut current_item: Option<(Arc<NorthwardData>, Instant)> = None;
-
-        // Collect non-expired items
-        while let Some((data, timestamp)) = buffer.pop_front() {
-            buffer_observer.dec();
-            // Check expiration
-            if let Some(expire) = expire_duration {
-                if now.duration_since(timestamp) > expire {
-                    // Item expired, skip it
-                    debug!(app_id = app_id, "Buffered data expired, skipping");
-                    buffer_observer.dropped(DropReason::Expired);
-                    prom.record_uplink_dropped();
-                    continue;
-                }
+        while let Some((data, received)) = queue.pop_front() {
+            observer.dec();
+            // Lifecycle barriers cannot expire while snapshots still depend on them.
+            if !is_lifecycle(&data)
+                && policy.buffer_expire_ms > 0
+                && received.elapsed() > Duration::from_millis(policy.buffer_expire_ms)
+            {
+                buffer_queue
+                    .ledger
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .release_event(&data, false)?;
+                observer.dropped(DropReason::Expired);
+                prom.record_uplink_dropped();
+                continue;
             }
-
-            // Try to send to queue
             match data_tx.try_send(data) {
-                Ok(_) => {
-                    flushed += 1;
-                }
+                Ok(()) => flushed += 1,
                 Err(TrySendError::Full(data)) => {
-                    // Queue full, keep in buffer for next flush
-                    to_send.push((data, timestamp));
-                }
-                Err(TrySendError::Closed(data)) => {
-                    // Channel closed, stop flushing
-                    error!("App {} data channel closed during buffer flush", app_id);
-                    // Save current item to put back
-                    current_item = Some((data, timestamp));
-                    channel_closed = true;
+                    queue.push_front((data, received));
+                    observer.inc();
                     break;
                 }
+                Err(TrySendError::Closed(data)) => {
+                    queue.push_front((data, received));
+                    observer.inc();
+                    return Err(NGError::Error(format!(
+                        "App {app_id} event channel closed during flush"
+                    )));
+                }
             }
         }
-
-        if channel_closed {
-            // Put current item back
-            if let Some(item) = current_item {
-                buffer.push_front(item);
-                buffer_observer.inc();
-            }
-            // Put remaining items back to buffer
-            for item in to_send.into_iter().rev() {
-                buffer.push_front(item);
-                buffer_observer.inc();
-            }
-            Err(NGError::Error(format!(
-                "App {} data channel closed",
-                app_id
-            )))
-        } else {
-            // Put back items that couldn't be sent (queue full)
-            for item in to_send.into_iter().rev() {
-                buffer.push_front(item);
-                buffer_observer.inc();
-            }
-
-            if flushed > 0 {
-                info!(
-                    app_id = app_id,
-                    flushed_count = flushed,
-                    "Flushed {} buffered items to queue",
-                    flushed
-                );
-            }
-
-            Ok(flushed)
+        if flushed > 0 {
+            buffer_queue.notify.notify_one();
         }
+        Ok(flushed)
     }
 
-    /// Get an instrumented data sender for this app.
-    ///
-    /// # Notes
-    /// Prefer calling `send_data()` from routing paths because it applies connection checks
-    /// and queue policies. This accessor is provided for internal helpers that need direct
-    /// send/try_send semantics while preserving queue metrics.
-    #[inline]
-    pub fn data_tx(&self) -> InstrumentedSender<Arc<NorthwardData>> {
-        self.data_tx.clone()
-    }
-
-    /// Invoke a low-frequency plugin capability.
-    ///
-    /// # Notes
-    /// This method is intentionally a control-plane escape hatch. It delegates
-    /// to the SDK `Plugin::invoke_capability` API and must not be used on
-    /// telemetry hot paths.
-    #[inline]
     pub async fn invoke_capability(
         &self,
         capability_id: &str,
@@ -557,240 +490,1169 @@ impl AppActor {
         self.plugin
             .invoke_capability(capability_id, request)
             .await
-            .map_err(|e| NGError::Error(e.to_string()))
+            .map_err(|error| NGError::Error(error.to_string()))
     }
 
-    /// Wait until plugin connection reaches Connected or Failed, with timeout.
-    ///
-    /// This mirrors the southbound `wait_for_final` behavior and is used by
-    /// lifecycle helpers to provide a unified "start + wait" semantic.
     pub async fn wait_for_connected(&self, timeout_ms: u64) -> NGResult<()> {
-        let _enter = self.span.enter();
-        let mut rx = self.plugin.subscribe_connection_state();
-
-        match timeout(Duration::from_millis(timeout_ms), async move {
-            rx.wait_for(|state| matches!(state.phase, Phase::Connected | Phase::Failed))
-                .await
-                .map(|r| r.clone())
-        })
+        let mut receiver = self.plugin.subscribe_connection_state();
+        let outcome = match timeout(
+            Duration::from_millis(timeout_ms),
+            receiver.wait_for(|state| matches!(state.phase, Phase::Connected | Phase::Failed)),
+        )
         .await
         {
-            Ok(Ok(state)) => {
-                if state.phase == Phase::Connected {
-                    return Ok(());
-                }
-                if state.phase == Phase::Failed {
-                    let reason = state
-                        .last_failure
-                        .as_ref()
-                        .map(|r| r.summary.as_ref())
-                        .unwrap_or("unknown failure");
-                    return Err(NGError::Error(format!(
-                        "Plugin connection failed: {reason}"
-                    )));
-                }
-                Err(NGError::Error("Invalid connection phase".to_string()))
-            }
+            Ok(Ok(state)) if state.phase == Phase::Connected => Ok(()),
+            Ok(Ok(state)) => Err(NGError::Error(format!(
+                "Plugin connection failed: {:?}",
+                state.last_failure
+            ))),
             Ok(Err(_)) => Err(NGError::Error(
-                "Plugin connection state channel closed".to_string(),
+                "Plugin connection state channel closed".into(),
             )),
             Err(_) => Err(NGError::Error(format!(
-                "Plugin connection timeout after {} ms",
-                timeout_ms
+                "Plugin connection timeout after {timeout_ms} ms"
             ))),
-        }
-    }
-    // === Worker task management ===
-
-    /// Spawn worker task that consumes data from queue and sends to plugin
-    fn spawn_worker_task(&self) {
-        let app_id = self.app_id;
-        let plugin = Arc::clone(&self.plugin);
-        let prom = Arc::clone(&self.prom);
-        let conn_state = Arc::clone(&self.conn_state);
-        let token = self.shutdown_token.clone();
-        let span = self.span.clone();
-
-        // Take the receiver (can only be done once)
-        let mut rx = match self.data_rx.lock().unwrap().take() {
-            Some(rx) => rx,
-            None => {
-                error!("App {} worker already spawned or rx already taken", app_id);
-                return;
-            }
         };
-
-        tokio::spawn(
-            async move {
-                info!("App {} worker task started", app_id);
-
-                loop {
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            info!("App {} worker task cancelled", app_id);
-                            break;
-                        }
-                        maybe_data = rx.recv() => {
-                            match maybe_data {
-                                Some(data) => {
-                                    // Check connection state before processing (host-owned snapshot).
-                                    //
-                                    // Note: This check is a fast-path guard. `plugin.process_data()`
-                                    // will still return `NotConnected` if the handle is not published.
-                                    let is_connected = conn_state.load_full().is_connected();
-
-                                    if !is_connected {
-                                        // Not connected: skip processing
-                                        debug!(
-                                            app_id = app_id,
-                                            "Data skipped: plugin not connected"
-                                        );
-                                        prom.record_uplink_dropped();
-                                        continue;
-                                    }
-
-                                    let start = Instant::now();
-
-                                    // Process data through plugin
-                                    match plugin.process_data(Arc::clone(&data)).await {
-                                        Ok(_) => {
-                                            let elapsed = start.elapsed();
-                                            prom.record_uplink_success(
-                                                elapsed.as_nanos() as u64,
-                                                elapsed.as_secs_f64(),
-                                            );
-
-                                            debug!("App {} processed data successfully", app_id);
-                                        }
-                                        Err(e) => {
-                                            error!("App {} failed to process data: {}", app_id, e);
-                                            prom.record_uplink_fail(start.elapsed().as_secs_f64());
-                                        }
-                                    }
-                                }
-                                None => {
-                                    warn!("App {} data channel closed", app_id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                info!("App {} worker task stopped", app_id);
-            }
-            .instrument(span),
-        );
+        outcome
     }
 
-    // === Lifecycle management ===
-
-    /// Start the app actor (aligned with southbound ChannelMonitor pattern)
-    ///
-    /// This method:
-    /// 1. Spawns the data worker task to process data queue
-    /// 2. Subscribes to plugin connection state (plugin manages its own connection)
-    /// 3. Spawns connection monitor task (observer pattern)
-    /// 4. Transitions to Running state
-    ///
-    /// # Prerequisites
-    /// The plugin must already be initialized (plugin.init() must have been called
-    /// before AppActor was created). The plugin's internal connection supervisor
-    /// task is already running and managing connections.
-    ///
-    /// # Design Philosophy
-    /// - Plugin is self-supervised (manages its own connection lifecycle)
-    /// - AppActor subscribes to connection state changes (observer pattern)
-    /// - Fully aligned with southbound Driver + ChannelMonitor design
+    /// Start once; restart creates a fresh actor and fresh cancellation ownership.
     pub async fn start(&self) -> NGResult<()> {
-        let _enter = self.span.enter();
-        let current_state = self.state();
-        if current_state != AppActorState::Uninitialized && current_state != AppActorState::Stopped
-        {
+        let lifecycle_guard = self.lifecycle.lock().await;
+        if self.state() != AppActorState::Uninitialized || self.shutdown_token.is_cancelled() {
             return Err(NGError::InvalidStateError(format!(
-                "Cannot start app {} from state {:?}",
-                self.app_id, current_state
+                "Cannot start app {} from {:?}",
+                self.app_id,
+                self.state()
             )));
         }
-
+        let receiver = self
+            .data_rx
+            .lock()
+            .map_err(|_| poisoned())?
+            .take()
+            .ok_or_else(|| NGError::InvalidStateError("app receiver already consumed".into()))?;
         self.state
             .store(AppActorState::Starting as u8, Ordering::Release);
         self.prom.set_state(AppActorState::Starting as u8 as i64);
-        info!(
-            "Starting app {} (plugin_id: {})",
-            self.app_id, self.plugin_id
+        let worker = Worker {
+            app_id: self.app_id,
+            plugin: Arc::clone(&self.plugin),
+            prom: Arc::clone(&self.prom),
+            policy: self.queue_policy,
+            receiver,
+            data_tx: self.data_tx.clone(),
+            buffer: Arc::clone(&self.buffer_queue),
+            buffer_observer: self.buffer_observer.clone(),
+            connection: self.plugin.subscribe_connection_state(),
+            token: self.shutdown_token.clone(),
+        };
+        let mut tasks = self.tasks.lock().await;
+        tasks.spawn_on(
+            worker.run().instrument(self.span.clone()),
+            &self.host_runtime,
         );
-
-        // 0. Start plugin connection supervisor asynchronously
-        {
-            let plugin = Arc::clone(&self.plugin);
-            let app_id = self.app_id;
-            let span = self.span.clone();
-            tokio::spawn(
-                async move {
-                    if let Err(e) = plugin.start().await {
-                        error!("App {} plugin start failed: {}", app_id, e);
-                    }
-                }
-                .instrument(span),
-            );
-        }
-
-        // 1. Spawn data worker task
-        self.spawn_worker_task();
-
-        // 2. Transition to Running (connection state side effects are handled by supervision Observer)
+        let plugin = Arc::clone(&self.plugin);
+        let token = self.shutdown_token.clone();
+        let app_id = self.app_id;
+        tasks.spawn_on(async move {
+            tokio::select! {
+                _ = token.cancelled() => {},
+                result = plugin.start() => if let Err(error) = result { error!(app_id, %error, "Plugin start failed"); },
+            }
+        }.instrument(self.span.clone()), &self.host_runtime);
         self.state
             .store(AppActorState::Running as u8, Ordering::Release);
         self.prom.set_state(AppActorState::Running as u8 as i64);
-        info!(
-            "App {} started (connection managed by plugin supervisor)",
-            self.app_id
-        );
-
+        drop(tasks);
+        drop(lifecycle_guard);
         Ok(())
     }
 
-    /// Stop the app actor gracefully
-    ///
-    /// This will:
-    /// 1. Cancel the shutdown token (signals all tasks to stop)
-    /// 2. Stop the plugin (cancels internal supervisor, disconnects)
-    /// 3. Transition to Stopped state
-    pub async fn stop(&self) {
-        let _enter = self.span.enter();
-        let current_state = self.state();
-        if current_state == AppActorState::Stopped || current_state == AppActorState::Uninitialized
-        {
-            warn!(
-                "App {} already stopped (state: {:?})",
-                self.app_id, current_state
-            );
-            return;
+    /// Cancel admission/receipt tasks, stop the native session, and join owned work.
+    pub async fn stop(&self) -> NGResult<()> {
+        let lifecycle_guard = self.lifecycle.lock().await;
+        if self.state() == AppActorState::Stopped {
+            return Ok(());
         }
-
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(self.queue_policy.delivery_timeout_ms);
+        self.shutdown_token.cancel();
         self.state
             .store(AppActorState::Stopping as u8, Ordering::Release);
         self.prom.set_state(AppActorState::Stopping as u8 as i64);
-        info!("Stopping app {}", self.app_id);
-
-        // 1. Cancel the shutdown token (stops worker and monitor tasks)
-        self.shutdown_token.cancel();
-
-        // 2. Stop plugin (cancels supervisor, disconnects)
-        let timeout_duration = Duration::from_secs(5);
-        if let Err(e) = timeout(timeout_duration, self.plugin.stop()).await {
-            error!("App {} plugin stop timeout: {e}", self.app_id);
+        if let Some(reason) = self
+            .shutdown_failure
+            .lock()
+            .map_err(|_| poisoned())?
+            .as_ref()
+        {
+            self.state
+                .store(AppActorState::Error as u8, Ordering::Release);
+            self.prom.set_state(AppActorState::Error as u8 as i64);
+            return Err(incomplete_shutdown(reason.clone()));
         }
-
-        // 3. Transition to Stopped
+        let mut failures = Vec::new();
+        match timeout_at(deadline, self.plugin.stop()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.push(format!("plugin stop failed: {error}")),
+            Err(error) => failures.push(format!("plugin stop timed out: {error}")),
+        }
+        let mut tasks = self.tasks.lock().await;
+        if timeout_at(deadline, async {
+            while let Some(result) = tasks.join_next().await {
+                if let Err(error) = result {
+                    failures.push(format!("app task failed during stop: {error}"));
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            failures.push("app task shutdown deadline expired".into());
+            tasks.abort_all();
+            // Keep any not-yet-joined handle in the quarantined owner; extending
+            // a second timeout here would violate the absolute shutdown budget.
+            while let Some(result) = tasks.try_join_next() {
+                if let Err(error) = result {
+                    debug!(app_id = self.app_id, %error, "App task aborted during stop");
+                }
+            }
+        }
+        if !failures.is_empty() {
+            let reason = failures.join("; ").chars().take(1024).collect::<String>();
+            self.state
+                .store(AppActorState::Error as u8, Ordering::Release);
+            self.prom.set_state(AppActorState::Error as u8 as i64);
+            self.prom.record_error_event();
+            *self.shutdown_failure.lock().map_err(|_| poisoned())? = Some(reason.clone());
+            error!(app_id = self.app_id, %reason, "App remains quarantined after incomplete shutdown");
+            return Err(incomplete_shutdown(reason));
+        }
         self.state
             .store(AppActorState::Stopped as u8, Ordering::Release);
         self.prom.set_state(AppActorState::Stopped as u8 as i64);
-        info!("App {} stopped", self.app_id);
+        drop(tasks);
+        drop(lifecycle_guard);
+        Ok(())
     }
 
-    /// Get current connection state from plugin
     pub fn get_connection_state(&self) -> Arc<ConnectionState> {
         self.conn_state.load_full()
+    }
+}
+
+fn poisoned() -> NGError {
+    NGError::Error("app delivery state is unavailable".into())
+}
+
+fn incomplete_shutdown(reason: String) -> NGError {
+    NGError::StdError(Box::new(NorthwardError::ShutdownIncomplete { reason }))
+}
+
+/// Reply to the producing instance without resolving or executing the rejected request.
+fn rejected_event_response(event: NorthwardEvent, reason: NGError) -> Option<NorthwardData> {
+    let kind = match &reason {
+        NGError::ResourceExhausted(_) => WritePointErrorKind::ResourceExhausted,
+        NGError::ConfigurationError(_) => WritePointErrorKind::InvalidRequest,
+        NGError::InvalidStateError(_) => WritePointErrorKind::NotConnected,
+        _ => WritePointErrorKind::DriverError,
+    };
+    match event {
+        NorthwardEvent::CommandReceived(command) => {
+            Some(NorthwardData::RpcResponse(ClientRpcResponse::error(
+                command.correlation_id,
+                command.target_type,
+                command.device_id.unwrap_or_default(),
+                command.device_name,
+                reason.to_string(),
+            )))
+        }
+        NorthwardEvent::WritePoint(request) => Some(NorthwardData::WritePointResponse(
+            WritePointResponse::rejected(
+                request.request_id,
+                request.point_id,
+                0,
+                Arc::from("unknown"),
+                Arc::from("unknown"),
+                WritePointError::new(kind, reason.to_string()),
+                Utc::now(),
+            ),
+        )),
+        NorthwardEvent::RpcResponseReceived(_) => None,
+    }
+}
+
+struct PendingEvent {
+    id: Uuid,
+    data: Arc<NorthwardData>,
+    in_flight: Option<Uuid>,
+    retry_at: Instant,
+    blocked: bool,
+}
+
+impl PendingEvent {
+    fn new(data: Arc<NorthwardData>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            data,
+            in_flight: None,
+            retry_at: Instant::now(),
+            blocked: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttemptKind {
+    Latest,
+    Event(Uuid),
+}
+
+#[derive(Clone, Copy)]
+struct AttemptOwner {
+    id: Uuid,
+    kind: AttemptKind,
+    started: Instant,
+}
+
+struct Worker {
+    app_id: i32,
+    plugin: Arc<dyn Plugin>,
+    prom: Arc<NorthwardAppMetricHandles>,
+    policy: QueuePolicy,
+    receiver: InstrumentedReceiver<Arc<NorthwardData>>,
+    data_tx: InstrumentedSender<Arc<NorthwardData>>,
+    buffer: BufferQueue,
+    buffer_observer: QueueObserver,
+    connection: watch::Receiver<Arc<ConnectionState>>,
+    token: CancellationToken,
+}
+
+impl Worker {
+    async fn run(mut self) {
+        let mut tickets = JoinSet::new();
+        let mut owners: HashMap<Id, AttemptOwner> = HashMap::new();
+        let mut events: VecDeque<PendingEvent> = VecDeque::new();
+        let mut session: Option<(u64, u64)> = None;
+        let mut tick = interval(Duration::from_millis(self.policy.delivery_retry_ms));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            let state = Arc::clone(&self.connection.borrow_and_update());
+            let current_session = state
+                .is_connected()
+                .then_some((state.attempt, state.phase_entered_at_unix_ms));
+            if current_session != session {
+                tickets.abort_all();
+                while tickets.join_next().await.is_some() {}
+                owners.clear();
+                for event in &mut events {
+                    event.in_flight = None;
+                    event.blocked = false;
+                    event.retry_at = Instant::now();
+                }
+                match self.buffer.ledger.lock() {
+                    Ok(mut ledger) => ledger.reset_session(Instant::now()),
+                    Err(_) => {
+                        error!(app_id = self.app_id, "Delivery ledger poisoned");
+                        break;
+                    }
+                }
+                session = current_session;
+            }
+            if current_session.is_some() {
+                if let Err(error) = AppActor::flush_buffer(
+                    &self.buffer,
+                    &self.data_tx,
+                    self.policy,
+                    self.app_id,
+                    &self.prom,
+                    &self.buffer_observer,
+                ) {
+                    error!(app_id = self.app_id, %error, "Event buffer flush failed");
+                }
+                loop {
+                    let replay = match self.buffer.ledger.lock() {
+                        Ok(mut ledger) => ledger.next_replay_event(),
+                        Err(_) => Err(poisoned()),
+                    };
+                    match replay {
+                        Ok(Some(data)) => events.push_front(PendingEvent::new(data)),
+                        Ok(None) => break,
+                        Err(error) => {
+                            error!(app_id = self.app_id, %error, "Lifecycle replay admission failed");
+                            break;
+                        }
+                    }
+                }
+                self.schedule_events(&mut events, &mut tickets, &mut owners);
+                // Always reserve one completion slot for independent events.
+                let latest_limit = self.policy.delivery_max_in_flight.saturating_sub(1) as usize;
+                let mut latest_count = owners
+                    .values()
+                    .filter(|owner| matches!(owner.kind, AttemptKind::Latest))
+                    .count();
+                while tickets.len() < self.policy.delivery_max_in_flight as usize
+                    && latest_count < latest_limit
+                {
+                    let request = match self.buffer.ledger.lock() {
+                        Ok(mut ledger) => ledger.next_attempt(Instant::now()),
+                        Err(_) => {
+                            error!(app_id = self.app_id, "Delivery ledger poisoned");
+                            None
+                        }
+                    };
+                    let Some(request) = request else { break };
+                    spawn_attempt(
+                        &mut tickets,
+                        &mut owners,
+                        Arc::clone(&self.plugin),
+                        request,
+                        AttemptKind::Latest,
+                        self.token.clone(),
+                    );
+                    latest_count += 1;
+                }
+            }
+            tokio::select! {
+                _ = self.token.cancelled() => break,
+                result = self.connection.changed() => if result.is_err() { break; },
+                _ = self.buffer.notify.notified() => {},
+                _ = tick.tick() => {},
+                incoming = self.receiver.recv() => match incoming {
+                    Some(data) => {
+                        let result = self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.received_event(&data));
+                        if let Err(error) = result { error!(app_id = self.app_id, %error, "Event reservation transfer failed"); break; }
+                        events.push_back(PendingEvent::new(data));
+                    },
+                    None => break,
+                },
+                completed = tickets.join_next_with_id(), if !tickets.is_empty() => {
+                    if let Some(completed) = completed {
+                        let (task_id, result) = match completed {
+                            Ok((task_id, result)) => (task_id, result),
+                            Err(error) => (error.id(), Err(DeliveryError::Transient(format!("delivery task failed: {error}")).into())),
+                        };
+                        if let Some(owner) = owners.remove(&task_id) { self.complete(owner, result, &mut events); }
+                    }
+                }
+            }
+        }
+        tickets.abort_all();
+        while tickets.join_next().await.is_some() {}
+        // Admission observes cancellation before enqueueing, so draining the
+        // bounded receiver also retires its queue-depth observations.
+        while let Ok(Some(_)) = timeout(Duration::from_millis(1), self.receiver.recv()).await {}
+        match self.buffer.queue.lock() {
+            Ok(mut queue) => {
+                for _ in queue.drain(..) {
+                    self.buffer_observer.dec();
+                }
+            }
+            Err(_) => error!(
+                app_id = self.app_id,
+                "Event buffer poisoned during shutdown"
+            ),
+        }
+        match self.buffer.ledger.lock() {
+            Ok(mut ledger) => ledger.clear(),
+            Err(_) => error!(
+                app_id = self.app_id,
+                "Delivery ledger poisoned during shutdown"
+            ),
+        }
+        info!(
+            app_id = self.app_id,
+            "App delivery worker joined all attempts"
+        );
+    }
+
+    fn schedule_events(
+        &self,
+        events: &mut VecDeque<PendingEvent>,
+        tickets: &mut JoinSet<Result<DeliveryReceipt, DeliveryFailure>>,
+        owners: &mut HashMap<Id, AttemptOwner>,
+    ) {
+        let mut seen_devices = HashSet::new();
+        let now = Instant::now();
+        let mut event_count = owners
+            .values()
+            .filter(|owner| matches!(owner.kind, AttemptKind::Event(_)))
+            .count();
+        let event_limit = self.policy.delivery_max_in_flight.saturating_sub(1) as usize;
+        for event in events {
+            if !seen_devices.insert(event.data.device_id())
+                || event.in_flight.is_some()
+                || event.blocked
+                || event.retry_at > now
+            {
+                continue;
+            }
+            if tickets.len() >= self.policy.delivery_max_in_flight as usize
+                || event_count >= event_limit
+            {
+                break;
+            }
+            let request = DeliveryRequest {
+                delivery_id: Uuid::new_v4(),
+                data: Arc::clone(&event.data),
+                deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
+                max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
+            };
+            event.in_flight = Some(request.delivery_id);
+            spawn_attempt(
+                tickets,
+                owners,
+                Arc::clone(&self.plugin),
+                request,
+                AttemptKind::Event(event.id),
+                self.token.clone(),
+            );
+            event_count += 1;
+        }
+    }
+
+    fn complete(
+        &self,
+        owner: AttemptOwner,
+        result: Result<DeliveryReceipt, DeliveryFailure>,
+        events: &mut VecDeque<PendingEvent>,
+    ) {
+        let outcome = match owner.kind {
+            AttemptKind::Latest => match self.buffer.ledger.lock() {
+                Ok(mut ledger) => ledger.complete(owner.id, &result, Instant::now()),
+                Err(_) => {
+                    error!(app_id = self.app_id, "Delivery ledger poisoned");
+                    return;
+                }
+            },
+            AttemptKind::Event(event_id) => {
+                let Some(index) = events
+                    .iter()
+                    .position(|event| event.id == event_id && event.in_flight == Some(owner.id))
+                else {
+                    return;
+                };
+                match &result {
+                    Ok(receipt) => {
+                        if let Some(event) = events.remove(index) {
+                            match self.buffer.ledger.lock() {
+                                Ok(mut ledger) => {
+                                    if let Err(error) = ledger.release_event(&event.data, true) {
+                                        error!(%error, "Event reservation release failed");
+                                    }
+                                }
+                                Err(_) => error!("Delivery ledger poisoned"),
+                            }
+                        }
+                        if receipt.confirmation == DeliveryConfirmation::NotApplicable {
+                            CompletionOutcome::NotApplicable
+                        } else {
+                            CompletionOutcome::Confirmed
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(event) = events.get_mut(index) {
+                            event.in_flight = None;
+                            event.blocked = matches!(&error.error, DeliveryError::Permanent(_));
+                            event.retry_at = Instant::now()
+                                + Duration::from_millis(self.policy.delivery_retry_ms);
+                        }
+                        if matches!(&error.error, DeliveryError::Permanent(_)) {
+                            CompletionOutcome::Blocked
+                        } else {
+                            CompletionOutcome::Retry
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            CompletionOutcome::Confirmed => self.prom.record_uplink_success(
+                owner.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                owner.started.elapsed().as_secs_f64(),
+            ),
+            CompletionOutcome::Retry | CompletionOutcome::Blocked => {
+                self.prom
+                    .record_uplink_fail(owner.started.elapsed().as_secs_f64());
+                warn!(app_id = self.app_id, delivery_id = %owner.id, ?outcome, ?result, "Delivery remains unconfirmed");
+            }
+            CompletionOutcome::NotApplicable | CompletionOutcome::Obsolete => {}
+        }
+    }
+}
+
+fn spawn_attempt(
+    tickets: &mut JoinSet<Result<DeliveryReceipt, DeliveryFailure>>,
+    owners: &mut HashMap<Id, AttemptOwner>,
+    plugin: Arc<dyn Plugin>,
+    request: DeliveryRequest,
+    kind: AttemptKind,
+    token: CancellationToken,
+) {
+    let owner = AttemptOwner {
+        id: request.delivery_id,
+        kind,
+        started: Instant::now(),
+    };
+    let task = tickets.spawn(await_delivery(plugin, request, token));
+    owners.insert(task.id(), owner);
+}
+
+async fn await_delivery(
+    plugin: Arc<dyn Plugin>,
+    request: DeliveryRequest,
+    token: CancellationToken,
+) -> Result<DeliveryReceipt, DeliveryFailure> {
+    let id = request.delivery_id;
+    let deadline = tokio::time::Instant::from_std(request.deadline);
+    tokio::select! {
+        _ = token.cancelled() => Err(DeliveryError::Cancelled.into()),
+        result = timeout_at(deadline, async {
+            let ticket = plugin.submit_delivery(request).await.map_err(classify_admission)?;
+            if ticket.delivery_id != id { return Err(DeliveryFailure::configuration(DeliveryError::Permanent("admission returned a different delivery identity".into()))); }
+            let receipt = ticket.wait().await?;
+            if receipt.delivery_id != id { return Err(DeliveryFailure::configuration(DeliveryError::Permanent("receipt returned a different delivery identity".into()))); }
+            Ok(receipt)
+        }) => result.map_err(|_| DeliveryFailure::from(DeliveryError::TimedOut))?,
+    }
+}
+
+fn classify_admission(error: NorthwardError) -> DeliveryFailure {
+    match error {
+        NorthwardError::NotConnected => DeliveryError::Disconnected.into(),
+        NorthwardError::ConfigurationError { .. }
+        | NorthwardError::OperationNotSupported { .. }
+        | NorthwardError::AuthenticationFailed { .. } => {
+            DeliveryFailure::configuration(DeliveryError::Permanent(error.to_string()))
+        }
+        NorthwardError::SerializationError { .. }
+        | NorthwardError::InvalidMessageFormat { .. }
+        | NorthwardError::ValidationFailed { .. } => {
+            DeliveryError::Permanent(error.to_string()).into()
+        }
+        _ => DeliveryError::Transient(error.to_string()).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::southward::snapshot_cache::SnapshotRevision;
+    use async_trait::async_trait;
+    use ng_gateway_sdk::{
+        delivery::{DeliveryCompletion, DeliveryTicket},
+        error::NorthwardResult,
+        northward::{
+            model::{DeviceConnectedData, TelemetryData},
+            types::TargetType,
+        },
+        sample::PointSample,
+        value::NGValue,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct TestConfig;
+    impl PluginConfig for TestConfig {}
+
+    struct Submitted {
+        request: DeliveryRequest,
+        completion: DeliveryCompletion,
+    }
+
+    struct TicketPlugin {
+        state: watch::Sender<Arc<ConnectionState>>,
+        submitted: mpsc::Sender<Submitted>,
+    }
+
+    struct UnconfirmedStopPlugin {
+        state: watch::Sender<Arc<ConnectionState>>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    struct SlowStopPlugin {
+        state: watch::Sender<Arc<ConnectionState>>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Plugin for SlowStopPlugin {
+        async fn start(&self) -> NorthwardResult<()> {
+            Ok(())
+        }
+        fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+            self.state.subscribe()
+        }
+        async fn submit_delivery(&self, _: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn stop(&self) -> NorthwardResult<()> {
+            tokio::time::sleep(self.delay).await;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for UnconfirmedStopPlugin {
+        async fn start(&self) -> NorthwardResult<()> {
+            Ok(())
+        }
+        fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+            self.state.subscribe()
+        }
+        async fn submit_delivery(&self, _: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn stop(&self) -> NorthwardResult<()> {
+            if self.stops.fetch_add(1, Ordering::AcqRel) == 0 {
+                Err(NorthwardError::ShutdownIncomplete {
+                    reason: "native worker did not join".into(),
+                })
+            } else {
+                // A later no-op response is not evidence that the first shutdown completed.
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for TicketPlugin {
+        async fn start(&self) -> NorthwardResult<()> {
+            Ok(())
+        }
+        fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+            self.state.subscribe()
+        }
+        async fn submit_delivery(
+            &self,
+            request: DeliveryRequest,
+        ) -> NorthwardResult<DeliveryTicket> {
+            let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
+            self.submitted
+                .send(Submitted {
+                    request,
+                    completion,
+                })
+                .await
+                .map_err(|_| NorthwardError::NotConnected)?;
+            Ok(ticket)
+        }
+        async fn stop(&self) -> NorthwardResult<()> {
+            Ok(())
+        }
+    }
+
+    fn snapshot(revision: u64, value: i64) -> SnapshotDispatch {
+        SnapshotDispatch {
+            data: Arc::new(NorthwardData::Telemetry(TelemetryData::new(
+                7,
+                "test-device",
+                vec![PointSample::observed(
+                    1,
+                    Arc::from("p1"),
+                    NGValue::Int64(value),
+                    Utc::now(),
+                )],
+            ))),
+            revisions: vec![SnapshotRevision {
+                scope: SnapshotScope::Telemetry,
+                point_id: 1,
+                revision,
+                observation_revision: 0,
+            }],
+        }
+    }
+
+    fn fixture() -> NGResult<(
+        AppActor,
+        mpsc::Receiver<Submitted>,
+        watch::Sender<Arc<ConnectionState>>,
+    )> {
+        let policy = QueuePolicy {
+            latest_capacity: 64,
+            latest_max_bytes: 256 * 1024,
+            delivery_max_in_flight: 2,
+            delivery_max_payload_bytes: 16 * 1024,
+            delivery_timeout_ms: 2000,
+            delivery_retry_ms: 20,
+            ..QueuePolicy::default()
+        };
+        let connected = Arc::new(ConnectionState::now(Phase::Connected, 1));
+        let (state, _) = watch::channel(Arc::clone(&connected));
+        let (submitted, receiver) = mpsc::channel(16);
+        let metrics = NGMetricsHub::new()?;
+        let io = AppIo::new(&metrics, 701, 71, policy)?;
+        io.conn_state.store(connected);
+        let (_, events_rx) = mpsc::channel(8);
+        let actor = AppActor::new(AppActorParams {
+            host_runtime: tokio::runtime::Handle::current(),
+            app_id: 701,
+            app_name: "ticket-test".into(),
+            plugin_id: 71,
+            plugin: Box::new(TicketPlugin {
+                state: state.clone(),
+                submitted,
+            }),
+            events_rx,
+            config: Arc::new(TestConfig),
+            queue_policy: policy,
+            shutdown_token: CancellationToken::new(),
+            io,
+        })?;
+        Ok((actor, receiver, state))
+    }
+
+    async fn next(receiver: &mut mpsc::Receiver<Submitted>) -> Submitted {
+        timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("delivery was scheduled")
+            .expect("submission channel remains open")
+    }
+
+    #[test]
+    fn delivery_workers_outlive_the_requests_runtime() -> Result<(), Box<dyn std::error::Error>> {
+        let host = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let request_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (actor, mut submitted, _) = host.block_on(async { fixture() })?;
+        request_runtime.block_on(actor.start())?;
+        drop(request_runtime);
+        host.block_on(async {
+            assert!(
+                actor
+                    .send_data(Arc::new(NorthwardData::DeviceConnected(
+                        DeviceConnectedData {
+                            device_id: 1,
+                            device_name: "fixture".into(),
+                            device_type: "fixture".into(),
+                        }
+                    )))
+                    .await?
+            );
+            let delivery = next(&mut submitted).await;
+            delivery
+                .completion
+                .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+            actor.stop().await
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other() -> NGResult<()> {
+        let (actor, mut submitted, _) = fixture()?;
+        actor.start().await?;
+        actor
+            .send_data(Arc::new(NorthwardData::DeviceConnected(
+                DeviceConnectedData {
+                    device_id: 7,
+                    device_name: "test-device".into(),
+                    device_type: "test".into(),
+                },
+            )))
+            .await?;
+        assert!(actor.send_snapshot(snapshot(1, 1)).await?);
+        let connected = next(&mut submitted).await;
+        assert!(matches!(
+            connected.request.data.as_ref(),
+            NorthwardData::DeviceConnected(_)
+        ));
+        assert!(
+            timeout(Duration::from_millis(40), submitted.recv())
+                .await
+                .is_err(),
+            "snapshot crossed an unconfirmed lifecycle barrier"
+        );
+        connected
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        let first = next(&mut submitted).await;
+        assert!(matches!(
+            first.request.data.as_ref(),
+            NorthwardData::Telemetry(_)
+        ));
+
+        for revision in 2..=30 {
+            assert!(
+                actor
+                    .send_snapshot(snapshot(revision, revision as i64))
+                    .await?
+            );
+        }
+        assert!(
+            actor
+                .send_data(Arc::new(NorthwardData::RpcResponse(
+                    ClientRpcResponse::success(
+                        "rpc-1".into(),
+                        TargetType::SubDevice,
+                        7,
+                        Some("test-device".into()),
+                        serde_json::json!({"ok": true}),
+                    )
+                )))
+                .await?
+        );
+        let rpc = next(&mut submitted).await;
+        assert!(
+            matches!(rpc.request.data.as_ref(), NorthwardData::RpcResponse(_)),
+            "RPC was held behind a snapshot ACK"
+        );
+        rpc.completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        assert!(
+            timeout(Duration::from_millis(40), submitted.recv())
+                .await
+                .is_err(),
+            "same point acquired a second in-flight attempt"
+        );
+        first
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        let latest = next(&mut submitted).await;
+        assert!(
+            matches!(latest.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(30)))
+        );
+        latest
+            .completion
+            .complete(Err(DeliveryError::Transient("native transport".into())));
+        let retry = next(&mut submitted).await;
+        assert!(
+            matches!(retry.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(30)))
+        );
+        retry
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        assert!(timeout(Duration::from_millis(50), submitted.recv())
+            .await
+            .is_err());
+        actor.stop().await?;
+        assert!(actor.tasks.lock().await.is_empty());
+        assert_eq!(actor.state(), AppActorState::Stopped);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_repair_replays_latest_and_stop_joins_pending_receipts() -> NGResult<()> {
+        let (actor, mut submitted, state) = fixture()?;
+        actor.start().await?;
+        actor.send_snapshot(snapshot(1, 1)).await?;
+        let first = next(&mut submitted).await;
+        first
+            .completion
+            .complete(Err(DeliveryError::Permanent("schema needs repair".into())));
+        actor.send_snapshot(snapshot(1, 1)).await?;
+        assert!(timeout(Duration::from_millis(80), submitted.recv())
+            .await
+            .is_err());
+        state.send_replace(Arc::new(ConnectionState::now(Phase::Connected, 2)));
+        let replay = next(&mut submitted).await;
+        assert!(
+            matches!(replay.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(1)))
+        );
+        timeout(Duration::from_millis(500), actor.stop())
+            .await
+            .expect("stop must not await broker ACK")?;
+        assert!(actor.tasks.lock().await.is_empty());
+        replay
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        assert!(actor.send_snapshot(snapshot(3, 3)).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn northward_reconnect_reannounces_device_before_full_snapshot() -> NGResult<()> {
+        let (actor, mut submitted, state) = fixture()?;
+        actor.start().await?;
+        actor
+            .send_data(Arc::new(NorthwardData::DeviceConnected(
+                DeviceConnectedData {
+                    device_id: 7,
+                    device_name: "test-device".into(),
+                    device_type: "test".into(),
+                },
+            )))
+            .await?;
+        actor.send_snapshot(snapshot(1, 1)).await?;
+        next(&mut submitted)
+            .await
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        next(&mut submitted)
+            .await
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        assert!(timeout(Duration::from_millis(40), submitted.recv())
+            .await
+            .is_err());
+        state.send_replace(Arc::new(ConnectionState::now(Phase::Connected, 2)));
+        let reconnect = next(&mut submitted).await;
+        assert!(matches!(
+            reconnect.request.data.as_ref(),
+            NorthwardData::DeviceConnected(_)
+        ));
+        assert!(timeout(Duration::from_millis(40), submitted.recv())
+            .await
+            .is_err());
+        reconnect
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        let replay = next(&mut submitted).await;
+        assert!(
+            matches!(replay.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(1)))
+        );
+        replay
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        actor.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_blocked_event_admission_releases_its_lifecycle_barrier() -> NGResult<()> {
+        let (mut actor, _, _) = fixture()?;
+        // Keep the real bounded receiver paused while filling its sender.
+        actor
+            .state
+            .store(AppActorState::Running as u8, Ordering::Release);
+        let event = Arc::new(NorthwardData::RpcResponse(ClientRpcResponse::success(
+            "rpc".into(),
+            TargetType::SubDevice,
+            8,
+            None,
+            serde_json::Value::Null,
+        )));
+        for _ in 0..actor.queue_policy.capacity {
+            assert!(actor.send_data(Arc::clone(&event)).await?);
+        }
+        actor.queue_policy.drop_policy = DropPolicy::Block;
+        actor.queue_policy.block_duration = 10_000;
+        let connected = Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
+            device_id: 7,
+            device_name: "test-device".into(),
+            device_type: "test".into(),
+        }));
+        assert!(
+            timeout(Duration::from_millis(10), actor.send_data(connected))
+                .await
+                .is_err()
+        );
+        assert!(actor.send_snapshot(snapshot(1, 1)).await?);
+        assert!(
+            actor
+                .buffer_queue
+                .ledger
+                .lock()
+                .map_err(|_| poisoned())?
+                .next_attempt(Instant::now())
+                .is_some(),
+            "cancelled lifecycle admission left a permanent barrier"
+        );
+        actor.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_stop_quarantines_actor_and_joins_its_exact_source_event_bridge() -> NGResult<()>
+    {
+        let (mut actor, _, state) = fixture()?;
+        let stops = Arc::new(AtomicUsize::new(0));
+        actor.plugin = Arc::new(UnconfirmedStopPlugin {
+            state,
+            stops: Arc::clone(&stops),
+        });
+        let (events, receiver) = mpsc::channel(4);
+        *actor.events_rx.lock().map_err(|_| poisoned())? = Some(receiver);
+        let actor = Arc::new(actor);
+        let metrics = Arc::new(NGMetricsHub::new()?);
+        let (sender, mut bus_receiver) = bounded(&metrics, "bridge-stop-test", 4)?;
+        let bus = Arc::new(NorthwardEventsBus::new(
+            sender,
+            &ng_gateway_models::settings::Northward::default(),
+        )?);
+        actor.attach_event_bridge(metrics, bus).await?;
+        actor.start().await?;
+        let request = ng_gateway_sdk::northward::model::WritePoint {
+            received_at: std::time::Instant::now(),
+            request_id: "before-stop".into(),
+            idempotency_key: "before-stop-intent".into(),
+            point_id: 1,
+            value: NGValue::Boolean(true),
+            timestamp: Utc::now(),
+            timeout_ms: Some(100),
+        };
+        events
+            .send(NorthwardEvent::WritePoint(request.clone()))
+            .await
+            .map_err(|error| NGError::Error(error.to_string()))?;
+        let envelope = timeout(Duration::from_secs(1), bus_receiver.recv())
+            .await
+            .map_err(|_| NGError::Error("bridge did not forward".into()))?
+            .ok_or_else(|| NGError::Error("bridge bus closed".into()))?;
+        let source = envelope
+            .source
+            .upgrade()
+            .ok_or_else(|| NGError::Error("bridge lost source".into()))?;
+        assert!(Arc::ptr_eq(&actor, &source));
+        assert_eq!(envelope.app_id, actor.app_id());
+        let error = actor
+            .stop()
+            .await
+            .expect_err("unconfirmed native stop must propagate");
+        assert!(
+            matches!(error, NGError::StdError(ref source) if matches!(source.downcast_ref::<NorthwardError>(), Some(NorthwardError::ShutdownIncomplete { .. })))
+        );
+        assert_eq!(actor.state(), AppActorState::Error);
+        assert!(actor.tasks.lock().await.is_empty());
+        assert!(
+            events
+                .send(NorthwardEvent::WritePoint(request))
+                .await
+                .is_err(),
+            "quarantined bridge retained its source receiver"
+        );
+        assert!(
+            actor.stop().await.is_err(),
+            "repeated stop silently removed quarantine"
+        );
+        assert_eq!(stops.load(Ordering::Acquire), 1);
+        assert!(actor.start().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unstarted_actor_still_requires_confirmed_native_cleanup() -> NGResult<()> {
+        let (mut actor, _, state) = fixture()?;
+        let stops = Arc::new(AtomicUsize::new(0));
+        actor.plugin = Arc::new(UnconfirmedStopPlugin {
+            state,
+            stops: Arc::clone(&stops),
+        });
+        assert_eq!(actor.state(), AppActorState::Uninitialized);
+        assert!(actor.stop().await.is_err());
+        assert_eq!(stops.load(Ordering::Acquire), 1);
+        assert_eq!(actor.state(), AppActorState::Error);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saturated_gateway_returns_rejections_to_the_exact_source_without_execution(
+    ) -> NGResult<()> {
+        let (actor, mut submitted, _) = fixture()?;
+        let (events, receiver) = mpsc::channel(4);
+        *actor.events_rx.lock().map_err(|_| poisoned())? = Some(receiver);
+        let actor = Arc::new(actor);
+        let metrics = Arc::new(NGMetricsHub::new()?);
+        let (sender, mut bus_receiver) = bounded(&metrics, "bridge-rejection-test", 4)?;
+        let settings = serde_json::from_value(serde_json::json!({
+            "events_max_pending": 1,
+            "events_max_in_flight": 1,
+        }))?;
+        let bus = Arc::new(NorthwardEventsBus::new(sender, &settings)?);
+        actor.attach_event_bridge(metrics, bus).await?;
+        actor.start().await?;
+        let request = ng_gateway_sdk::northward::model::WritePoint {
+            received_at: std::time::Instant::now(),
+            request_id: "retained-admission".into(),
+            idempotency_key: "retained-admission-intent".into(),
+            point_id: 7,
+            value: NGValue::Boolean(true),
+            timestamp: Utc::now(),
+            timeout_ms: Some(100),
+        };
+        events
+            .send(NorthwardEvent::WritePoint(request.clone()))
+            .await
+            .map_err(|error| NGError::Error(error.to_string()))?;
+        let retained = timeout(Duration::from_secs(1), bus_receiver.recv())
+            .await
+            .map_err(|_| NGError::Error("first event was not admitted".into()))?
+            .ok_or_else(|| NGError::Error("event bus closed".into()))?;
+        let mut rejected_request = request;
+        rejected_request.request_id = "rejected-write".into();
+        events
+            .send(NorthwardEvent::WritePoint(rejected_request))
+            .await
+            .map_err(|error| NGError::Error(error.to_string()))?;
+        let reply = next(&mut submitted).await;
+        match reply.request.data.as_ref() {
+            NorthwardData::WritePointResponse(response) => {
+                assert_eq!(response.request_id, "rejected-write");
+                assert!(matches!(&response.result,
+                    ng_gateway_sdk::northward::model::WritePointResult::Rejected { error } if error.kind == WritePointErrorKind::ResourceExhausted));
+            }
+            other => panic!("unexpected rejection response: {other:?}"),
+        }
+        reply
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        events
+            .send(NorthwardEvent::CommandReceived(
+                ng_gateway_sdk::northward::model::Command::new(
+                    "rejected-command".into(),
+                    Some("rejected-command-intent".into()),
+                    "operate".into(),
+                    TargetType::SubDevice,
+                    7,
+                    "device".into(),
+                    serde_json::Value::Null,
+                ),
+            ))
+            .await
+            .map_err(|error| NGError::Error(error.to_string()))?;
+        let reply = next(&mut submitted).await;
+        assert!(
+            matches!(reply.request.data.as_ref(), NorthwardData::RpcResponse(response)
+            if response.request_id == "rejected-command" && response.result.is_none() && response.error.is_some())
+        );
+        reply
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        assert!(
+            timeout(Duration::from_millis(20), bus_receiver.recv())
+                .await
+                .is_err(),
+            "rejected requests reached the gateway execution queue"
+        );
+        drop(retained);
+        actor.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_stop_and_owned_task_join_share_one_configured_deadline() -> NGResult<()> {
+        let (mut actor, _, state) = fixture()?;
+        actor.queue_policy.delivery_timeout_ms = 200;
+        actor.plugin = Arc::new(SlowStopPlugin {
+            state,
+            delay: Duration::from_millis(120),
+        });
+        actor.start().await?;
+        actor.tasks.lock().await.spawn(async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        });
+        let started = Instant::now();
+        assert!(
+            actor.stop().await.is_err(),
+            "a second full join budget hid the incomplete shutdown"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "shutdown exceeded its shared deadline"
+        );
+        assert_eq!(actor.state(), AppActorState::Error);
+        let mut tasks = actor.tasks.lock().await;
+        while tasks.join_next().await.is_some() {}
+        drop(tasks);
+        assert!(
+            actor.stop().await.is_err(),
+            "draining later must not silently reset quarantine"
+        );
+        Ok(())
     }
 }

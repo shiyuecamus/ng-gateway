@@ -41,14 +41,15 @@ use std::{
     process::Command as StdCommand,
     time::{Duration, Instant},
 };
-use system_configuration::core_foundation::{
-    array::CFArray,
-    base::TCFType,
-    dictionary::CFDictionary,
-    string::{CFString, CFStringRef},
-};
 use system_configuration::{
-    dynamic_store::SCDynamicStoreBuilder, network_configuration::SCNetworkService,
+    core_foundation::{
+        array::CFArray,
+        base::TCFType,
+        dictionary::CFDictionary,
+        string::{CFString, CFStringRef},
+    },
+    dynamic_store::SCDynamicStoreBuilder,
+    network_configuration::SCNetworkService,
     preferences::SCPreferences,
 };
 use tokio::process::Command;

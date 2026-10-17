@@ -67,6 +67,21 @@ fi
 opt_dir="${ROOTFS_DIR}/opt/ng-gateway"
 mkdir -p "${opt_dir}/bin" "${opt_dir}/data" "${opt_dir}/drivers/builtin" "${opt_dir}/plugins/builtin"
 
+# Build a pinned self-contained backend; the actual target header is checked before staging.
+xsd_output="${target_dir}/xsd-validator/${TARGET_TRIPLE}"
+xsd_arguments=(--target "${TARGET_TRIPLE}" --output "${xsd_output}")
+if [[ -n "${XSD_VALIDATOR_SOURCE_ARCHIVE:-}" ]]; then
+  xsd_arguments+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
+fi
+if [[ -n "${XSD_VALIDATOR_CMAKE_TOOLCHAIN:-}" ]]; then
+  xsd_arguments+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
+fi
+python3 "${REPO_ROOT}/scripts/build-xsd-validator.py" "${xsd_arguments[@]}"
+mkdir -p "${opt_dir}/libexec"
+for resource in xmllint libxml2-Copyright xsd-validator-manifest.json; do
+  cp -f "${xsd_output}/${resource}" "${opt_dir}/libexec/${resource}"
+done
+
 # Config and runtime directories (/etc/ng-gateway, /var/lib/ng-gateway) are
 # created by postinstall.sh at install time — NOT included in the package
 # payload. This avoids dpkg claiming ownership of parent directories like

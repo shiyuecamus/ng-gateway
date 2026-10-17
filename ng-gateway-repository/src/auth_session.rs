@@ -1,0 +1,445 @@
+//! SQLite is authoritative for session issuance, credential races and revocation.
+
+use ng_gateway_error::auth::AuthError;
+use ng_gateway_models::domain::auth_session::{
+    AuthenticatedSession, AuthorizationPolicy, AuthorizationRole, AuthorizationSnapshot,
+    AuthorizationUser, CredentialSnapshot, SessionLimits, SessionRegistration,
+};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, QueryResult,
+    Statement, TransactionTrait,
+};
+use uuid::Uuid;
+
+/// Canonical authentication session persistence boundary.
+pub struct AuthSessionRepository;
+
+const SESSION_QUERY: &str = "SELECT s.session_id,s.user_id,s.credential_generation,s.created_at,s.expires_at,u.username,a.bootstrap_required,p.revision AS policy_revision FROM auth_session s JOIN user u ON u.id=s.user_id JOIN auth_user_state a ON a.user_id=u.id JOIN auth_policy_state p ON p.id=1 WHERE s.revoked_at IS NULL AND u.status=0 AND s.credential_generation=a.generation";
+
+impl AuthSessionRepository {
+    /// Bind filesystem identity to the exact boot installation.
+    pub async fn boot_installation_id(db: &DatabaseConnection) -> Result<Uuid, AuthError> {
+        let row = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT installation_id FROM gateway_boot WHERE name='boot'",
+            ))
+            .await?
+            .ok_or_else(|| {
+                AuthError::Configuration("boot installation identity is missing".into())
+            })?;
+        let value: String = row.try_get("", "installation_id")?;
+        Uuid::parse_str(&value)
+            .ok()
+            .filter(|identity| !identity.is_nil())
+            .ok_or_else(|| AuthError::Configuration("boot installation identity is invalid".into()))
+    }
+
+    /// Key replacement invalidates previous tokens and releases their session quota.
+    pub async fn bind_signing_identity(
+        db: &DatabaseConnection,
+        digest: &str,
+    ) -> Result<(), AuthError> {
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(AuthError::InvalidRequest);
+        }
+        let transaction = db.begin().await?;
+        let previous = transaction
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT signing_key_digest FROM auth_identity WHERE id=1",
+            ))
+            .await?;
+        if let Some(previous) = previous {
+            if previous.try_get::<String>("", "signing_key_digest")? != digest {
+                transaction
+                    .execute(Statement::from_string(
+                        DatabaseBackend::Sqlite,
+                        "DELETE FROM auth_session",
+                    ))
+                    .await?;
+                transaction
+                    .execute(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE auth_identity SET signing_key_digest=? WHERE id=1",
+                        [digest.into()],
+                    ))
+                    .await?;
+            }
+        } else {
+            transaction
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO auth_identity(id,signing_key_digest) VALUES(1,?)",
+                    [digest.into()],
+                ))
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Read the seeded administrator without treating its name as authorization.
+    pub async fn bootstrap_credential(
+        db: &DatabaseConnection,
+    ) -> Result<Option<CredentialSnapshot>, AuthError> {
+        let row = db.query_one(Statement::from_string(DatabaseBackend::Sqlite,
+            "SELECT u.id,u.username,u.password,a.generation,a.bootstrap_required FROM user u JOIN auth_user_state a ON a.user_id=u.id WHERE u.id=1")).await?;
+        row.map(|row| {
+            Ok(CredentialSnapshot {
+                user_id: row.try_get("", "id")?,
+                username: row.try_get("", "username")?,
+                password_hash: row.try_get("", "password")?,
+                generation: row.try_get("", "generation")?,
+                bootstrap_required: row.try_get::<i64>("", "bootstrap_required")? != 0,
+            })
+        })
+        .transpose()
+    }
+
+    /// Replace a still-matching demonstration credential and keep bootstrap restricted.
+    pub async fn install_bootstrap_hash(
+        db: &DatabaseConnection,
+        user_id: i32,
+        old_hash: &str,
+        new_hash: &str,
+    ) -> Result<bool, AuthError> {
+        let transaction = db.begin().await?;
+        let changed = transaction
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "UPDATE user SET password=? WHERE id=? AND password=?",
+                [new_hash.into(), user_id.into(), old_hash.into()],
+            ))
+            .await?
+            .rows_affected()
+            == 1;
+        if changed {
+            transaction
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE auth_user_state SET bootstrap_required=1 WHERE user_id=?",
+                    [user_id.into()],
+                ))
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok(changed)
+    }
+
+    /// Change the authenticated user's password and invalidate all previous sessions atomically.
+    pub async fn change_password(
+        db: &DatabaseConnection,
+        user_id: i32,
+        old_hash: &str,
+        new_hash: &str,
+        generation: i64,
+    ) -> Result<(), AuthError> {
+        let transaction = db.begin().await?;
+        let changed = transaction.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "UPDATE user SET password=? WHERE id=? AND password=? AND status=0 AND EXISTS(SELECT 1 FROM auth_user_state a WHERE a.user_id=user.id AND a.generation=?)",
+            [new_hash.into(), user_id.into(), old_hash.into(), generation.into()])).await?.rows_affected();
+        if changed != 1 {
+            return Err(AuthError::InvalidCredentials);
+        }
+        transaction
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "UPDATE auth_user_state SET bootstrap_required=0 WHERE user_id=?",
+                [user_id.into()],
+            ))
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Read the exact enabled credential version before performing password verification.
+    pub async fn credential(
+        db: &DatabaseConnection,
+        username: &str,
+    ) -> Result<Option<CredentialSnapshot>, AuthError> {
+        let row = db.query_one(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "SELECT u.id,u.username,u.password,a.generation,a.bootstrap_required FROM user u JOIN auth_user_state a ON a.user_id=u.id WHERE u.username=? AND u.status=0",
+            [username.into()])).await?;
+        row.map(|row| {
+            Ok(CredentialSnapshot {
+                user_id: row.try_get("", "id")?,
+                username: row.try_get("", "username")?,
+                password_hash: row.try_get("", "password")?,
+                generation: row.try_get("", "generation")?,
+                bootstrap_required: row.try_get::<i64>("", "bootstrap_required")? != 0,
+            })
+        })
+        .transpose()
+    }
+
+    /// Load membership and policy rows from one bounded SQLite snapshot.
+    pub async fn authorization_snapshot(
+        db: &DatabaseConnection,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<AuthorizationSnapshot, AuthError> {
+        let transaction = db.begin().await?;
+        let snapshot =
+            Self::authorization_snapshot_in(&transaction, max_entries, max_bytes).await?;
+        transaction.commit().await?;
+        Ok(snapshot)
+    }
+
+    /// Verify the complete candidate graph before an identity mutation is committed.
+    pub async fn authorization_snapshot_in(
+        transaction: &DatabaseTransaction,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<AuthorizationSnapshot, AuthError> {
+        if max_entries == 0 || max_bytes == 0 {
+            return Err(AuthError::InvalidRequest);
+        }
+        let limit = i64::try_from(max_entries)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+            .ok_or(AuthError::InvalidRequest)?;
+        let revision = transaction
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT revision FROM auth_policy_state WHERE id=1",
+            ))
+            .await?
+            .ok_or(AuthError::InvalidRequest)?
+            .try_get("", "revision")?;
+        // Measure variable-width columns in SQLite before loading their bytes into the host.
+        for sql in [
+            "SELECT COALESCE(SUM(size),0) AS bytes FROM (SELECT length(CAST(code AS BLOB)) AS size FROM role WHERE status=0 ORDER BY id LIMIT ?)",
+            "SELECT COALESCE(SUM(size),0) AS bytes FROM (SELECT COALESCE(length(CAST(c.ptype AS BLOB)),0)+COALESCE(length(CAST(c.v0 AS BLOB)),0)+COALESCE(length(CAST(c.v1 AS BLOB)),0)+COALESCE(length(CAST(c.v2 AS BLOB)),0)+COALESCE(length(CAST(c.v3 AS BLOB)),0)+COALESCE(length(CAST(c.v4 AS BLOB)),0)+COALESCE(length(CAST(c.v5 AS BLOB)),0) AS size FROM casbin c JOIN role r ON r.code=c.v0 WHERE r.status=0 ORDER BY c.id LIMIT ?)"
+        ] {
+            let size = transaction.query_one(Statement::from_sql_and_values(DatabaseBackend::Sqlite,sql,[limit.into()])).await?.ok_or(AuthError::InvalidRequest)?.try_get::<i64>("","bytes")?;
+            if usize::try_from(size).map_err(|_| AuthError::Capacity)? > max_bytes { return Err(AuthError::Capacity); }
+        }
+        let mut entries = 0usize;
+        let mut bytes = 0usize;
+        let mut charge = |count: usize, size: usize| -> Result<(), AuthError> {
+            entries = entries.checked_add(count).ok_or(AuthError::Capacity)?;
+            bytes = bytes.checked_add(size).ok_or(AuthError::Capacity)?;
+            if entries > max_entries || bytes > max_bytes {
+                return Err(AuthError::Capacity);
+            }
+            Ok(())
+        };
+        let rows = transaction.query_all(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "SELECT u.id,a.generation,a.bootstrap_required FROM user u JOIN auth_user_state a ON a.user_id=u.id WHERE u.status=0 ORDER BY u.id LIMIT ?", [limit.into()])).await?;
+        charge(
+            rows.len(),
+            rows.len()
+                .saturating_mul(std::mem::size_of::<AuthorizationUser>()),
+        )?;
+        let mut users = Vec::with_capacity(rows.len());
+        for row in rows {
+            users.push(AuthorizationUser {
+                user_id: row.try_get("", "id")?,
+                generation: row.try_get("", "generation")?,
+                bootstrap_required: row.try_get::<i64>("", "bootstrap_required")? != 0,
+            });
+        }
+        let rows = transaction
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT id,code FROM role WHERE status=0 ORDER BY id LIMIT ?",
+                [limit.into()],
+            ))
+            .await?;
+        let mut roles = Vec::with_capacity(rows.len());
+        for row in rows {
+            let code: String = row.try_get("", "code")?;
+            charge(
+                1,
+                std::mem::size_of::<AuthorizationRole>().saturating_add(code.len()),
+            )?;
+            roles.push(AuthorizationRole {
+                role_id: row.try_get("", "id")?,
+                code,
+            });
+        }
+        let rows = transaction.query_all(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "SELECT r.from_id,r.to_id FROM relation r JOIN user u ON u.id=r.from_id JOIN role v ON v.id=r.to_id WHERE r.from_type='USER' AND r.to_type='ROLE' AND r.type='contains' AND u.status=0 AND v.status=0 ORDER BY r.id LIMIT ?", [limit.into()])).await?;
+        charge(
+            rows.len(),
+            rows.len().saturating_mul(std::mem::size_of::<(i32, i32)>()),
+        )?;
+        let mut memberships = Vec::with_capacity(rows.len());
+        for row in rows {
+            memberships.push((row.try_get("", "from_id")?, row.try_get("", "to_id")?));
+        }
+        // Membership comes only from typed user/role relations. Unsupported
+        // policies fail closed under the boot authorization graph.
+        let rows = transaction.query_all(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "SELECT c.ptype,c.v0,c.v1,c.v2,c.v3,c.v4,c.v5 FROM casbin c JOIN role r ON r.code=c.v0 WHERE r.status=0 ORDER BY c.id LIMIT ?", [limit.into()])).await?;
+        let mut policies = Vec::with_capacity(rows.len());
+        for row in rows {
+            let ptype: String = row.try_get("", "ptype")?;
+            let policy = AuthorizationPolicy {
+                role: row.try_get("", "v0")?,
+                object: row.try_get("", "v1")?,
+                action: row.try_get("", "v2")?,
+                kind: row.try_get("", "v3")?,
+            };
+            let extra4: Option<String> = row.try_get("", "v4")?;
+            let extra5: Option<String> = row.try_get("", "v5")?;
+            if ptype != "p"
+                || !matches!(policy.kind.as_str(), "resource" | "api" | "scope")
+                || policy.role.is_empty()
+                || policy.object.is_empty()
+                || policy.action.is_empty()
+                || extra4.is_some_and(|value| !value.is_empty())
+                || extra5.is_some_and(|value| !value.is_empty())
+            {
+                return Err(AuthError::Configuration(
+                    "unsupported authorization policy shape".into(),
+                ));
+            }
+            charge(
+                1,
+                std::mem::size_of::<AuthorizationPolicy>()
+                    .saturating_add(policy.role.len())
+                    .saturating_add(policy.object.len())
+                    .saturating_add(policy.action.len())
+                    .saturating_add(policy.kind.len()),
+            )?;
+            policies.push(policy);
+        }
+        Ok(AuthorizationSnapshot {
+            revision,
+            users,
+            roles,
+            memberships,
+            policies,
+        })
+    }
+
+    /// Register one proved login or recover the same still-valid login intent.
+    pub async fn issue(
+        db: &DatabaseConnection,
+        registration: SessionRegistration,
+        limits: &SessionLimits,
+    ) -> Result<AuthenticatedSession, AuthError> {
+        if registration.session_id.is_nil()
+            || registration.request_id.is_nil()
+            || registration.user_id <= 0
+            || registration.now < 0
+            || registration.expires_at <= registration.now
+            || registration.expires_at.saturating_sub(registration.now)
+                > limits.max_lifetime_seconds
+            || limits.max_sessions == 0
+            || limits.max_sessions_per_user == 0
+        {
+            return Err(AuthError::InvalidRequest);
+        }
+        let transaction = db.begin().await?;
+        // Cleanup obtains the SQLite writer before quota reads and idempotency checks.
+        transaction
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "DELETE FROM auth_session WHERE revoked_at IS NOT NULL OR expires_at<=?",
+                [registration.now.into()],
+            ))
+            .await?;
+        let principal = transaction.query_one(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "SELECT a.generation FROM user u JOIN auth_user_state a ON a.user_id=u.id WHERE u.id=? AND u.status=0 AND u.password=?",
+            [registration.user_id.into(), registration.verified_password_hash.into()])).await?
+            .ok_or(AuthError::InvalidCredentials)?;
+        let generation: i64 = principal.try_get("", "generation")?;
+        let repeated = transaction
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!("{SESSION_QUERY} AND s.user_id=? AND s.request_id=? AND s.expires_at>?"),
+                [
+                    registration.user_id.into(),
+                    registration.request_id.to_string().into(),
+                    registration.now.into(),
+                ],
+            ))
+            .await?;
+        if let Some(row) = repeated {
+            let session = session(row)?;
+            transaction.commit().await?;
+            return Ok(session);
+        }
+        let counts = transaction.query_one(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN user_id=? THEN 1 ELSE 0 END),0) AS owned FROM auth_session",
+            [registration.user_id.into()])).await?.ok_or(AuthError::InvalidRequest)?;
+        let total: i64 = counts.try_get("", "total")?;
+        let owned: i64 = counts.try_get("", "owned")?;
+        if usize::try_from(total).map_err(|_| AuthError::InvalidRequest)? >= limits.max_sessions
+            || usize::try_from(owned).map_err(|_| AuthError::InvalidRequest)?
+                >= limits.max_sessions_per_user
+        {
+            return Err(AuthError::Capacity);
+        }
+        transaction.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "INSERT INTO auth_session(session_id,request_id,user_id,credential_generation,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+            [registration.session_id.to_string().into(), registration.request_id.to_string().into(), registration.user_id.into(), generation.into(), registration.now.into(), registration.expires_at.into()])).await?;
+        let row = transaction
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!("{SESSION_QUERY} AND s.session_id=?"),
+                [registration.session_id.to_string().into()],
+            ))
+            .await?
+            .ok_or(AuthError::InvalidRequest)?;
+        let result = session(row)?;
+        transaction.commit().await?;
+        Ok(result)
+    }
+
+    /// A valid signature alone never authenticates a revoked, disabled or unknown session.
+    pub async fn validate(
+        db: &DatabaseConnection,
+        id: Uuid,
+        user_id: i32,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<Option<AuthenticatedSession>, AuthError> {
+        let row = db.query_one(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            format!("{SESSION_QUERY} AND s.session_id=? AND s.user_id=? AND s.expires_at=? AND s.created_at<=? AND s.expires_at>?"),
+            [id.to_string().into(), user_id.into(), expires_at.into(), now.into(), now.into()])).await?;
+        row.map(session).transpose()
+    }
+
+    /// Ordinary logout revokes the session, not the user's credential generation.
+    pub async fn revoke(
+        db: &DatabaseConnection,
+        id: Uuid,
+        user_id: i32,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        db.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "UPDATE auth_session SET revoked_at=COALESCE(revoked_at,?) WHERE session_id=? AND user_id=?",
+            [now.into(), id.to_string().into(), user_id.into()])).await?;
+        Ok(())
+    }
+
+    /// Read the revision committed in the same transaction as permission changes.
+    pub async fn policy_revision(db: &DatabaseConnection) -> Result<i64, AuthError> {
+        db.query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT revision FROM auth_policy_state WHERE id=1",
+        ))
+        .await?
+        .ok_or(AuthError::InvalidRequest)?
+        .try_get("", "revision")
+        .map_err(AuthError::Storage)
+    }
+}
+
+fn session(row: QueryResult) -> Result<AuthenticatedSession, AuthError> {
+    let id: String = row.try_get("", "session_id")?;
+    Ok(AuthenticatedSession {
+        session_id: Uuid::parse_str(&id).map_err(|_| AuthError::InvalidRequest)?,
+        user_id: row.try_get("", "user_id")?,
+        username: row.try_get("", "username")?,
+        credential_generation: row.try_get("", "credential_generation")?,
+        policy_revision: row.try_get("", "policy_revision")?,
+        created_at: row.try_get("", "created_at")?,
+        expires_at: row.try_get("", "expires_at")?,
+        bootstrap_required: row.try_get::<i64>("", "bootstrap_required")? != 0,
+    })
+}

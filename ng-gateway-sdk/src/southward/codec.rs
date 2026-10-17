@@ -1,4 +1,9 @@
-use crate::{DataType, DriverError, DriverResult, NGValue, Transform};
+use crate::{
+    error::{DriverError, DriverResult},
+    southward::types::DataType,
+    transform::Transform,
+    value::NGValue,
+};
 use bytes::Bytes;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use std::sync::Arc;
@@ -30,6 +35,14 @@ impl ValueCodec {
             )));
         }
 
+        if (logical_dt == DataType::Int128 || wire_dt == DataType::Int128)
+            && !t.is_identity_numeric()
+        {
+            return Err(DriverError::ConfigurationError(
+                "Int128 does not support floating-point transforms".to_string(),
+            ));
+        }
+
         // Fast path: identity transform + same types → zero-cost passthrough.
         // Mirrors the combined early-exit in `wire_to_logical_value` to avoid
         // descending into `numeric_identity_logical_to_wire` just to clone.
@@ -43,13 +56,89 @@ impl ValueCodec {
 
         // Numeric identity mapping: allow strict datatype cast but never apply inverse.
         if t.is_identity_numeric() {
+            if Self::integer_datatype(wire_dt) {
+                let fractional = match value {
+                    NGValue::Float32(value) => !value.is_finite() || value.fract() != 0.0,
+                    NGValue::Float64(value) => !value.is_finite() || value.fract() != 0.0,
+                    _ => false,
+                };
+                if fractional {
+                    return Err(DriverError::ValidationError(
+                        "integer downlink requires an exact integral value".into(),
+                    ));
+                }
+            }
             return Self::numeric_identity_logical_to_wire(value, logical_dt, wire_dt);
         }
 
         // Numeric inverse mapping: requires a safe `f64` pipeline.
         let y = Self::numeric_value_to_f64_strict(value, logical_dt)?;
         let x = Self::inverse_transform_f64_strict(y, t)?;
+        if Self::integer_datatype(wire_dt) {
+            let integral = Self::integer_after_transform(x, y, logical_dt, wire_dt, t)?;
+            return Self::box_f64_to_wire_strict(integral, wire_dt);
+        }
         Self::box_f64_to_wire_strict(x, wire_dt)
+    }
+
+    /// Integer targets do not authorize arbitrary nearest-integer quantization.
+    fn integer_datatype(data_type: DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Int8
+                | DataType::UInt8
+                | DataType::Int16
+                | DataType::UInt16
+                | DataType::Int32
+                | DataType::UInt32
+                | DataType::Int64
+                | DataType::UInt64
+                | DataType::Int128
+        )
+    }
+
+    /// Admit a unique integer only when forward conversion reproduces the declared logical
+    /// value. Float64 permits the relative roundoff of the two inverse arithmetic operations;
+    /// Float32 additionally requires exact reproduction at its declared stored precision.
+    /// Neighbor checks reject transforms whose offset/scale hide multiple physical integers.
+    fn integer_after_transform(
+        x: f64,
+        y: f64,
+        logical_dt: DataType,
+        wire_dt: DataType,
+        t: &Transform,
+    ) -> DriverResult<f64> {
+        let integral = x.round();
+        let candidate = Self::box_f64_to_wire_strict(integral, wire_dt)?;
+        let reproduces = |native: f64| {
+            let forward = t.apply_f64(native);
+            if !forward.is_finite() {
+                return false;
+            }
+            if logical_dt == DataType::Float32 {
+                return forward as f32 == y as f32;
+            }
+            forward == y || (forward - y).abs() <= 2.0 * f64::EPSILON * forward.abs().max(y.abs())
+        };
+        let within_inverse_roundoff = logical_dt == DataType::Float32
+            || x == integral
+            || (x - integral).abs() <= 2.0 * f64::EPSILON * x.abs();
+        if !within_inverse_roundoff || !reproduces(integral) {
+            return Err(DriverError::ValidationError(format!(
+                "integer downlink cannot represent the logical value after inverse: wire={wire_dt:?}, value={x}",
+            )));
+        }
+        for neighbor in [integral - 1.0, integral + 1.0] {
+            if let Ok(other) = Self::box_f64_to_wire_strict(neighbor, wire_dt) {
+                if other != candidate && reproduces(neighbor) {
+                    return Err(DriverError::ValidationError(
+                        "integer downlink transform does not identify a unique physical value"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(integral)
     }
 
     /// Coerce a **wire-layer** `NGValue` into a **logical-layer** `NGValue` (uplink).
@@ -79,6 +168,14 @@ impl ValueCodec {
             )));
         }
 
+        if (logical_dt == DataType::Int128 || wire_dt == DataType::Int128)
+            && !t.is_identity_numeric()
+        {
+            return Err(DriverError::ConfigurationError(
+                "Int128 does not support floating-point transforms".to_string(),
+            ));
+        }
+
         // If logical is non-numeric, we only allow identity transform and strict (wire==logical).
         // For numeric logical types we support "numeric-like" wire encodings such as String/Binary.
         if !logical_dt.is_numeric() {
@@ -100,6 +197,10 @@ impl ValueCodec {
         // Numeric fast path: keep integer precision when transform is identity.
         if t.is_identity_numeric() && wire_dt == logical_dt {
             return Ok(value.clone());
+        }
+
+        if logical_dt == DataType::Int128 || wire_dt == DataType::Int128 {
+            return Self::numeric_identity_logical_to_wire(value, wire_dt, logical_dt);
         }
 
         // Enforce 2^53 safety when a numeric transform is configured.
@@ -129,6 +230,7 @@ impl ValueCodec {
             NGValue::Int32(v) => Self::coerce_i64_to_value(*v as i64, logical_dt, t),
             NGValue::UInt32(v) => Self::coerce_u64_to_value(*v as u64, logical_dt, t),
             NGValue::Int64(v) => Self::coerce_i64_to_value(*v, logical_dt, t),
+            NGValue::Int128(_) => None,
             NGValue::UInt64(v) => Self::coerce_u64_to_value(*v, logical_dt, t),
             NGValue::Float32(v) => Self::coerce_f64_to_value(*v as f64, logical_dt, t),
             NGValue::Float64(v) => Self::coerce_f64_to_value(*v, logical_dt, t),
@@ -182,7 +284,7 @@ impl ValueCodec {
         if logical_dt == wire_dt {
             return Ok(value.clone());
         }
-        let cast_err = |e: crate::NGValueCastError| {
+        let cast_err = |e: crate::value::NGValueCastError| {
             DriverError::ValidationError(format!(
                 "downlink datatype cast failed: logical={logical_dt:?} -> wire={wire_dt:?}, error={e}",
             ))
@@ -195,6 +297,7 @@ impl ValueCodec {
             DataType::Int32 => Ok(NGValue::Int32(i32::try_from(value).map_err(cast_err)?)),
             DataType::UInt32 => Ok(NGValue::UInt32(u32::try_from(value).map_err(cast_err)?)),
             DataType::Int64 => Ok(NGValue::Int64(i64::try_from(value).map_err(cast_err)?)),
+            DataType::Int128 => Ok(NGValue::Int128(i128::try_from(value).map_err(cast_err)?)),
             DataType::UInt64 => Ok(NGValue::UInt64(u64::try_from(value).map_err(cast_err)?)),
             DataType::Float32 => Ok(NGValue::Float32(f32::try_from(value).map_err(cast_err)?)),
             DataType::Float64 => Ok(NGValue::Float64(f64::try_from(value).map_err(cast_err)?)),
@@ -273,6 +376,7 @@ impl ValueCodec {
     #[inline]
     fn box_f64_to_wire_strict(x: f64, wire_dt: DataType) -> DriverResult<NGValue> {
         let out = match wire_dt {
+            DataType::Int128 => None,
             DataType::Boolean | DataType::String | DataType::Binary | DataType::Timestamp => {
                 return Err(DriverError::ConfigurationError(format!(
                     "wire datatype must be numeric here, got {wire_dt:?}"
@@ -360,6 +464,7 @@ impl ValueCodec {
     #[inline]
     fn coerce_f64_to_value_after_transform(value: f64, expected: DataType) -> Option<NGValue> {
         match expected {
+            DataType::Int128 => None,
             DataType::Boolean => {
                 if !value.is_finite() {
                     None
@@ -528,6 +633,7 @@ impl ValueCodec {
             DataType::UInt16 => u16::try_from(value).ok().map(NGValue::UInt16),
             DataType::UInt32 => u32::try_from(value).ok().map(NGValue::UInt32),
             DataType::UInt64 => Some(NGValue::UInt64(value)),
+            DataType::Int128 => Some(NGValue::Int128(i128::from(value))),
             DataType::Int8 => i8::try_from(value).ok().map(NGValue::Int8),
             DataType::Int16 => i16::try_from(value).ok().map(NGValue::Int16),
             DataType::Int32 => i32::try_from(value).ok().map(NGValue::Int32),
@@ -564,6 +670,7 @@ impl ValueCodec {
             DataType::Int16 => i16::try_from(value).ok().map(NGValue::Int16),
             DataType::Int32 => i32::try_from(value).ok().map(NGValue::Int32),
             DataType::Int64 => Some(NGValue::Int64(value)),
+            DataType::Int128 => Some(NGValue::Int128(i128::from(value))),
             DataType::UInt8 => u8::try_from(value).ok().map(NGValue::UInt8),
             DataType::UInt16 => u16::try_from(value).ok().map(NGValue::UInt16),
             DataType::UInt32 => u32::try_from(value).ok().map(NGValue::UInt32),
@@ -670,5 +777,101 @@ impl ValueCodec {
             return Some(r as i64);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn integer_downlink_rejects_operator_quantization_but_preserves_float_roundoff(
+    ) -> DriverResult<()> {
+        let identity = Transform {
+            transform_data_type: Some(DataType::Float64),
+            ..Transform::default()
+        };
+        for value in [7.25, 7.5, -0.000_000_000_000_001] {
+            assert!(matches!(
+                ValueCodec::logical_to_wire_value(
+                    &NGValue::Float64(value),
+                    DataType::Float64,
+                    DataType::Int16,
+                    &identity
+                ),
+                Err(DriverError::ValidationError(_))
+            ));
+        }
+        let scaled = Transform {
+            transform_data_type: Some(DataType::Float64),
+            transform_scale: Some(2.0),
+            ..Transform::default()
+        };
+        assert!(matches!(
+            ValueCodec::logical_to_wire_value(
+                &NGValue::Float64(14.5),
+                DataType::Float64,
+                DataType::UInt16,
+                &scaled
+            ),
+            Err(DriverError::ValidationError(_))
+        ));
+        assert_eq!(
+            ValueCodec::logical_to_wire_value(
+                &NGValue::Float64(20.0),
+                DataType::Float64,
+                DataType::UInt16,
+                &scaled
+            )?,
+            NGValue::UInt16(10)
+        );
+        let decimal = Transform {
+            transform_data_type: Some(DataType::Float64),
+            transform_scale: Some(0.1),
+            ..Transform::default()
+        };
+        assert_eq!(
+            ValueCodec::logical_to_wire_value(
+                &NGValue::Float64(0.3),
+                DataType::Float64,
+                DataType::UInt16,
+                &decimal
+            )?,
+            NGValue::UInt16(3)
+        );
+        let single = Transform {
+            transform_data_type: Some(DataType::Float32),
+            transform_scale: Some(0.1),
+            ..Transform::default()
+        };
+        assert_eq!(
+            ValueCodec::logical_to_wire_value(
+                &NGValue::Float32(0.3),
+                DataType::Float32,
+                DataType::UInt16,
+                &single
+            )?,
+            NGValue::UInt16(3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_integer_control_requires_a_unique_observable_value_after_the_transform() {
+        let ambiguous = Transform {
+            transform_data_type: Some(DataType::Float32),
+            transform_scale: Some(0.01),
+            transform_offset: Some(1_000_000_000.0),
+            ..Transform::default()
+        };
+        assert!(matches!(
+            ValueCodec::logical_to_wire_value(
+                &NGValue::Float32(1_000_000_000.0),
+                DataType::Float32,
+                DataType::UInt16,
+                &ambiguous
+            ),
+            Err(DriverError::ValidationError(_))
+        ));
     }
 }

@@ -10,6 +10,7 @@ mod pki;
 mod protocol;
 mod publication;
 mod queue;
+mod sample_metadata;
 mod server;
 mod session;
 mod write_dispatch;

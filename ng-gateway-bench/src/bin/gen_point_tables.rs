@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::Parser;
-use ng_gateway_sdk::{DriverSchemas, FlattenEntity, TemplateMetadata, UiDataType};
+use ng_gateway_sdk::ui_schema::{DriverSchemas, FlattenEntity, TemplateMetadata, UiDataType};
 use rust_xlsxwriter::{workbook::Workbook, Color, Format, FormatPattern};
 use serde_json::Value as Json;
 use std::{
@@ -25,7 +25,7 @@ use ng_driver_opcua as _;
 /// # Why this exists
 /// - Import/preview performance benchmarks rely on a **real** gateway template shape:
 ///   - First worksheet: localized headers (labels)
-///   - Hidden `__meta__` sheet: driver_type/entity/locale/schema_version
+///   - Hidden `__meta__` sheet: driver_type/entity/locale/boot_contract
 /// - The gateway parses **by header labels**, so we must generate headers from `DriverSchemas`.
 ///
 /// # Output
@@ -99,14 +99,14 @@ struct Cli {
     /// - `{channel}`: 1-based channel index
     /// - `{device}`:  1-based device index in the channel
     /// - `{point}`:   1-based point index in the device
-    /// - `{ns}`:      namespace index (see `--opcua-nodeid-ns`)
+    /// - `{namespace_uri}`: escaped explicit engineering namespace URI
     /// - `{node_i}`:  numeric node id, `opcua_nodeid_start + (point-1)` (see `--opcua-nodeid-start`)
-    #[arg(long, default_value = "ns={ns};i={node_i}")]
+    #[arg(long, default_value = "nsu={namespace_uri};i={node_i}")]
     opcua_nodeid_template: String,
 
-    /// OPC UA: default namespace index used by `{ns}` placeholder.
-    #[arg(long, default_value_t = 3)]
-    opcua_nodeid_ns: u16,
+    /// OPC UA: required namespace URI; session-local indexes cannot identify engineering targets.
+    #[arg(long)]
+    opcua_namespace_uri: Option<String>,
 
     /// OPC UA: start integer id used by `{node_i}` placeholder.
     #[arg(long, default_value_t = 1002)]
@@ -195,6 +195,19 @@ fn main() -> anyhow::Result<()> {
         "driver schemas loaded"
     );
 
+    if driver_type == "opcua" {
+        render_node_id(
+            &cli.opcua_nodeid_template,
+            cli.opcua_namespace_uri
+                .as_deref()
+                .context("--opcua-namespace-uri is required for OPC UA tables")?,
+            cli.opcua_nodeid_start,
+            1,
+            1,
+            1,
+        )?;
+    }
+
     let entity = FlattenEntity::DevicePoints;
     let template = schemas.build_template(entity, &cli.locale);
 
@@ -251,7 +264,7 @@ fn main() -> anyhow::Result<()> {
                 modbus_base_address: cli.modbus_base_address,
                 modbus_address_stride: cli.modbus_address_stride,
                 opcua_nodeid_template: cli.opcua_nodeid_template.as_str(),
-                opcua_nodeid_ns: cli.opcua_nodeid_ns,
+                opcua_namespace_uri: cli.opcua_namespace_uri.as_deref(),
                 opcua_nodeid_start: cli.opcua_nodeid_start,
             })
             .with_context(|| format!("write workbook {}", out_path.display()))?;
@@ -285,7 +298,7 @@ struct WriteDevicePointsParams<'a> {
     path: &'a Path,
     locale: &'a str,
     driver_type: &'a str,
-    template: &'a ng_gateway_sdk::DriverEntityTemplate,
+    template: &'a ng_gateway_sdk::ui_schema::DriverEntityTemplate,
     channel_index_1based: u32,
     devices_per_channel: u32,
     points_per_device: u32,
@@ -293,7 +306,7 @@ struct WriteDevicePointsParams<'a> {
     modbus_base_address: u32,
     modbus_address_stride: u32,
     opcua_nodeid_template: &'a str,
-    opcua_nodeid_ns: u16,
+    opcua_namespace_uri: Option<&'a str>,
     opcua_nodeid_start: u32,
 }
 
@@ -428,12 +441,14 @@ fn write_device_points_workbook(params: &WriteDevicePointsParams<'_>) -> anyhow:
             if let Some(node_id_col) = idx_opcua_node_id {
                 let node_id = render_node_id(
                     params.opcua_nodeid_template,
-                    params.opcua_nodeid_ns,
+                    params
+                        .opcua_namespace_uri
+                        .context("--opcua-namespace-uri is required for OPC UA tables")?,
                     params.opcua_nodeid_start,
                     channel_index_1based,
                     device_i,
                     point_i,
-                );
+                )?;
                 worksheet.write_string(row_idx, node_id_col as u16, &node_id)?;
             }
 
@@ -447,10 +462,9 @@ fn write_device_points_workbook(params: &WriteDevicePointsParams<'_>) -> anyhow:
         &TemplateMetadata {
             driver_type: params.driver_type.to_string(),
             driver_version: None,
-            api_version: None,
+            boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),
             entity: FlattenEntity::DevicePoints.to_string().to_ascii_lowercase(),
             locale: params.locale.to_string(),
-            schema_version: "1.0".to_string(),
         },
     )?;
 
@@ -475,19 +489,15 @@ fn append_meta_sheet(workbook: &mut Workbook, metadata: &TemplateMetadata) -> an
     meta_ws.write_string(0u32, 0u16, "key")?;
     meta_ws.write_string(0u32, 1u16, "value")?;
 
-    let items: [(&str, String); 6] = [
+    let items: [(&str, String); 5] = [
         ("driver_type", metadata.driver_type.clone()),
         (
             "driver_version",
             metadata.driver_version.clone().unwrap_or_default(),
         ),
-        (
-            "api_version",
-            metadata.api_version.clone().unwrap_or_default(),
-        ),
+        ("boot_contract", metadata.boot_contract.clone()),
         ("entity", metadata.entity.clone()),
         ("locale", metadata.locale.clone()),
-        ("schema_version", metadata.schema_version.clone()),
     ];
 
     for (idx, (k, v)) in items.iter().enumerate() {
@@ -501,7 +511,7 @@ fn append_meta_sheet(workbook: &mut Workbook, metadata: &TemplateMetadata) -> an
 
 /// Resolve an enum label by matching the enum key in template columns.
 fn enum_label_by_key(
-    template: &ng_gateway_sdk::DriverEntityTemplate,
+    template: &ng_gateway_sdk::ui_schema::DriverEntityTemplate,
     key: &str,
     locale: &str,
     enum_key: Json,
@@ -528,25 +538,43 @@ fn default_device_type(driver_type: &str) -> &'static str {
     }
 }
 
-/// Simple placeholder renderer for OPC UA NodeId template strings.
+/// Render and validate the exact URI-based identity that the current driver accepts.
 fn render_node_id(
     template: &str,
-    ns: u16,
+    namespace_uri: &str,
     start_i: u32,
     channel: u32,
     device: u32,
     point: u32,
-) -> String {
-    // `node_i` is a convenient numeric node id for common simulators (e.g. Prosys):
-    // ns={ns};i={start..start+count-1}
-    // Keep this deterministic and 1-based.
-    let node_i = start_i.saturating_add(point.saturating_sub(1));
-    template
+) -> anyhow::Result<String> {
+    let node_i = start_i
+        .checked_add(
+            point
+                .checked_sub(1)
+                .context("point index must be positive")?,
+        )
+        .context("OPC UA numeric identifier range overflows")?;
+    let escaped_uri = namespace_uri.replace('%', "%25").replace(';', "%3B");
+    let rendered = template
         .replace("{channel}", &channel.to_string())
         .replace("{device}", &device.to_string())
         .replace("{point}", &point.to_string())
-        .replace("{ns}", &ns.to_string())
-        .replace("{node_i}", &node_i.to_string())
+        .replace("{namespace_uri}", &escaped_uri)
+        .replace("{node_i}", &node_i.to_string());
+    if !rendered.starts_with(&format!("nsu={escaped_uri};")) || rendered.contains(['{', '}']) {
+        anyhow::bail!(
+            "OPC UA template must use its explicit namespace URI and only documented placeholders"
+        );
+    }
+    #[cfg(feature = "opcua")]
+    {
+        let identity: ng_driver_opcua::node_ref::OpcUaNodeRef = rendered.parse()?;
+        Ok(identity.to_string())
+    }
+    #[cfg(not(feature = "opcua"))]
+    {
+        anyhow::bail!("OPC UA point generation requires the opcua feature")
+    }
 }
 
 fn must_col(map: &HashMap<&str, usize>, key: &str) -> anyhow::Result<usize> {
@@ -573,4 +601,36 @@ fn cstr_to_string(ptr: *const c_char) -> String {
         return String::new();
     }
     unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() }
+}
+
+#[cfg(all(test, feature = "opcua"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn generated_identity_is_namespace_stable_and_legacy_index_templates_are_rejected(
+    ) -> anyhow::Result<()> {
+        assert_eq!(
+            render_node_id(
+                "nsu={namespace_uri};i={node_i}",
+                "urn:bench:verified",
+                1002,
+                1,
+                1,
+                2
+            )?,
+            "nsu=urn:bench:verified;i=1003"
+        );
+        assert!(render_node_id("ns=3;i={node_i}", "urn:bench:verified", 1002, 1, 1, 1).is_err());
+        assert!(render_node_id("nsu={namespace_uri};i={node_i}", "", 1002, 1, 1, 1).is_err());
+        assert!(render_node_id(
+            "nsu={namespace_uri};i={node_i}",
+            "urn:bench:verified",
+            u32::MAX,
+            1,
+            1,
+            2
+        )
+        .is_err());
+        Ok(())
+    }
 }

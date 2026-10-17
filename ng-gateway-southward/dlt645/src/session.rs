@@ -4,23 +4,23 @@
 //! by protocol session methods. We treat the session as Ready immediately after
 //! the transport is established and attach it into `Dl645Handle`.
 
-use super::{handle::Dl645Handle, protocol::session::Dl645Session as ProtoSession};
+use super::{bus::Bus, handle::Dl645Handle};
 use ng_gateway_sdk::{
-    supervision::{RunOutcome, Session, SessionContext},
-    DriverError,
+    error::DriverError,
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use std::sync::Arc;
 
 /// DL/T 645 attempt session.
 pub struct Dl645Session {
     handle: Arc<Dl645Handle>,
-    proto_session: Arc<dyn ProtoSession>,
+    proto_session: Arc<dyn Bus>,
 }
 
 impl Dl645Session {
     /// Create an attempt session from a connected protocol session.
     #[inline]
-    pub fn new(handle: Arc<Dl645Handle>, proto_session: Arc<dyn ProtoSession>) -> Self {
+    pub fn new(handle: Arc<Dl645Handle>, proto_session: Arc<dyn Bus>) -> Self {
         Self {
             handle,
             proto_session,
@@ -46,10 +46,18 @@ impl Session for Dl645Session {
         Ok(())
     }
 
-    async fn run(self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        // The supervisor loop will cancel this attempt when reconnect is requested.
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
         ctx.cancel.cancelled().await;
-        self.handle.detach_session();
         Ok(RunOutcome::Disconnected)
+    }
+
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        self.handle.detach_session();
+        self.proto_session
+            .close()
+            .await
+            .map_err(|error| DriverError::ShutdownIncomplete {
+                reason: error.to_string(),
+            })
     }
 }

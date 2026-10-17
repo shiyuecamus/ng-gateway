@@ -1,7 +1,8 @@
-//! Migration identifiers and seeding for system branding.
+//! Boot schema and seed data for system branding.
 //!
 //! Branding is inserted as a **single row** (id = 1) during database initialization.
 
+use super::pk_auto;
 use crate::{
     domain::prelude::NewBrandingWithId,
     initializer::{
@@ -9,8 +10,9 @@ use crate::{
     },
 };
 use ng_gateway_macros::SeedableInitializer;
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 use std::{
     convert,
     path::{Path, PathBuf},
@@ -138,7 +140,6 @@ pub enum Branding {
 fn create_branding_table(_backend: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Branding::Table)
-        .if_not_exists()
         .col(pk_auto(Branding::Id))
         .col(
             ColumnDef::new(Branding::AppTitle)

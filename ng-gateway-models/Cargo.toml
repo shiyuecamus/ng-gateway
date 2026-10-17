@@ -13,7 +13,7 @@ workspace = true
 [dependencies.ng-gateway-error]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "0.1"
+version = "=0.0.0-boot"
 
 # Date and Time
 [dependencies.chrono]
@@ -38,8 +38,6 @@ workspace = true
 # ORM
 [dependencies.sea-orm]
 workspace = true
-[dependencies.sea-orm-migration]
-workspace = true
 [dependencies.sea-query]
 workspace = true
 
@@ -49,8 +47,6 @@ workspace = true
 workspace = true
 
 # Casbin
-[dependencies.casbin]
-workspace = true
 
 # Downcast
 [dependencies.downcast-rs]
@@ -93,4 +89,7 @@ workspace = true
 
 # Tracing
 [dependencies.tracing]
+workspace = true
+
+[dependencies.thiserror]
 workspace = true

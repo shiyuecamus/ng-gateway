@@ -7,17 +7,24 @@
 //! - Downlink decoding for `envelope_json`
 //!
 //! IMPORTANT:
-//! - Wire format must remain stable. Do NOT introduce additional tags inside `payload.data`.
+//! - Write-point control JSON uses camelCase fields and mandatory `valueType` and `idempotencyKey`; untyped legacy payloads are rejected.
 //! - Routing/selection is performed by `event.kind`.
 
 use crate::{
-    envelope::{
-        EnvelopeApp, EnvelopeDevice, EnvelopeKind, EnvelopeMeta, NorthwardEnvelope,
-        NorthwardEnvelopePayload, NorthwardEnvelopePayloadRef, NorthwardEnvelopeRef, WireEnvelope,
+    northward::{
+        envelope::{
+            northward::{
+                NorthwardEnvelope, NorthwardEnvelopePayload, NorthwardEnvelopePayloadRef,
+                NorthwardEnvelopeRef,
+            },
+            wire::{EnvelopeApp, EnvelopeDevice, EnvelopeKind, EnvelopeMeta, WireEnvelope},
+        },
+        mapping::MappingError,
+        runtime_api::NorthwardRuntimeApi,
+        NorthwardData, NorthwardEvent,
     },
-    mapping::MappingError,
-    northward::{runtime_api::NorthwardRuntimeApi, NorthwardData, NorthwardEvent},
-    DataType, NGValue, PointValue,
+    sample::PointSample,
+    southward::types::DataType,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -29,17 +36,16 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy)]
 pub enum NorthwardUplinkFormat {
     /// Stable envelope json:
-    /// `{ schema_version, event:{kind}, envelope:{...}, payload:{data} }`
+    /// `{ boot_contract, event:{kind}, envelope:{...}, payload:{data} }`
     EnvelopeJson,
-    /// Telemetry/attributes optimized `{ts_ms, values:{k:v}}`.
+    /// Telemetry/attributes indexed by key, retaining each complete point sample.
     Kv {
-        /// Whether to include lightweight type info inside `values.{key}` as
-        /// `{ value, data_type }`.
+        /// Include the configured point type in addition to canonical sample metadata.
         include_meta: bool,
     },
     /// Rows array friendly for lakes / TSDB ingestion.
     TimeseriesRows {
-        /// Whether to include lightweight meta fields in each row.
+        /// Include the configured point type in addition to canonical sample metadata.
         include_meta: bool,
     },
 }
@@ -61,7 +67,7 @@ pub enum DecodeError {
     /// JSON parse failed.
     #[error("json decode failed: {0}")]
     Json(#[from] serde_json::Error),
-    /// Schema validation failed (e.g. schema_version mismatch).
+    /// Schema validation failed (e.g. boot_contract mismatch).
     #[error("schema error: {0}")]
     Schema(String),
     /// Payload decode failed for matched kind.
@@ -89,7 +95,7 @@ pub fn encode_uplink(
 ) -> Result<Vec<u8>, EncodeError> {
     match format {
         NorthwardUplinkFormat::EnvelopeJson => {
-            let env = NorthwardEnvelopeRef::v1(NorthwardEnvelopePayloadRef::Data(data))
+            let env = NorthwardEnvelopeRef::boot(NorthwardEnvelopePayloadRef::Data(data))
                 .with_meta(build_envelope_meta(plugin_type, app_id, app_name, data));
             Ok(serde_json::to_vec(&env)?)
         }
@@ -115,10 +121,10 @@ pub fn decode_downlink_envelope(
     expected_kind: EnvelopeKind,
 ) -> Result<Option<NorthwardEvent>, DecodeError> {
     let wire: WireEnvelope<Value> = serde_json::from_slice(bytes)?;
-    if wire.schema_version != 1 {
+    if wire.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
         return Err(DecodeError::Schema(format!(
-            "unsupported schema_version {}",
-            wire.schema_version
+            "unsupported boot_contract {}",
+            wire.boot_contract
         )));
     }
     if wire.event.kind != expected_kind {
@@ -210,20 +216,13 @@ pub struct KvEnvelope {
     values: BTreeMap<Arc<str>, KvValue>,
 }
 
+/// A complete point sample with optional runtime type metadata.
 #[derive(Debug, Serialize)]
-pub struct KvTypedValue {
-    value: NGValue,
-    data_type: DataType,
-}
-
-/// KV item value:
-/// - `include_meta=false` => plain scalar (bool/number/string/base64)
-/// - `include_meta=true`  => `{ value, data_type }`
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum KvValue {
-    Plain(NGValue),
-    Typed(KvTypedValue),
+pub struct KvValue {
+    #[serde(flatten)]
+    sample: PointSample,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_type: Option<DataType>,
 }
 
 fn build_kv(
@@ -231,66 +230,53 @@ fn build_kv(
     runtime: &dyn NorthwardRuntimeApi,
     include_meta: bool,
 ) -> KvEnvelope {
-    match data {
-        NorthwardData::Telemetry(t) => {
-            let mut values: BTreeMap<Arc<str>, KvValue> = BTreeMap::new();
-            for pv in t.values.iter() {
-                if include_meta {
-                    if let Some(pm) = runtime.get_point_meta(pv.point_id) {
-                        values.insert(
-                            Arc::clone(&pv.point_key),
-                            KvValue::Typed(KvTypedValue {
-                                value: pv.value.clone(),
-                                data_type: pm.data_type,
-                            }),
-                        );
-                        continue;
-                    }
-                }
-                values.insert(Arc::clone(&pv.point_key), KvValue::Plain(pv.value.clone()));
-            }
-            KvEnvelope {
-                ts_ms: t.timestamp.timestamp_millis(),
-                values,
+    let (timestamp, samples): (_, Box<dyn Iterator<Item = &PointSample> + '_>) = match data {
+        NorthwardData::Telemetry(t) => (t.timestamp, Box::new(t.values.iter())),
+        NorthwardData::Attributes(a) => (
+            a.timestamp,
+            Box::new(
+                a.client_attributes
+                    .iter()
+                    .chain(a.shared_attributes.iter())
+                    .chain(a.server_attributes.iter()),
+            ),
+        ),
+        _ => {
+            return KvEnvelope {
+                ts_ms: Utc::now().timestamp_millis(),
+                values: BTreeMap::new(),
             }
         }
-        NorthwardData::Attributes(a) => {
-            let mut values: BTreeMap<Arc<str>, KvValue> = BTreeMap::new();
-            for pv in a
-                .client_attributes
-                .iter()
-                .chain(a.shared_attributes.iter())
-                .chain(a.server_attributes.iter())
-            {
-                if include_meta {
-                    if let Some(pm) = runtime.get_point_meta(pv.point_id) {
-                        values.insert(
-                            Arc::clone(&pv.point_key),
-                            KvValue::Typed(KvTypedValue {
-                                value: pv.value.clone(),
-                                data_type: pm.data_type,
-                            }),
-                        );
-                        continue;
-                    }
-                }
-                values.insert(Arc::clone(&pv.point_key), KvValue::Plain(pv.value.clone()));
-            }
-            KvEnvelope {
-                ts_ms: a.timestamp.timestamp_millis(),
-                values,
-            }
-        }
-        _ => unreachable!(),
+    };
+    let values = samples
+        .map(|sample| {
+            let data_type = if include_meta {
+                runtime
+                    .get_point_meta(sample.point_id)
+                    .map(|meta| meta.data_type)
+            } else {
+                None
+            };
+            (
+                Arc::clone(&sample.point_key),
+                KvValue {
+                    sample: sample.clone(),
+                    data_type,
+                },
+            )
+        })
+        .collect();
+    KvEnvelope {
+        ts_ms: timestamp.timestamp_millis(),
+        values,
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct TimeseriesRow {
-    ts_ms: i64,
-    point_id: i32,
-    point_key: Arc<str>,
-    value: NGValue,
+    ts_ms: Option<i64>,
+    #[serde(flatten)]
+    sample: PointSample,
     data_type: Option<DataType>,
 }
 
@@ -299,8 +285,8 @@ fn build_timeseries_rows(
     runtime: &dyn NorthwardRuntimeApi,
     include_meta: bool,
 ) -> Vec<TimeseriesRow> {
-    let mk_row = |batch_ts_ms: i64, pv: &PointValue| -> TimeseriesRow {
-        let ts_ms = pv.ts.map(|t| t.timestamp_millis()).unwrap_or(batch_ts_ms);
+    let mk_row = |pv: &PointSample| -> TimeseriesRow {
+        let ts_ms = pv.data_time().map(|time| time.time.timestamp_millis());
         let data_type = if include_meta {
             runtime.get_point_meta(pv.point_id).map(|m| m.data_type)
         } else {
@@ -308,27 +294,161 @@ fn build_timeseries_rows(
         };
         TimeseriesRow {
             ts_ms,
-            point_id: pv.point_id,
-            point_key: Arc::clone(&pv.point_key),
-            value: pv.value.clone(),
+            sample: pv.clone(),
             data_type,
         }
     };
 
     match data {
-        NorthwardData::Telemetry(t) => {
-            let batch_ts = t.timestamp.timestamp_millis();
-            t.values.iter().map(|pv| mk_row(batch_ts, pv)).collect()
-        }
-        NorthwardData::Attributes(a) => {
-            let batch_ts = a.timestamp.timestamp_millis();
-            a.client_attributes
-                .iter()
-                .chain(a.shared_attributes.iter())
-                .chain(a.server_attributes.iter())
-                .map(|pv| mk_row(batch_ts, pv))
-                .collect()
-        }
+        NorthwardData::Telemetry(t) => t.values.iter().map(mk_row).collect(),
+        NorthwardData::Attributes(a) => a
+            .client_attributes
+            .iter()
+            .chain(a.shared_attributes.iter())
+            .chain(a.server_attributes.iter())
+            .map(mk_row)
+            .collect(),
         _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod control_schema_tests {
+    use super::*;
+    use crate::{
+        northward::model::{WritePoint, WritePointError, WritePointErrorKind, WritePointResponse},
+        value::NGValue,
+    };
+
+    #[test]
+    fn boot_control_envelopes_keep_exact_values_and_reject_other_contracts(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let request = WritePoint {
+            received_at: std::time::Instant::now(),
+            request_id: "business-1".into(),
+            idempotency_key: "intent-1".into(),
+            point_id: 7,
+            value: NGValue::UInt64(u64::MAX),
+            timestamp: Utc::now(),
+            timeout_ms: Some(5000),
+        };
+        let event = NorthwardEvent::WritePoint(request);
+        let envelope = NorthwardEnvelopeRef::boot(NorthwardEnvelopePayloadRef::Event(&event));
+        let bytes = serde_json::to_vec(&envelope)?;
+        let json: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(json["boot_contract"], "boot");
+        assert_eq!(json["payload"]["data"]["requestId"], "business-1");
+        assert_eq!(json["payload"]["data"]["value"], u64::MAX.to_string());
+        let Some(NorthwardEvent::WritePoint(decoded)) =
+            decode_downlink_envelope(&bytes, EnvelopeKind::WritePoint)?
+        else {
+            return Err("missing typed control".into());
+        };
+        assert_eq!(decoded.value, NGValue::UInt64(u64::MAX));
+        for contract in ["", "pre-boot", "future"] {
+            let mut invalid = json.clone();
+            invalid["boot_contract"] = serde_json::json!(contract);
+            assert!(decode_downlink_envelope(
+                &serde_json::to_vec(&invalid)?,
+                EnvelopeKind::WritePoint
+            )
+            .is_err());
+            assert!(serde_json::from_value::<NorthwardEnvelope>(invalid).is_err());
+        }
+        let mut invalid = envelope.clone();
+        invalid.boot_contract = "pre-boot";
+        assert!(serde_json::to_vec(&invalid).is_err());
+        let mut numeric = json.clone();
+        numeric["boot_contract"] = serde_json::json!(2);
+        assert!(
+            decode_downlink_envelope(&serde_json::to_vec(&numeric)?, EnvelopeKind::WritePoint)
+                .is_err()
+        );
+        let mut extra = json.clone();
+        extra["schema_version"] = serde_json::json!(2);
+        assert!(
+            decode_downlink_envelope(&serde_json::to_vec(&extra)?, EnvelopeKind::WritePoint)
+                .is_err()
+        );
+        let mut legacy = json.clone();
+        let body = legacy["payload"]["data"]
+            .as_object_mut()
+            .ok_or("control body")?;
+        let request_id = body.remove("requestId").ok_or("request identity")?;
+        body.insert("request_id".into(), request_id);
+        assert!(
+            decode_downlink_envelope(&serde_json::to_vec(&legacy)?, EnvelopeKind::WritePoint)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn boot_command_carries_distinct_reply_and_business_identity(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let command = crate::northward::model::Command::new(
+            "1".into(),
+            Some("operator-intent-1".into()),
+            "operate".into(),
+            crate::northward::types::TargetType::SubDevice,
+            7,
+            "device".into(),
+            serde_json::json!({"value":"9223372036854775807"}),
+        );
+        let event = NorthwardEvent::CommandReceived(command);
+        let envelope = NorthwardEnvelopeRef::boot(NorthwardEnvelopePayloadRef::Event(&event));
+        let json = serde_json::to_value(&envelope)?;
+        assert_eq!(json["payload"]["data"]["correlationId"], "1");
+        assert_eq!(
+            json["payload"]["data"]["idempotencyKey"],
+            "operator-intent-1"
+        );
+        let Some(NorthwardEvent::CommandReceived(decoded)) =
+            decode_downlink_envelope(&serde_json::to_vec(&json)?, EnvelopeKind::CommandReceived)?
+        else {
+            return Err("missing command event".into());
+        };
+        assert_eq!(decoded.correlation_id, "1");
+        assert_eq!(
+            decoded.idempotency_key.as_deref(),
+            Some("operator-intent-1")
+        );
+        for old_field in ["command_id", "commandId", "correlation_id"] {
+            let mut invalid = json.clone();
+            invalid["payload"]["data"]
+                .as_object_mut()
+                .ok_or("command body")?
+                .remove("correlationId");
+            invalid["payload"]["data"][old_field] = serde_json::json!("1");
+            assert!(decode_downlink_envelope(
+                &serde_json::to_vec(&invalid)?,
+                EnvelopeKind::CommandReceived
+            )
+            .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_point_response_uses_one_camel_case_contract_without_success_booleans(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let response = WritePointResponse::rejected(
+            "business-1".into(),
+            7,
+            10,
+            Arc::from("device"),
+            Arc::from("point"),
+            WritePointError::new(WritePointErrorKind::InvalidRequest, "invalid request"),
+            Utc::now(),
+        );
+        let json = serde_json::to_value(&response)?;
+        assert_eq!(json["requestId"], "business-1");
+        assert_eq!(json["pointId"], 7);
+        assert_eq!(json["result"]["kind"], "rejected");
+        assert!(json.get("request_id").is_none());
+        assert!(json.get("success").is_none());
+        let restored: WritePointResponse = serde_json::from_value(json)?;
+        assert_eq!(restored.request_id, "business-1");
+        Ok(())
     }
 }

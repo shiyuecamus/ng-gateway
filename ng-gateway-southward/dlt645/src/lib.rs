@@ -4,24 +4,22 @@
 // `ng-gateway` project. It follows the same dynamic loading and
 // metadata conventions as other built-in southward drivers (e.g. Modbus, S7, MC).
 
-mod codec;
-mod connector;
+mod bus;
+pub mod connector;
+mod control;
 mod converter;
+mod error;
+mod framing;
 mod handle;
 mod metadata;
 mod session;
-mod types;
+pub mod types;
+mod value_codec;
 
-pub mod protocol;
-pub use connector::Dl645Connector;
+use connector::Dl645Connector;
 use ng_gateway_sdk::ng_driver_factory;
-pub use types::{
-    Dl645Action, Dl645Channel, Dl645ChannelConfig, Dl645Connection, Dl645Device, Dl645FunctionCode,
-    Dl645Parameter, Dl645Point, Dl645Version,
-};
 
-use crate::converter::Dl645Converter;
-use crate::metadata::build_metadata;
+use crate::{converter::Dl645Converter, metadata::build_metadata};
 
 // Define the DL/T 645 driver factory and export metadata for dynamic loading.
 //

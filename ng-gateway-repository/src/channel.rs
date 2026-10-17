@@ -1,9 +1,15 @@
-use crate::get_db_connection;
-use crate::sort::{apply_sort_with_tiebreaker, effective_order};
-use crate::{ActionRepository, DeviceRepository, PointRepository};
+use crate::{
+    channel_configuration::ChannelConfigurationRepository,
+    get_db_connection,
+    sort::{apply_sort_with_tiebreaker, effective_order},
+    ActionRepository, DeviceRepository, PointRepository,
+};
 use ng_gateway_error::{storage::StorageError, StorageResult};
 use ng_gateway_models::{
-    domain::prelude::{ChannelInfo, ChannelPageParams, PageResult, SortParams},
+    domain::{
+        configuration::ConfigurationView,
+        prelude::{ChannelInfo, ChannelPageParams, PageResult, SortParams},
+    },
     entities::prelude::{
         Channel, ChannelActiveModel, ChannelColumn, ChannelModel, Device, DeviceModel, Driver,
     },
@@ -11,9 +17,10 @@ use ng_gateway_models::{
 };
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionError,
+    TransactionTrait,
 };
-use sea_orm::{TransactionError, TransactionTrait};
+use std::collections::HashMap;
 
 /// Resolve `sortBy` field name to a channel column.
 fn resolve_channel_sort_column(sort_by: &str) -> Option<ChannelColumn> {
@@ -28,6 +35,42 @@ fn resolve_channel_sort_column(sort_by: &str) -> Option<ChannelColumn> {
 pub struct ChannelRepository;
 
 impl ChannelRepository {
+    async fn populate_configurations<C: ConnectionTrait>(
+        db: &C,
+        channels: &mut [ChannelInfo],
+    ) -> StorageResult<()> {
+        let ids: Vec<i32> = channels.iter().map(|channel| channel.id).collect();
+        let records = ChannelConfigurationRepository::list(db, &ids)
+            .await
+            .map_err(|error| StorageError::DBError(sea_orm::DbErr::Custom(error.to_string())))?;
+        let mut views = records
+            .iter()
+            .map(|record| ConfigurationView::try_from(record).map(|view| (record.channel_id, view)))
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        let mut publications =
+            crate::engineering_publication::EngineeringPublicationRepository::list_current(
+                db, &ids,
+            )
+            .await
+            .map_err(|error| StorageError::DBError(sea_orm::DbErr::Custom(error.to_string())))?;
+        for channel in channels {
+            channel.configuration = Some(views.remove(&channel.id).ok_or_else(|| {
+                StorageError::EntityNotFound(format!(
+                    "configuration state for channel {}",
+                    channel.id
+                ))
+            })?);
+            channel.engineering_publication =
+                publications.remove(&channel.id).filter(|publication| {
+                    channel
+                        .configuration
+                        .as_ref()
+                        .is_some_and(|view| view.desired_revision == publication.desired_revision)
+                });
+        }
+        Ok(())
+    }
+
     /// Create new channel
     pub async fn create<C>(
         channel: ChannelActiveModel,
@@ -146,11 +189,13 @@ impl ChannelRepository {
             .column_as(ChannelColumn::ConnectionPolicy, "connection_policy")
             .column_as(ChannelColumn::DriverConfig, "driver_config");
 
-        let records = select
+        let mut records = select
             .into_model::<ChannelInfo>()
             .paginate(&db, page_size as u64)
             .fetch_page((page - 1) as u64)
             .await?;
+
+        Self::populate_configurations(&db, &mut records).await?;
 
         Ok(PageResult {
             records,
@@ -170,7 +215,7 @@ impl ChannelRepository {
     /// Find channel info by ID
     pub async fn find_info_by_id(id: i32) -> StorageResult<Option<ChannelInfo>> {
         let db = get_db_connection().await?;
-        Ok(Channel::find_by_id(id)
+        let mut info = Channel::find_by_id(id)
             .left_join(Driver)
             .select_only()
             .column_as(ChannelColumn::Id, "id")
@@ -188,7 +233,11 @@ impl ChannelRepository {
             .column_as(ChannelColumn::DriverConfig, "driver_config")
             .into_model::<ChannelInfo>()
             .one(&db)
-            .await?)
+            .await?;
+        if let Some(info) = info.as_mut() {
+            Self::populate_configurations(&db, std::slice::from_mut(info)).await?;
+        }
+        Ok(info)
     }
 
     /// Find all channels with optional sort (defaults to name asc).
@@ -222,13 +271,15 @@ impl ChannelRepository {
             apply_sort_with_tiebreaker(query, ChannelColumn::Name, Order::Asc, ChannelColumn::Id)
         };
 
-        Ok(sorted.into_model::<ChannelInfo>().all(&db).await?)
+        let mut channels = sorted.into_model::<ChannelInfo>().all(&db).await?;
+        Self::populate_configurations(&db, &mut channels).await?;
+        Ok(channels)
     }
 
     /// Find channels by driver ID
     pub async fn find_by_driver_id(driver_id: i32) -> StorageResult<Vec<ChannelInfo>> {
         let db = get_db_connection().await?;
-        Ok(Channel::find()
+        let mut channels = Channel::find()
             .filter(ChannelColumn::DriverId.eq(driver_id))
             .order_by_asc(ChannelColumn::Id)
             .left_join(Driver)
@@ -248,7 +299,9 @@ impl ChannelRepository {
             .column_as(ChannelColumn::DriverConfig, "driver_config")
             .into_model::<ChannelInfo>()
             .all(&db)
-            .await?)
+            .await?;
+        Self::populate_configurations(&db, &mut channels).await?;
+        Ok(channels)
     }
 
     pub async fn find_with_devices<C>(

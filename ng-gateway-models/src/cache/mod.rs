@@ -1,15 +1,7 @@
-mod prelude;
-mod user;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_error::StorageResult;
 use std::{future::Future, sync::Arc, time::Duration};
-
-pub use prelude::*;
-
-pub const USER_ROLE_CACHE_NAME: &str = "UserRole";
-pub const JWT_BLACKLIST_CACHE_NAME: &str = "JwtBlacklist";
 
 /// Base cache trait that defines common cache operations
 #[async_trait]

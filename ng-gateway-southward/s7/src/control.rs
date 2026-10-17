@@ -1,0 +1,236 @@
+//! Pure S7 physical byte/bit exclusion, independent from session availability.
+
+use crate::{
+    connection::write_report::{WriteBatchResult, WriteReport},
+    types::{S7Action, S7Device, S7Parameter, S7Point},
+    value_codec::S7Codec,
+};
+use bytes::BytesMut;
+use ng_gateway_sdk::{
+    control::{ControlBindingRequest, ControlOutcome},
+    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    error::{DriverError, DriverResult},
+    southward::types::AccessMode,
+    value::NGValue,
+};
+use ng_proto_s7::{
+    address::Address,
+    scalar::{Area, ScalarType},
+    variable::Variable,
+};
+
+pub(crate) fn resolve(
+    authority_id: PhysicalAuthorityId,
+    request: ControlBindingRequest<'_>,
+) -> DriverResult<ControlBinding> {
+    let footprints = match request {
+        ControlBindingRequest::Point {
+            device,
+            point,
+            value,
+        } => {
+            let device = device
+                .downcast_ref::<S7Device>()
+                .ok_or_else(|| invalid("device is not S7"))?;
+            let point = point
+                .downcast_ref::<S7Point>()
+                .ok_or_else(|| invalid("point is not S7"))?;
+            if point.device_id != device.id
+                || !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite)
+            {
+                return Err(invalid("point is not writable on this device"));
+            }
+            vec![footprint(&point.address, value)?]
+        }
+        ControlBindingRequest::Action {
+            device,
+            action,
+            parameters,
+        } => {
+            let device = device
+                .downcast_ref::<S7Device>()
+                .ok_or_else(|| invalid("device is not S7"))?;
+            let action = action
+                .downcast_ref::<S7Action>()
+                .ok_or_else(|| invalid("action is not S7"))?;
+            if action.device_id != device.id || parameters.is_empty() {
+                return Err(invalid("action has no complete device-local write plan"));
+            }
+            parameters
+                .iter()
+                .map(|(parameter, value)| {
+                    let parameter = parameter
+                        .downcast_ref::<S7Parameter>()
+                        .ok_or_else(|| invalid("parameter is not S7"))?;
+                    footprint(&parameter.address, value)
+                })
+                .collect::<DriverResult<Vec<_>>>()?
+        }
+    };
+    Ok(ControlBinding {
+        authority_id,
+        footprints,
+        requires_termination: false,
+        requires_release: false,
+    })
+}
+
+fn footprint(address: &Address, value: &NGValue) -> DriverResult<ControlFootprint> {
+    let spec = Variable::try_from(address).map_err(|error| invalid(&error.to_string()))?;
+    if !matches!(
+        spec.area,
+        Area::I
+            | Area::O
+            | Area::M
+            | Area::DB
+            | Area::DI
+            | Area::L
+            | Area::V
+            | Area::DP
+            | Area::SI200
+            | Area::SF200
+            | Area::AI200
+            | Area::AO200
+    ) {
+        return Err(invalid(
+            "non-byte-addressed memory requires a verified native footprint mapping",
+        ));
+    }
+    if spec.bit_index > 7 || (spec.transport_size != ScalarType::Bit && spec.bit_index != 0) {
+        return Err(invalid("invalid bit index"));
+    }
+    if spec.area != Area::DB && spec.area != Area::DI && spec.db_number != 0 {
+        return Err(invalid("non-DB area carries a DB number"));
+    }
+    let typed = S7Codec::from_value(value, spec.transport_size)
+        .map_err(|error| invalid(&error.to_string()))?;
+    if spec.transport_size == ScalarType::Char
+        && matches!(value, NGValue::String(value) if value.chars().count() != 1)
+    {
+        return Err(invalid("CHAR control requires exactly one character"));
+    }
+    let mut bytes = BytesMut::with_capacity(typed.encoded_len());
+    typed
+        .encode(&mut bytes)
+        .map_err(|error| invalid(&error.to_string()))?;
+    let start = u64::from(spec.byte_address) * 8 + u64::from(spec.bit_index);
+    let length = if spec.transport_size == ScalarType::Bit {
+        1
+    } else {
+        bytes.len() as u64 * 8
+    };
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| invalid("address range overflow"))?;
+    // S7ANY carries the complete 24-bit bit address; reject a crossing footprint.
+    if length == 0 || end > 0x0100_0000 {
+        return Err(invalid(
+            "native S7 write encoder cannot represent this address range without loss",
+        ));
+    }
+    Ok(ControlFootprint::Range {
+        space: format!("s7:area:{:02x}:db:{}:bits", spec.area as u8, spec.db_number),
+        start,
+        end_exclusive: end,
+    })
+}
+
+fn invalid(message: &str) -> DriverError {
+    DriverError::ValidationError(format!("S7 control: {message}"))
+}
+
+/// Convert exact native batch evidence without upgrading service acceptance to execution.
+pub(crate) fn outcome(report: WriteReport) -> DriverResult<ControlOutcome> {
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    let mut uncertain = 0usize;
+    let mut not_attempted = 0usize;
+    for batch in &report.batches {
+        match batch {
+            WriteBatchResult::Acknowledged { return_codes } => {
+                accepted += return_codes.iter().filter(|code| **code == 0xff).count();
+                rejected += return_codes.iter().filter(|code| **code != 0xff).count();
+            }
+            WriteBatchResult::Rejected { item_count, .. } => rejected += item_count,
+            WriteBatchResult::Indeterminate { item_count, .. } => uncertain += item_count,
+            WriteBatchResult::NotAttempted { item_count } => not_attempted += item_count,
+        }
+    }
+    let evidence = serde_json::json!({"protocol":"s7", "acceptedItems":accepted, "rejectedItems":rejected,
+        "indeterminateItems":uncertain, "notAttemptedItems":not_attempted, "batches":report.batches});
+    if uncertain > 0 {
+        Ok(ControlOutcome::Indeterminate {
+            reason: "S7 write lacks a complete correlated response".into(),
+            evidence: Some(evidence),
+        })
+    } else if accepted > 0 && (rejected > 0 || not_attempted > 0) {
+        Ok(ControlOutcome::PartialServiceAcceptance { evidence })
+    } else if rejected > 0 {
+        Ok(ControlOutcome::ProtocolRejected { evidence })
+    } else if accepted > 0 {
+        Ok(ControlOutcome::ServiceAccepted {
+            response: Some(evidence),
+        })
+    } else {
+        Err(DriverError::Timeout(std::time::Duration::ZERO))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ng_proto_s7::address::Address;
+
+    #[test]
+    fn bit_word_and_dword_aliases_share_one_bit_coordinate_space() -> DriverResult<()> {
+        let address = |value: &str| {
+            value
+                .parse::<Address>()
+                .map_err(|error| invalid(&error.to_string()))
+        };
+        let bit = footprint(&address("DB1.X10.3")?, &NGValue::Boolean(true))?;
+        let word = footprint(&address("DB1.WORD10")?, &NGValue::UInt16(1))?;
+        let dword = footprint(&address("DB1.DWORD8")?, &NGValue::UInt32(1))?;
+        assert!(bit.overlaps(&word));
+        assert!(word.overlaps(&dword));
+        assert!(!word.overlaps(&footprint(&address("DB2.WORD10")?, &NGValue::UInt16(1))?));
+        assert!(footprint(&address("DB1.BYTE65536")?, &NGValue::UInt8(1)).is_ok());
+        assert!("DB1.BYTE2097152".parse::<Address>().is_err());
+        assert!("DB1.WORD2097151".parse::<Address>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn strings_reserve_encoded_headers_and_reject_silent_truncation() -> DriverResult<()> {
+        let address = "DB1.STRING0"
+            .parse::<Address>()
+            .map_err(|error| invalid(&error.to_string()))?;
+        assert!(matches!(
+            footprint(&address, &NGValue::String("abc".into()))?,
+            ControlFootprint::Range {
+                start: 0,
+                end_exclusive: 40,
+                ..
+            }
+        ));
+        assert!(footprint(&address, &NGValue::String("x".repeat(255).into())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_proof_of_an_unsent_tail_preserves_partial_service_acceptance() -> DriverResult<()> {
+        let report = WriteReport {
+            batches: vec![
+                WriteBatchResult::Acknowledged {
+                    return_codes: vec![0xff],
+                },
+                WriteBatchResult::NotAttempted { item_count: 1 },
+            ],
+        };
+        assert!(matches!(
+            outcome(report)?,
+            ControlOutcome::PartialServiceAcceptance { .. }
+        ));
+        Ok(())
+    }
+}

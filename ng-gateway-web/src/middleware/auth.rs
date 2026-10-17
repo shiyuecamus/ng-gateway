@@ -5,28 +5,16 @@ use actix_service::{Service, Transform};
 use actix_web::{
     body::{EitherBody, MessageBody},
     dev::{ServiceRequest, ServiceResponse},
-    error::ErrorInternalServerError,
-    http::{header::AUTHORIZATION, Method},
-    Error, HttpMessage, HttpResponse,
+    http::{
+        header::{HeaderValue, AUTHORIZATION, CACHE_CONTROL},
+        Method,
+    },
+    Error, HttpMessage, HttpResponse, ResponseError,
 };
 use futures::{
     future::{ok, LocalBoxFuture, Ready},
     FutureExt,
 };
-use jsonwebtoken::{Algorithm, Validation};
-use ng_gateway_common::NGAppContext;
-use ng_gateway_error::storage::{CacheError, StorageError};
-use ng_gateway_models::{
-    cache::{NGBaseCache, NGCacheExt, UserRoleCache, USER_ROLE_CACHE_NAME},
-    constants::BEARER_TOKEN,
-    domain::prelude::{Claims, SimpleRole},
-    settings::Settings,
-    web::WebResponse,
-    CacheProvider,
-};
-use ng_gateway_repository::RoleRepository;
-use ng_gateway_storage::NGCacheProvider;
-use ng_gateway_utils::jwt::decode_jwt;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -85,74 +73,29 @@ where
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let srv = self.service.clone();
         async move {
-            // Fast path for OPTIONS requests
-            if Method::OPTIONS == req.method() {
-                return srv.call(req).await.map(|res| res.map_into_left_body());
+            if Method::OPTIONS == req.method() { return srv.call(req).await.map(|response| response.map_into_left_body()); }
+            let Some(state) = req.app_data::<actix_web::web::Data<Arc<crate::AppState>>>().cloned() else {
+                return Ok(req.into_response(HttpResponse::ServiceUnavailable().finish()).map_into_right_body());
+            };
+            let Some(token) = extract_bearer_token(&req) else {
+                return Ok(req.into_response(HttpResponse::Unauthorized().finish()).map_into_right_body());
+            };
+            let principal = match state.gateway.authentication().authenticate(token).await {
+                Ok(principal) => principal,
+                Err(error) => {
+                    let response = ng_gateway_error::web::WebError::from(error).error_response();
+                    return Ok(req.into_response(response).map_into_right_body());
+                }
+            };
+            if principal.bootstrap_required && !["/auth/password", "/auth/logout", "/user/userinfo"].iter()
+                .any(|path| req.path() == format!("{}{}", state.router_prefix, path)) {
+                return Ok(req.into_response(HttpResponse::Forbidden().json(serde_json::json!({"error":"PasswordChangeRequired","message":"Complete the initial password change before using the gateway"}))).map_into_right_body());
             }
-            // Try to authenticate with bearer token
-            let token = match extract_bearer_token(&req) {
-                Some(token) => token,
-                None => {
-                    return Ok(req
-                        .into_response(HttpResponse::Unauthorized().json(WebResponse::<()>::error(
-                            "Invalid token, please login again",
-                        )))
-                        .map_into_right_body())
-                }
-            };
-
-            let settings = get_settings().await?;
-
-            let mut validation = Validation::new(Algorithm::HS256);
-            validation.validate_aud = false;
-            validation.set_issuer(&[&settings.web.jwt.issuer]);
-
-            let claims = match decode_jwt::<Claims>(
-                token,
-                settings.web.jwt.secret.as_bytes(),
-                Some(validation),
-            ) {
-                Ok(td) => td.claims,
-                Err(_) => {
-                    return Ok(req
-                        .into_response(HttpResponse::Unauthorized().json(WebResponse::<()>::error(
-                            "Invalid token, please login again",
-                        )))
-                        .map_into_right_body())
-                }
-            };
-
-            let user_id = claims.user_id.clone();
-
-            // Insert grant info for authorization
-            req.extensions_mut().insert(claims);
-
-            let cache = get_user_role_cache().await?;
-            let roles = cache
-                .get_or_create(user_id, |key| async move {
-                    let user_id = key.parse::<i32>().map_err(|e| {
-                        StorageError::CacheKind(CacheError::Msg(format!("invalid user id: {e}")))
-                    })?;
-                    let roles = RoleRepository::find_user_role_infos(user_id)
-                        .await?
-                        .map(|roles| {
-                            roles
-                                .into_iter()
-                                .map(|role| role.into())
-                                .collect::<Vec<SimpleRole>>()
-                        })
-                        .unwrap_or_default();
-
-                    Ok(UserRoleCache { roles })
-                })
-                .await
-                .map_err(ErrorInternalServerError)?;
-
-            req.extensions_mut().insert(roles);
-
-            srv.call(req).await.map(|res| res.map_into_left_body())
-        }
-        .boxed_local()
+            req.extensions_mut().insert(principal);
+            let mut response = srv.call(req).await?;
+            response.headers_mut().insert(CACHE_CONTROL,HeaderValue::from_static("no-store"));
+            Ok(response.map_into_left_body())
+        }.boxed_local()
     }
 }
 
@@ -165,40 +108,12 @@ where
 /// * `Option<&str>` - The bearer token if present and valid, None otherwise
 #[inline]
 fn extract_bearer_token(req: &ServiceRequest) -> Option<&str> {
-    req.headers()
+    let (scheme, token) = req
+        .headers()
         .get(AUTHORIZATION)?
         .to_str()
         .ok()?
-        .strip_prefix(BEARER_TOKEN)
-        .map(str::trim)
-}
-
-/// Retrieves the settings from the application context.
-///
-/// # Returns
-/// * `Result<Settings, Error>` - The settings if successful,
-///   or an error if retrieval failed
-#[inline]
-async fn get_settings() -> Result<Settings, Error> {
-    let ctx = NGAppContext::instance().await;
-    ctx.settings().map_err(ErrorInternalServerError).cloned()
-}
-
-/// Retrieves the user role cache from the application context.
-///
-/// # Returns
-/// * `Result<UserRoleCache, Error>` - The user role cache if successful,
-///   or an error if retrieval failed
-#[inline]
-async fn get_user_role_cache(
-) -> Result<Arc<dyn NGBaseCache<Value = UserRoleCache> + Send + Sync>, Error> {
-    let ctx = NGAppContext::instance().await;
-    let provider = ctx.cache_provider().map_err(ErrorInternalServerError)?;
-    let cache_provider = provider
-        .downcast_ref::<NGCacheProvider>()
-        .ok_or(ErrorInternalServerError("Cache provider not initialized"))?;
-    let cache = cache_provider
-        .get_cache::<UserRoleCache>(USER_ROLE_CACHE_NAME)
-        .map_err(ErrorInternalServerError)?;
-    Ok(cache)
+        .split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
 }

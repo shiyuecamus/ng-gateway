@@ -2,7 +2,7 @@
 mod tests {
     use serde::Serialize;
 
-    use crate::config::Config;
+    use crate::config::{Config, ConfigError};
 
     #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
     struct DummyConfig<T: Serialize> {
@@ -163,30 +163,25 @@ mod tests {
         fixture.write_yaml("value: $BOOLEAN_ENV_VAR");
         fixture.set_var("BOOLEAN_ENV_VAR", "true");
         let config: DummyConfig<bool> = DummyConfig::<bool>::load(fixture.path()).unwrap();
-        assert_eq!(config.value, true);
+        assert!(config.value);
         fixture.set_var("BOOLEAN_ENV_VAR", "false");
         let config: DummyConfig<bool> = DummyConfig::<bool>::load(fixture.path()).unwrap();
-        assert_eq!(config.value, false);
+        assert!(!config.value);
     }
 
     // Only lowercase "true" and "false" are parsed as booleans
-    #[should_panic]
     #[test]
-    fn test_env_expansion_for_boolean_should_fail() {
+    fn test_env_expansion_rejects_noncanonical_booleans() {
         let mut fixture = EnvTestFixture::new();
         fixture.write_yaml("value: $BOOLEAN_ENV_VAR_2");
-        fixture.set_var("BOOLEAN_ENV_VAR_2", "True");
-        let config: DummyConfig<bool> = DummyConfig::<bool>::load(fixture.path()).unwrap();
-        assert_eq!(config.value, true);
-        fixture.set_var("BOOLEAN_ENV_VAR_2", "TRUE");
-        let config: DummyConfig<bool> = DummyConfig::<bool>::load(fixture.path()).unwrap();
-        assert_eq!(config.value, true);
-        fixture.set_var("BOOLEAN_ENV_VAR_2", "False");
-        let config: DummyConfig<bool> = DummyConfig::<bool>::load(fixture.path()).unwrap();
-        assert_eq!(config.value, false);
-        fixture.set_var("BOOLEAN_ENV_VAR_2", "FALSE");
-        let config: DummyConfig<bool> = DummyConfig::<bool>::load(fixture.path()).unwrap();
-        assert_eq!(config.value, false);
+        for value in ["True", "TRUE", "False", "FALSE"] {
+            fixture.set_var("BOOLEAN_ENV_VAR_2", value);
+            let result: Result<DummyConfig<bool>, _> = DummyConfig::<bool>::load(fixture.path());
+            assert!(
+                matches!(result, Err(ConfigError::Yaml(_))),
+                "accepted noncanonical boolean {value}"
+            );
+        }
     }
 
     #[test]

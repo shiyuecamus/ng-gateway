@@ -1,18 +1,21 @@
 //! Kafka data-plane handle implementation.
 //!
 //! `KafkaHandle` is published by the SDK supervisor when the plugin attempt is Ready.
-//! It MUST keep `process_data()` CPU-only and non-blocking: all Kafka I/O is offloaded
+//! It MUST keep `submit_delivery()` CPU-only and non-blocking: all Kafka I/O is offloaded
 //! to the session publisher task via a bounded queue.
 
 use super::config::{EventUplink, KafkaPluginConfig};
 use async_trait::async_trait;
 use ng_gateway_sdk::{
+    delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    error::{NorthwardError, NorthwardResult},
     northward::{
-        payload::{build_context_ref, encode_uplink_payload_ref, UplinkEventKind},
+        payload::{build_context, encode_uplink_payload, UplinkEventKind},
         runtime_api::NorthwardRuntimeApi,
+        supervised::NorthwardHandle,
         template::render_template_serde,
+        NorthwardData,
     },
-    NorthwardData, NorthwardError, NorthwardHandle, NorthwardResult,
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::mpsc;
@@ -27,10 +30,12 @@ pub(crate) struct OutboundMessage {
 }
 
 /// Internal outbound publish request (topic + message).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct OutboundPublish {
     pub(crate) topic: String,
     pub(crate) msg: OutboundMessage,
+    pub(crate) completion: DeliveryCompletion,
+    pub(crate) deadline: std::time::Instant,
 }
 
 /// Kafka data-plane handle (hot path).
@@ -89,18 +94,37 @@ impl KafkaHandle {
 
 #[async_trait]
 impl NorthwardHandle for KafkaHandle {
-    async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()> {
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        request.validate_json_budget()?;
+        let DeliveryRequest {
+            delivery_id,
+            data,
+            deadline,
+            max_payload_bytes,
+        } = request;
+        if std::time::Instant::now() >= deadline {
+            return Err(NorthwardError::Timeout {
+                timeout_ms: 0,
+                operation: "delivery admission".into(),
+            });
+        }
+        let (ticket, completion) = DeliveryTicket::pair(delivery_id);
         if !self.config.uplink.enabled {
-            return Ok(());
+            return Err(NorthwardError::ConfigurationError {
+                message: "uplink is disabled".into(),
+            });
         }
         let Some((event_kind, mapping)) = self.select_uplink_mapping(data.as_ref()) else {
-            return Ok(());
+            completion.complete(Ok(DeliveryConfirmation::NotApplicable));
+            return Ok(ticket);
         };
         if !mapping.enabled {
-            return Ok(());
+            return Err(NorthwardError::ConfigurationError {
+                message: "uplink mapping is disabled".into(),
+            });
         }
 
-        let Some(ctx) = build_context_ref(
+        let Some(ctx) = build_context(
             self.app_id,
             &self.app_name,
             &self.plugin_type,
@@ -108,29 +132,61 @@ impl NorthwardHandle for KafkaHandle {
             data.as_ref(),
             &self.runtime,
         ) else {
-            return Ok(());
+            completion.complete(Ok(DeliveryConfirmation::NotApplicable));
+            return Ok(ticket);
         };
 
         let topic = render_template_serde(mapping.topic.as_str(), &ctx);
         let key_rendered = render_template_serde(mapping.key.as_str(), &ctx);
-        let key = if key_rendered.trim().is_empty() {
-            None
-        } else {
-            Some(key_rendered)
-        };
+        if key_rendered.trim().is_empty()
+            || topic.is_empty()
+            || topic.len() > 249
+            || matches!(topic.as_str(), "." | "..")
+            || !topic
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message:
+                    "Kafka rendered topic must be valid and the stable record key must be nonempty"
+                        .into(),
+            });
+        }
+        let key = Some(key_rendered);
 
-        let payload =
-            encode_uplink_payload_ref(&mapping.payload, &ctx, data.as_ref(), &self.runtime)
-                .map_err(|e| NorthwardError::SerializationError {
-                    reason: e.to_string(),
-                })?;
+        let payload = encode_uplink_payload(&mapping.payload, &ctx, data.as_ref(), &self.runtime)
+            .map_err(|error| NorthwardError::SerializationError {
+            reason: error.to_string(),
+        })?;
 
+        if payload.len() > max_payload_bytes {
+            return Err(NorthwardError::SerializationError {
+                reason: format!(
+                    "encoded delivery {} bytes exceeds reserved budget {max_payload_bytes}",
+                    payload.len()
+                ),
+            });
+        }
         let ts_ms = ctx.ts.timestamp_millis();
         let headers: HashMap<String, String> = ctx.to_properties_map();
+        let encoded_bytes = headers.iter().fold(
+            payload
+                .len()
+                .saturating_add(topic.len())
+                .saturating_add(key.as_ref().map_or(0, String::len)),
+            |size, (key, value)| size.saturating_add(key.len()).saturating_add(value.len()),
+        );
+        if encoded_bytes > max_payload_bytes {
+            return Err(NorthwardError::SerializationError {
+                reason: "Kafka message including headers exceeds reserved payload budget".into(),
+            });
+        }
 
         // Do not perform any Kafka I/O on AppActor critical path.
         self.outbound_tx
             .try_send(OutboundPublish {
+                completion,
+                deadline,
                 topic,
                 msg: OutboundMessage {
                     payload,
@@ -139,9 +195,10 @@ impl NorthwardHandle for KafkaHandle {
                     ts_ms: Some(ts_ms),
                 },
             })
-            .map_err(|e| NorthwardError::PublishFailed {
-                platform: "kafka".to_string(),
-                reason: format!("outbound queue rejected: {e}"),
-            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+            })?;
+        Ok(ticket)
     }
 }

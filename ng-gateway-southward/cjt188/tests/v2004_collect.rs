@@ -1,10 +1,13 @@
 mod common;
 
-use common::{build_init_context, build_test_topology_for_version, init_tracing};
-use ng_driver_cjt188::{types::Cjt188Version, Cjt188Connector};
+use common::{build_init_context, build_test_topology_for_profile, init_tracing};
+use ng_driver_cjt188::{connector::Cjt188Connector, types::Cjt188Profile};
 use ng_gateway_sdk::{
-    supervision::{Connector, SupervisorLoop, SupervisorParams},
-    Driver, SupervisedDriver,
+    southward::{supervised::SupervisedDriver, Driver},
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
 };
 use std::{
     sync::Arc,
@@ -24,14 +27,14 @@ async fn reconnect_and_collect() {
     let host = "127.0.0.1";
     let port: u16 = 5679;
     // Type 10 (Water) + Logical Address
-    let device_address = "00000000EE0001";
+    let device_address = "00000000000001";
 
     // 901F: Accumulated Flow (Water)
     // Adjust according to simulator capabilities
     let point_dis = ["901F"];
 
-    let (channel, device, points) = build_test_topology_for_version(
-        Cjt188Version::V2004,
+    let (channel, device, points) = build_test_topology_for_profile(
+        Cjt188Profile::Standard2004,
         host,
         port,
         device_address,
@@ -40,6 +43,7 @@ async fn reconnect_and_collect() {
 
     let (ctx, device_arc, runtime_points) = build_init_context(channel, device, points);
 
+    let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <Cjt188Connector as Connector>::new(ctx)
         .await
         .unwrap_or_else(|e| panic!("create connector failed: {e}"));
@@ -47,6 +51,7 @@ async fn reconnect_and_collect() {
         connector,
         SupervisorParams::default(),
         tracing::Span::current(),
+        Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<Cjt188Connector> = SupervisedDriver::new(loop_);
 
@@ -79,10 +84,15 @@ async fn reconnect_and_collect() {
     while start.elapsed() < duration {
         iteration = iteration.saturating_add(1);
         let res = driver
-            .collect_data(&[(Arc::clone(&device_arc), runtime_points.clone())])
+            .collect_data(
+                &[(Arc::clone(&device_arc), runtime_points.clone())],
+                collection_context(&[(Arc::clone(&device_arc), runtime_points.clone())])
+                    .expect("valid collection fixture context"),
+            )
             .await;
         match res {
-            Ok(values) => {
+            Ok(outcome) => {
+                let values = outcome.data();
                 tracing::info!(
                     target: "cjt188::test",
                     iteration,
@@ -112,4 +122,25 @@ async fn reconnect_and_collect() {
             "Cjt188Driver::stop (2004) returned error"
         );
     }
+}
+
+/// Issue an explicit collection identity for this external read-only fixture.
+fn collection_context(
+    items: &[ng_gateway_sdk::southward::CollectItem],
+) -> ng_gateway_sdk::error::DriverResult<ng_gateway_sdk::collection::CollectionContext> {
+    ng_gateway_sdk::collection::CollectionContext::new(
+        ng_gateway_sdk::collection::CollectionIdentity {
+            generation: ng_gateway_sdk::ingress::IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            },
+            attempt: 1,
+        },
+        ng_gateway_sdk::collection::CollectionPoint::from_items(items)?,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        tokio_util::sync::CancellationToken::new(),
+        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            16 * 1024 * 1024,
+        )),
+    )
 }

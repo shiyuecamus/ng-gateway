@@ -17,7 +17,7 @@ pub struct Model {
     pub plugin_type: String,
     pub source: SourceType,
     pub version: String,
-    pub api_version: u32,
+    pub boot_contract: String,
     pub sdk_version: String,
     pub os_type: OsType,
     pub os_arch: OsArch,

@@ -1,4 +1,4 @@
-use crate::NorthwardResult;
+use crate::error::NorthwardResult;
 use std::{cmp::Reverse, future::Future, pin::Pin, sync::Arc};
 use tokio::sync::RwLock;
 
@@ -12,7 +12,7 @@ pub type MessageHandler = Arc<
         + Sync,
 >;
 
-/// Connection event handler callback type  
+/// Connection event handler callback type
 pub type ConnectionHandler =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>> + Send + Sync>;
 
@@ -28,7 +28,7 @@ pub type DisconnectionHandler = Arc<
 pub struct Route {
     /// Topic pattern to match (supports wildcards)
     pub pattern: String,
-    /// Priority for route matching (higher = checked first)  
+    /// Priority for route matching (higher = checked first)
     pub priority: u8,
 }
 
@@ -56,7 +56,7 @@ pub struct MessageRouter {
     default_handler: Arc<RwLock<Option<MessageHandler>>>,
     /// Connection event handler
     connection_handler: Arc<RwLock<Option<ConnectionHandler>>>,
-    /// Disconnection event handler  
+    /// Disconnection event handler
     disconnection_handler: Arc<RwLock<Option<DisconnectionHandler>>>,
 }
 

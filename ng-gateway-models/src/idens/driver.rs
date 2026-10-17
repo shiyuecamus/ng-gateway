@@ -1,3 +1,4 @@
+use super::pk_auto;
 use crate::{
     domain::prelude::NewDriver,
     enums::common::{OsType, SourceType},
@@ -6,8 +7,9 @@ use crate::{
     },
 };
 use ng_gateway_macros::SeedableInitializer;
-use sea_orm::DatabaseBackend;
-use sea_orm_migration::{prelude::*, schema::pk_auto};
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
+use sea_orm::{DatabaseBackend, DeriveIden};
 
 #[allow(clippy::enum_variant_names)]
 #[derive(DeriveIden, SeedableInitializer)]
@@ -26,7 +28,7 @@ pub enum Driver {
     DriverType,
     Source,
     Version,
-    ApiVersion,
+    BootContract,
     SdkVersion,
     OsType,
     OsArch,
@@ -41,7 +43,6 @@ pub enum Driver {
 fn create_driver_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Driver::Table)
-        .if_not_exists()
         .col(pk_auto(Driver::Id))
         .col(
             ColumnDef::new(Driver::Name)
@@ -74,10 +75,11 @@ fn create_driver_table(_: DatabaseBackend) -> TableCreateStatement {
                 .comment("Version"),
         )
         .col(
-            ColumnDef::new(Driver::ApiVersion)
-                .unsigned()
+            ColumnDef::new(Driver::BootContract)
+                .string_len(16)
                 .not_null()
-                .comment("API version"),
+                .check(Expr::col(Driver::BootContract).eq("boot"))
+                .comment("Boot contract"),
         )
         .col(
             ColumnDef::new(Driver::SdkVersion)
@@ -140,9 +142,13 @@ fn create_driver_table(_: DatabaseBackend) -> TableCreateStatement {
 fn create_driver_indexes(_: DatabaseBackend) -> Option<Vec<IndexCreateStatement>> {
     Some(vec![
         Index::create()
-            .name("idx_driver_type")
+            .name("ux_driver_type_version_platform")
             .table(Driver::Table)
             .col(Driver::DriverType)
+            .col(Driver::Version)
+            .col(Driver::OsType)
+            .col(Driver::OsArch)
+            .unique()
             .to_owned(),
         Index::create()
             .name("idx_driver_arch")

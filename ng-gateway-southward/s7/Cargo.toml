@@ -1,6 +1,6 @@
 [package]
 name = "ng-driver-s7"
-version = "0.1.0"
+version = "0.0.0-boot"
 edition = "2021"
 publish = false
 rust-version = { workspace = true }
@@ -9,7 +9,8 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ng-gateway-sdk = "0.1"
+ng-gateway-sdk = "=0.0.0-boot"
+ng-proto-s7 = { path = "../../ng-gateway-protocols/s7" }
 tokio = { version = "1.47", features = ["full", "tracing"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_repr = { version = "0.1" }
@@ -25,4 +26,3 @@ bytes = { version = "1.7" }
 thiserror = { version = "2.0" }
 futures-util = { version = "0.3" }
 tracing-subscriber = { version = "0.3" }
-nom = { version = "8" }

@@ -1,5 +1,4 @@
-use actix_web::body::EitherBody;
-use actix_web::{HttpResponse, Responder};
+use actix_web::{body::EitherBody, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
 
 /// Response code

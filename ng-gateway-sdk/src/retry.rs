@@ -1,4 +1,4 @@
-use super::RetryBudgetSnapshot;
+use crate::supervision::state::RetryBudgetSnapshot;
 use backoff::{backoff::Backoff, ExponentialBackoff};
 use sea_orm::FromJsonQueryResult;
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,4 @@
-use ng_gateway_sdk::PluginConfig;
+use ng_gateway_sdk::northward::PluginConfig;
 use rumqttc::QoS;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -149,7 +149,7 @@ pub struct CommunicationConfig {
     pub clean_session: bool,
     /// Outbound queue capacity for MQTT publish requests.
     ///
-    /// This controls the rumqttc internal channel size. `process_data` uses
+    /// This controls the rumqttc internal channel size. `submit_delivery` admits bounded work; the session uses
     /// non-blocking `try_publish` to enqueue messages; the EventLoop drains
     /// the queue asynchronously. A larger value absorbs short bursts from the
     /// collector without dropping data.

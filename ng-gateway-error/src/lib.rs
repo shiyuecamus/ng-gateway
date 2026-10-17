@@ -1,3 +1,5 @@
+pub mod auth;
+pub mod engineering;
 pub mod init;
 pub mod network;
 pub mod rbac;
@@ -18,11 +20,21 @@ use tokio::{task::JoinError, time::Duration};
 use web::WebError;
 
 pub type NGResult<T, E = NGError> = anyhow::Result<T, E>;
+
+pub mod material;
 pub type WebResult<T, E = WebError> = anyhow::Result<T, E>;
 pub type StorageResult<T, E = StorageError> = Result<T, E>;
 
 #[derive(Error, Debug, Default)]
 pub enum NGError {
+    /// Pre-transaction material compilation is independent of field activation.
+    #[error("{0}")]
+    Material(#[from] material::MaterialError),
+    /// Engineering errors do not imply a field protocol or control failure.
+    #[error("{0}")]
+    Engineering(#[from] engineering::EngineeringError),
+    #[error("{0}")]
+    Authentication(#[from] auth::AuthError),
     #[error("service unavailable")]
     #[default]
     ServiceUnavailable,
@@ -58,6 +70,10 @@ pub enum NGError {
     DriverError(String),
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
+    #[error("Configuration conflict: {0}")]
+    ConfigurationConflict(String),
+    #[error("Resource exhausted: {0}")]
+    ResourceExhausted(String),
     #[error("Initialization error: {0}")]
     InitializationError(String),
     #[error("Shutdown error: {0}")]

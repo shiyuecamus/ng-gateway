@@ -51,7 +51,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libsasl2-dev
+          sudo apt-get install -y pkg-config libsasl2-dev jq
 
       - name: Cache cargo registry
         uses: cirruslabs/cache@v4
@@ -66,8 +66,17 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      - name: Boot factory artifact contract
+        run: bash deploy/linux/scripts/factory/tests/boot-artifact.sh
+
+      - name: Protocol dependency boundaries
+        run: cargo xtask check-protocol-boundaries
+
+      - name: SDK public paths
+        run: cargo xtask check-sdk-public-paths
+
       - name: Lint with clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run tests
-        run: cargo test --release
+        run: cargo test --workspace --release -j 2

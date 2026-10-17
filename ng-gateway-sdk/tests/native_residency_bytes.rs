@@ -1,0 +1,45 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+#[path = "support/identity_fixture.rs"]
+mod identity_fixture;
+
+use identity_fixture::IdentityFixture;
+use ng_gateway_sdk::{
+    plugin_identity::resident::{NativeImageError, NativeImageLimits, NativeImageRegistry},
+    sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
+};
+use std::fs;
+
+#[tokio::test]
+async fn image_and_total_byte_limits_reject_before_mapping_and_duplicates_do_not_charge_again(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let first = IdentityFixture::compile(SDK_BOOT_CONTRACT, SDK_VERSION, Some(SDK_BUILD_ID))?;
+    let second = IdentityFixture::compile("pre-boot", SDK_VERSION, Some(SDK_BUILD_ID))?;
+    let first_size = fs::metadata(first.path())?.len();
+    let second_size = fs::metadata(second.path())?.len();
+    let max_image = first_size.max(second_size);
+    let images = NativeImageRegistry::process(NativeImageLimits {
+        max_images: 8,
+        max_total_bytes: first_size + second_size - 1,
+        max_image_bytes: max_image,
+        max_concurrent_loads: 1,
+    })?;
+    let mut too_large = tempfile::NamedTempFile::new()?;
+    too_large.as_file_mut().set_len(max_image + 1)?;
+    assert!(matches!(
+        images.with_image(too_large.path(), None, Ok).await,
+        Err(NativeImageError::Limit(_))
+    ));
+    assert_eq!(images.stats()?.images, 0);
+    images.with_image(first.path(), None, Ok).await?;
+    let before = images.stats()?;
+    assert_eq!(before.artifact_bytes, first_size);
+    images.with_image(first.path(), None, Ok).await?;
+    assert_eq!(images.stats()?, before);
+    assert!(matches!(
+        images.with_image(second.path(), None, Ok).await,
+        Err(NativeImageError::Limit(_))
+    ));
+    assert_eq!(images.stats()?, before);
+    Ok(())
+}

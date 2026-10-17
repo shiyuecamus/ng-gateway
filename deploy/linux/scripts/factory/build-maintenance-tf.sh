@@ -22,19 +22,20 @@ set -euo pipefail
 #
 # Usage:
 #   # Via SSH to a booted TF card:
-#   bash build-maintenance-tf.sh --ssh orangepi@192.168.88.113 --image /path/to/ng-gateway-v1.0.0.img.zst
+#   bash build-maintenance-tf.sh --ssh orangepi@192.168.88.113 --image /path/to/ng-gateway-boot.img.zst
 #
 #   # Via local mount (TF card in a reader on your workstation):
-#   bash build-maintenance-tf.sh --mount /mnt/tf-rootfs --image /path/to/ng-gateway-v1.0.0.img.zst
+#   bash build-maintenance-tf.sh --mount /mnt/tf-rootfs --image /path/to/ng-gateway-boot.img.zst
 
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+LOG_TAG="[maintenance-tf]"
+source "${SCRIPT_DIR}/../shared/_common.sh"
 
 SSH_TARGET=""
 MOUNT_TARGET=""
 IMAGE_PATH=""
-IMAGE_VERSION=""
 
 usage() {
   cat <<EOF
@@ -46,15 +47,14 @@ Options:
   --ssh  USER@HOST       Deploy via SSH to a booted TF card
   --mount PATH           Deploy to a locally mounted TF rootfs
   --image PATH           Path to the golden image file (.img.zst, .img.gz, or .img)
-  --version VERSION      Optional version label (auto-detected from manifest if omitted)
   -h, --help             Show this help
 
 Examples:
   # SSH mode (TF card is booted in a device):
-  ${SCRIPT_NAME} --ssh orangepi@192.168.88.113 --image ./ng-gateway-v1.0.0.img.zst
+  ${SCRIPT_NAME} --ssh orangepi@192.168.88.113 --image ./ng-gateway-boot.img.zst
 
   # Mount mode (TF card in USB reader):
-  ${SCRIPT_NAME} --mount /mnt/tf-rootfs --image ./ng-gateway-v1.0.0.img.zst
+  ${SCRIPT_NAME} --mount /mnt/tf-rootfs --image ./ng-gateway-boot.img.zst
 
 Prerequisites:
   The TF card must already be flashed with the official OrangePi base system.
@@ -68,7 +68,6 @@ while [[ $# -gt 0 ]]; do
     --ssh)     SSH_TARGET="$2";   shift 2 ;;
     --mount)   MOUNT_TARGET="$2"; shift 2 ;;
     --image)   IMAGE_PATH="$2";   shift 2 ;;
-    --version) IMAGE_VERSION="$2"; shift 2 ;;
     -h|--help) usage ;;
     *)         echo "Unknown option: $1"; exit 1 ;;
   esac
@@ -87,14 +86,10 @@ SYSTEMD_DIR="${DEPLOY_DIR}/systemd"
 [[ -f "${SCRIPTS_DIR}/shared/_common.sh" ]]          || { echo "ERROR: _common.sh not found"; exit 1; }
 [[ -f "${SYSTEMD_DIR}/ng-gateway-auto-flash.service" ]] || { echo "ERROR: ng-gateway-auto-flash.service not found"; exit 1; }
 
-# Collect image artifacts (image + optional sha256 + optional manifest).
-IMAGE_BASE="${IMAGE_PATH}"
-IMAGE_BASE="${IMAGE_BASE%.zst}"
-IMAGE_BASE="${IMAGE_BASE%.gz}"
-IMAGE_BASE="${IMAGE_BASE%.img}"
-IMAGE_ARTIFACTS=("${IMAGE_PATH}")
-[[ -f "${IMAGE_PATH}.sha256" ]] && IMAGE_ARTIFACTS+=("${IMAGE_PATH}.sha256")
-[[ -f "${IMAGE_BASE}.manifest.json" ]] && IMAGE_ARTIFACTS+=("${IMAGE_BASE}.manifest.json")
+# Only a verified boot image and its complete evidence may reach the TF card.
+MANIFEST_PATH="$(boot_manifest_path "${IMAGE_PATH}")"
+verify_boot_image_artifact "${IMAGE_PATH}" "${MANIFEST_PATH}"
+IMAGE_ARTIFACTS=("${IMAGE_PATH}" "${IMAGE_PATH}.sha256" "${MANIFEST_PATH}")
 
 echo "================================================================="
 echo "  NG Gateway — TF Maintenance Card Builder"

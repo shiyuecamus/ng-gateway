@@ -1,12 +1,16 @@
-pub mod codec;
-mod connector;
+mod collect;
+pub mod connector;
+mod control;
 mod converter;
 mod handle;
+mod material;
 pub mod metadata;
+mod pool;
 mod session;
 pub mod types;
+mod value_codec;
 
-pub use connector::EthernetIpConnector;
+use connector::EthernetIpConnector;
 use converter::EthernetIpConverter;
 use metadata::build_metadata;
 use ng_gateway_sdk::ng_driver_factory;
@@ -19,3 +23,7 @@ ng_driver_factory!(
     metadata_fn = build_metadata,
     model_convert = EthernetIpConverter
 );
+
+#[cfg(test)]
+#[path = "../tests/unit/support.rs"]
+mod test_support;

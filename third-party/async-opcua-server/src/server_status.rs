@@ -140,16 +140,12 @@ impl ServerStatusWrapper {
     }
 
     fn notify_status_object_change(&self) {
-        self.subscriptions.maybe_notify(
+        self.subscriptions.maybe_notify_source(
             [(&VariableId::Server_ServerStatus.into(), AttributeId::Value)].into_iter(),
-            |_, _, n, _| {
-                if n.has_range() {
-                    None
-                } else {
-                    Some(DataValue::new_now(ExtensionObject::from_message(
-                        self.status.lock().clone(),
-                    )))
-                }
+            |_, _, _| {
+                Some(DataValue::new_now(ExtensionObject::from_message(
+                    self.status.lock().clone(),
+                )))
             },
         )
     }

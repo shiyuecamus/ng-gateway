@@ -1,5 +1,7 @@
-use crate::get_db_connection;
-use crate::sort::{apply_sort_with_tiebreaker, effective_order};
+use crate::{
+    get_db_connection,
+    sort::{apply_sort_with_tiebreaker, effective_order},
+};
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
     domain::prelude::{ActionInfo, ActionPageParams, PageResult, SortParams},
@@ -201,9 +203,11 @@ impl ActionRepository {
     }
 
     /// Find action by ID
-    pub async fn find_by_id(id: i32) -> StorageResult<Option<ActionModel>> {
-        let conn = get_db_connection().await?;
-        Ok(Action::find_by_id(id).one(&conn).await?)
+    pub async fn find_by_id<C: ConnectionTrait>(
+        db: &C,
+        id: i32,
+    ) -> StorageResult<Option<ActionModel>> {
+        Ok(Action::find_by_id(id).one(db).await?)
     }
 
     /// Find action info by ID

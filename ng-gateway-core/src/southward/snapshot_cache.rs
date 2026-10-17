@@ -1,113 +1,288 @@
-//! Southward device snapshot cache and change detection.
+//! Complete latest observations and semantic change detection.
 //!
-//! This module owns the "device snapshot" logic used by northward routing:
-//! - Maintains the latest telemetry/attribute baseline per device.
-//! - Applies `ReportType` policies (Always vs Change) to filter uplink payloads.
-//!
-//! # Performance principles
-//! - Avoid cloning large structures on the hot path.
-//! - Prefer in-place filtering with `Vec::retain`.
-//! - Use monotonic timestamps (`snapshot_now_ms`) for TTL refresh bookkeeping.
+//! Each device update holds a single entry guard while comparing and replacing its
+//! point states. Transport timestamps refresh without manufacturing value changes.
 
-use super::{DeviceDataSnapshot, NGSouthwardManager, PointSnapshotEntry};
-use crate::southward::internal::snapshot_now_ms;
+use super::{
+    ingress::ChannelSampleIngress, DeviceDataSnapshot, NGSouthwardManager, PointSnapshotEntry,
+};
 use chrono::{DateTime, Utc};
 use ng_gateway_sdk::{
-    AttributeData, DeviceState, NorthwardData, PointValue, ReportType, TelemetryData,
+    northward::{
+        model::{AttributeData, TelemetryData},
+        NorthwardData,
+    },
+    sample::{PointSample, SampleOrigin, SampleUpdateKind},
+    southward::types::{DeviceState, ReportType},
 };
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-/// Build a `PointSnapshotEntry` from a `PointValue` and the current monotonic time.
-#[inline]
-fn make_entry(now_ms: u64, pv: &PointValue) -> PointSnapshotEntry {
-    (
-        now_ms,
-        pv.value.clone(),
-        pv.ts.map(|t| t.timestamp_millis()),
-    )
+/// Namespace of a point in a northward snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum SnapshotScope {
+    Telemetry,
+    ClientAttribute,
+    SharedAttribute,
+    ServerAttribute,
+}
+
+/// Revision captured under the same guard as its corresponding sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SnapshotRevision {
+    pub scope: SnapshotScope,
+    pub point_id: i32,
+    pub revision: u64,
+    /// Zero for Change policy; observation cadence for Always policy.
+    pub observation_revision: u64,
+}
+
+/// Immutable dispatch evidence, including the exact revisions of its samples.
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotDispatch {
+    pub data: Arc<NorthwardData>,
+    pub revisions: Vec<SnapshotRevision>,
+}
+
+impl Clone for PointSnapshotEntry {
+    fn clone(&self) -> Self {
+        Self {
+            last_observed_ms: self.last_observed_ms,
+            revision: self.revision,
+            observation_revision: self.observation_revision,
+            sample: self.sample.clone(),
+            allocation: None,
+        }
+    }
+}
+
+/// Why a candidate observation cannot replace the current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SampleRejection {
+    /// The candidate belongs to an obsolete configuration, association or source.
+    #[error("obsolete sample generation")]
+    ObsoleteGeneration,
+    /// A different producer attempted to use the current source generation.
+    #[error("conflicting sample source")]
+    ConflictingSource,
+    /// A freshness notification cannot introduce a new source observation.
+    #[error("freshness update does not match the observed source")]
+    FreshnessSourceMismatch,
+    /// Revisions must never wrap and make an older delivery appear current.
+    #[error("point revision exhausted")]
+    RevisionExhausted,
+}
+
+impl PointSnapshotEntry {
+    /// Store the first known state without synthesizing source evidence.
+    pub fn new(sample: PointSample, now_ms: u64) -> Self {
+        let observation = matches!(sample.update_kind, SampleUpdateKind::Observation);
+        Self {
+            last_observed_ms: if observation { now_ms } else { 0 },
+            revision: 1,
+            observation_revision: u64::from(observation),
+            sample,
+            allocation: None,
+        }
+    }
+
+    /// Merge one observation atomically; receipt refreshes do not change revision.
+    pub fn apply(&mut self, incoming: &PointSample, now_ms: u64) -> Result<bool, SampleRejection> {
+        validate_origin(&self.sample.origin, &incoming.origin)?;
+        let mut candidate = match incoming.update_kind {
+            SampleUpdateKind::Observation => incoming.clone(),
+            SampleUpdateKind::Freshness => {
+                let same_observation_origin = incoming.origin == self.sample.origin;
+                // Ingress has already verified the marker's current connection generation.
+                // A new connection may supervise the previous observation of the same source,
+                // but it cannot promote that old observation to Current without a fresh baseline.
+                let same_source_in_new_session = incoming.freshness
+                    != ng_gateway_sdk::sample::Freshness::Current
+                    && incoming.origin.config_epoch == self.sample.origin.config_epoch
+                    && incoming.origin.source_id == self.sample.origin.source_id
+                    && incoming.origin.source_epoch == self.sample.origin.source_epoch
+                    && incoming.origin.session_epoch > self.sample.origin.session_epoch;
+                if !same_observation_origin && !same_source_in_new_session {
+                    return Err(SampleRejection::FreshnessSourceMismatch);
+                }
+                self.sample
+                    .with_freshness(incoming.freshness, incoming.state_changed_at)
+            }
+        };
+        let changed = !self.sample.has_same_state(&candidate);
+        let revision = if changed {
+            self.revision
+                .checked_add(1)
+                .ok_or(SampleRejection::RevisionExhausted)?
+        } else {
+            candidate.state_changed_at = self.sample.state_changed_at;
+            self.revision
+        };
+        if matches!(incoming.update_kind, SampleUpdateKind::Observation) {
+            self.observation_revision = self
+                .observation_revision
+                .checked_add(1)
+                .ok_or(SampleRejection::RevisionExhausted)?;
+            self.last_observed_ms = now_ms;
+        }
+        self.sample = candidate;
+        self.revision = revision;
+        Ok(changed)
+    }
+}
+
+fn validate_origin(current: &SampleOrigin, incoming: &SampleOrigin) -> Result<(), SampleRejection> {
+    let current_epoch = (
+        current.config_epoch,
+        current.session_epoch,
+        current.source_epoch,
+    );
+    let incoming_epoch = (
+        incoming.config_epoch,
+        incoming.session_epoch,
+        incoming.source_epoch,
+    );
+    if incoming_epoch < current_epoch {
+        return Err(SampleRejection::ObsoleteGeneration);
+    }
+    if incoming_epoch == current_epoch && incoming.source_id != current.source_id {
+        return Err(SampleRejection::ConflictingSource);
+    }
+    Ok(())
+}
+
+impl DeviceDataSnapshot {
+    pub(crate) fn new(device_id: i32, device_name: &str, now: DateTime<Utc>) -> Self {
+        Self {
+            wake_pending: false,
+            device_id,
+            device_name: Arc::from(device_name),
+            telemetry: HashMap::new(),
+            client_attributes: HashMap::new(),
+            shared_attributes: HashMap::new(),
+            server_attributes: HashMap::new(),
+            point_key_by_id: HashMap::new(),
+            last_update: now,
+        }
+    }
 }
 
 impl NGSouthwardManager {
-    /// Update device data snapshot and filter changes based on `ReportType`.
-    ///
-    /// This method:
-    /// 1. Reads the `ReportType` from the device's channel
-    /// 2. If `ReportType::Change`, compares new data with existing snapshot to detect changes
-    /// 3. Updates the snapshot with latest values
-    /// 4. Returns filtered data (only changed values for `ReportType::Change`,
-    ///    or full data for `ReportType::Always`)
-    ///
-    /// # Returns
-    /// - `Some(data)` when the payload should be forwarded northward
-    /// - `None` when `ReportType::Change` yields no changes (drop)
-    pub fn update_and_filter_device_snapshot(
-        &self,
-        mut data: Arc<NorthwardData>,
-    ) -> Option<Arc<NorthwardData>> {
-        let device_id = data.device_id();
-        let now = Utc::now();
-        let now_ms = snapshot_now_ms();
+    fn snapshot_ingress(&self, device_id: i32) -> Option<Arc<ChannelSampleIngress>> {
+        let channel_id = self.get_device_channel_id(device_id)?;
+        self.get_channel(channel_id)
+            .map(|channel| Arc::clone(&channel.ingress))
+    }
 
-        let device = match self.get_device(device_id) {
-            Some(d) => d,
-            None => {
-                return Some(data);
-            }
+    /// Read registration keys without cloning point payloads for pruning.
+    pub(crate) fn snapshot_keys(&self, device_id: i32) -> HashSet<(SnapshotScope, i32)> {
+        let Some(ingress) = self.snapshot_ingress(device_id) else {
+            return HashSet::new();
         };
-
-        let channel_id = device.config.channel_id();
-
-        let report_type = match self.get_channel(channel_id) {
-            Some(channel) => channel.config.report_type(),
-            None => {
-                return Some(data);
-            }
+        let publication_guard = ingress.snapshot_group_gate.read();
+        let Some(snapshot) = self.runtime.device_snapshots.get(&device_id) else {
+            drop(publication_guard);
+            return HashSet::new();
         };
-
-        if matches!(report_type, ReportType::Always) {
-            self.update_snapshot_internal(data.as_ref(), device_id, now, now_ms);
-            return Some(data);
+        let keys = [
+            (SnapshotScope::Telemetry, &snapshot.telemetry),
+            (SnapshotScope::ClientAttribute, &snapshot.client_attributes),
+            (SnapshotScope::SharedAttribute, &snapshot.shared_attributes),
+            (SnapshotScope::ServerAttribute, &snapshot.server_attributes),
+        ]
+        .into_iter()
+        .flat_map(|(scope, entries)| entries.keys().map(move |point_id| (scope, *point_id)))
+        .collect();
+        drop(snapshot);
+        drop(publication_guard);
+        keys
+    }
+    /// Consume wake flags while capturing samples and revisions under one guard.
+    pub(crate) fn take_pending_snapshot_dispatches(&self) -> Vec<SnapshotDispatch> {
+        let mut dispatches = Vec::new();
+        for channel in self.runtime.index.channels.iter() {
+            let channel_id = *channel.key();
+            let report_type = channel.config.report_type();
+            let ingress = Arc::clone(&channel.ingress);
+            drop(channel);
+            let device_ids = self.runtime.index.channel_device_ids(channel_id);
+            let publication_guard = ingress.snapshot_group_gate.read();
+            for device_id in device_ids {
+                if let Some(mut snapshot) = self.runtime.device_snapshots.get_mut(&device_id) {
+                    if snapshot.wake_pending {
+                        dispatches.extend(snapshot.dispatches(report_type));
+                        snapshot.wake_pending = false;
+                    }
+                }
+            }
+            drop(publication_guard);
         }
+        dispatches
+    }
 
-        let data_mut = Arc::make_mut(&mut data);
-        match data_mut {
-            NorthwardData::Telemetry(telemetry) => {
-                if self.filter_telemetry_changes_in_place(device_id, telemetry, now, now_ms) {
-                    Some(data)
-                } else {
-                    None
-                }
-            }
-            NorthwardData::Attributes(attributes) => {
-                if self.filter_attributes_changes_in_place(device_id, attributes, now, now_ms) {
-                    Some(data)
-                } else {
-                    None
-                }
-            }
-            _ => Some(data),
+    /// Retry rejected destination admission without requiring a new observation.
+    pub(crate) fn retry_snapshot_dispatch(&self, device_id: i32) {
+        if let Some(mut snapshot) = self.runtime.device_snapshots.get_mut(&device_id) {
+            snapshot.wake_pending = true;
         }
     }
 
-    /// Get device data snapshot by device ID.
-    ///
-    /// Returns the latest snapshot of telemetry and attribute values for the device.
-    /// Returns None if no snapshot exists (device has never reported data).
-    #[inline]
-    pub fn get_device_snapshot(&self, device_id: i32) -> Option<DeviceDataSnapshot> {
-        self.runtime
+    /// Capture exact current samples/revisions for a newly connected subscriber.
+    pub(crate) fn snapshot_dispatches(&self, device_id: i32) -> Vec<SnapshotDispatch> {
+        let Some(channel_id) = self.get_device_channel_id(device_id) else {
+            return Vec::new();
+        };
+        let Some((report_type, ingress)) = self
+            .get_channel(channel_id)
+            .map(|channel| (channel.config.report_type(), Arc::clone(&channel.ingress)))
+        else {
+            return Vec::new();
+        };
+        let publication_guard = ingress.snapshot_group_gate.read();
+        let dispatches = self
+            .runtime
             .device_snapshots
             .get(&device_id)
-            .map(|e| e.value().clone())
+            .map(|snapshot| snapshot.dispatches(report_type))
+            .unwrap_or_default();
+        drop(publication_guard);
+        dispatches
     }
 
-    /// Get runtime state for a specific device, if present in the index.
-    ///
-    /// This is primarily used by monitoring APIs to filter online/active devices.
-    #[inline]
+    /// Read the complete latest state, including source quality and freshness.
+    pub fn get_device_snapshot(&self, device_id: i32) -> Option<DeviceDataSnapshot> {
+        let ingress = self.snapshot_ingress(device_id)?;
+        let publication_guard = ingress.snapshot_group_gate.read();
+        let snapshot = self
+            .runtime
+            .device_snapshots
+            .get(&device_id)
+            .map(|entry| entry.value().clone());
+        drop(publication_guard);
+        snapshot
+    }
+
+    /// Inspect one authoritative snapshot synchronously without cloning retained sample values.
+    /// The callback must not block or perform I/O while holding the snapshot guard.
+    pub fn inspect_device_snapshot<R>(
+        &self,
+        device_id: i32,
+        inspect: impl FnOnce(Option<&DeviceDataSnapshot>) -> R,
+    ) -> R {
+        let Some(ingress) = self.snapshot_ingress(device_id) else {
+            return inspect(None);
+        };
+        let publication_guard = ingress.snapshot_group_gate.read();
+        let entry = self.runtime.device_snapshots.get(&device_id);
+        let result = inspect(entry.as_deref());
+        drop(entry);
+        drop(publication_guard);
+        result
+    }
+
+    /// Return the configured device's current lifecycle state.
     pub fn get_device_state(&self, device_id: i32) -> Option<DeviceState> {
         self.runtime
             .index
@@ -115,375 +290,184 @@ impl NGSouthwardManager {
             .get(&device_id)
             .map(|entry| entry.state)
     }
+}
 
-    /// Internal helper to update snapshot without filtering.
-    fn update_snapshot_internal(
-        &self,
-        data: &NorthwardData,
-        device_id: i32,
-        now: DateTime<Utc>,
-        now_ms: u64,
-    ) {
-        match data {
-            NorthwardData::Telemetry(telemetry) => {
-                self.runtime
-                    .device_snapshots
-                    .entry(device_id)
-                    .and_modify(|snapshot| {
-                        for pv in telemetry.values.iter() {
-                            match snapshot.telemetry.entry(pv.point_id) {
-                                Entry::Occupied(mut o) => {
-                                    let (ts, old, src_ts) = o.get_mut();
-                                    if old != &pv.value {
-                                        *old = pv.value.clone();
-                                        *ts = now_ms;
-                                    }
-                                    *src_ts = pv.ts.map(|t| t.timestamp_millis());
-                                }
-                                Entry::Vacant(v) => {
-                                    v.insert(make_entry(now_ms, pv));
-                                }
-                            }
-                            Self::upsert_point_key_by_id(
-                                &mut snapshot.point_key_by_id,
-                                pv.point_id,
-                                &pv.point_key,
-                            );
-                        }
-                        snapshot.last_update = now;
-                    })
-                    .or_insert_with(|| {
-                        let mut telemetry_map =
-                            HashMap::with_capacity(telemetry.values.len().saturating_mul(2));
-                        let mut point_key_by_id =
-                            HashMap::with_capacity(telemetry.values.len().saturating_mul(2));
-                        for pv in telemetry.values.iter() {
-                            telemetry_map.insert(pv.point_id, make_entry(now_ms, pv));
-                            point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                        }
-                        DeviceDataSnapshot {
-                            device_id,
-                            device_name: Arc::<str>::from(telemetry.device_name.as_str()),
-                            telemetry: telemetry_map,
-                            client_attributes: HashMap::new(),
-                            shared_attributes: HashMap::new(),
-                            server_attributes: HashMap::new(),
-                            point_key_by_id,
-                            last_update: now,
-                        }
-                    });
-            }
-            NorthwardData::Attributes(attributes) => {
-                self.runtime
-                    .device_snapshots
-                    .entry(device_id)
-                    .and_modify(|snapshot| {
-                        for pv in attributes.client_attributes.iter() {
-                            snapshot
-                                .client_attributes
-                                .entry(pv.point_id)
-                                .and_modify(|(ts, old, src_ts)| {
-                                    if old != &pv.value {
-                                        *old = pv.value.clone();
-                                        *ts = now_ms;
-                                    }
-                                    *src_ts = pv.ts.map(|t| t.timestamp_millis());
-                                })
-                                .or_insert_with(|| make_entry(now_ms, pv));
-                            Self::upsert_point_key_by_id(
-                                &mut snapshot.point_key_by_id,
-                                pv.point_id,
-                                &pv.point_key,
-                            );
-                        }
-                        for pv in attributes.shared_attributes.iter() {
-                            snapshot
-                                .shared_attributes
-                                .entry(pv.point_id)
-                                .and_modify(|(ts, old, src_ts)| {
-                                    if old != &pv.value {
-                                        *old = pv.value.clone();
-                                        *ts = now_ms;
-                                    }
-                                    *src_ts = pv.ts.map(|t| t.timestamp_millis());
-                                })
-                                .or_insert_with(|| make_entry(now_ms, pv));
-                            Self::upsert_point_key_by_id(
-                                &mut snapshot.point_key_by_id,
-                                pv.point_id,
-                                &pv.point_key,
-                            );
-                        }
-                        for pv in attributes.server_attributes.iter() {
-                            snapshot
-                                .server_attributes
-                                .entry(pv.point_id)
-                                .and_modify(|(ts, old, src_ts)| {
-                                    if old != &pv.value {
-                                        *old = pv.value.clone();
-                                        *ts = now_ms;
-                                    }
-                                    *src_ts = pv.ts.map(|t| t.timestamp_millis());
-                                })
-                                .or_insert_with(|| make_entry(now_ms, pv));
-                            Self::upsert_point_key_by_id(
-                                &mut snapshot.point_key_by_id,
-                                pv.point_id,
-                                &pv.point_key,
-                            );
-                        }
-                        snapshot.last_update = now;
-                    })
-                    .or_insert_with(|| {
-                        let mut client = HashMap::with_capacity(attributes.client_attributes.len());
-                        let mut shared = HashMap::with_capacity(attributes.shared_attributes.len());
-                        let mut server = HashMap::with_capacity(attributes.server_attributes.len());
-                        let mut point_key_by_id = HashMap::with_capacity(
-                            (attributes.client_attributes.len()
-                                + attributes.shared_attributes.len()
-                                + attributes.server_attributes.len())
-                            .saturating_mul(2),
-                        );
-                        for pv in attributes.client_attributes.iter() {
-                            client.insert(pv.point_id, make_entry(now_ms, pv));
-                            point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                        }
-                        for pv in attributes.shared_attributes.iter() {
-                            shared.insert(pv.point_id, make_entry(now_ms, pv));
-                            point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                        }
-                        for pv in attributes.server_attributes.iter() {
-                            server.insert(pv.point_id, make_entry(now_ms, pv));
-                            point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                        }
-                        DeviceDataSnapshot {
-                            device_id,
-                            device_name: Arc::<str>::from(attributes.device_name.as_str()),
-                            telemetry: HashMap::new(),
-                            client_attributes: client,
-                            shared_attributes: shared,
-                            server_attributes: server,
-                            point_key_by_id,
-                            last_update: now,
-                        }
-                    });
-            }
-            _ => {}
+impl DeviceDataSnapshot {
+    /// Build a complete device snapshot and its exact state revision evidence.
+    pub(crate) fn dispatches(&self, report_type: ReportType) -> Vec<SnapshotDispatch> {
+        let mut output = Vec::new();
+        if !self.telemetry.is_empty() {
+            let (values, revisions) =
+                snapshot_values(&self.telemetry, SnapshotScope::Telemetry, report_type);
+            output.push(SnapshotDispatch {
+                data: Arc::new(NorthwardData::Telemetry(TelemetryData {
+                    device_id: self.device_id,
+                    device_name: self.device_name.to_string(),
+                    timestamp: self.last_update,
+                    values,
+                    metadata: HashMap::new(),
+                })),
+                revisions,
+            });
         }
-    }
-
-    /// Upsert point key mapping for a point id.
-    ///
-    /// # Performance
-    /// Uses `HashMap::entry` to avoid unnecessary `Arc` clones and value replacements
-    /// when the point key is unchanged (common case).
-    #[inline]
-    fn upsert_point_key_by_id(
-        map: &mut HashMap<i32, Arc<str>>,
-        point_id: i32,
-        point_key: &Arc<str>,
-    ) {
-        match map.entry(point_id) {
-            Entry::Vacant(v) => {
-                v.insert(Arc::clone(point_key));
-            }
-            Entry::Occupied(mut o) => {
-                if o.get().as_ref() != point_key.as_ref() {
-                    o.insert(Arc::clone(point_key));
-                }
-            }
-        }
-    }
-
-    /// Filter telemetry changes using device snapshot (in-place).
-    ///
-    /// Returns `true` if there are changed points (`telemetry.values` is mutated to contain only
-    /// changed points), otherwise `false`.
-    fn filter_telemetry_changes_in_place(
-        &self,
-        device_id: i32,
-        telemetry: &mut TelemetryData,
-        now: DateTime<Utc>,
-        now_ms: u64,
-    ) -> bool {
-        let existing_snapshot = self.runtime.device_snapshots.get(&device_id);
-        let existing_telemetry = existing_snapshot.as_ref().map(|s| &s.telemetry);
-        telemetry.values.retain(|pv| match existing_telemetry {
-            Some(existing) => existing
-                .get(&pv.point_id)
-                .map(|(_ts, old_value, _src_ts)| old_value != &pv.value)
-                .unwrap_or(true),
-            None => true,
-        });
-
-        if telemetry.values.is_empty() {
-            return false;
-        }
-
-        drop(existing_snapshot);
-
-        self.runtime
-            .device_snapshots
-            .entry(device_id)
-            .and_modify(|snapshot| {
-                for pv in telemetry.values.iter() {
-                    snapshot
-                        .telemetry
-                        .insert(pv.point_id, make_entry(now_ms, pv));
-                    Self::upsert_point_key_by_id(
-                        &mut snapshot.point_key_by_id,
-                        pv.point_id,
-                        &pv.point_key,
-                    );
-                }
-                snapshot.last_update = now;
-            })
-            .or_insert_with(|| {
-                let mut telemetry_map =
-                    HashMap::with_capacity(telemetry.values.len().saturating_mul(2));
-                let mut point_key_by_id =
-                    HashMap::with_capacity(telemetry.values.len().saturating_mul(2));
-                for pv in telemetry.values.iter() {
-                    telemetry_map.insert(pv.point_id, make_entry(now_ms, pv));
-                    point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                }
-                DeviceDataSnapshot {
-                    device_id,
-                    device_name: Arc::<str>::from(telemetry.device_name.as_str()),
-                    telemetry: telemetry_map,
-                    client_attributes: HashMap::new(),
-                    shared_attributes: HashMap::new(),
-                    server_attributes: HashMap::new(),
-                    point_key_by_id,
-                    last_update: now,
-                }
-            });
-        true
-    }
-
-    /// Filter attributes changes using device snapshot (in-place).
-    ///
-    /// Returns `true` if there are changed points (attribute vectors are mutated to contain only
-    /// changed points), otherwise `false`.
-    fn filter_attributes_changes_in_place(
-        &self,
-        device_id: i32,
-        attributes: &mut AttributeData,
-        now: DateTime<Utc>,
-        now_ms: u64,
-    ) -> bool {
-        let existing_snapshot = self.runtime.device_snapshots.get(&device_id);
-        let snapshot_ref = existing_snapshot.as_ref();
-
-        attributes
-            .client_attributes
-            .retain(|pv| match snapshot_ref {
-                Some(snapshot) => snapshot
-                    .client_attributes
-                    .get(&pv.point_id)
-                    .map(|(_ts, old_value, _src_ts)| old_value != &pv.value)
-                    .unwrap_or(true),
-                None => true,
-            });
-        attributes
-            .shared_attributes
-            .retain(|pv| match snapshot_ref {
-                Some(snapshot) => snapshot
-                    .shared_attributes
-                    .get(&pv.point_id)
-                    .map(|(_ts, old_value, _src_ts)| old_value != &pv.value)
-                    .unwrap_or(true),
-                None => true,
-            });
-        attributes
-            .server_attributes
-            .retain(|pv| match snapshot_ref {
-                Some(snapshot) => snapshot
-                    .server_attributes
-                    .get(&pv.point_id)
-                    .map(|(_ts, old_value, _src_ts)| old_value != &pv.value)
-                    .unwrap_or(true),
-                None => true,
-            });
-
-        if attributes.client_attributes.is_empty()
-            && attributes.shared_attributes.is_empty()
-            && attributes.server_attributes.is_empty()
+        if !(self.client_attributes.is_empty()
+            && self.shared_attributes.is_empty()
+            && self.server_attributes.is_empty())
         {
-            return false;
-        }
-
-        drop(existing_snapshot);
-
-        self.runtime
-            .device_snapshots
-            .entry(device_id)
-            .and_modify(|snapshot| {
-                for pv in attributes.client_attributes.iter() {
-                    snapshot
-                        .client_attributes
-                        .insert(pv.point_id, make_entry(now_ms, pv));
-                    Self::upsert_point_key_by_id(
-                        &mut snapshot.point_key_by_id,
-                        pv.point_id,
-                        &pv.point_key,
-                    );
-                }
-                for pv in attributes.shared_attributes.iter() {
-                    snapshot
-                        .shared_attributes
-                        .insert(pv.point_id, make_entry(now_ms, pv));
-                    Self::upsert_point_key_by_id(
-                        &mut snapshot.point_key_by_id,
-                        pv.point_id,
-                        &pv.point_key,
-                    );
-                }
-                for pv in attributes.server_attributes.iter() {
-                    snapshot
-                        .server_attributes
-                        .insert(pv.point_id, make_entry(now_ms, pv));
-                    Self::upsert_point_key_by_id(
-                        &mut snapshot.point_key_by_id,
-                        pv.point_id,
-                        &pv.point_key,
-                    );
-                }
-                snapshot.last_update = now;
-            })
-            .or_insert_with(|| {
-                let mut client = HashMap::with_capacity(attributes.client_attributes.len());
-                let mut shared = HashMap::with_capacity(attributes.shared_attributes.len());
-                let mut server = HashMap::with_capacity(attributes.server_attributes.len());
-                let mut point_key_by_id = HashMap::with_capacity(
-                    (attributes.client_attributes.len()
-                        + attributes.shared_attributes.len()
-                        + attributes.server_attributes.len())
-                    .saturating_mul(2),
-                );
-                for pv in attributes.client_attributes.iter() {
-                    client.insert(pv.point_id, make_entry(now_ms, pv));
-                    point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                }
-                for pv in attributes.shared_attributes.iter() {
-                    shared.insert(pv.point_id, make_entry(now_ms, pv));
-                    point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                }
-                for pv in attributes.server_attributes.iter() {
-                    server.insert(pv.point_id, make_entry(now_ms, pv));
-                    point_key_by_id.insert(pv.point_id, Arc::clone(&pv.point_key));
-                }
-                DeviceDataSnapshot {
-                    device_id,
-                    device_name: Arc::<str>::from(attributes.device_name.as_str()),
-                    telemetry: HashMap::new(),
-                    client_attributes: client,
-                    shared_attributes: shared,
-                    server_attributes: server,
-                    point_key_by_id,
-                    last_update: now,
-                }
+            let (client_attributes, mut revisions) = snapshot_values(
+                &self.client_attributes,
+                SnapshotScope::ClientAttribute,
+                report_type,
+            );
+            let (shared_attributes, shared_revisions) = snapshot_values(
+                &self.shared_attributes,
+                SnapshotScope::SharedAttribute,
+                report_type,
+            );
+            let (server_attributes, server_revisions) = snapshot_values(
+                &self.server_attributes,
+                SnapshotScope::ServerAttribute,
+                report_type,
+            );
+            revisions.extend(shared_revisions);
+            revisions.extend(server_revisions);
+            output.push(SnapshotDispatch {
+                data: Arc::new(NorthwardData::Attributes(AttributeData {
+                    device_id: self.device_id,
+                    device_name: self.device_name.to_string(),
+                    timestamp: self.last_update,
+                    client_attributes,
+                    shared_attributes,
+                    server_attributes,
+                })),
+                revisions,
             });
-        true
+        }
+        output
+    }
+}
+
+fn snapshot_values(
+    entries: &HashMap<i32, PointSnapshotEntry>,
+    scope: SnapshotScope,
+    report_type: ReportType,
+) -> (Vec<PointSample>, Vec<SnapshotRevision>) {
+    let mut values = Vec::with_capacity(entries.len());
+    let mut revisions = Vec::with_capacity(entries.len());
+    for (point_id, entry) in entries {
+        values.push(entry.sample.clone());
+        revisions.push(SnapshotRevision {
+            scope,
+            point_id: *point_id,
+            revision: entry.revision,
+            observation_revision: if matches!(report_type, ReportType::Always) {
+                entry.observation_revision
+            } else {
+                0
+            },
+        });
+    }
+    (values, revisions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceDataSnapshot, PointSnapshotEntry, SampleRejection};
+    use chrono::{Duration, Utc};
+    use ng_gateway_sdk::{
+        sample::{time::SourceTimeStatus, Freshness, PointSample, QualityValidity},
+        southward::types::ReportType,
+        value::NGValue,
+    };
+    use std::sync::Arc;
+
+    fn sample() -> PointSample {
+        let mut sample =
+            PointSample::observed(7, Arc::from("position"), NGValue::Boolean(true), Utc::now());
+        sample.source_quality.validity = QualityValidity::Good;
+        sample.origin.config_epoch = Some(1);
+        sample.origin.session_epoch = Some(2);
+        sample.origin.source_epoch = Some(3);
+        sample.origin.source_id = Some(Arc::from("rcb-a"));
+        sample
+    }
+
+    #[test]
+    fn steady_value_refreshes_receipt_without_creating_change() -> Result<(), SampleRejection> {
+        let first = sample();
+        let mut entry = PointSnapshotEntry::new(first.clone(), 10);
+        let mut next = first;
+        next.received_time = next.received_time.map(|time| time + Duration::seconds(1));
+        assert!(!entry.apply(&next, 1010)?);
+        assert_eq!(entry.last_observed_ms, 1010);
+        assert_eq!(entry.revision, 1);
+        assert_eq!(entry.sample.received_time, next.received_time);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_quality_and_freshness_are_visible_without_changing_value(
+    ) -> Result<(), SampleRejection> {
+        let mut first = sample();
+        first.source_time = Some(Utc::now() - Duration::seconds(1));
+        first.source_time_status = SourceTimeStatus::Provided;
+        let mut entry = PointSnapshotEntry::new(first.clone(), 10);
+        let mut invalid = first.clone();
+        invalid.source_quality.validity = QualityValidity::Invalid;
+        assert!(entry.apply(&invalid, 20)?);
+        let stale = invalid.with_freshness(Freshness::Stale, Utc::now());
+        assert!(entry.apply(&stale, 30)?);
+        assert_eq!(entry.revision, 3);
+        assert_eq!(entry.last_observed_ms, 20);
+        assert_eq!(entry.sample.value, first.value);
+        assert_eq!(entry.sample.source_time, first.source_time);
+        assert_eq!(
+            entry.sample.source_quality.validity,
+            QualityValidity::Invalid
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn old_sessions_and_competing_sources_do_not_replace_state() {
+        let first = sample();
+        let mut entry = PointSnapshotEntry::new(first.clone(), 10);
+        let mut old = first.clone();
+        old.origin.session_epoch = Some(1);
+        assert_eq!(
+            entry.apply(&old, 20),
+            Err(SampleRejection::ObsoleteGeneration)
+        );
+        old = first.clone();
+        old.origin.source_id = Some(Arc::from("rcb-b"));
+        assert_eq!(
+            entry.apply(&old, 20),
+            Err(SampleRejection::ConflictingSource)
+        );
+        assert_eq!(entry.sample, first);
+    }
+
+    #[test]
+    fn snapshot_revision_is_captured_with_its_value() -> Result<(), SampleRejection> {
+        let first = sample();
+        let mut snapshot = DeviceDataSnapshot::new(1, "device", Utc::now());
+        snapshot
+            .telemetry
+            .insert(7, PointSnapshotEntry::new(first.clone(), 1));
+        let dispatched = snapshot.dispatches(ReportType::Change);
+        assert_eq!(dispatched[0].revisions[0].revision, 1);
+        assert_eq!(dispatched[0].revisions[0].observation_revision, 0);
+        let mut invalid = first;
+        invalid.source_quality.validity = QualityValidity::Invalid;
+        let entry = snapshot
+            .telemetry
+            .get_mut(&7)
+            .ok_or(SampleRejection::RevisionExhausted)?;
+        assert!(entry.apply(&invalid, 2)?);
+        assert_eq!(dispatched[0].revisions[0].revision, 1);
+        let next = snapshot.dispatches(ReportType::Always);
+        assert_eq!(next[0].revisions[0].revision, 2);
+        assert_eq!(next[0].revisions[0].observation_revision, 2);
+        Ok(())
     }
 }

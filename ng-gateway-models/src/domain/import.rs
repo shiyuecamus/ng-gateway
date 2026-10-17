@@ -1,4 +1,4 @@
-use ng_gateway_sdk::{FieldError, ValidatedRow};
+use ng_gateway_sdk::ui_schema::{FieldError, ValidatedRow};
 use serde::Serialize;
 use std::collections::HashMap;
 use validator::Validate;

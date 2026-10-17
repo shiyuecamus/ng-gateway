@@ -9,17 +9,23 @@
 //! - State subscription is the single authoritative `watch<Arc<ConnectionState>>`.
 
 use super::super::{
-    supervision::{Connector, SupervisorHandle, SupervisorLoop},
-    CollectItem, CollectionGroupKey, CollectorConcurrencyProfile, ConnectionState, Driver,
-    DriverError, DriverResult, ExecuteResult, NGValue, NorthwardData, RuntimeAction, RuntimeDelta,
-    RuntimeDevice, RuntimeParameter, RuntimePoint, WriteResult,
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
+    control_binding::{ControlBinding, PhysicalAuthorityId},
+    error::{DriverError, DriverResult},
+    southward::{
+        concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey, Driver,
+        RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorHandle, SupervisorLoop},
+        state::ConnectionState,
+    },
+    value::NGValue,
 };
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::{mem, sync::Arc};
 use tokio::sync::{watch, Mutex};
 
 /// Data-plane handle contract for supervised southward drivers.
@@ -28,6 +34,12 @@ use tokio::sync::{watch, Mutex};
 /// Implementations should keep methods efficient and avoid allocations where possible.
 #[async_trait]
 pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
+    /// Resolve every physical claim in the exact validated write plan without I/O.
+    fn resolve_control_binding(
+        &self,
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding>;
     /// Return collection group key (must be fast and allocation-free).
     fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
         let _ = device;
@@ -43,27 +55,27 @@ pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
         CollectorConcurrencyProfile::serial()
     }
 
-    async fn collect_data(&self, items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>>;
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: crate::collection::CollectionContext,
+    ) -> DriverResult<crate::collection::CollectionOutcome>;
 
     async fn execute_action(
         &self,
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult>;
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome>;
 
     async fn write_point(
         &self,
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult>;
-
-    async fn apply_runtime_delta(&self, delta: RuntimeDelta) -> DriverResult<()> {
-        let _ = delta;
-        Ok(())
-    }
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome>;
 }
 
 impl_downcast!(sync SouthwardHandle);
@@ -77,13 +89,18 @@ where
     C::Handle: SouthwardHandle,
 {
     supervisor: Arc<SupervisorLoop<C>>,
-    started: AtomicBool,
-    handle: Mutex<Option<SupervisorHandle>>,
+    lifecycle: Mutex<DriverLifecycle>,
     /// Default concurrency profile before the handle becomes available.
     ///
     /// This is used by the ABI runtime adapter and the Collector to size semaphores
     /// before the first successful connect publishes the handle.
     concurrency_profile_default: CollectorConcurrencyProfile,
+}
+
+enum DriverLifecycle {
+    Idle,
+    Running(SupervisorHandle),
+    Stopped(Option<SupervisorHandle>),
 }
 
 impl<C> SupervisedDriver<C>
@@ -105,8 +122,7 @@ where
     ) -> Self {
         Self {
             supervisor: Arc::new(supervisor),
-            started: AtomicBool::new(false),
-            handle: Mutex::new(None),
+            lifecycle: Mutex::new(DriverLifecycle::Idle),
             concurrency_profile_default,
         }
     }
@@ -125,24 +141,60 @@ where
     C: Connector,
     C::Handle: SouthwardHandle,
 {
-    #[inline]
+    async fn invoke_capability(
+        &self,
+        capability_id: &str,
+        request: bytes::Bytes,
+        context: crate::southward::capability::Context,
+    ) -> DriverResult<crate::southward::capability::Reply> {
+        self.supervisor
+            .invoke_driver_capability(capability_id, request, context)
+            .await
+    }
+
+    fn resolve_control_binding(
+        &self,
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        self.load_handle()?
+            .resolve_control_binding(authority_id, request)
+    }
     async fn start(&self) -> DriverResult<()> {
-        if self
-            .started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(());
+        let mut lifecycle = self.lifecycle.lock().await;
+        match &*lifecycle {
+            DriverLifecycle::Running(_) => return Ok(()),
+            DriverLifecycle::Stopped(_) => {
+                return Err(DriverError::InvalidStateError("Stopped driver cannot be restarted; create a new instance after confirmed cleanup".into()));
+            }
+            DriverLifecycle::Idle => {}
         }
-        let h = Arc::clone(&self.supervisor).start();
-        *self.handle.lock().await = Some(h);
+        *lifecycle = DriverLifecycle::Running(Arc::clone(&self.supervisor).start());
         Ok(())
     }
 
-    #[inline]
     async fn stop(&self) -> DriverResult<()> {
-        if let Some(h) = self.handle.lock().await.take() {
-            h.stop();
+        let mut lifecycle = self.lifecycle.lock().await;
+        if !matches!(&*lifecycle, DriverLifecycle::Stopped(_)) {
+            let previous = mem::replace(&mut *lifecycle, DriverLifecycle::Stopped(None));
+            if let DriverLifecycle::Running(handle) = previous {
+                *lifecycle = DriverLifecycle::Stopped(Some(handle));
+            }
+        }
+        if let DriverLifecycle::Stopped(Some(handle)) = &*lifecycle {
+            handle
+                .stop()
+                .await
+                .map_err(|error| DriverError::ShutdownIncomplete {
+                    reason: error.to_string(),
+                })?;
+        } else {
+            self.supervisor
+                .shutdown_connector()
+                .await
+                .map_err(|error| DriverError::ShutdownIncomplete {
+                    reason: error.to_string(),
+                })?;
         }
         Ok(())
     }
@@ -163,9 +215,16 @@ where
     }
 
     #[inline]
-    async fn collect_data(&self, items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>> {
-        let h = self.load_handle()?;
-        h.collect_data(items).await
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: crate::collection::CollectionContext,
+    ) -> DriverResult<crate::collection::CollectionOutcome> {
+        let h = self
+            .supervisor
+            .load_handle_at_generation(context.identity().generation)
+            .ok_or(DriverError::ServiceUnavailable)?;
+        h.collect_data(items, context).await
     }
 
     #[inline]
@@ -174,9 +233,18 @@ where
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult> {
-        let h = self.load_handle()?;
-        h.execute_action(device, action, parameters).await
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let h = self
+            .supervisor
+            .load_handle_at_generation(context.target().generation)
+            .ok_or_else(|| {
+                DriverError::InvalidStateError(
+                    "control association generation is no longer active".into(),
+                )
+            })?;
+        context.remaining()?;
+        h.execute_action(device, action, parameters, context).await
     }
 
     #[inline]
@@ -185,20 +253,22 @@ where
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult> {
-        let h = self.load_handle()?;
-        h.write_point(device, point, value, timeout_ms).await
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let h = self
+            .supervisor
+            .load_handle_at_generation(context.target().generation)
+            .ok_or_else(|| {
+                DriverError::InvalidStateError(
+                    "control association generation is no longer active".into(),
+                )
+            })?;
+        context.remaining()?;
+        h.write_point(device, point, value, context).await
     }
 
     #[inline]
     fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
         self.supervisor.subscribe_state()
-    }
-
-    #[inline]
-    async fn apply_runtime_delta(&self, delta: RuntimeDelta) -> DriverResult<()> {
-        let h = self.load_handle()?;
-        h.apply_runtime_delta(delta).await
     }
 }

@@ -1,0 +1,138 @@
+//! The sole database baseline for a fresh gateway installation.
+
+mod auth;
+mod base;
+mod channel;
+mod control;
+mod discovery;
+mod engineering;
+mod revocation;
+
+use rand::{rngs::SysRng, TryRng};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, Statement,
+    TransactionTrait,
+};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+const BOOT_NAME: &str = "boot";
+
+/// Initialize an empty SQLite database or verify an existing boot database.
+/// Any older schema or changed build identity requires a fresh database.
+pub async fn initialize(db: &DatabaseConnection) -> Result<(), DbErr> {
+    if db.get_database_backend() != DatabaseBackend::Sqlite {
+        return Err(DbErr::Custom("boot requires SQLite".into()));
+    }
+
+    let transaction = db.begin().await?;
+    let tables = transaction
+        .query_all(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        ))
+        .await?;
+    if !tables.is_empty() {
+        let has_marker = tables
+            .iter()
+            .any(|row| row.try_get::<String>("", "name").as_deref() == Ok("gateway_boot"));
+        if !has_marker {
+            return Err(DbErr::Custom(
+                "database is not a boot installation; create a fresh database".into(),
+            ));
+        }
+        verify_existing(&transaction).await?;
+        transaction.commit().await?;
+        return Ok(());
+    }
+
+    base::create_tables(&transaction).await?;
+    base::create_indexes(&transaction).await?;
+    channel::create(&transaction).await?;
+    control::create(&transaction).await?;
+    discovery::create(&transaction).await?;
+    engineering::create(&transaction).await?;
+    revocation::create(&transaction).await?;
+    base::create_updated_at_triggers(&transaction).await?;
+    base::seed_data(&transaction).await?;
+    auth::create(&transaction).await?;
+
+    transaction
+        .execute(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "CREATE TABLE gateway_boot (name TEXT PRIMARY KEY NOT NULL CHECK(name='boot'), installation_id TEXT NOT NULL CHECK(length(installation_id)=36), build_id TEXT NOT NULL CHECK(length(build_id)=64), schema_hash TEXT NOT NULL CHECK(length(schema_hash)=64), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        ))
+        .await?;
+    let schema_hash = schema_hash(&transaction).await?;
+    transaction
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT INTO gateway_boot(name,installation_id,build_id,schema_hash) VALUES(?,?,?,?)",
+            [
+                BOOT_NAME.into(),
+                new_installation_id()?.to_string().into(),
+                ng_gateway_sdk::sdk::SDK_BUILD_ID.into(),
+                schema_hash.into(),
+            ],
+        ))
+        .await?;
+    transaction.commit().await
+}
+
+async fn verify_existing(db: &DatabaseTransaction) -> Result<(), DbErr> {
+    let rows = db
+        .query_all(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT name,installation_id,build_id,schema_hash FROM gateway_boot",
+        ))
+        .await?;
+    if rows.len() != 1 {
+        return Err(DbErr::Custom("boot marker is missing or invalid".into()));
+    }
+    let row = &rows[0];
+    let installation_id = row.try_get::<String>("", "installation_id")?;
+    if !Uuid::parse_str(&installation_id).is_ok_and(|id| !id.is_nil()) {
+        return Err(DbErr::Custom(
+            "boot installation identity is invalid".into(),
+        ));
+    }
+    if row.try_get::<String>("", "name")? != BOOT_NAME
+        || row.try_get::<String>("", "build_id")? != ng_gateway_sdk::sdk::SDK_BUILD_ID
+        || row.try_get::<String>("", "schema_hash")? != schema_hash(db).await?
+    {
+        return Err(DbErr::Custom(
+            "boot database does not match this executable; create a fresh database".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn new_installation_id() -> Result<Uuid, DbErr> {
+    let mut bytes = [0u8; 16];
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| DbErr::Custom("operating-system entropy is unavailable".into()))?;
+    Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
+}
+
+async fn schema_hash(db: &DatabaseTransaction) -> Result<String, DbErr> {
+    let objects = db
+        .query_all(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name",
+        ))
+        .await?;
+    let mut digest = Sha256::new();
+    for object in objects {
+        for column in ["type", "name", "tbl_name", "sql"] {
+            let value: Option<String> = object.try_get("", column)?;
+            let bytes = value.as_deref().unwrap_or("").as_bytes();
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests;

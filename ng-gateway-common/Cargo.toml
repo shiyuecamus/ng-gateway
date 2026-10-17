@@ -24,7 +24,7 @@ workspace = true
 [dependencies.ng-gateway-models]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "0.1"
+version = "=0.0.0-boot"
 [dependencies.ng-gateway-macros]
 workspace = true
 [dependencies.ng-gateway-utils]
@@ -72,8 +72,6 @@ workspace = true
 workspace = true
 
 # Casbin
-[dependencies.casbin]
-workspace = true
 
 # Lazy Initialization
 [dependencies.once_cell]

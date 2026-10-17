@@ -5,7 +5,7 @@
 //! - **Decoupled**: the core loop does not depend on tracing/metrics crates directly.
 //! - **Safe**: implementations must never block the data-plane hot path.
 
-use super::{ConnectionState, FailureReport, RetryBudgetSnapshot};
+use super::state::{ConnectionState, FailureReport, RetryBudgetSnapshot};
 use std::{
     sync::{Arc, OnceLock},
     time::Duration,
@@ -57,13 +57,13 @@ pub struct NorthwardObserverLabels {
 pub trait ObserverFactory: Send + Sync + 'static {
     /// Create a southward observer for a specific channel instance.
     #[inline]
-    fn create_southward(&self, _labels: SouthwardObserverLabels) -> Arc<dyn Observer> {
+    fn create_southward(&self, _: SouthwardObserverLabels) -> Arc<dyn Observer> {
         noop_observer_arc()
     }
 
     /// Create a northward observer for a specific app instance.
     #[inline]
-    fn create_northward(&self, _labels: NorthwardObserverLabels) -> Arc<dyn Observer> {
+    fn create_northward(&self, _: NorthwardObserverLabels) -> Arc<dyn Observer> {
         noop_observer_arc()
     }
 }
@@ -74,13 +74,13 @@ pub struct NoopObserver;
 
 impl Observer for NoopObserver {
     #[inline]
-    fn on_state(&self, _state: &ConnectionState) {}
+    fn on_state(&self, _: &ConnectionState) {}
 
     #[inline]
-    fn on_failure(&self, _report: &FailureReport) {}
+    fn on_failure(&self, _: &FailureReport) {}
 
     #[inline]
-    fn on_backoff(&self, _delay: Duration, _budget: &RetryBudgetSnapshot) {}
+    fn on_backoff(&self, _: Duration, _: &RetryBudgetSnapshot) {}
 }
 
 /// A no-op observer factory for tests/offline tools.

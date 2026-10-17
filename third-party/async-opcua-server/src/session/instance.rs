@@ -1,16 +1,19 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use arc_swap::ArcSwap;
 use tracing::error;
 
-use super::continuation_points::ContinuationPoint;
-use super::manager::next_session_id;
-use crate::authenticator::UserToken;
-use crate::identity_token::IdentityToken;
-use crate::info::ServerInfo;
-use crate::node_manager::{BrowseContinuationPoint, QueryContinuationPoint};
+use super::{continuation_points::ContinuationPoint, manager::next_session_id};
+use crate::{
+    authenticator::UserToken,
+    identity_token::IdentityToken,
+    info::ServerInfo,
+    node_manager::{BrowseContinuationPoint, QueryContinuationPoint},
+};
 use opcua_crypto::X509;
 use opcua_types::{
     ApplicationDescription, ByteString, MessageSecurityMode, NodeId, StatusCode, UAString,

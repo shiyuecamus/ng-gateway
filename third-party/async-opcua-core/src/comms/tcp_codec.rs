@@ -46,11 +46,46 @@ pub enum Message {
     ReverseHello(ReverseHelloMessage),
 }
 
+#[cfg(test)]
+#[path = "tcp_codec_admission_tests.rs"]
+mod admission_tests;
+
 /// Implements a tokio codec that as close as possible, allows incoming data to be transformed into
 /// OPC UA message chunks with no intermediate buffers. Chunks are subsequently transformed into
 /// messages so there is still some buffers within message chunks, but not at the raw socket level.
 pub struct TcpCodec {
+    /// Scalar/recursive decode limits with max_message_size normalized to the
+    /// finite wire-frame ceiling; complete Message bodies belong to transport.
     decoding_options: DecodingOptions,
+}
+
+/// A finite UACP wire-frame ceiling taken from the receiver's buffer contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSizeLimit(u32);
+
+impl TryFrom<u32> for FrameSizeLimit {
+    type Error = StatusCode;
+
+    fn try_from(bytes: u32) -> Result<Self, Self::Error> {
+        if bytes < MESSAGE_HEADER_LEN as u32 {
+            return Err(StatusCode::BadOutOfRange);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl TryFrom<usize> for FrameSizeLimit {
+    type Error = StatusCode;
+
+    fn try_from(bytes: usize) -> Result<Self, Self::Error> {
+        Self::try_from(u32::try_from(bytes).map_err(|_| StatusCode::BadOutOfRange)?)
+    }
+}
+
+impl From<FrameSizeLimit> for usize {
+    fn from(limit: FrameSizeLimit) -> Self {
+        limit.0 as usize
+    }
 }
 
 impl Decoder for TcpCodec {
@@ -58,7 +93,7 @@ impl Decoder for TcpCodec {
     type Error = io::Error;
 
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if buf.len() > MESSAGE_HEADER_LEN {
+        if buf.len() >= MESSAGE_HEADER_LEN {
             // Every OPC UA message has at least 8 bytes of header to be read to see what follows
 
             // Get the message header
@@ -71,6 +106,26 @@ impl Decoder for TcpCodec {
             // the message. The buffer needs to have at least that amount of bytes in it for the
             // whole message to be extracted.
             let message_size = message_header.message_size as usize;
+            if message_header.message_type == MessageType::Invalid {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    StatusCode::BadTcpMessageTypeInvalid,
+                ));
+            }
+            if message_size < MESSAGE_HEADER_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    StatusCode::BadDecodingError,
+                ));
+            }
+            // Reject the fixed header before FramedRead waits for or grows its
+            // buffer toward the advertised body, including during HEL/ACK/RHE.
+            if message_size > self.decoding_options.max_message_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    StatusCode::BadTcpMessageTooLarge,
+                ));
+            }
             if buf.len() >= message_size {
                 // Extract the message bytes from the buffer & decode them into a message
                 let mut buf = buf.split_to(message_size);
@@ -106,10 +161,21 @@ impl Encoder<Message> for TcpCodec {
 }
 
 impl TcpCodec {
-    /// Constructs a new TcpCodec. The abort flag is set to terminate the codec even while it is
-    /// waiting for a frame to arrive.
-    pub fn new(decoding_options: DecodingOptions) -> TcpCodec {
+    /// Construct a codec with an explicit finite receive-frame contract.
+    ///
+    /// The chunk decoder uses the wire-frame ceiling. The unencrypted Message
+    /// body limit is independently enforced by the transport assembling chunks.
+    pub fn new(mut decoding_options: DecodingOptions, frame_limit: FrameSizeLimit) -> TcpCodec {
+        decoding_options.max_message_size = frame_limit.into();
         TcpCodec { decoding_options }
+    }
+
+    /// Narrow the initial receive contract after HEL/ACK without ever widening it.
+    pub fn restrict_frame_size(&mut self, frame_limit: FrameSizeLimit) {
+        self.decoding_options.max_message_size = self
+            .decoding_options
+            .max_message_size
+            .min(frame_limit.into());
     }
 
     // Writes the encodable thing into the buffer.

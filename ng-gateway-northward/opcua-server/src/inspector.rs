@@ -1,7 +1,7 @@
 //! OPC UA Server runtime capability inspector.
 //!
 //! # Role
-//! The inspector is the connector-owned implementation of the `inspector:v1`
+//! The inspector is the connector-owned implementation of the `inspector:boot`
 //! capability defined in `ng_gateway_sdk::northward::opcua_server`. It stitches
 //! together three orthogonal sources to produce a self-contained, host-readable
 //! snapshot:
@@ -32,11 +32,11 @@ use crate::{
     publication::{RuntimePublication, RuntimeSubscriber},
 };
 use ng_gateway_sdk::{
-    northward::opcua_server::{
-        InspectorRequestV1, InspectorResponseV1, MaterializedNode, OpcuaServerCertSummary,
-        OpcuaServerRuntimeSnapshot,
+    error::{NorthwardError, NorthwardResult},
+    northward::{
+        opcua_server::{MaterializedNode, OpcuaServerCertSummary, OpcuaServerRuntimeSnapshot},
+        runtime_api::NorthwardRuntimeApi,
     },
-    NorthwardError, NorthwardResult, NorthwardRuntimeApi,
 };
 use std::sync::Arc;
 use tracing::warn;
@@ -68,7 +68,7 @@ impl FallbackPublication {
     }
 }
 
-/// Connector-owned inspector for the `inspector:v1` capability.
+/// Connector-owned inspector for the `inspector:boot` capability.
 ///
 /// Holds only `Arc` clones; safe to share across tasks.
 pub struct OpcuaServerInspector {
@@ -94,19 +94,14 @@ impl OpcuaServerInspector {
         }
     }
 
-    /// Decode the typed request, dispatch the handler, and re-encode the response.
+    /// The inspector capability has one operation and accepts no request payload.
     pub async fn handle(&self, request: serde_json::Value) -> NorthwardResult<serde_json::Value> {
-        let req: InspectorRequestV1 =
-            serde_json::from_value(request).map_err(|e| NorthwardError::ValidationFailed {
-                reason: format!("invalid OPC UA Server inspector request: {e}"),
-            })?;
-
-        match req {
-            InspectorRequestV1::Snapshot => {
-                let response = InspectorResponseV1::Snapshot(self.snapshot());
-                serde_json::to_value(response).map_err(Into::into)
-            }
+        if !request.is_null() {
+            return Err(NorthwardError::ValidationFailed {
+                reason: "OPC UA Server inspector requires a null request".into(),
+            });
         }
+        serde_json::to_value(self.snapshot()).map_err(Into::into)
     }
 
     /// Build a self-contained snapshot. All OPC UA-specific derivations happen
@@ -123,7 +118,8 @@ impl OpcuaServerInspector {
             product_uri: self.config.product_uri.clone(),
             bind_addr,
             advertised_endpoints,
-            cert_summary: cert_summary.map(cert_summary_to_dto),
+            cert_summary: cert_summary
+                .map(|summary| summary.refreshed(self.config.cert_expiry_warn_days).into()),
             materialized,
         }
     }
@@ -214,17 +210,19 @@ impl OpcuaServerInspector {
     }
 }
 
-fn cert_summary_to_dto(s: CertSummary) -> OpcuaServerCertSummary {
-    OpcuaServerCertSummary {
-        thumbprint_hex: s.thumbprint_hex,
-        common_name: s.common_name,
-        san_uri: s.san_uri,
-        san_hostnames: s.san_hostnames,
-        san_ips: s.san_ips,
-        not_before: s.not_before,
-        not_after: s.not_after,
-        days_to_expiry: s.days_to_expiry,
-        health: s.health.to_string(),
+impl From<CertSummary> for OpcuaServerCertSummary {
+    fn from(s: CertSummary) -> Self {
+        Self {
+            thumbprint_hex: s.thumbprint_hex,
+            common_name: s.common_name,
+            san_uri: s.san_uri,
+            san_hostnames: s.san_hostnames,
+            san_ips: s.san_ips,
+            not_before: s.not_before,
+            not_after: s.not_after,
+            days_to_expiry: s.days_to_expiry,
+            health: s.health.to_string(),
+        }
     }
 }
 
@@ -234,8 +232,14 @@ mod tests {
     use crate::publication::{channel, RuntimePublicationGuard};
     use async_trait::async_trait;
     use ng_gateway_sdk::{
-        northward::opcua_server::CAPABILITY_INSPECTOR_V1, AccessMode, DataPointType, DataType,
-        PointMeta, RuntimeDelta, Transform,
+        northward::{
+            model::PointMeta, opcua_server::CAPABILITY_INSPECTOR_BOOT, runtime_api::ScopeChange,
+        },
+        southward::{
+            types::{AccessMode, DataPointType, DataType},
+            RuntimeDelta,
+        },
+        transform::Transform,
     };
     use opcua::types::NodeId;
     use serde_json::json;
@@ -284,6 +288,10 @@ mod tests {
 
         fn list_point_meta(&self) -> Vec<Arc<PointMeta>> {
             self.points.iter().map(|e| Arc::clone(e.value())).collect()
+        }
+
+        fn subscribe_scope_changes(&self) -> broadcast::Receiver<ScopeChange> {
+            broadcast::channel(1).1
         }
     }
 
@@ -337,11 +345,10 @@ mod tests {
             OpcuaServerInspector::new(Arc::clone(&cfg), runtime, Arc::clone(&cache), rx);
 
         let resp = inspector
-            .handle(json!({"op": "snapshot"}))
+            .handle(serde_json::Value::Null)
             .await
             .expect("snapshot");
-        let parsed: InspectorResponseV1 = serde_json::from_value(resp).unwrap();
-        let InspectorResponseV1::Snapshot(snap) = parsed;
+        let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         assert_eq!(snap.namespace_index, 1);
         assert_eq!(snap.bind_addr, "0.0.0.0:14840");
         assert_eq!(
@@ -379,9 +386,8 @@ mod tests {
         );
 
         let inspector = OpcuaServerInspector::new(Arc::clone(&cfg), runtime, cache, rx);
-        let resp = inspector.handle(json!({"op": "snapshot"})).await.unwrap();
-        let parsed: InspectorResponseV1 = serde_json::from_value(resp).unwrap();
-        let InspectorResponseV1::Snapshot(snap) = parsed;
+        let resp = inspector.handle(serde_json::Value::Null).await.unwrap();
+        let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         assert_eq!(snap.namespace_index, 7);
         assert_eq!(
             snap.advertised_endpoints,
@@ -399,9 +405,8 @@ mod tests {
         let (_publisher, rx) = channel();
 
         let inspector = OpcuaServerInspector::new(Arc::clone(&cfg), runtime, cache, rx);
-        let resp = inspector.handle(json!({"op": "snapshot"})).await.unwrap();
-        let parsed: InspectorResponseV1 = serde_json::from_value(resp).unwrap();
-        let InspectorResponseV1::Snapshot(snap) = parsed;
+        let resp = inspector.handle(serde_json::Value::Null).await.unwrap();
+        let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         assert!(snap.materialized.is_empty());
     }
 
@@ -420,8 +425,8 @@ mod tests {
         let (_publisher, rx) = channel();
 
         let inspector = OpcuaServerInspector::new(cfg, runtime, cache, rx);
-        let resp = inspector.handle(json!({"op": "snapshot"})).await.unwrap();
-        let InspectorResponseV1::Snapshot(snap) = serde_json::from_value(resp).unwrap();
+        let resp = inspector.handle(serde_json::Value::Null).await.unwrap();
+        let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         let rows: Vec<(String, String)> = snap
             .materialized
             .iter()
@@ -448,8 +453,8 @@ mod tests {
         let (_publisher, rx) = channel();
 
         let inspector = OpcuaServerInspector::new(cfg, runtime, cache, rx);
-        let resp = inspector.handle(json!({"op": "snapshot"})).await.unwrap();
-        let InspectorResponseV1::Snapshot(snap) = serde_json::from_value(resp).unwrap();
+        let resp = inspector.handle(serde_json::Value::Null).await.unwrap();
+        let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         let row = &snap.materialized[0];
         assert_eq!(row.node_id, "ns=1;s=通道一/1号温湿度计/湿度");
         assert_eq!(
@@ -477,8 +482,8 @@ mod tests {
     }
 
     #[test]
-    fn capability_id_is_stable_uri_v1() {
-        assert!(CAPABILITY_INSPECTOR_V1.starts_with("ng:northward:opcua-server:inspector:"));
-        assert!(CAPABILITY_INSPECTOR_V1.ends_with(":v1"));
+    fn capability_id_uses_boot_contract() {
+        assert!(CAPABILITY_INSPECTOR_BOOT.starts_with("ng:northward:opcua-server:inspector:"));
+        assert!(CAPABILITY_INSPECTOR_BOOT.ends_with(":boot"));
     }
 }

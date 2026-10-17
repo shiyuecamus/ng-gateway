@@ -4,39 +4,44 @@
 
 //! Provides server state information, such as status, configuration, running servers and so on.
 
-use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU16, AtomicU8, Ordering},
+    Arc,
+};
 
 use arc_swap::ArcSwap;
 use opcua_nodes::DefaultTypeTree;
 use tracing::{debug, error, warn};
 
-use crate::authenticator::{user_pass_security_policy_id, Password};
-use crate::diagnostics::{ServerDiagnostics, ServerDiagnosticsSummary};
-use crate::node_manager::TypeTreeForUser;
-use opcua_core::comms::url::{hostname_from_url, url_matches_except_host};
-use opcua_core::handle::AtomicHandle;
-use opcua_core::sync::RwLock;
+use crate::{
+    authenticator::{user_pass_security_policy_id, Password},
+    diagnostics::{ServerDiagnostics, ServerDiagnosticsSummary},
+    node_manager::TypeTreeForUser,
+};
+use opcua_core::{
+    comms::url::{hostname_from_url, url_matches_except_host},
+    handle::AtomicHandle,
+    sync::RwLock,
+};
 use opcua_crypto::{
     legacy_decrypt_secret, verify_x509_identity_token, PrivateKey, SecurityPolicy, X509,
 };
 use opcua_types::{
     profiles, status_code::StatusCode, ActivateSessionRequest, AnonymousIdentityToken,
-    ApplicationDescription, ApplicationType, EndpointDescription, RegisteredServer,
-    ServerState as ServerStateType, SignatureData, UserNameIdentityToken, UserTokenType,
-    X509IdentityToken,
-};
-use opcua_types::{
-    ByteString, ContextOwned, DateTime, DecodingOptions, Error, ExtensionObject,
-    IssuedIdentityToken, LocalizedText, MessageSecurityMode, NamespaceMap, TypeLoader,
-    TypeLoaderCollection, UAString,
+    ApplicationDescription, ApplicationType, ByteString, ContextOwned, DateTime, DecodingOptions,
+    EndpointDescription, Error, ExtensionObject, IssuedIdentityToken, LocalizedText,
+    MessageSecurityMode, NamespaceMap, RegisteredServer, ServerState as ServerStateType,
+    SignatureData, TypeLoader, TypeLoaderCollection, UAString, UserNameIdentityToken,
+    UserTokenType, X509IdentityToken,
 };
 
 use crate::config::{ServerConfig, ServerEndpoint};
 
-use super::authenticator::{AuthManager, UserToken};
-use super::identity_token::{IdentityToken, POLICY_ID_ANONYMOUS, POLICY_ID_X509};
-use super::{OperationalLimits, ServerCapabilities, ANONYMOUS_USER_TOKEN_ID};
+use super::{
+    authenticator::{AuthManager, UserToken},
+    identity_token::{IdentityToken, POLICY_ID_ANONYMOUS, POLICY_ID_X509},
+    OperationalLimits, ServerCapabilities, ANONYMOUS_USER_TOKEN_ID,
+};
 
 /// Server state is any configuration associated with the server as a whole that individual sessions might
 /// be interested in.

@@ -1,9 +1,12 @@
 use ng_gateway_sdk::{
-    ui_text, DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, Union, UnionCase,
+    ui_schema::{
+        DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, Union, UnionCase,
+    },
+    ui_text,
 };
 use serde_json::json;
 
-use crate::protocol::frame::CpuType;
+use crate::types::CpuType;
 
 /// Build static metadata once to be embedded as JSON for the gateway UI/config
 pub(super) fn build_metadata() -> DriverSchemas {
@@ -255,7 +258,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 order: Some(6),
                 ui: None,
                 rules: Some(Rules {
-                    min: Some(RuleValue::Value(128.0)),
+                    min: Some(RuleValue::Value(240.0)),
                     max: Some(RuleValue::Value(8192.0)),
                     ..Default::default()
                 }),

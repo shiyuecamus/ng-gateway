@@ -1,10 +1,10 @@
 //! Router module for handling all API routes
 
+pub mod boot;
 pub mod public;
-pub mod v1;
 
 use actix_web::web;
-use ng_gateway_common::casbin::NGPermChecker;
+use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, NGResult};
 use ng_gateway_models::PermChecker;
 use std::sync::Arc;
@@ -14,14 +14,14 @@ use crate::validation::EntityValidator;
 
 /// Configure all routes
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.configure(v1::configure_v1_routes);
+    cfg.configure(boot::configure_boot_routes);
 }
 
 /// Configure public root routes (mounted outside `/api` router prefix).
 ///
 /// # Notes
 /// These routes must be registered at the root scope (e.g. `/favicon.ico`) and
-/// therefore cannot live under `v1` which is mounted under the API router prefix.
+/// therefore cannot live under `boot` which is mounted under the API router prefix.
 pub fn configure_public_routes(cfg: &mut web::ServiceConfig) {
     cfg.configure(public::configure_public_routes);
 }
@@ -39,7 +39,7 @@ pub async fn init_rbac_rules(
         .downcast_ref::<NGPermChecker>()
         .ok_or(RBACError::Primitive)?;
 
-    v1::init_rbac_rules(router_prefix, checker).await?;
+    boot::init_rbac_rules(router_prefix, checker).await?;
 
     info!("All RBAC rules initialized successfully");
     Ok(())
@@ -56,7 +56,7 @@ pub async fn init_rbac_rules(
 #[instrument(name = "collect-validators", skip_all)]
 pub fn collect_additional_validators() -> Vec<Arc<dyn EntityValidator>> {
     let mut validators = Vec::new();
-    validators.extend(v1::collect_additional_validators());
+    validators.extend(boot::collect_additional_validators());
     info!("Collected {} additional validators", validators.len());
     validators
 }

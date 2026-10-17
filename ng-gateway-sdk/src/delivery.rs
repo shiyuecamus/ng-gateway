@@ -1,0 +1,168 @@
+//! Bounded admission and asynchronous northward delivery confirmation.
+
+use crate::{
+    error::{NorthwardError, NorthwardResult},
+    northward::NorthwardData,
+};
+use std::{io, sync::Arc, time::Instant};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+/// One immutable delivery attempt, owned by the host until confirmed.
+#[derive(Debug, Clone)]
+pub struct DeliveryRequest {
+    /// Host-generated identity correlating the attempt with pending revisions.
+    pub delivery_id: Uuid,
+    /// Immutable data selected for this attempt.
+    pub data: Arc<NorthwardData>,
+    /// Absolute deadline including admission and transport confirmation.
+    pub deadline: Instant,
+    /// Host-reserved upper bound for all encoded messages in this attempt.
+    pub max_payload_bytes: usize,
+}
+
+impl DeliveryRequest {
+    /// Check the canonical encoded size without allocating an encoded copy.
+    pub fn validate_json_budget(&self) -> NorthwardResult<usize> {
+        let mut counter = BudgetCounter {
+            written: 0,
+            limit: self.max_payload_bytes,
+        };
+        serde_json::to_writer(&mut counter, self.data.as_ref()).map_err(|error| {
+            NorthwardError::SerializationError {
+                reason: format!(
+                    "delivery exceeds its reserved JSON budget or cannot encode: {error}"
+                ),
+            }
+        })?;
+        Ok(counter.written)
+    }
+}
+
+struct BudgetCounter {
+    written: usize,
+    limit: usize,
+}
+
+impl io::Write for BudgetCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.written);
+        if bytes.len() > remaining {
+            return Err(io::Error::other("delivery byte budget exhausted"));
+        }
+        self.written += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The actual boundary reached by a delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryConfirmation {
+    /// The remote broker acknowledged every message in the attempt.
+    BrokerAcknowledged,
+    /// The local server applied the complete update to its address space.
+    AppliedLocally,
+    /// The sink configuration intentionally excludes this data class.
+    NotApplicable,
+}
+
+/// Terminal evidence for a delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryReceipt {
+    /// Identity of the confirmed attempt.
+    pub delivery_id: Uuid,
+    /// Evidence boundary; never an intermediate queue admission.
+    pub confirmation: DeliveryConfirmation,
+}
+
+/// A delivery did not reach a confirmed boundary; it may already have been sent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeliveryError {
+    /// The transport association ended before confirmation.
+    #[error("delivery session disconnected")]
+    Disconnected,
+    /// The absolute confirmation deadline elapsed.
+    #[error("delivery confirmation timed out")]
+    TimedOut,
+    /// A retryable native transport or applier failure.
+    #[error("transient delivery failure: {0}")]
+    Transient(String),
+    /// Configuration or encoding must change before retrying this delivery.
+    #[error("permanent delivery failure: {0}")]
+    Permanent(String),
+    /// The owner ended without producing a terminal receipt.
+    #[error("delivery completion cancelled")]
+    Cancelled,
+}
+
+/// Accepted admission with a separately awaited terminal result.
+#[derive(Debug)]
+pub struct DeliveryTicket {
+    /// Host-generated attempt identity.
+    pub delivery_id: Uuid,
+    completion: oneshot::Receiver<Result<DeliveryReceipt, DeliveryError>>,
+}
+
+impl DeliveryTicket {
+    /// Reserve the single completion slot before admitting work.
+    pub fn pair(delivery_id: Uuid) -> (Self, DeliveryCompletion) {
+        let (sender, completion) = oneshot::channel();
+        (
+            Self {
+                delivery_id,
+                completion,
+            },
+            DeliveryCompletion {
+                delivery_id,
+                sender,
+            },
+        )
+    }
+
+    /// Await terminal evidence independently of the submission mailbox.
+    pub async fn wait(self) -> Result<DeliveryReceipt, DeliveryError> {
+        self.completion
+            .await
+            .map_err(|_| DeliveryError::Cancelled)?
+    }
+}
+
+/// Single-use completion owner held by the native delivery/applier task.
+#[derive(Debug)]
+pub struct DeliveryCompletion {
+    delivery_id: Uuid,
+    sender: oneshot::Sender<Result<DeliveryReceipt, DeliveryError>>,
+}
+
+impl DeliveryCompletion {
+    /// Finish exactly once; a dropped receiver does not change the transport result.
+    pub fn complete(self, result: Result<DeliveryConfirmation, DeliveryError>) {
+        let receipt = result.map(|confirmation| DeliveryReceipt {
+            delivery_id: self.delivery_id,
+            confirmation,
+        });
+        let _ = self.sender.send(receipt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeliveryConfirmation, DeliveryError, DeliveryTicket};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn admission_is_not_confirmation_and_owner_loss_is_failure() {
+        let id = Uuid::new_v4();
+        let (ticket, completion) = DeliveryTicket::pair(id);
+        completion.complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+        let result = ticket.wait().await;
+        assert!(matches!(result, Ok(receipt) if receipt.delivery_id == id));
+        let (ticket, completion) = DeliveryTicket::pair(Uuid::new_v4());
+        drop(completion);
+        assert_eq!(ticket.wait().await, Err(DeliveryError::Cancelled));
+    }
+}

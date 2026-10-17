@@ -1,0 +1,76 @@
+{
+  "authority": "https://github.com/libplctag/libplctag",
+  "tag": "v2.7.2",
+  "commit": "7712ed7f1ee05ba0ebfca641b3f5c43da52a66ed",
+  "library_sha256": "7e96925e4e08b34a303555461b6f5f34bf2dfa6915f81cdba7492bf6acb895bd",
+  "capture_script_sha256": "034432533210f2ec798d69712c6d43227b9e19447347421bb3902696823e7533",
+  "read_requests": [
+    "Byte",
+    "Byte",
+    "Word",
+    "Word",
+    "ControlWord",
+    "ControlWord",
+    "Long",
+    "Long"
+  ],
+  "vectors": [
+    {
+      "tag": "Byte",
+      "bit": 2,
+      "width": 1,
+      "request": "4e03910442797465010004ff",
+      "set": true
+    },
+    {
+      "tag": "Byte",
+      "bit": 2,
+      "width": 1,
+      "request": "4e03910442797465010000fb",
+      "set": false
+    },
+    {
+      "tag": "Word",
+      "bit": 2,
+      "width": 2,
+      "request": "4e039104576f726402000400ffff",
+      "set": true
+    },
+    {
+      "tag": "Word",
+      "bit": 2,
+      "width": 2,
+      "request": "4e039104576f726402000000fbff",
+      "set": false
+    },
+    {
+      "tag": "ControlWord",
+      "bit": 2,
+      "width": 4,
+      "request": "4e07910b436f6e74726f6c576f726400040004000000ffffffff",
+      "set": true
+    },
+    {
+      "tag": "ControlWord",
+      "bit": 2,
+      "width": 4,
+      "request": "4e07910b436f6e74726f6c576f726400040000000000fbffffff",
+      "set": false
+    },
+    {
+      "tag": "Long",
+      "bit": 63,
+      "width": 8,
+      "request": "4e0391044c6f6e6708000000000000000080ffffffffffffffff",
+      "set": true
+    },
+    {
+      "tag": "Long",
+      "bit": 63,
+      "width": 8,
+      "request": "4e0391044c6f6e6708000000000000000000ffffffffffffff7f",
+      "set": false
+    }
+  ],
+  "scope": "Unmodified native client C RMW encoder; loopback responder supplies typed atomic profile and success status only; no hardware proof."
+}

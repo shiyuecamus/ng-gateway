@@ -7,20 +7,20 @@
 //! - Conversions MUST be deterministic.
 //! - Conversions MUST NOT perform any network or blocking I/O.
 
-use super::{
-    protocol::frame::{encode_address_from_str, parse_di_str},
-    types::{
-        parse_di_from_config, Dl645Action, Dl645Channel, Dl645Device, Dl645FunctionCode,
-        Dl645Parameter, Dl645Point,
-    },
+use super::types::{
+    parse_di_from_config, Dl645Action, Dl645Channel, Dl645Device, Dl645FunctionCode,
+    Dl645Parameter, Dl645Point,
 };
 use ng_gateway_sdk::{
-    supervision::converter::SouthwardModelConverter, ActionModel, ChannelModel, DeviceModel,
-    DriverError, DriverResult, PointModel, RuntimeAction, RuntimeChannel, RuntimeDevice,
-    RuntimePoint,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::{ActionModel, ChannelModel, DeviceModel, PointModel},
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::converter::SouthwardModelConverter,
 };
+use ng_proto_dlt645::{address::Address, di::Di};
 use std::sync::Arc;
-use tracing::info;
 
 /// Default model converter for the DL/T 645 driver.
 #[derive(Debug, Clone, Default)]
@@ -31,8 +31,6 @@ impl SouthwardModelConverter for Dl645Converter {
         &self,
         channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
-        info!("Converting DL/T 645 channel: {:?}", channel);
-
         Ok(Arc::new(Dl645Channel {
             id: channel.id,
             name: channel.name,
@@ -59,7 +57,7 @@ impl SouthwardModelConverter for Dl645Converter {
                 "Device address is required for DL/T 645 device".to_string(),
             ))?
             .to_string();
-        let address = encode_address_from_str(&address).map_err(|e| {
+        let address = address.parse::<Address>().map_err(|e| {
             DriverError::ConfigurationError(format!("Invalid DL/T 645 address {address}: {e}"))
         })?;
 
@@ -93,8 +91,9 @@ impl SouthwardModelConverter for Dl645Converter {
         let di = parse_di_from_config(&driver_config)?;
         let decimals = driver_config
             .get("decimals")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u8);
+            .map(|value| serde_json::from_value::<u8>(value.clone()))
+            .transpose()
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
 
         Ok(Arc::new(Dl645Point {
             id: point.id,
@@ -110,6 +109,17 @@ impl SouthwardModelConverter for Dl645Converter {
             transform: point.transform,
             di,
             decimals,
+            bcd_bytes: driver_config
+                .get("bcdBytes")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|error| DriverError::ConfigurationError(error.to_string()))?,
+            bcd_signed: driver_config
+                .get("bcdSigned")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|error| DriverError::ConfigurationError(error.to_string()))?
+                .unwrap_or(false),
         }))
     }
 
@@ -123,22 +133,25 @@ impl SouthwardModelConverter for Dl645Converter {
                     .get("di")
                     .and_then(|v| v.as_str())
                     .map(|v| {
-                        parse_di_str(v).ok_or(DriverError::ConfigurationError(format!(
-                            "Invalid DI for DL/T 645 parameter: {v}"
-                        )))
+                        v.parse::<Di>().map(|di| di.0).map_err(|_| {
+                            DriverError::ConfigurationError(format!(
+                                "Invalid DI for DL/T 645 parameter: {v}"
+                            ))
+                        })
                     })
                     .transpose()?;
                 let decimals = driver_config
                     .get("decimals")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u8);
+                    .map(|value| serde_json::from_value::<u8>(value.clone()))
+                    .transpose()
+                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
                 let function_code: Dl645FunctionCode = driver_config
                     .get("functionCode")
                     .ok_or(DriverError::ConfigurationError(
                         "Function code is required".into(),
                     ))?
                     .as_u64()
-                    .map(|x| x as u8)
+                    .and_then(|value| u8::try_from(value).ok())
                     .ok_or(DriverError::ConfigurationError(
                         "Function code must be a number".into(),
                     ))?
@@ -155,6 +168,17 @@ impl SouthwardModelConverter for Dl645Converter {
                     function_code,
                     di,
                     decimals,
+                    bcd_bytes: driver_config
+                        .get("bcdBytes")
+                        .map(|value| serde_json::from_value(value.clone()))
+                        .transpose()
+                        .map_err(|error| DriverError::ConfigurationError(error.to_string()))?,
+                    bcd_signed: driver_config
+                        .get("bcdSigned")
+                        .map(|value| serde_json::from_value(value.clone()))
+                        .transpose()
+                        .map_err(|error| DriverError::ConfigurationError(error.to_string()))?
+                        .unwrap_or(false),
                 })
             })
             .collect::<DriverResult<Vec<Dl645Parameter>>>()?;
@@ -164,7 +188,12 @@ impl SouthwardModelConverter for Dl645Converter {
             device_id: action.device_id,
             name: action.name,
             command: action.command,
-            input_parameters: inputs,
+            input_parameters: inputs
+                .into_iter()
+                .map(|parameter| {
+                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
+                })
+                .collect(),
         }))
     }
 }

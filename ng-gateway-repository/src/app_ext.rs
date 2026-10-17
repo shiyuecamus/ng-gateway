@@ -1,289 +1,223 @@
-use crate::get_db_connection;
-use ng_gateway_error::StorageResult;
-use ng_gateway_models::entities::prelude::*;
+//! Atomic extension writes and bounded SQLite snapshots owned by the host actor.
+use ng_gateway_models::entities::app_ext::{ActiveModel, Column, Entity};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect, Set,
+    sea_query::{Expr, OnConflict},
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QuerySelect, QueryTrait, Set, TransactionTrait,
 };
+use serde_json::Value;
 use std::collections::HashMap;
+use thiserror::Error;
 
-/// Repository for northward_app_ext table operations
+/// A storage limit is distinct from a failed database operation.
+#[derive(Debug, Error)]
+pub enum ExtensionStoreError {
+    /// No partial snapshot is returned when rows or bytes exceed the request budget.
+    #[error("extension snapshot exceeds its row or byte budget")]
+    Capacity,
+    /// The database did not confirm the operation.
+    #[error("extension database operation failed: {0}")]
+    Database(#[from] DbErr),
+}
+
+/// The caller supplies the actual host database; there is no implicit global connection.
 pub struct AppExtRepository;
 
 impl AppExtRepository {
-    /// Get extension value by app_id and key
-    pub async fn get_by_key<C>(
+    /// Atomically insert or replace the exact app/key without loading its previous value.
+    pub async fn upsert(
+        db: &DatabaseConnection,
         app_id: i32,
-        key: &str,
-        db: Option<&C>,
-    ) -> StorageResult<Option<AppExtModel>>
-    where
-        C: ConnectionTrait,
-    {
-        match db {
-            Some(conn) => Ok(AppExt::find()
-                .filter(AppExtColumn::AppId.eq(app_id))
-                .filter(AppExtColumn::Key.eq(key))
-                .one(conn)
-                .await?),
-            None => {
-                let conn = get_db_connection().await?;
-                Ok(AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .filter(AppExtColumn::Key.eq(key))
-                    .one(&conn)
-                    .await?)
-            }
-        }
+        key: String,
+        value: Value,
+    ) -> Result<(), DbErr> {
+        Entity::insert(ActiveModel {
+            app_id: Set(app_id),
+            key: Set(key),
+            value: Set(value),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::columns([Column::AppId, Column::Key])
+                .update_column(Column::Value)
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+        Ok(())
     }
 
-    /// Upsert (insert or update) extension value
-    pub async fn upsert<C>(
+    /// Delete the exact key and return the confirmed affected-row count.
+    pub async fn delete(db: &DatabaseConnection, app_id: i32, key: &str) -> Result<bool, DbErr> {
+        Ok(Entity::delete_many()
+            .filter(Column::AppId.eq(app_id))
+            .filter(Column::Key.eq(key))
+            .exec(db)
+            .await?
+            .rows_affected
+            > 0)
+    }
+
+    /// Check presence without decoding persisted JSON.
+    pub async fn exists(db: &DatabaseConnection, app_id: i32, key: &str) -> Result<bool, DbErr> {
+        Ok(Entity::find()
+            .filter(Column::AppId.eq(app_id))
+            .filter(Column::Key.eq(key))
+            .count(db)
+            .await?
+            > 0)
+    }
+
+    /// Remove all entries for an app, with no unbounded result materialization.
+    pub async fn clear(db: &DatabaseConnection, app_id: i32) -> Result<u64, DbErr> {
+        Ok(Entity::delete_many()
+            .filter(Column::AppId.eq(app_id))
+            .exec(db)
+            .await?
+            .rows_affected)
+    }
+
+    /// Count rows without loading keys or values.
+    pub async fn count(db: &DatabaseConnection, app_id: i32) -> Result<u64, DbErr> {
+        Entity::find()
+            .filter(Column::AppId.eq(app_id))
+            .count(db)
+            .await
+    }
+
+    /// Read a bounded key snapshot; oversized legacy values do not prevent listing keys.
+    pub async fn keys(
+        db: &DatabaseConnection,
         app_id: i32,
-        key: &str,
-        value: serde_json::Value,
-        db: Option<&C>,
-    ) -> StorageResult<()>
-    where
-        C: ConnectionTrait,
-    {
-        match db {
-            Some(conn) => {
-                // Check if exists
-                let existing = Self::get_by_key(app_id, key, Some(conn)).await?;
-
-                if let Some(model) = existing {
-                    // Update existing
-                    let mut active_model: AppExtActiveModel = model.into();
-                    active_model.value = Set(value);
-                    active_model.update(conn).await?;
-                } else {
-                    // Insert new
-                    let active_model = AppExtActiveModel {
-                        app_id: Set(app_id),
-                        key: Set(key.to_string()),
-                        value: Set(value),
-                        ..Default::default()
-                    };
-                    active_model.insert(conn).await?;
-                }
-                Ok(())
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                // Check if exists
-                let existing = Self::get_by_key(app_id, key, Some(&conn)).await?;
-
-                if let Some(model) = existing {
-                    // Update existing
-                    let mut active_model: AppExtActiveModel = model.into();
-                    active_model.value = Set(value);
-                    active_model.update(&conn).await?;
-                } else {
-                    // Insert new
-                    let active_model = AppExtActiveModel {
-                        app_id: Set(app_id),
-                        key: Set(key.to_string()),
-                        value: Set(value),
-                        ..Default::default()
-                    };
-                    active_model.insert(&conn).await?;
-                }
-                Ok(())
-            }
-        }
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<String>, ExtensionStoreError> {
+        Ok(Self::snapshot(db, app_id, None, max_keys, max_bytes)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
     }
 
-    /// Delete extension by app_id and key
-    pub async fn delete<C>(app_id: i32, key: &str, db: Option<&C>) -> StorageResult<bool>
-    where
-        C: ConnectionTrait,
-    {
-        let result = match db {
-            Some(conn) => {
-                AppExt::delete_many()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .filter(AppExtColumn::Key.eq(key))
-                    .exec(conn)
-                    .await?
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                AppExt::delete_many()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .filter(AppExtColumn::Key.eq(key))
-                    .exec(&conn)
-                    .await?
-            }
-        };
-
-        Ok(result.rows_affected > 0)
-    }
-
-    /// Check if extension exists
-    pub async fn exists<C>(app_id: i32, key: &str, db: Option<&C>) -> StorageResult<bool>
-    where
-        C: ConnectionTrait,
-    {
-        let count = match db {
-            Some(conn) => {
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .filter(AppExtColumn::Key.eq(key))
-                    .count(conn)
-                    .await?
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .filter(AppExtColumn::Key.eq(key))
-                    .count(&conn)
-                    .await?
-            }
-        };
-
-        Ok(count > 0)
-    }
-
-    /// Get all extension keys for an app
-    pub async fn get_keys<C>(app_id: i32, db: Option<&C>) -> StorageResult<Vec<String>>
-    where
-        C: ConnectionTrait,
-    {
-        match db {
-            Some(conn) => Ok(AppExt::find()
-                .filter(AppExtColumn::AppId.eq(app_id))
-                .select_only()
-                .column(AppExtColumn::Key)
-                .into_tuple::<String>()
-                .all(conn)
-                .await?),
-            None => {
-                let conn = get_db_connection().await?;
-                Ok(AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .select_only()
-                    .column(AppExtColumn::Key)
-                    .into_tuple::<String>()
-                    .all(&conn)
-                    .await?)
-            }
-        }
-    }
-
-    /// Clear all extensions for an app
-    pub async fn clear<C>(app_id: i32, db: Option<&C>) -> StorageResult<u64>
-    where
-        C: ConnectionTrait,
-    {
-        let result = match db {
-            Some(conn) => {
-                AppExt::delete_many()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .exec(conn)
-                    .await?
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                AppExt::delete_many()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .exec(&conn)
-                    .await?
-            }
-        };
-
-        Ok(result.rows_affected)
-    }
-
-    /// Get count of extensions for an app
-    pub async fn count<C>(app_id: i32, db: Option<&C>) -> StorageResult<usize>
-    where
-        C: ConnectionTrait,
-    {
-        let count = match db {
-            Some(conn) => {
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .count(conn)
-                    .await?
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .count(&conn)
-                    .await?
-            }
-        };
-
-        Ok(count as usize)
-    }
-
-    /// Get multiple extensions by keys
-    pub async fn get_many<C>(
+    /// Preflight byte lengths before fetching JSON, within the same read transaction.
+    pub async fn get_many(
+        db: &DatabaseConnection,
         app_id: i32,
         keys: &[&str],
-        db: Option<&C>,
-    ) -> StorageResult<HashMap<String, serde_json::Value>>
-    where
-        C: ConnectionTrait,
-    {
-        let models = match db {
-            Some(conn) => {
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .filter(AppExtColumn::Key.is_in(keys.iter().copied()))
-                    .all(conn)
-                    .await?
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .filter(AppExtColumn::Key.is_in(keys.iter().copied()))
-                    .all(&conn)
-                    .await?
-            }
-        };
-
-        let mut result = HashMap::with_capacity(models.len());
-        for model in models {
-            result.insert(model.key, model.value);
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> Result<HashMap<String, Value>, ExtensionStoreError> {
+        if keys.len() > max_keys {
+            return Err(ExtensionStoreError::Capacity);
         }
-
-        Ok(result)
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(Self::snapshot(db, app_id, Some(keys), max_keys, max_bytes)
+            .await?
+            .into_iter()
+            .collect())
     }
 
-    /// Get all extensions for an app
-    pub async fn get_all<C>(
+    async fn snapshot(
+        db: &DatabaseConnection,
         app_id: i32,
-        db: Option<&C>,
-    ) -> StorageResult<HashMap<String, serde_json::Value>>
-    where
-        C: ConnectionTrait,
-    {
-        let models = match db {
-            Some(conn) => {
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .all(conn)
-                    .await?
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                AppExt::find()
-                    .filter(AppExtColumn::AppId.eq(app_id))
-                    .all(&conn)
-                    .await?
-            }
-        };
-
-        let mut result = HashMap::with_capacity(models.len());
-        for model in models {
-            result.insert(model.key, model.value);
+        keys: Option<&[&str]>,
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Value)>, ExtensionStoreError> {
+        if !(1..=1024).contains(&max_keys) || max_bytes < 32 {
+            return Err(ExtensionStoreError::Capacity);
         }
+        let transaction = db.begin().await?;
+        let result = Self::read_snapshot(&transaction, app_id, keys, max_keys, max_bytes).await;
+        match result {
+            Ok(rows) => {
+                transaction.commit().await?;
+                Ok(rows)
+            }
+            Err(error) => {
+                transaction.rollback().await?;
+                Err(error)
+            }
+        }
+    }
 
-        Ok(result)
+    async fn read_snapshot(
+        db: &DatabaseTransaction,
+        app_id: i32,
+        keys: Option<&[&str]>,
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Value)>, ExtensionStoreError> {
+        let mut query = Entity::find().filter(Column::AppId.eq(app_id));
+        if let Some(keys) = keys {
+            query = query.filter(Column::Key.is_in(keys.iter().copied()));
+        }
+        // octet_length(column) reads SQLite record metadata, not the potentially huge
+        // payload. Six bytes per key byte cover JSON escaping; reserve structure too.
+        let sizes: Vec<(i32, i64, i64)> = query
+            .select_only()
+            .column(Column::Id)
+            .expr_as(Expr::cust("octet_length(\"key\")"), "key_bytes")
+            .expr_as(
+                Expr::cust(if keys.is_some() {
+                    "octet_length(value)"
+                } else {
+                    "0"
+                }),
+                "value_bytes",
+            )
+            .limit(max_keys as u64 + 1)
+            .into_tuple()
+            .all(db)
+            .await?;
+        if sizes.len() > max_keys {
+            return Err(ExtensionStoreError::Capacity);
+        }
+        let mut remaining = max_bytes
+            .checked_sub(32)
+            .ok_or(ExtensionStoreError::Capacity)?;
+        for (_, key_bytes, value_bytes) in &sizes {
+            let cost = usize::try_from(*key_bytes)
+                .ok()
+                .and_then(|n| n.checked_mul(6))
+                .and_then(|n| {
+                    usize::try_from(*value_bytes)
+                        .ok()
+                        .and_then(|value| n.checked_add(value))
+                })
+                .and_then(|n| n.checked_add(16))
+                .ok_or(ExtensionStoreError::Capacity)?;
+            remaining = remaining
+                .checked_sub(cost)
+                .ok_or(ExtensionStoreError::Capacity)?;
+        }
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = Entity::find()
+            .filter(Column::AppId.eq(app_id))
+            .filter(Column::Id.is_in(sizes.into_iter().map(|(id, _, _)| id)))
+            .select_only()
+            .column(Column::Key);
+        if keys.is_some() {
+            query = query.column(Column::Value);
+        }
+        let statement = query.build(db.get_database_backend());
+        db.query_all(statement)
+            .await?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("", "key")?,
+                    if keys.is_some() {
+                        row.try_get("", "value")?
+                    } else {
+                        Value::Null
+                    },
+                ))
+            })
+            .collect()
     }
 }

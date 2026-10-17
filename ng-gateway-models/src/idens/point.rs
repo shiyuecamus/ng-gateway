@@ -1,10 +1,11 @@
+use super::pk_auto;
 use crate::{
     enums::common::{AccessMode, DataPointType, DataType},
     initializer::{InitContext, NGInitializer},
 };
 use ng_gateway_macros::UnseedableInitializer;
+use sea_orm::sea_query::*;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, UnseedableInitializer)]
 #[unseedable(meta(
@@ -36,7 +37,6 @@ pub enum Point {
 fn create_point_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Point::Table)
-        .if_not_exists()
         .col(pk_auto(Point::Id))
         .col(
             ColumnDef::new(Point::DeviceId)

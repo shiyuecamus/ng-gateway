@@ -1,10 +1,13 @@
 use ng_gateway_sdk::{
-    ui_text, DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, UiProps, Union,
-    UnionCase,
+    ui_schema::{
+        DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, UiProps, Union,
+        UnionCase,
+    },
+    ui_text,
 };
 use serde_json::json;
 
-use crate::types::{OpcUaReadMode, SecurityMode, SecurityPolicy};
+use crate::types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy};
 
 /// Build static metadata once to be embedded as JSON for the gateway UI/config
 pub(super) fn build_metadata() -> DriverSchemas {
@@ -19,6 +22,48 @@ pub(super) fn build_metadata() -> DriverSchemas {
 /// Build channel-level configuration nodes for the OPC UA driver.
 fn build_channel_nodes() -> Vec<Node> {
     vec![
+        Node::Field(Box::new(Field {
+            path: "maxPendingServiceRequests".into(),
+            label: ui_text!(en = "Pending Service Limit", zh = "未完成普通服务请求数"),
+            data_type: UiDataType::Integer,
+            default_value: Some(json!(opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT.get())),
+            order: Some(15),
+            ui: None,
+            rules: Some(Rules {
+                min: Some(RuleValue::WithMessage { value: 2.0, message: None }),
+                max: Some(RuleValue::WithMessage { value: OpcUaChannelConfig::MAX_PENDING_SERVICE_REQUESTS as f64, message: None }),
+                ..Default::default()
+            }),
+            when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "maxPendingPublishRequests".into(),
+            label: ui_text!(en = "Publish Window", zh = "未完成Publish请求数"),
+            data_type: UiDataType::Integer,
+            default_value: Some(json!(opcua::client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS.get())),
+            order: Some(14),
+            ui: None,
+            rules: Some(Rules {
+                min: Some(RuleValue::WithMessage { value: 1.0, message: None }),
+                max: Some(RuleValue::WithMessage { value: 64.0, message: None }),
+                ..Default::default()
+            }),
+            when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "maxConcurrentReads".into(),
+            label: ui_text!(en = "Read Window", zh = "单轮并发读取数"),
+            data_type: UiDataType::Integer,
+            default_value: Some(json!(4)),
+            order: Some(13),
+            ui: None,
+            rules: Some(Rules {
+                min: Some(RuleValue::WithMessage { value: 1.0, message: None }),
+                max: Some(RuleValue::WithMessage { value: 64.0, message: None }),
+                ..Default::default()
+            }),
+            when: None,
+        })),
         Node::Field(Box::new(Field {
             path: "applicationName".into(),
             label: ui_text!(en = "Application Name", zh = "应用名称"),
@@ -236,14 +281,6 @@ fn build_channel_nodes() -> Vec<Node> {
                         label: ui_text!(en = "None", zh = "无"),
                     },
                     EnumItem {
-                        key: json!(SecurityPolicy::Basic128Rsa15 as u16),
-                        label: ui_text!(en = "Basic128Rsa15", zh = "Basic128Rsa15"),
-                    },
-                    EnumItem {
-                        key: json!(SecurityPolicy::Basic256 as u16),
-                        label: ui_text!(en = "Basic256", zh = "Basic256"),
-                    },
-                    EnumItem {
                         key: json!(SecurityPolicy::Basic256Sha256 as u16),
                         label: ui_text!(en = "Basic256Sha256", zh = "Basic256Sha256"),
                     },
@@ -255,13 +292,9 @@ fn build_channel_nodes() -> Vec<Node> {
                         key: json!(SecurityPolicy::Aes256Sha256RsaPss as u16),
                         label: ui_text!(en = "Aes256Sha256RsaPss", zh = "Aes256Sha256RsaPss"),
                     },
-                    EnumItem {
-                        key: json!(SecurityPolicy::Unknown as u16),
-                        label: ui_text!(en = "Unknown", zh = "未知"),
-                    },
                 ],
             },
-            default_value: Some(json!(SecurityPolicy::None as u16)),
+            default_value: Some(json!(SecurityPolicy::Basic256Sha256 as u16)),
             order: Some(6),
             ui: None,
             rules: Some(Rules {
@@ -292,7 +325,7 @@ fn build_channel_nodes() -> Vec<Node> {
                     },
                 ],
             },
-            default_value: Some(json!(SecurityMode::None as u16)),
+            default_value: Some(json!(SecurityMode::SignAndEncrypt as u16)),
             order: Some(7),
             ui: None,
             rules: Some(Rules {
@@ -305,33 +338,19 @@ fn build_channel_nodes() -> Vec<Node> {
             when: None,
         })),
         Node::Field(Box::new(Field {
-            path: "readMode".into(),
-            label: ui_text!(en = "Collection Mode", zh = "采集模式"),
-            data_type: UiDataType::Enum {
-                items: vec![
-                    EnumItem {
-                        key: json!(OpcUaReadMode::Subscribe as u16),
-                        label: ui_text!(en = "Subscribe", zh = "订阅"),
-                    },
-                    EnumItem {
-                        key: json!(OpcUaReadMode::Read as u16),
-                        label: ui_text!(en = "Periodic Collection", zh = "周期采集"),
-                    },
-                ],
-            },
-            default_value: Some(json!(OpcUaReadMode::Subscribe as u16)),
+            path: "trustedServerCerts".into(),
+            label: ui_text!(en = "Trusted Server Certificates", zh = "受信服务器证书"),
+            data_type: UiDataType::Any,
+            default_value: Some(json!([])),
             order: Some(8),
-            ui: None,
-            rules: Some(Rules {
-                required: Some(RuleValue::WithMessage {
-                    value: true,
-                    message: Some(ui_text!(
-                        en = "Collection Mode is required",
-                        zh = "采集模式是必填项"
-                    )),
-                }),
+            ui: Some(UiProps {
+                help: Some(ui_text!(
+                    en = "Required for Sign or SignAndEncrypt and must be empty for None. JSON array of exact server application certificate pins in PEM or base64 DER form. Unknown certificates are rejected and recorded in this channel's rejected store; an operator must inspect and explicitly add the correct certificate before reconnecting.",
+                    zh = "Sign 或 SignAndEncrypt 必填，None 模式必须为空。填写服务器应用实例证书的 PEM 或 base64 DER 列表（JSON 数组），按证书精确固定。未知证书会被拒绝并记录在此通道的 rejected 目录；操作员核对后需明确加入配置再重连。"
+                )),
                 ..Default::default()
             }),
+            rules: None,
             when: None,
         })),
         Node::Field(Box::new(Field {
@@ -420,11 +439,14 @@ fn build_device_nodes() -> Vec<Node> {
 fn build_point_nodes() -> Vec<Node> {
     vec![Node::Field(Box::new(Field {
         path: "nodeId".into(),
-        label: ui_text!(en = "Node ID", zh = "节点 ID"),
+        label: ui_text!(en = "Stable Node ID", zh = "稳定节点 ID"),
         data_type: UiDataType::String,
         default_value: None,
         order: Some(1),
-        ui: None,
+        ui: Some(UiProps {
+            help: Some(ui_text!(en = "Use nsu=NamespaceURI;s=NodeName. Nonzero ns=N must be replaced with an engineering-verified namespace URI. Namespace-zero IDs such as i=13 remain valid.", zh = "使用 nsu=命名空间URI;s=节点名称。非零 ns=N 必须经工程核实改为 URI；命名空间零可用 i=13。")),
+            ..Default::default()
+        }),
         rules: Some(Rules {
             required: Some(RuleValue::WithMessage {
                 value: true,
@@ -444,11 +466,14 @@ fn build_point_nodes() -> Vec<Node> {
 fn build_action_nodes() -> Vec<Node> {
     vec![Node::Field(Box::new(Field {
         path: "nodeId".into(),
-        label: ui_text!(en = "Node ID", zh = "节点 ID"),
+        label: ui_text!(en = "Stable Node ID", zh = "稳定节点 ID"),
         data_type: UiDataType::String,
         default_value: None,
         order: Some(1),
-        ui: None,
+        ui: Some(UiProps {
+            help: Some(ui_text!(en = "Use nsu=NamespaceURI;s=NodeName. Nonzero ns=N must be replaced with an engineering-verified namespace URI. Namespace-zero IDs such as i=13 remain valid.", zh = "使用 nsu=命名空间URI;s=节点名称。非零 ns=N 必须经工程核实改为 URI；命名空间零可用 i=13。")),
+            ..Default::default()
+        }),
         rules: Some(Rules {
             required: Some(RuleValue::WithMessage {
                 value: true,

@@ -8,8 +8,8 @@ use super::{
     config::{ConnectionConfig, ThingsBoardPluginConfig},
     handle::ThingsBoardHandle,
     handlers::{
-        handle_device_attributes_response, handle_device_rpc_request, handle_device_rpc_response,
-        handle_gateway_device_attributes, handle_gateway_rpc, handle_sub_device_attributes,
+        handle_device_rpc_request, handle_gateway_device_attributes, handle_gateway_rpc,
+        handle_sub_device_attributes,
     },
     mqtt::connect_mqtt_client,
     provision::{
@@ -20,10 +20,13 @@ use super::{
     topics::Topics,
 };
 use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
     mqtt::router::{HandlerResult, MessageHandler, MessageRouter},
-    supervision::{Connector, Session, SessionContext},
-    ExtensionStore, FailureKind, FailurePhase, NorthwardError, NorthwardEvent,
-    NorthwardInitContext, NorthwardResult, NorthwardRuntimeApi,
+    northward::{extension::ExtensionStore, NorthwardEvent, NorthwardInitContext},
+    supervision::{
+        protocol::{Connector, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
 };
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use std::{
@@ -42,7 +45,6 @@ pub struct ThingsBoardConnector {
     extension_store: Arc<dyn ExtensionStore>,
     app_id: i32,
     app_name: String,
-    runtime: Arc<dyn NorthwardRuntimeApi>,
     events_tx: mpsc::Sender<NorthwardEvent>,
     router: Arc<MessageRouter>,
 }
@@ -62,7 +64,6 @@ impl ThingsBoardConnector {
             extension_store: ctx.extension_store,
             app_id: ctx.app_id,
             app_name: ctx.app_name,
-            runtime: ctx.runtime,
             events_tx: ctx.events_tx,
             router: Arc::new(MessageRouter::new()),
         })
@@ -70,57 +71,27 @@ impl ThingsBoardConnector {
 
     async fn setup_routes(&self) -> NorthwardResult<()> {
         // 1. Sub-device shared attributes changed (Gateway API)
-        let sub_device_attrs_handler: MessageHandler = {
-            let events_tx = self.events_tx.clone();
-            let runtime = Arc::clone(&self.runtime);
-            Arc::new(move |topic: &str, payload: &[u8]| {
-                let events_tx = events_tx.clone();
-                let runtime = Arc::clone(&runtime);
-                let topic = topic.to_string();
-                let payload = payload.to_vec();
-                Box::pin(async move {
-                    handle_sub_device_attributes(&topic, &payload, &events_tx, &runtime).await
-                }) as Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
-            })
-        };
+        let sub_device_attrs_handler: MessageHandler = Arc::new(move |_: &str, payload: &[u8]| {
+            let payload = payload.to_vec();
+            Box::pin(async move { handle_sub_device_attributes(&payload).await })
+                as Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
+        });
         self.router
             .register(&Topics::gateway_attributes(), sub_device_attrs_handler)
             .await;
 
         // 2. Gateway device attributes changed (Device API) - observability only
         let gateway_device_attrs_handler: MessageHandler =
-            Arc::new(move |topic: &str, payload: &[u8]| {
-                let topic = topic.to_string();
+            Arc::new(move |_: &str, payload: &[u8]| {
                 let payload = payload.to_vec();
-                Box::pin(async move {
-                    // NOTE: This is intentionally log-only for now.
-                    handle_gateway_device_attributes(&topic, &payload).await
-                }) as Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
+                Box::pin(async move { handle_gateway_device_attributes(&payload).await })
+                    as Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
             });
         self.router
             .register(&Topics::device_attributes(), gateway_device_attrs_handler)
             .await;
 
-        // 3. Device attributes response handler
-        let device_attr_response_handler: MessageHandler = {
-            let events_tx = self.events_tx.clone();
-            Arc::new(move |topic: &str, payload: &[u8]| {
-                let events_tx = events_tx.clone();
-                let topic = topic.to_string();
-                let payload = payload.to_vec();
-                Box::pin(async move {
-                    handle_device_attributes_response(&topic, &payload, &events_tx).await
-                }) as Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
-            })
-        };
-        self.router
-            .register(
-                &Topics::device_attributes_response_sub(),
-                device_attr_response_handler,
-            )
-            .await;
-
-        // 4. Device RPC request handler
+        // 3. Device RPC request handler
         let device_rpc_request_handler: MessageHandler = {
             let events_tx = self.events_tx.clone();
             Arc::new(move |topic: &str, payload: &[u8]| {
@@ -139,33 +110,13 @@ impl ThingsBoardConnector {
             )
             .await;
 
-        // 5. Device RPC response handler
-        let device_rpc_response_handler: MessageHandler = {
-            let events_tx = self.events_tx.clone();
-            Arc::new(move |topic: &str, payload: &[u8]| {
-                let events_tx = events_tx.clone();
-                let topic = topic.to_string();
-                let payload = payload.to_vec();
-                Box::pin(
-                    async move { handle_device_rpc_response(&topic, &payload, &events_tx).await },
-                ) as Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
-            })
-        };
-        self.router
-            .register(
-                &Topics::device_rpc_response_sub(),
-                device_rpc_response_handler,
-            )
-            .await;
-
-        // 6. Gateway RPC handler
+        // 4. Gateway RPC handler
         let gateway_rpc_handler: MessageHandler = {
             let events_tx = self.events_tx.clone();
-            Arc::new(move |topic: &str, payload: &[u8]| {
+            Arc::new(move |_: &str, payload: &[u8]| {
                 let events_tx = events_tx.clone();
-                let topic = topic.to_string();
                 let payload = payload.to_vec();
-                Box::pin(async move { handle_gateway_rpc(&topic, &payload, &events_tx).await })
+                Box::pin(async move { handle_gateway_rpc(&payload, &events_tx).await })
                     as Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
             })
         };
@@ -404,8 +355,15 @@ impl Connector for ThingsBoardConnector {
         let credentials = self.obtain_credentials(&ctx).await?;
         let (client, event_loop) = connect_mqtt_client(&self.config, &credentials)?;
 
+        let (outbound_tx, outbound) =
+            tokio::sync::mpsc::channel(self.config.communication.outbound_queue_capacity.max(10));
         Ok(ThingsBoardSession {
-            handle: Arc::new(ThingsBoardHandle::new(Arc::clone(&self.config), client)),
+            handle: Arc::new(ThingsBoardHandle::new(
+                Arc::clone(&self.config),
+                client,
+                outbound_tx,
+            )),
+            outbound,
             config: Arc::clone(&self.config),
             router: Arc::clone(&self.router),
             event_loop: Some(event_loop),
@@ -419,6 +377,7 @@ impl Connector for ThingsBoardConnector {
         err: &<Self::Session as Session>::Error,
     ) -> FailureKind {
         match err {
+            NorthwardError::ShutdownIncomplete { .. } => FailureKind::ShutdownIncomplete,
             NorthwardError::ConfigurationError { .. } => FailureKind::Fatal,
             _ => FailureKind::Retryable,
         }

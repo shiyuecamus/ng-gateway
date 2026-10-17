@@ -72,10 +72,6 @@ pub const DEVICE_RPC_REQUEST: &str = "/rpc/request/";
 pub const DEVICE_RPC_RESPONSE_SHORT: &str = "/r/res/";
 #[allow(unused)]
 pub const DEVICE_RPC_REQUEST_SHORT: &str = "/r/req/";
-#[allow(unused)]
-pub const DEVICE_ATTRIBUTES_RESPONSE: &str = "/attributes/response/";
-#[allow(unused)]
-pub const DEVICE_ATTRIBUTES_REQUEST: &str = "/attributes/request/";
 
 /// Topic builder for dynamic topic construction
 pub struct Topics;
@@ -127,13 +123,6 @@ impl Topics {
         )
     }
 
-    pub fn device_rpc_response_sub() -> String {
-        format!(
-            "{}{}{}",
-            BASE_DEVICE_API_TOPIC, DEVICE_RPC_RESPONSE, SUB_TOPIC
-        )
-    }
-
     pub fn device_rpc_request_topic(request_id: &str) -> String {
         format!(
             "{}{}{}",
@@ -145,34 +134,6 @@ impl Topics {
         format!(
             "{}{}{}",
             BASE_DEVICE_API_TOPIC, DEVICE_RPC_REQUEST, SUB_TOPIC
-        )
-    }
-
-    pub fn device_attributes_response_topic(request_id: &str) -> String {
-        format!(
-            "{}{}{}",
-            BASE_DEVICE_API_TOPIC, DEVICE_ATTRIBUTES_RESPONSE, request_id
-        )
-    }
-
-    pub fn device_attributes_request_topic(request_id: &str) -> String {
-        format!(
-            "{}{}{}",
-            BASE_DEVICE_API_TOPIC, DEVICE_ATTRIBUTES_REQUEST, request_id
-        )
-    }
-
-    pub fn device_attributes_request_sub() -> String {
-        format!(
-            "{}{}{}",
-            BASE_DEVICE_API_TOPIC, DEVICE_ATTRIBUTES_REQUEST, SUB_TOPIC
-        )
-    }
-
-    pub fn device_attributes_response_sub() -> String {
-        format!(
-            "{}{}{}",
-            BASE_DEVICE_API_TOPIC, DEVICE_ATTRIBUTES_RESPONSE, SUB_TOPIC
         )
     }
 
@@ -257,22 +218,6 @@ mod tests {
         assert_eq!(
             Topics::device_rpc_response_topic(request_id),
             "v1/devices/me/rpc/response/123"
-        );
-        assert_eq!(
-            Topics::device_rpc_response_sub(),
-            "v1/devices/me/rpc/response/+"
-        );
-        assert_eq!(
-            Topics::device_attributes_response_topic(request_id),
-            "v1/devices/me/attributes/response/123"
-        );
-        assert_eq!(
-            Topics::device_attributes_request_sub(),
-            "v1/devices/me/attributes/request/+"
-        );
-        assert_eq!(
-            Topics::device_attributes_response_sub(),
-            "v1/devices/me/attributes/response/+"
         );
     }
 

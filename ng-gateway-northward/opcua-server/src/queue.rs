@@ -1,14 +1,16 @@
 use crate::config::DropPolicy;
-use ng_gateway_sdk::PointValue;
+use ng_gateway_sdk::{delivery::DeliveryCompletion, sample::PointSample};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{Mutex, Notify};
 
 /// Batch of point value updates to apply to the OPC UA address space.
 ///
-/// Per-point source timestamps are carried inside each `PointValue.ts`.
-#[derive(Debug, Clone)]
+/// Per-point source timestamps are carried inside each `PointSample.source_time`.
+#[derive(Debug)]
 pub struct UpdateBatch {
-    pub values: Arc<[PointValue]>,
+    pub values: Arc<[PointSample]>,
+    pub completion: DeliveryCompletion,
+    pub deadline: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -55,7 +57,7 @@ impl UpdateQueueTx {
     /// - `block_with_timeout`: return Err; caller may choose to await with timeout.
     pub fn try_enqueue(&self, batch: UpdateBatch) -> Result<(), ()> {
         // Best-effort non-blocking enqueue:
-        // if lock is contended, signal backpressure to keep `process_data()` fast.
+        // if lock is contended, signal backpressure to keep `submit_delivery()` fast.
         let Ok(mut guard) = self.inner.buf.try_lock() else {
             return Err(());
         };

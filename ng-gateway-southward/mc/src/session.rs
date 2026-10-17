@@ -2,44 +2,51 @@
 //!
 //! This session owns the attempt-scoped protocol resources:
 //! - connected transports (via `create_with_stream`)
-//! - protocol IO drivers spawned by `SessionEventLoop`
+//! - protocol IO drivers spawned by `ConnectionTask`
 //!
 //! It attaches a session pool into `McHandle` once all connections are Ready.
 
 use crate::{
+    connection::{Connection, ConnectionLifecycle, ConnectionTask},
     handle::{McHandle, McSessionPool},
-    protocol::session::{Session as ProtoSession, SessionEventLoop, SessionLifecycleState},
 };
+use futures::{stream::FuturesUnordered, StreamExt};
 use ng_gateway_sdk::{
-    supervision::{RunOutcome, Session, SessionContext},
-    DriverError,
+    error::DriverError,
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use std::sync::Arc;
-use tokio::sync::watch;
 
 /// MC attempt session with a pool of protocol connections.
 pub struct McSession {
+    shutdown_error: Option<String>,
     handle: Arc<McHandle>,
-    proto_sessions: Vec<Arc<ProtoSession>>,
-    event_loops: Vec<Option<SessionEventLoop>>,
+    proto_sessions: Vec<Arc<Connection>>,
+    event_loops: Vec<Option<ConnectionTask>>,
+    io_tasks: Vec<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl McSession {
     /// Create an attempt session from connected protocol primitives.
     ///
     /// For a pool of size N, pass N proto_sessions and N event_loops.
-    /// For backward compatibility (pool_size=1), pass a single-element vector.
-    #[inline]
     pub fn new(
         handle: Arc<McHandle>,
-        proto_sessions: Vec<Arc<ProtoSession>>,
-        event_loops: Vec<SessionEventLoop>,
-    ) -> Self {
-        Self {
+        proto_sessions: Vec<Arc<Connection>>,
+        event_loops: Vec<ConnectionTask>,
+    ) -> Result<Self, DriverError> {
+        if proto_sessions.is_empty() || proto_sessions.len() != event_loops.len() {
+            return Err(DriverError::ConfigurationError(
+                "MC pool owner cardinality is invalid".into(),
+            ));
+        }
+        Ok(Self {
+            shutdown_error: None,
             handle,
             proto_sessions,
             event_loops: event_loops.into_iter().map(Some).collect(),
-        }
+            io_tasks: Vec::new(),
+        })
     }
 }
 
@@ -48,7 +55,6 @@ impl Session for McSession {
     type Handle = McHandle;
     type Error = DriverError;
 
-    #[inline]
     fn handle(&self) -> &Arc<Self::Handle> {
         &self.handle
     }
@@ -57,7 +63,7 @@ impl Session for McSession {
         // Start all protocol IO drivers.
         for ev in self.event_loops.iter_mut() {
             if let Some(ev) = ev.take() {
-                let _join = ev.spawn();
+                self.io_tasks.push(Some(ev.spawn()));
             }
         }
 
@@ -68,9 +74,6 @@ impl Session for McSession {
                 ok = session.wait_for_active() => ok,
             };
             if !active {
-                // Shutdown all sessions on partial failure via a temporary pool.
-                let pool = McSessionPool::new(self.proto_sessions.clone());
-                pool.shutdown_all().await;
                 return Err(DriverError::SessionError(
                     "mc protocol session did not become Active".to_string(),
                 ));
@@ -78,53 +81,54 @@ impl Session for McSession {
         }
 
         // Publish pool to data-plane handle.
-        let pool = McSessionPool::new(self.proto_sessions.clone());
+        let pool = McSessionPool::new(self.proto_sessions.iter().map(Arc::clone).collect())?;
         self.handle.attach_pool(Arc::new(pool));
         Ok(())
     }
 
-    async fn run(self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        // Monitor all pool member lifecycles concurrently.
-        //
-        // Each watcher waits for its session to reach Closed or Failed via
-        // `wait_for`, which correctly calls `borrow_and_update()` internally,
-        // avoiding the state-tracking bugs of manual `has_changed` + `select_all`.
-        let mut lifecycle_rxs: Vec<watch::Receiver<SessionLifecycleState>> =
-            self.proto_sessions.iter().map(|s| s.lifecycle()).collect();
-
-        // Build a future per watcher that resolves when the session reaches
-        // Closed or Failed. `select_all` resolves on the first one, then we
-        // trigger a full pool reconnect.
-        let futs = lifecycle_rxs.iter_mut().map(|rx| {
-            Box::pin(async move {
-                rx.wait_for(|s| {
-                    matches!(
-                        s,
-                        SessionLifecycleState::Closed | SessionLifecycleState::Failed
-                    )
-                })
-                .await
-                .is_ok()
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
+        let mut watchers = self
+            .proto_sessions
+            .iter()
+            .map(|session| {
+                let mut lifecycle = session.lifecycle();
+                async move {
+                    lifecycle
+                        .wait_for(|state| {
+                            matches!(
+                                state,
+                                ConnectionLifecycle::Closed | ConnectionLifecycle::Failed
+                            )
+                        })
+                        .await
+                        .is_ok()
+                }
             })
-        });
-
+            .collect::<FuturesUnordered<_>>();
         tokio::select! {
-            _ = ctx.cancel.cancelled() => {
-                if let Some(pool) = self.handle.detach_pool() {
-                    pool.shutdown_all().await;
+            _ = ctx.cancel.cancelled() => Ok(RunOutcome::Disconnected),
+            _ = watchers.next() => Ok(RunOutcome::ReconnectRequested(Arc::from("MC association ended"))),
+        }
+    }
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        self.handle.detach_pool();
+        for session in &self.proto_sessions {
+            session.shutdown();
+        }
+        for task in &mut self.io_tasks {
+            if let Some(join) = task.as_mut() {
+                if let Err(error) = join.await {
+                    self.shutdown_error = Some(format!("MC IO owner failed: {error}"));
                 }
-                return Ok(RunOutcome::Disconnected);
+                *task = None;
             }
-            (_failed, _idx, _remaining) = futures::future::select_all(futs) => {
-                // Any session ended (Closed/Failed) or the watcher channel closed.
-                // Either way, tear down the entire pool and request reconnect.
-                if let Some(pool) = self.handle.detach_pool() {
-                    pool.shutdown_all().await;
-                }
-                return Ok(RunOutcome::ReconnectRequested(Arc::<str>::from(
-                    "mc protocol session ended",
-                )));
-            }
+        }
+        self.event_loops.clear();
+        match &self.shutdown_error {
+            Some(reason) => Err(DriverError::ShutdownIncomplete {
+                reason: reason.clone(),
+            }),
+            None => Ok(()),
         }
     }
 }

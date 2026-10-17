@@ -1,17 +1,12 @@
-//! Southward device snapshot GC (best-effort).
+//! Prune snapshots only when their configured point identity no longer exists.
 //!
-//! This module implements a bounded, best-effort GC mechanism for `DeviceDataSnapshot`:
-//! it periodically evicts point baselines whose `(now_ms - last_touch_ms) > ttl_ms`.
-//!
-//! # Design notes
-//! - Control-plane / maintenance only: this is not on the hot data path.
-//! - Bounded work per tick: limits CPU and lock contention.
-//! - Non-blocking workers: use bounded mpsc and `try_send` to avoid unbounded memory.
+//! A steady value is still the latest state. Elapsed time must never evict it;
+//! protocol owners express freshness explicitly instead of deleting observations.
 
-use super::{DeviceDataSnapshot, SnapshotGcRuntime};
-use crate::southward::internal::snapshot_now_ms;
+use super::{DeviceDataSnapshot, RuntimeIndex, SnapshotGcRuntime};
 use dashmap::DashMap;
 use std::{
+    collections::HashMap,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -20,71 +15,55 @@ use tracing::Instrument;
 
 const SNAPSHOT_GC_MAX_WORKERS: usize = 16;
 
-/// Best-effort GC for a single device snapshot.
-///
-/// This function is synchronous and intended to run in a Tokio task without `.await`.
-fn gc_device_snapshot_points(
-    device_snapshots: &DashMap<i32, DeviceDataSnapshot>,
-    device_id: i32,
-    now_ms: u64,
-    ttl_ms: u64,
-) {
-    let Some(mut snap) = device_snapshots.get_mut(&device_id) else {
-        return;
+fn retain_registered(snapshot: &mut DeviceDataSnapshot, registered: &HashMap<i32, Arc<str>>) {
+    let retain = |point_id: &i32, entry: &mut super::PointSnapshotEntry| {
+        registered
+            .get(point_id)
+            .is_some_and(|key| key == &entry.sample.point_key)
     };
+    snapshot.telemetry.retain(retain);
+    snapshot.client_attributes.retain(retain);
+    snapshot.shared_attributes.retain(retain);
+    snapshot.server_attributes.retain(retain);
+    snapshot
+        .point_key_by_id
+        .retain(|point_id, key| registered.get(point_id) == Some(key));
+}
 
-    snap.telemetry
-        .retain(|_, (ts, _, _)| now_ms.saturating_sub(*ts) <= ttl_ms);
-    snap.client_attributes
-        .retain(|_, (ts, _, _)| now_ms.saturating_sub(*ts) <= ttl_ms);
-    snap.shared_attributes
-        .retain(|_, (ts, _, _)| now_ms.saturating_sub(*ts) <= ttl_ms);
-    snap.server_attributes
-        .retain(|_, (ts, _, _)| now_ms.saturating_sub(*ts) <= ttl_ms);
-
-    // Keep `point_key_by_id` best-effort: drop keys not present in any map.
-    // This avoids unbounded growth when points are evicted.
-    if !snap.point_key_by_id.is_empty() {
-        // Split borrows across fields to satisfy the borrow checker.
-        let DeviceDataSnapshot {
-            telemetry,
-            client_attributes,
-            shared_attributes,
-            server_attributes,
-            point_key_by_id,
-            ..
-        } = &mut *snap;
-        point_key_by_id.retain(|pid, _| {
-            telemetry.contains_key(pid)
-                || client_attributes.contains_key(pid)
-                || shared_attributes.contains_key(pid)
-                || server_attributes.contains_key(pid)
-        });
+fn prune_device(
+    snapshots: &DashMap<i32, DeviceDataSnapshot>,
+    index: &RuntimeIndex,
+    device_id: i32,
+) {
+    // Never hold runtime-index guards while acquiring a snapshot guard.
+    let registered = index
+        .device_points
+        .get(&device_id)
+        .map(|points| {
+            points
+                .iter()
+                .map(|point| (point.id(), Arc::<str>::from(point.key())))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+    if let Some(mut snapshot) = snapshots.get_mut(&device_id) {
+        retain_registered(&mut snapshot, &registered);
     }
-
-    // If everything is empty, remove the whole snapshot to free memory.
-    if snap.telemetry.is_empty()
-        && snap.client_attributes.is_empty()
-        && snap.shared_attributes.is_empty()
-        && snap.server_attributes.is_empty()
-    {
-        drop(snap);
-        let _ = device_snapshots.remove(&device_id);
-    }
+    snapshots.remove_if(&device_id, |_, snapshot| {
+        snapshot.telemetry.is_empty()
+            && snapshot.client_attributes.is_empty()
+            && snapshot.shared_attributes.is_empty()
+            && snapshot.server_attributes.is_empty()
+    });
 }
 
 impl SnapshotGcRuntime {
-    /// Start background snapshot GC tasks (idempotent).
-    ///
-    /// # What this does
-    /// - Periodically scans a bounded number of device snapshots
-    /// - Evicts point baselines whose `(now_ms - last_touch_ms) > ttl_ms`
-    ///
-    /// # Notes
-    /// - This is best-effort: it bounds memory growth but does not guarantee immediate eviction.
-    /// - If `ttl_ms == 0`, GC is disabled.
-    pub(crate) fn start(&self, device_snapshots: Arc<DashMap<i32, DeviceDataSnapshot>>) {
-        // Idempotent start.
+    /// Start bounded maintenance of obsolete topology entries.
+    pub(crate) fn start(
+        &self,
+        snapshots: Arc<DashMap<i32, DeviceDataSnapshot>>,
+        index: Arc<RuntimeIndex>,
+    ) {
         if self
             .started
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -92,74 +71,85 @@ impl SnapshotGcRuntime {
         {
             return;
         }
-
-        let cfg = Arc::clone(&self.cfg);
-
-        // Worker queues (bounded) to avoid unbounded memory.
-        let mut senders: Vec<mpsc::Sender<i32>> = Vec::with_capacity(SNAPSHOT_GC_MAX_WORKERS);
-        for _wid in 0..SNAPSHOT_GC_MAX_WORKERS {
-            let (tx, mut rx) = mpsc::channel::<i32>(1024);
-            senders.push(tx);
-
-            let device_snapshots = Arc::clone(&device_snapshots);
+        let mut senders = Vec::with_capacity(SNAPSHOT_GC_MAX_WORKERS);
+        for _ in 0..SNAPSHOT_GC_MAX_WORKERS {
+            let (sender, mut receiver) = mpsc::channel(1024);
+            senders.push(sender);
+            let snapshots = Arc::clone(&snapshots);
+            let index = Arc::clone(&index);
             let shutdown = self.shutdown.child_token();
-            let cfg = Arc::clone(&cfg);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = shutdown.cancelled() => {
-                            break;
-                        }
-                        maybe_id = rx.recv() => {
-                            let Some(device_id) = maybe_id else {
-                                break;
-                            };
-                            let ttl_ms = cfg.device_change_cache_ttl_ms();
-                            if ttl_ms == 0 {
-                                continue;
+            tokio::spawn(
+                async move {
+                    loop {
+                        tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            device_id = receiver.recv() => {
+                                let Some(device_id) = device_id else { break; };
+                                prune_device(&snapshots, &index, device_id);
                             }
-                            let now_ms = snapshot_now_ms();
-                            gc_device_snapshot_points(&device_snapshots, device_id, now_ms, ttl_ms);
                         }
                     }
                 }
-            }
-            .in_current_span());
+                .in_current_span(),
+            );
         }
-
-        // Dispatcher: pick up to N device ids and distribute to workers by hash partition.
-        //
-        // This makes `gc_workers` semantics explicit: each worker owns a shard of devices, reducing
-        // cross-worker contention on the same `device_id`.
         let shutdown = self.shutdown.child_token();
-        let cfg = Arc::clone(&cfg);
+        let cfg = Arc::clone(&self.cfg);
         tokio::spawn(async move {
+            // Resume after the last visited id rather than starving devices after the first batch.
+            let mut cursor = None;
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(cfg.snapshot_gc_interval_ms().max(200))) => {
-                        let ttl_ms = cfg.device_change_cache_ttl_ms();
-                        if ttl_ms == 0 {
-                            continue;
-                        }
                         let workers = cfg.snapshot_gc_workers().clamp(1, SNAPSHOT_GC_MAX_WORKERS);
-                        let max_devices_per_tick = cfg.max_devices_per_snapshot_tick().max(1);
-                        let mut n = 0usize;
-                        for e in device_snapshots.iter() {
-                            let device_id = *e.key();
-                            // Stable partition: same device_id always goes to same worker.
-                            // Best-effort: if queue is full, skip.
-                            let idx = (device_id as u32 as usize) % workers;
-                            let _ = senders[idx].try_send(device_id);
-                            n += 1;
-                            if n >= max_devices_per_tick {
+                        let limit = cfg.max_devices_per_snapshot_tick().max(1);
+                        let mut ids: Vec<i32> = snapshots.iter().map(|entry| *entry.key()).collect();
+                        ids.sort_unstable();
+                        let offset = cursor.map_or(0, |last| ids.partition_point(|id| *id <= last));
+                        let offset = if offset == ids.len() { 0 } else { offset };
+                        for device_id in ids.into_iter().skip(offset).take(limit) {
+                            let worker = (device_id as u32 as usize) % workers;
+                            if senders[worker].try_send(device_id).is_ok() {
+                                cursor = Some(device_id);
+                            } else {
                                 break;
                             }
                         }
                     }
                 }
             }
-        }
-        .in_current_span());
+        }.in_current_span());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retain_registered;
+    use crate::southward::{DeviceDataSnapshot, PointSnapshotEntry};
+    use chrono::Utc;
+    use ng_gateway_sdk::{sample::PointSample, value::NGValue};
+    use std::{collections::HashMap, sync::Arc};
+
+    #[test]
+    fn steady_registered_values_survive_and_removed_points_are_pruned() {
+        let sample =
+            PointSample::observed(1, Arc::from("position"), NGValue::Boolean(true), Utc::now());
+        let mut snapshot = DeviceDataSnapshot {
+            device_id: 1,
+            device_name: Arc::from("ied"),
+            telemetry: HashMap::from([(1, PointSnapshotEntry::new(sample, 0))]),
+            client_attributes: HashMap::new(),
+            shared_attributes: HashMap::new(),
+            server_attributes: HashMap::new(),
+            point_key_by_id: HashMap::from([(1, Arc::from("position"))]),
+            last_update: Utc::now(),
+            wake_pending: false,
+        };
+        retain_registered(&mut snapshot, &HashMap::from([(1, Arc::from("position"))]));
+        assert_eq!(snapshot.telemetry.len(), 1);
+        retain_registered(&mut snapshot, &HashMap::new());
+        assert!(snapshot.telemetry.is_empty());
+        assert!(snapshot.point_key_by_id.is_empty());
     }
 }

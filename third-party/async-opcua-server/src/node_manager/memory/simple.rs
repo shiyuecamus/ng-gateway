@@ -13,9 +13,10 @@ use crate::{
     CreateMonitoredItem,
 };
 use opcua_core::sync::RwLock;
+use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
-    AttributeId, DataValue, MonitoringMode, NodeClass, NodeId, NumericRange, StatusCode,
-    TimestampsToReturn, Variant,
+    AttributeId, DataValue, MonitoringMode, NodeClass, NodeId, StatusCode, TimestampsToReturn,
+    Variant,
 };
 
 use super::{
@@ -183,7 +184,8 @@ impl InMemoryNodeManagerImpl for SimpleNodeManagerImpl {
         address_space: &RwLock<AddressSpace>,
         items: &mut [&mut &mut CreateMonitoredItem],
     ) {
-        let to_read: Vec<_> = items.iter().map(|r| r.item_to_monitor()).collect();
+        let source_reads: Vec<_> = items.iter().map(|request| request.source_read()).collect();
+        let to_read: Vec<_> = source_reads.iter().collect();
         let values = self
             .read_values(
                 context,
@@ -198,14 +200,14 @@ impl InMemoryNodeManagerImpl for SimpleNodeManagerImpl {
 
         for (value, node) in values.into_iter().zip(items.iter_mut()) {
             if value.status() != StatusCode::BadAttributeIdInvalid {
-                node.set_initial_value(value);
+                node.set_initial_source_value(value);
             }
             node.set_status(StatusCode::Good);
             let rf = &node.item_to_monitor().node_id;
 
             if let Some(cb) = cbs.get(rf).cloned() {
                 let tss = node.timestamps_to_return();
-                let index_range = node.item_to_monitor().index_range.clone();
+                let index_range = NumericRange::default();
 
                 self.samplers.add_sampler(
                     node.item_to_monitor().node_id.clone(),
@@ -388,7 +390,7 @@ impl SimpleNodeManagerImpl {
             if let Some(val) = node.as_mut_node().get_attribute(
                 TimestampsToReturn::Both,
                 write.value().attribute_id,
-                &NumericRange::None,
+                &NumericRange::default(),
                 &opcua_types::DataEncoding::Binary,
             ) {
                 context.subscriptions.notify_data_change(

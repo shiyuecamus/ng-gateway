@@ -9,24 +9,24 @@
 //! - State subscription is the single authoritative `watch<Arc<ConnectionState>>`.
 
 use crate::{
-    supervision::{Connector, SupervisorHandle, SupervisorLoop},
-    ConnectionState, NorthwardData, NorthwardError, NorthwardResult, Plugin,
+    delivery::{DeliveryRequest, DeliveryTicket},
+    error::{NorthwardError, NorthwardResult},
+    northward::Plugin,
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorHandle, SupervisorLoop},
+        state::ConnectionState,
+    },
 };
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::{watch, Mutex};
 
 /// Data-plane handle contract for supervised northward plugins.
 #[async_trait]
 pub trait NorthwardHandle: DowncastSync + Send + Sync + 'static {
-    async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()>;
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket>;
 
     async fn ping(&self) -> NorthwardResult<Duration> {
         Err(NorthwardError::NotConnected)
@@ -35,6 +35,17 @@ pub trait NorthwardHandle: DowncastSync + Send + Sync + 'static {
 
 impl_downcast!(sync NorthwardHandle);
 
+/// One owner for start, terminal stop and cancellation-safe join state.
+enum PluginLifecycle {
+    Idle,
+    Running(SupervisorHandle),
+    Stopped(Option<SupervisorHandle>),
+}
+
+#[cfg(test)]
+#[path = "supervised_tests.rs"]
+mod tests;
+
 /// An SDK-supervised `Plugin` backed by `SupervisorLoop`.
 pub struct SupervisedPlugin<C>
 where
@@ -42,8 +53,7 @@ where
     C::Handle: NorthwardHandle,
 {
     supervisor: Arc<SupervisorLoop<C>>,
-    started: AtomicBool,
-    handle: Mutex<Option<SupervisorHandle>>,
+    lifecycle: Mutex<PluginLifecycle>,
 }
 
 impl<C> SupervisedPlugin<C>
@@ -56,8 +66,7 @@ where
     pub fn new(supervisor: SupervisorLoop<C>) -> Self {
         Self {
             supervisor: Arc::new(supervisor),
-            started: AtomicBool::new(false),
-            handle: Mutex::new(None),
+            lifecycle: Mutex::new(PluginLifecycle::Idle),
         }
     }
 
@@ -76,15 +85,18 @@ where
     C::Handle: NorthwardHandle,
 {
     async fn start(&self) -> NorthwardResult<()> {
-        if self
-            .started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(());
+        let mut lifecycle = self.lifecycle.lock().await;
+        match &*lifecycle {
+            PluginLifecycle::Running(_) => return Ok(()),
+            PluginLifecycle::Stopped(_) => {
+                return Err(NorthwardError::RuntimeError {
+                    reason: "a stopped plugin instance cannot be restarted".into(),
+                })
+            }
+            PluginLifecycle::Idle => {}
         }
-        let h = Arc::clone(&self.supervisor).start();
-        *self.handle.lock().await = Some(h);
+        let handle = Arc::clone(&self.supervisor).start();
+        *lifecycle = PluginLifecycle::Running(handle);
         Ok(())
     }
 
@@ -92,9 +104,9 @@ where
         self.supervisor.subscribe_state()
     }
 
-    async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()> {
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
         let h = self.load_handle()?;
-        h.process_data(data).await
+        h.submit_delivery(request).await
     }
 
     async fn invoke_capability(
@@ -108,8 +120,26 @@ where
     }
 
     async fn stop(&self) -> NorthwardResult<()> {
-        if let Some(h) = self.handle.lock().await.take() {
-            h.stop();
+        let mut lifecycle = self.lifecycle.lock().await;
+        let previous = std::mem::replace(&mut *lifecycle, PluginLifecycle::Stopped(None));
+        *lifecycle = match previous {
+            PluginLifecycle::Running(handle) => PluginLifecycle::Stopped(Some(handle)),
+            PluginLifecycle::Stopped(handle) => PluginLifecycle::Stopped(handle),
+            PluginLifecycle::Idle => PluginLifecycle::Stopped(None),
+        };
+        if let PluginLifecycle::Stopped(Some(h)) = &*lifecycle {
+            h.stop()
+                .await
+                .map_err(|error| NorthwardError::ShutdownIncomplete {
+                    reason: error.to_string(),
+                })?;
+        } else {
+            self.supervisor
+                .shutdown_connector()
+                .await
+                .map_err(|error| NorthwardError::ShutdownIncomplete {
+                    reason: error.to_string(),
+                })?;
         }
         Ok(())
     }

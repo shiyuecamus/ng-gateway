@@ -41,7 +41,6 @@ pub struct SendBuffer {
     /// Queued chunks
     chunks: VecDeque<PendingPayload>,
     /// The last request id
-    last_request_id: u32,
     /// Last sent sequence number
     sequence_numbers: SequenceNumberHandle,
     /// Maximum size of a message, total. Use 0 for no limit
@@ -70,7 +69,6 @@ impl SendBuffer {
         Self {
             buffer: Cursor::new(vec![0u8; buffer_size + 1024]),
             chunks: VecDeque::with_capacity(max_chunk_count),
-            last_request_id: 1000,
             sequence_numbers: SequenceNumberHandle::new(sequence_numbers_legacy),
             max_message_size,
             max_chunk_count,
@@ -168,12 +166,6 @@ impl SendBuffer {
         }
     }
 
-    /// Get the next request ID.
-    pub fn next_request_id(&mut self) -> u32 {
-        self.last_request_id += 1;
-        self.last_request_id
-    }
-
     /// Read the pending buffer into the given stream.
     pub async fn read_into_async(
         &mut self,
@@ -239,19 +231,19 @@ impl SendBuffer {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-    use std::sync::Arc;
+    use std::{io::Cursor, sync::Arc};
 
     use parking_lot::RwLock;
 
     use super::SendBuffer;
 
-    use crate::comms::secure_channel::{Role, SecureChannel};
-    use crate::RequestMessage;
+    use crate::{
+        comms::secure_channel::{Role, SecureChannel},
+        RequestMessage,
+    };
     use opcua_crypto::CertificateStore;
-    use opcua_types::StatusCode;
     use opcua_types::{
-        DateTime, NodeId, ReadRequest, ReadValueId, RequestHeader, TimestampsToReturn,
+        DateTime, NodeId, ReadRequest, ReadValueId, RequestHeader, StatusCode, TimestampsToReturn,
     };
 
     fn get_buffer_and_channel() -> (SendBuffer, SecureChannel) {

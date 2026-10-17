@@ -85,6 +85,8 @@ pub enum FailureKind {
     Fatal,
     /// A graceful stop requested by system/operator; no retries should occur.
     Stop,
+    /// Cleanup is unconfirmed; neither retry nor replacement is permitted.
+    ShutdownIncomplete,
 }
 
 /// Failure phase for precise diagnostics.

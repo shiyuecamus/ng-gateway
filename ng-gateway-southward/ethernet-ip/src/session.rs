@@ -5,26 +5,23 @@
 //! session pool to the data-plane handle in `Session::init()` and wait for
 //! cancellation in `run()`.
 
-use super::handle::{EipSessionPool, EthernetIpHandle};
+use super::handle::EthernetIpHandle;
+use crate::pool::EipSessionPool;
 use ng_gateway_sdk::{
-    supervision::{RunOutcome, Session, SessionContext},
-    DriverError,
+    error::DriverError,
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use std::sync::Arc;
 
 /// Ethernet/IP attempt session.
 pub struct EthernetIpSession {
     handle: Arc<EthernetIpHandle>,
-    pool: Option<Arc<EipSessionPool>>,
+    pool: Arc<EipSessionPool>,
 }
 
 impl EthernetIpSession {
-    #[inline]
-    pub fn new(handle: Arc<EthernetIpHandle>, pool: Arc<EipSessionPool>) -> Self {
-        Self {
-            handle,
-            pool: Some(pool),
-        }
+    pub(crate) fn new(handle: Arc<EthernetIpHandle>, pool: Arc<EipSessionPool>) -> Self {
+        Self { handle, pool }
     }
 }
 
@@ -33,23 +30,25 @@ impl Session for EthernetIpSession {
     type Handle = EthernetIpHandle;
     type Error = DriverError;
 
-    #[inline]
     fn handle(&self) -> &Arc<Self::Handle> {
         &self.handle
     }
 
-    async fn init(&mut self, ctx: &SessionContext) -> Result<(), Self::Error> {
-        self.handle.set_reconnect(ctx.reconnect.clone());
-        if let Some(pool) = self.pool.take() {
-            self.handle.attach_pool(pool);
-        }
+    async fn init(&mut self, _: &SessionContext) -> Result<(), Self::Error> {
+        self.handle.attach_pool(Arc::clone(&self.pool));
         Ok(())
     }
 
-    async fn run(self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        ctx.cancel.cancelled().await;
-        // Detach pool; the returned Arc is dropped here, triggering Drop on EipClient(s).
-        let _old_pool = self.handle.detach_pool();
-        Ok(RunOutcome::Disconnected)
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
+        tokio::select! {
+            _=ctx.cancel.cancelled()=>Ok(RunOutcome::Disconnected),
+            _=self.pool.cancellation.cancelled()=>Ok(RunOutcome::ReconnectRequested(Arc::from("native CIP pool retired"))),
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        self.handle.detach_pool();
+        self.pool.close().await;
+        Ok(())
     }
 }

@@ -1,15 +1,19 @@
 use crate::get_db_connection;
+use chrono::Utc;
 use ng_gateway_error::{storage::StorageError, StorageResult};
 use ng_gateway_models::{
-    domain::prelude::{AppInfo, AppPageParams, PageResult},
+    domain::{
+        configuration::ConfigurationState,
+        prelude::{AppInfo, AppPageParams, PageResult},
+    },
     entities::prelude::{
         App, AppActiveModel, AppColumn, AppExt, AppExtColumn, AppModel, AppSub, AppSubColumn,
-        AppSubModel, Plugin,
+        AppSubModel, Plugin, PluginColumn,
     },
 };
 use sea_orm::{
-    prelude::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionError,
+    prelude::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait,
+    Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionError,
     TransactionTrait,
 };
 
@@ -18,54 +22,21 @@ pub struct AppRepository;
 
 impl AppRepository {
     /// Create new northward app
-    pub async fn create<C>(app: AppActiveModel, db: Option<&C>) -> StorageResult<AppModel>
+    pub async fn create<C>(db: &C, mut app: AppActiveModel) -> StorageResult<AppModel>
     where
         C: ConnectionTrait,
     {
-        match db {
-            Some(conn) => Ok(app.insert(conn).await?),
-            None => {
-                let conn = get_db_connection().await?;
-                Ok(app.insert(&conn).await?)
-            }
-        }
-    }
-
-    /// Update existing northward app
-    pub async fn update<C>(app: AppActiveModel, db: Option<&C>) -> StorageResult<AppModel>
-    where
-        C: ConnectionTrait,
-    {
-        match db {
-            Some(conn) => Ok(app.update(conn).await?),
-            None => {
-                let conn = get_db_connection().await?;
-                Ok(app.update(&conn).await?)
-            }
-        }
-    }
-
-    /// Delete northward app by ID
-    pub async fn delete<C>(id: i32, db: Option<&C>) -> StorageResult<()>
-    where
-        C: ConnectionTrait,
-    {
-        match db {
-            Some(conn) => {
-                App::delete_by_id(id).exec(conn).await?;
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                App::delete_by_id(id).exec(&conn).await?;
-            }
-        }
-        Ok(())
+        app.desired_revision = Set(1);
+        app.applied_revision = Set(None);
+        app.configuration_state = Set(ConfigurationState::Pending);
+        app.activation_error = Set(None);
+        app.configuration_updated_at = Set(Some(Utc::now()));
+        Ok(app.insert(db).await?)
     }
 
     /// Delete northward app and all its subscriptions in a single transaction
-    pub async fn delete_deep(id: i32) -> StorageResult<()> {
-        let conn = get_db_connection().await?;
-        conn.transaction::<_, _, StorageError>(|txn| {
+    pub async fn delete_deep(db: &sea_orm::DatabaseConnection, id: i32) -> StorageResult<()> {
+        db.transaction::<_, _, StorageError>(|txn| {
             Box::pin(async move {
                 // Ensure plugin-specific extensions are cleaned up to avoid orphaned rows.
                 //
@@ -125,10 +96,7 @@ impl AppRepository {
             .column_as(AppColumn::Id, "id")
             .column_as(AppColumn::Name, "name")
             .column_as(AppColumn::PluginId, "plugin_id")
-            .expr_as(
-                Expr::cust("plugin.plugin_type || ':' || plugin.version"),
-                "plugin_type",
-            )
+            .column_as(PluginColumn::PluginType, "plugin_type")
             .column_as(AppColumn::Description, "description")
             .column_as(AppColumn::Config, "config")
             .column_as(AppColumn::RetryPolicy, "retry_policy")
@@ -136,6 +104,21 @@ impl AppRepository {
             .column_as(AppColumn::Status, "status")
             .column_as(AppColumn::CreatedAt, "created_at")
             .column_as(AppColumn::UpdatedAt, "updated_at");
+        let select = select
+            .expr_as(
+                Expr::cust("CAST(app.desired_revision AS TEXT)"),
+                "desired_revision",
+            )
+            .expr_as(
+                Expr::cust("CAST(app.applied_revision AS TEXT)"),
+                "applied_revision",
+            )
+            .column_as(AppColumn::ConfigurationState, "configuration_state")
+            .column_as(AppColumn::ActivationError, "activation_error")
+            .column_as(
+                AppColumn::ConfigurationUpdatedAt,
+                "configuration_updated_at",
+            );
 
         let records = select
             .into_model::<AppInfo>()
@@ -167,10 +150,7 @@ impl AppRepository {
             .column_as(AppColumn::Id, "id")
             .column_as(AppColumn::Name, "name")
             .column_as(AppColumn::PluginId, "plugin_id")
-            .expr_as(
-                Expr::cust("plugin.plugin_type || ':' || plugin.version"),
-                "plugin_type",
-            )
+            .column_as(PluginColumn::PluginType, "plugin_type")
             .column_as(AppColumn::Description, "description")
             .column_as(AppColumn::Config, "config")
             .column_as(AppColumn::RetryPolicy, "retry_policy")
@@ -178,6 +158,20 @@ impl AppRepository {
             .column_as(AppColumn::Status, "status")
             .column_as(AppColumn::CreatedAt, "created_at")
             .column_as(AppColumn::UpdatedAt, "updated_at")
+            .expr_as(
+                Expr::cust("CAST(app.desired_revision AS TEXT)"),
+                "desired_revision",
+            )
+            .expr_as(
+                Expr::cust("CAST(app.applied_revision AS TEXT)"),
+                "applied_revision",
+            )
+            .column_as(AppColumn::ConfigurationState, "configuration_state")
+            .column_as(AppColumn::ActivationError, "activation_error")
+            .column_as(
+                AppColumn::ConfigurationUpdatedAt,
+                "configuration_updated_at",
+            )
             .into_model::<AppInfo>()
             .one(&db)
             .await?)
@@ -192,10 +186,7 @@ impl AppRepository {
             .column_as(AppColumn::Id, "id")
             .column_as(AppColumn::Name, "name")
             .column_as(AppColumn::PluginId, "plugin_id")
-            .expr_as(
-                Expr::cust("plugin.plugin_type || ':' || plugin.version"),
-                "plugin_type",
-            )
+            .column_as(PluginColumn::PluginType, "plugin_type")
             .column_as(AppColumn::Description, "description")
             .column_as(AppColumn::Config, "config")
             .column_as(AppColumn::RetryPolicy, "retry_policy")
@@ -203,24 +194,30 @@ impl AppRepository {
             .column_as(AppColumn::Status, "status")
             .column_as(AppColumn::CreatedAt, "created_at")
             .column_as(AppColumn::UpdatedAt, "updated_at")
+            .expr_as(
+                Expr::cust("CAST(app.desired_revision AS TEXT)"),
+                "desired_revision",
+            )
+            .expr_as(
+                Expr::cust("CAST(app.applied_revision AS TEXT)"),
+                "applied_revision",
+            )
+            .column_as(AppColumn::ConfigurationState, "configuration_state")
+            .column_as(AppColumn::ActivationError, "activation_error")
+            .column_as(
+                AppColumn::ConfigurationUpdatedAt,
+                "configuration_updated_at",
+            )
             .into_model::<AppInfo>()
             .all(&db)
             .await?)
     }
 
-    pub async fn find_with_sub<C>(
-        db: Option<&C>,
-    ) -> StorageResult<Vec<(AppModel, Option<AppSubModel>)>>
+    pub async fn find_with_sub<C>(db: &C) -> StorageResult<Vec<(AppModel, Option<AppSubModel>)>>
     where
         C: ConnectionTrait,
     {
-        match db {
-            Some(conn) => Ok(App::find().find_also_related(AppSub).all(conn).await?),
-            None => {
-                let conn = get_db_connection().await?;
-                Ok(App::find().find_also_related(AppSub).all(&conn).await?)
-            }
-        }
+        Ok(App::find().find_also_related(AppSub).all(db).await?)
     }
 
     /// Check if northward app exists by ID

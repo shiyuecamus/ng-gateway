@@ -18,8 +18,8 @@ use crate::{
 use opcua_core::{sync::RwLock, trace_lock};
 use opcua_types::{
     DataValue, DateTime, ExtensionObject, IdType, Identifier, MethodId, MonitoringMode, NodeId,
-    NumericRange, ObjectId, ReferenceTypeId, StatusCode, TimeZoneDataType, TimestampsToReturn,
-    VariableId, Variant, VariantScalarTypeId, VariantTypeId,
+    ObjectId, ReferenceTypeId, StatusCode, TimeZoneDataType, TimestampsToReturn, VariableId,
+    Variant, VariantScalarTypeId, VariantTypeId,
 };
 
 use super::{InMemoryNodeManager, InMemoryNodeManagerImpl, InMemoryNodeManagerImplBuilder};
@@ -139,7 +139,7 @@ impl InMemoryNodeManagerImpl for CoreNodeManagerImpl {
             let value = self.read_node_value(
                 context,
                 &address_space,
-                node.item_to_monitor(),
+                &node.source_read(),
                 0.0,
                 node.timestamps_to_return(),
             );
@@ -148,7 +148,7 @@ impl InMemoryNodeManagerImpl for CoreNodeManagerImpl {
                 continue;
             }
             if value.status() != StatusCode::BadAttributeIdInvalid {
-                node.set_initial_value(value);
+                node.set_initial_source_value(value);
             }
             node.set_status(StatusCode::Good);
 
@@ -501,7 +501,7 @@ impl CoreNodeManagerImpl {
 
         };
 
-        let v = if !matches!(node.index_range, NumericRange::None) {
+        let v = if !node.index_range.is_none() {
             match v.range_of(&node.index_range) {
                 Ok(v) => v,
                 Err(e) => {

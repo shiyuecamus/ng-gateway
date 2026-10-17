@@ -158,6 +158,8 @@ apt install ./ng-gateway_*.deb
       └─ enable/start ng-gateway.service
 ```
 
+源码包使用 `0.0.0-boot`；`.deb/.rpm` 元数据使用包管理器可接受的 `0.0.0~boot`。两者均表示同一个 `boot` 契约，实际构建以制品 SHA-256 和数据库内的构建身份区分。
+
 ### 首次启动
 
 ```text
@@ -167,6 +169,8 @@ ng-gateway-first-boot.service
       ├─ regenerate machine-id / SSH host keys
       └─ FORCE_REGENERATE=1 init-network.sh
 ```
+
+网关数据库只从空 SQLite 文件按 `boot` 基线初始化。数据库内的 `installation_id` 与同名数据库路径后缀 `.identity/installation.json` 共同标识一台安装；程序重启会核对这两个身份、同批构建指纹及实际表结构。不同构建或身份不一致会拒绝启动，不执行数据或版本迁移。重新制作安装时须把数据库文件与对应 `.identity` 目录作为一组更换；旧备份只能由原同批构建读取。
 
 ### QA
 
@@ -192,8 +196,7 @@ sudo shutdown -h now
 # 推荐：自动探测布局（兼容所有板型）
 sudo bash deploy/linux/scripts/factory/create-golden-image.sh \
   --device /dev/mmcblk0 \
-  --output /mnt/usb/ng-gateway-v1.0.0 \
-  --version v1.0.0
+  --output /mnt/usb/ng-gateway-boot
 ```
 
 > **注意**：`--device` 填的是 eMMC 设备号，不是 SD 卡。请先用 `lsblk` + `findmnt /` 确认。
@@ -213,13 +216,17 @@ sudo bash deploy/linux/scripts/factory/create-golden-image.sh \
 
 ```bash
 sudo bash deploy/linux/scripts/factory/flash-image.sh \
-  --image /mnt/usb/ng-gateway-v1.0.0.img.zst \
+  --image /mnt/usb/ng-gateway-boot.img.zst \
   --device /dev/mmcblk1
 ```
 
 烧录后的 rootfs 校验会自动从 manifest 或设备布局中识别 root 分区，不再依赖固定的 `p2`。
 
 ## 当前终态原则
+
+IEC 61850 离线工程校验使用包内 `/opt/ng-gateway/libexec/xmllint` 和 `util-linux` 提供的 `/usr/bin/prlimit`。`scripts/build-xsd-validator.py` 校验官方源码 SHA-256，固定构建 libxml2 2.15.4，自包含制品同时保留版权与 build manifest；实际 ELF／Mach-O 架构必须匹配目标。打包需要 Python 3、CMake 和目标 C 工具链；跨编译必须通过 `XSD_VALIDATOR_CMAKE_TOOLCHAIN` 提供明确 CMake toolchain，离线原包可通过 `XSD_VALIDATOR_SOURCE_ARCHIVE` 指定，摘要仍必须匹配固定值。不能用宿主二进制替代目标验证器。
+
+`gateway.toml` 的 `[general.engineering]` 定义原始／UTF-8 文档、任务、缓存、诊断输出、进程地址空间／CPU 和持久资产额度；文件存放于运行目录下的 `data/engineering`，源文件按原始字节 SHA-256 命名，数据库只在文件和目录完成同步后引用它。启动必须通过真实 schema 的正／反用例、数值 whitespace 和独立文档角色探针。旧系统 libxml2 2.9.x 的误拒绝不能解释为原件非法；不合格后端会显示校验不可用，不会改写上传文件或降级校验。既有配置需明确将 `validator_path` 改为上述包内路径，也可通过既有 `NG__GENERAL__ENGINEERING__VALIDATOR_PATH` 配置绝对路径；升级不会自动修改用户配置。
 
 这版目录整理后，统一遵循下面的终态原则：
 

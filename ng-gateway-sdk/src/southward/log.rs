@@ -1,7 +1,7 @@
 //! Driver <-> host log bridge utilities.
 //!
 //! This module provides:
-//! - A stable C ABI `LogSinkV1` so the host can register a callback sink into a `cdylib` driver.
+//! - A stable C ABI `LogSink` so the host can register a callback sink into a `cdylib` driver.
 //! - A driver-side `tracing_subscriber::Layer` that captures events and flushes them to the sink
 //!   asynchronously in batches (to avoid blocking hot paths).
 //! - A host-side sink implementation that ingests JSON/JSONL payloads and re-emits them as host
@@ -11,7 +11,7 @@
 //! - The driver MUST treat sink callbacks as "best-effort, non-blocking".
 //! - The host sink callbacks MUST return quickly: copy + enqueue only.
 
-use crate::log::{fields, LogSinkV1, LOG_SINK_ABI_V1};
+use crate::log::{fields, LogSink};
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -32,8 +32,7 @@ use tracing::{
 };
 use tracing_log::LogTracer;
 use tracing_subscriber::{
-    layer::Context,
-    layer::SubscriberExt,
+    layer::{Context, SubscriberExt},
     registry::{LookupSpan, SpanRef},
     Layer,
 };
@@ -64,7 +63,7 @@ impl Default for DriverLogBridgeConfig {
 
 /// Internal driver-side shared state.
 struct DriverLogState {
-    sink: Mutex<Option<LogSinkV1>>,
+    sink: Mutex<Option<LogSink>>,
     max_level: AtomicU8,
     cfg: DriverLogBridgeConfig,
     queue: Mutex<VecDeque<DriverWireEvent>>,
@@ -93,17 +92,10 @@ fn driver_state(cfg: DriverLogBridgeConfig) -> Arc<DriverLogState> {
 
 /// Set the driver log sink (host registers this after loading the library).
 ///
-/// # Returns
-/// - 0: ok
-/// - 1: abi version mismatch
-pub fn set_log_sink(sink: LogSinkV1) -> u32 {
-    if sink.abi_version != LOG_SINK_ABI_V1 {
-        return 1;
-    }
+pub fn set_log_sink(sink: LogSink) {
     let st = driver_state(DriverLogBridgeConfig::default());
     let mut guard = st.sink.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(sink);
-    0
 }
 
 /// Set the max log level for this driver (dynamic).
@@ -197,14 +189,10 @@ struct DriverWireSpan {
 #[serde(rename_all = "camelCase")]
 struct DriverWireEvent {
     ts: i64,
-    /// Backward compatible string level (older hosts).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    level: Option<String>,
     /// Compact numeric level for zero-allocation encoding.
     ///
     /// Mapping: 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
-    #[serde(skip_serializing_if = "Option::is_none")]
-    level_u8: Option<u8>,
+    level_u8: u8,
     target: String,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,8 +286,7 @@ where
 
         let wire = DriverWireEvent {
             ts: chrono::Utc::now().timestamp_millis(),
-            level: None,
-            level_u8: Some(level_to_u8(meta.level())),
+            level_u8: level_to_u8(meta.level()),
             target: meta.target().to_string(),
             message,
             fields,

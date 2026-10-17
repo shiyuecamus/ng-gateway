@@ -32,12 +32,12 @@ D:\ng-gateway-factory\
 ├── loader\
 │   └── rk3588_spl_loader_v1.15.113.bin
 ├── images\
-│   └── ng-gateway-v1.0.0\
-│       ├── ng-gateway-v1.0.0.img              ← 量产主产物 (raw 镜像)
-│       ├── ng-gateway-v1.0.0.img.sha256
-│       ├── ng-gateway-v1.0.0.img.zst           ← 归档/传输用
-│       ├── ng-gateway-v1.0.0.img.zst.sha256
-│       └── ng-gateway-v1.0.0.manifest.json
+│   └── ng-gateway-boot\
+│       ├── ng-gateway-boot.img              ← 量产主产物 (raw 镜像)
+│       ├── ng-gateway-boot.img.sha256
+│       ├── ng-gateway-boot.img.zst           ← 归档/传输用
+│       ├── ng-gateway-boot.img.zst.sha256
+│       └── ng-gateway-boot.manifest.json
 ├── scripts\
 │   └── flash-preflight.ps1                      ← 工位预检脚本
 └── docs\
@@ -46,7 +46,7 @@ D:\ng-gateway-factory\
 
 > `.img.zst` 是压缩格式，用于存储和传输。烧录前必须解压为 `.img`。
 > 如果收到的是 `.img.zst`，使用 [zstd](https://github.com/facebook/zstd/releases) 解压:
-> `zstd -d ng-gateway-v1.0.0.img.zst`
+> `zstd -d ng-gateway-boot.img.zst`
 
 ---
 
@@ -59,8 +59,7 @@ D:\ng-gateway-factory\
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 D:\ng-gateway-factory\scripts\flash-preflight.ps1 `
-  -FactoryRoot "D:\ng-gateway-factory" `
-  -ImageVersion "v1.0.0"
+  -FactoryRoot "D:\ng-gateway-factory"
 ```
 
 预检通过后，才允许打开 RKDevTool 继续烧录。
@@ -79,7 +78,7 @@ D:\ng-gateway-factory\scripts\flash-preflight.ps1 `
 1. 打开 RKDevTool
 2. 切换到 **"高级功能"** 选项卡
 3. **Loader** 一栏选择: `D:\ng-gateway-factory\loader\rk3588_spl_loader_v1.15.113.bin`
-4. **Image** 一栏选择: `D:\ng-gateway-factory\images\ng-gateway-v1.0.0\ng-gateway-v1.0.0.img`
+4. **Image** 一栏选择: `D:\ng-gateway-factory\images\ng-gateway-boot\ng-gateway-boot.img`
 5. **Storage** 选择: `eMMC`
 
 ### Step 3: 执行写入
@@ -160,22 +159,22 @@ sudo bash /opt/ng-gateway/scripts/verify-image.sh
 ## 6. 镜像命名规范
 
 ```
-ng-gateway-{version}.img              量产主产物
-ng-gateway-{version}.img.sha256       raw 校验
-ng-gateway-{version}.img.zst          归档/传输
-ng-gateway-{version}.img.zst.sha256   压缩校验
-ng-gateway-{version}.manifest.json    产物清单
+ng-gateway-boot.img              量产主产物
+ng-gateway-boot.img.sha256       raw 校验
+ng-gateway-boot.img.zst          归档/传输
+ng-gateway-boot.img.zst.sha256   压缩校验
+ng-gateway-boot.manifest.json    产物清单
 ```
 
-其中 `{version}` 格式为 `vX.Y.Z`，例如 `v1.0.0`。
+镜像契约固定为 `boot`；实际制品身份由 SHA-256 与 manifest 校验。
 
 ---
 
-## 7. 版本控制
+## 7. 工位与镜像标识
 
 | 项目 | 说明 |
 | --- | --- |
-| 镜像版本 | 记录在 `manifest.json` 的 `version` 字段 |
+| 镜像契约 | `manifest.json` 的 `boot_contract=boot`，制品以 SHA-256 区分 |
 | Loader 版本 | `rk3588_spl_loader_v1.15.113.bin`，升级需同步更新本文档 |
 | RKDevTool 版本 | v2.96+，建议统一工位版本 |
 | 驱动版本 | DriverAssistant v5.0+ |

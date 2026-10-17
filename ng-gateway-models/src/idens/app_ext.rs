@@ -1,7 +1,8 @@
+use super::pk_auto;
 use crate::initializer::{InitContext, NGInitializer};
 use ng_gateway_macros::UnseedableInitializer;
+use sea_orm::sea_query::*;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 /// Northward app extension table for plugin-specific persistent data
 ///
@@ -33,7 +34,6 @@ pub enum AppExt {
 fn create_app_ext_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(AppExt::Table)
-        .if_not_exists()
         .col(pk_auto(AppExt::Id))
         .col(
             ColumnDef::new(AppExt::AppId)

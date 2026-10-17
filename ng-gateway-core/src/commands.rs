@@ -2,7 +2,7 @@ use crate::gateway::NGGateway;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_sdk::Command;
+use ng_gateway_sdk::northward::model::Command;
 use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::sync::Arc;

@@ -25,7 +25,8 @@ logs/
 */*/target/
 */*/Cargo.lock
 */*/*.iml
-/Cargo.lock
+# The gateway executable and its native plugins must share the reviewed dependency graph.
+!/Cargo.lock
 /readme.txt
 */*.dylib
 */*.so
@@ -56,4 +57,3 @@ dist/
 # By default, don't ignore .github directory!
 !.github/
 !.github/**
- 

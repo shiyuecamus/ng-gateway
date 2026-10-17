@@ -9,24 +9,24 @@
 //! - instrumentation is done at the I/O boundary (AsyncRead/AsyncWrite wrappers)
 //! - metering callbacks are expected to be cheap (atomics / lock-free ring buffer)
 
-mod noop;
-mod stream;
-mod udp;
+pub mod ethernet;
+pub mod noop;
+pub mod stream;
+pub mod udp;
 
-pub use noop::NoopSouthwardTransportMeter;
 use std::{
     fmt::Debug,
     io::{Error, ErrorKind, Result as IoResult},
     net::SocketAddr,
     sync::Arc,
 };
-pub use stream::MeteredStream;
+use stream::MeteredStream;
 use tokio::{
     net::{TcpStream, UdpSocket},
     time::{timeout, Duration as TokioDuration},
 };
 use tokio_serial::{DataBits, Parity, SerialPortBuilderExt, SerialStream, StopBits};
-pub use udp::MeteredUdpSocket;
+use udp::MeteredUdpSocket;
 
 /// Host-injected: aggregates measured transport bytes into an authoritative hub.
 ///

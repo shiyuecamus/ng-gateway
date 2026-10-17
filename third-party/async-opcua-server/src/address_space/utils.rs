@@ -1,8 +1,9 @@
 use crate::node_manager::{ParsedReadValueId, ParsedWriteValue, RequestContext, ServerContext};
 use opcua_nodes::TypeTree;
+use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
-    AttributeId, DataEncoding, DataTypeId, DataValue, DateTime, NumericRange, StatusCode,
-    TimestampsToReturn, Variant, WriteMask,
+    AttributeId, DataEncoding, DataTypeId, DataValue, DateTime, StatusCode, TimestampsToReturn,
+    Variant, WriteMask,
 };
 use tracing::debug;
 
@@ -94,7 +95,7 @@ pub fn validate_node_read(
     is_readable(context, node)?;
 
     if node_to_read.attribute_id != AttributeId::Value
-        && node_to_read.index_range != NumericRange::None
+        && node_to_read.index_range != NumericRange::default()
     {
         return Err(StatusCode::BadIndexRangeDataMismatch);
     }
@@ -169,7 +170,7 @@ pub fn validate_node_write(
 ) -> Result<(), StatusCode> {
     is_writable(context, node, node_to_write.attribute_id)?;
 
-    if node_to_write.attribute_id != AttributeId::Value && node_to_write.index_range.has_range() {
+    if node_to_write.attribute_id != AttributeId::Value && !node_to_write.index_range.is_none() {
         return Err(StatusCode::BadWriteNotSupported);
     }
 

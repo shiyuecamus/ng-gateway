@@ -1,3 +1,4 @@
+use super::pk_auto;
 use crate::{
     domain::prelude::NewUserWithId,
     enums::common::Status,
@@ -6,9 +7,9 @@ use crate::{
     },
 };
 use ng_gateway_macros::SeedableInitializer;
-use ng_gateway_utils::hash;
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, SeedableInitializer)]
 #[seedable(meta(
@@ -35,7 +36,6 @@ pub enum User {
 fn create_user_table(_backend: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(User::Table)
-        .if_not_exists()
         .col(pk_auto(User::Id))
         .col(
             ColumnDef::new(User::Username)
@@ -98,11 +98,11 @@ async fn get_user_seed_data(_: &mut InitContext) -> Result<Option<Vec<NewUserWit
     Ok(Some(vec![NewUserWithId {
         id: 1,
         username: "system_admin".into(),
-        password: hash::bcrypt_hash("system_admin"),
+        password: crate::authentication::UNINITIALIZED_PASSWORD.into(),
         nickname: "System Administrator".into(),
-        avatar: Some("https://qmplusimg.henrongyi.top/gva_header.jpg".into()),
-        phone: Some("17600000000".into()),
-        email: Some("system_admin@example.com".into()),
+        avatar: None,
+        phone: None,
+        email: None,
         ..Default::default()
     }]))
 }

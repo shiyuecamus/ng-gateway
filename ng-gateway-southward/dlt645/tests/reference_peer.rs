@@ -1,0 +1,457 @@
+//! Actual supervised data/control paths against an independently encoded manual peer.
+
+mod common;
+#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
+mod control_context;
+
+use common::{build_init_context, build_test_topology_for_version, init_tracing};
+use ng_driver_dlt645::{
+    connector::Dl645Connector,
+    types::{Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version},
+};
+use ng_gateway_sdk::{
+    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+    control::{ControlBindingRequest, ControlOutcome},
+    ingress::{IngressGeneration, PendingIngressBudget},
+    northward::NorthwardData,
+    southward::{
+        supervised::SupervisedDriver,
+        types::{AccessMode, DataType},
+        Driver,
+    },
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
+    transform::Transform,
+    value::NGValue,
+};
+use serde_json::Value;
+use std::{
+    error::Error,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+#[ignore = "requires explicitly configured independently encoded reference peer"]
+async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp(
+) -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let path = std::env::var("NG_DLT645_REFERENCE_PEER")?;
+    for (edition, version, fault) in [
+        (1997, Dl645Version::V1997, "normal"),
+        (2007, Dl645Version::V2007, "normal"),
+        (2007, Dl645Version::V2007, "rejected"),
+        (2007, Dl645Version::V2007, "wrong-function"),
+        (2007, Dl645Version::V2007, "wrong-address"),
+        (2007, Dl645Version::V2007, "nonempty"),
+        (2007, Dl645Version::V2007, "silent"),
+    ] {
+        let mut peer = tokio::process::Command::new("python3")
+            .args([
+                path.as_str(),
+                "--version",
+                &edition.to_string(),
+                "--control-fault",
+                fault,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut lines = BufReader::new(peer.stdout.take().ok_or("no peer output")?).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await??
+            .ok_or("peer not ready")?;
+        let ready: Value = serde_json::from_str(&ready)?;
+        let port = u16::try_from(ready["port"].as_u64().ok_or("missing port")?)?;
+        let (channel, device, points) = build_test_topology_for_version(
+            version,
+            "127.0.0.1",
+            port,
+            "000000000001",
+            &[if edition == 1997 { "9010" } else { "00000100" }],
+        );
+        let (mut init, device, _) = build_init_context(channel, device, points);
+        init.ingress = Arc::new(FixtureGeneration(AtomicBool::new(true)));
+        let ingress = Arc::clone(&init.ingress);
+        let connector = Dl645Connector::new(init).await?;
+        let (owner, _) = SupervisorLoop::new_noop_with_span(
+            connector,
+            SupervisorParams::default(),
+            tracing::Span::current(),
+            Some(ingress),
+        );
+        let driver = SupervisedDriver::new(owner);
+        driver.start().await?;
+        let mut state = driver.subscribe_connection_state();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.borrow().is_connected() {
+                state.changed().await?;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+        let services = if edition == 1997 || fault != "normal" {
+            vec![(Dl645FunctionCode::ClearMaxDemand, NGValue::Boolean(true))]
+        } else {
+            vec![
+                (
+                    Dl645FunctionCode::Freeze,
+                    NGValue::String(Arc::from("99999999")),
+                ),
+                (Dl645FunctionCode::ClearMaxDemand, NGValue::Boolean(true)),
+                (Dl645FunctionCode::ClearMeter, NGValue::Boolean(true)),
+                (
+                    Dl645FunctionCode::ClearEvents,
+                    NGValue::String(Arc::from("FFFFFFFF")),
+                ),
+                (
+                    Dl645FunctionCode::ClearEvents,
+                    NGValue::String(Arc::from("030001FF")),
+                ),
+            ]
+        };
+        let expected = services.len();
+        let mut records = Vec::new();
+        for (function_code, value) in services {
+            let parameter = Dl645Parameter {
+                name: "Native control input".into(),
+                key: "input".into(),
+                data_type: value.data_type(),
+                required: true,
+                default_value: None,
+                max_value: None,
+                min_value: None,
+                transform: Transform::default(),
+                decimals: None,
+                bcd_bytes: None,
+                bcd_signed: false,
+                function_code,
+                di: None,
+            };
+            let action = Dl645Action {
+                id: 1,
+                device_id: device.id(),
+                name: "Original control service".into(),
+                command: "native-control".into(),
+                input_parameters: vec![Arc::new(parameter.clone())],
+            };
+            let inputs = [(
+                Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>,
+                value,
+            )];
+            let binding = driver.resolve_control_binding(
+                control_context::authority_id(),
+                ControlBindingRequest::Action {
+                    device: device.as_ref(),
+                    action: &action,
+                    parameters: &inputs,
+                },
+            )?;
+            let outcome = driver
+                .execute_action(
+                    Arc::clone(&device),
+                    Arc::new(action),
+                    inputs.to_vec(),
+                    control_context::context(
+                        device.as_ref(),
+                        binding,
+                        Duration::from_millis(250),
+                        None,
+                    ),
+                )
+                .await?;
+            match (edition, fault, outcome) {
+                (2007, "normal", ControlOutcome::ServiceAccepted { .. })
+                | (2007, "rejected", ControlOutcome::ProtocolRejected { .. }) => {}
+                (_, _, ControlOutcome::Indeterminate { .. })
+                    if edition == 1997 || fault != "normal" && fault != "rejected" => {}
+                _ => return Err("incorrect original control certainty".into()),
+            }
+            // Send-only is deliberately uncertain; wait for independent wire observation
+            // before terminating this lab peer, without changing the driver outcome.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let line = lines
+                        .next_line()
+                        .await?
+                        .ok_or("peer closed before control observation")?;
+                    let record: Value = serde_json::from_str(&line)?;
+                    let control = matches!(
+                        record["state"].as_str(),
+                        Some("freeze" | "clearMaximum" | "clearMeter" | "clearEvents")
+                    );
+                    records.push(record);
+                    if control {
+                        break Ok::<_, Box<dyn Error>>(());
+                    }
+                }
+            })
+            .await??;
+        }
+        tokio::time::timeout(Duration::from_secs(2), driver.stop()).await??;
+        peer.start_kill()?;
+        peer.wait().await?;
+        while let Some(line) = lines.next_line().await? {
+            records.push(serde_json::from_str::<Value>(&line)?);
+        }
+        let controls = records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r["state"].as_str(),
+                    Some("freeze" | "clearMaximum" | "clearMeter" | "clearEvents")
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(controls.len(), expected);
+        for record in controls {
+            assert_eq!(record["applied"], fault != "rejected");
+            assert_eq!(record["acknowledged"], edition == 2007 && fault == "normal");
+        }
+        println!("CONTROL_PROFILE edition={edition} fault={fault} services={expected} stop=joined");
+    }
+    Ok(())
+}
+
+/// This direct driver fixture owns a visibility token, not a Core storage receipt.
+#[derive(Debug)]
+struct FixtureGeneration(AtomicBool);
+impl ng_gateway_sdk::ingress::SampleIngress for FixtureGeneration {
+    fn generation(&self) -> Result<IngressGeneration, ng_gateway_sdk::ingress::IngressError> {
+        if self.0.load(Ordering::Acquire) {
+            Ok(IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            })
+        } else {
+            Err(ng_gateway_sdk::ingress::IngressError::RetirementUnconfirmed)
+        }
+    }
+    fn retire_generation(
+        &self,
+        generation: IngressGeneration,
+    ) -> Result<(), ng_gateway_sdk::ingress::IngressError> {
+        if generation
+            != (IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            })
+        {
+            return Err(ng_gateway_sdk::ingress::IngressError::RetirementUnconfirmed);
+        }
+        self.0.store(false, Ordering::Release);
+        Ok(())
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+        _: Instant,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[ng_gateway_sdk::ingress::PointPatch],
+    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly configured independently encoded reference peer"]
+async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_real_tcp(
+) -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let peer = std::env::var("NG_DLT645_REFERENCE_PEER")?;
+    for (version, number, di) in [
+        (Dl645Version::V1997, 1997, "9010"),
+        (Dl645Version::V2007, 2007, "00000100"),
+    ] {
+        let mut child = tokio::process::Command::new("python3")
+            .args([peer.as_str(), "--version", &number.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or("missing reference output")?;
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await??
+            .ok_or("no ready record")?;
+        let ready: Value = serde_json::from_str(&ready)?;
+        let port = u16::try_from(ready["port"].as_u64().ok_or("no peer port")?)?;
+        let (channel, device, mut points) =
+            build_test_topology_for_version(version, "127.0.0.1", port, "000000000001", &[di, di]);
+        for point in &mut points {
+            point.access_mode = AccessMode::ReadWrite;
+        }
+        points[1].transform.transform_scale = Some(2.0);
+        let (mut ctx, device, points) = build_init_context(channel, device, points);
+        ctx.ingress = Arc::new(FixtureGeneration(AtomicBool::new(true)));
+        let ingress = Arc::clone(&ctx.ingress);
+        let connector = Dl645Connector::new(ctx).await?;
+        let (owner, _) = SupervisorLoop::new_noop_with_span(
+            connector,
+            SupervisorParams::default(),
+            tracing::Span::current(),
+            Some(ingress),
+        );
+        let driver = SupervisedDriver::new(owner);
+        driver.start().await?;
+        let mut state = driver.subscribe_connection_state();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.borrow().is_connected() {
+                state.changed().await?;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+        let items = [(Arc::clone(&device), Arc::clone(&points))];
+        let collect = |attempt| {
+            CollectionContext::new(
+                CollectionIdentity {
+                    generation: IngressGeneration {
+                        config_epoch: 1,
+                        session_epoch: 1,
+                    },
+                    attempt,
+                },
+                CollectionPoint::from_items(&items)?,
+                Instant::now() + Duration::from_secs(3),
+                CancellationToken::new(),
+                Arc::new(PendingIngressBudget::new(1024 * 1024)),
+            )
+        };
+        let first = driver.collect_data(&items, collect(1)?).await?;
+        let samples = first
+            .data()
+            .iter()
+            .filter_map(|data| match data {
+                NorthwardData::Telemetry(data) => Some(data.values.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].value.as_ref(), Some(&NGValue::Float64(12.34)));
+        assert_eq!(samples[1].value.as_ref(), Some(&NGValue::Float64(24.68)));
+        assert_eq!(samples[0].received_time, samples[1].received_time);
+        let wire_value = NGValue::Float64(10.0);
+        let binding = driver.resolve_control_binding(
+            control_context::authority_id(),
+            ControlBindingRequest::Point {
+                device: device.as_ref(),
+                point: points[0].as_ref(),
+                value: &wire_value,
+            },
+        )?;
+        let outcome = driver
+            .write_point(
+                Arc::clone(&device),
+                Arc::clone(&points[0]),
+                &wire_value,
+                control_context::context(device.as_ref(), binding, Duration::from_secs(2), None),
+            )
+            .await?;
+        assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
+        let action = Dl645Action {
+            id: 1,
+            device_id: device.id(),
+            name: "Exact BCD Action".into(),
+            command: "exact-bcd".into(),
+            input_parameters: vec![Arc::new(Dl645Parameter {
+                name: "Value".into(),
+                key: "value".into(),
+                data_type: DataType::Float64,
+                required: true,
+                default_value: None,
+                max_value: None,
+                min_value: None,
+                transform: Transform::default(),
+                decimals: Some(2),
+                bcd_bytes: Some(4),
+                bcd_signed: false,
+                function_code: Dl645FunctionCode::WriteData,
+                di: Some(u32::from_str_radix(di, 16)?),
+            })],
+        };
+        let parameter = Arc::clone(&action.input_parameters[0]);
+        let value = NGValue::Float64(15.0);
+        let parameters = [(Arc::clone(&parameter), value.clone())];
+        let binding = driver.resolve_control_binding(
+            control_context::authority_id(),
+            ControlBindingRequest::Action {
+                device: device.as_ref(),
+                action: &action,
+                parameters: &parameters,
+            },
+        )?;
+        let outcome = driver
+            .execute_action(
+                Arc::clone(&device),
+                Arc::new(action),
+                parameters.to_vec(),
+                control_context::context(device.as_ref(), binding, Duration::from_secs(2), None),
+            )
+            .await?;
+        assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
+        let after = driver.collect_data(&items, collect(2)?).await?;
+        let sample = after
+            .data()
+            .iter()
+            .find_map(|data| match data {
+                NorthwardData::Telemetry(data) => data.values.first(),
+                _ => None,
+            })
+            .ok_or("missing actual readback")?;
+        assert_eq!(sample.value.as_ref(), Some(&NGValue::Float64(15.0)));
+        tokio::time::timeout(Duration::from_secs(2), driver.stop()).await??;
+        child.start_kill()?;
+        child.wait().await?;
+        let mut records = Vec::new();
+        while let Some(line) = lines.next_line().await? {
+            records.push(serde_json::from_str::<Value>(&line)?);
+        }
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["state"] == "read")
+                .count(),
+            2,
+            "two aliases must share one original read per collection"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["state"] == "write")
+                .count(),
+            2
+        );
+        assert!(records
+            .iter()
+            .any(|record| record["state"] == "write" && record["value"] == "00150000"));
+        println!("REFERENCE_EDITION {number} reads=2 continuations=2 writes=2 alias_shared_time=true stop=joined");
+    }
+    Ok(())
+}

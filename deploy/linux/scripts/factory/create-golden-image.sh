@@ -14,8 +14,7 @@ set -euo pipefail
 # auto-detects the disk layout.
 #
 # Usage:
-#   sudo bash create-golden-image.sh --device /dev/mmcblk0 --output /mnt/usb/ng-gateway-v1.0.0 --version v1.0.0
-#   sudo bash create-golden-image.sh --device /dev/mmcblk1 --output - --version v1.0.0 | ssh server "cat > image.img.zst"
+#   sudo bash create-golden-image.sh --device /dev/mmcblk0 --output /mnt/usb/ng-gateway-boot
 #
 # Prerequisites:
 #   - Must run from an SD-card-booted system (eMMC must be fully unmounted)
@@ -32,7 +31,6 @@ source "${SCRIPT_DIR}/../shared/_common.sh"
 
 DEVICE=""
 OUTPUT=""
-VERSION="unknown"
 COMPRESSION="zstd"
 USER_ROOT_PARTNUM=""
 USER_BOOT_PARTNUM=""
@@ -44,8 +42,7 @@ Usage: ${SCRIPT_NAME} [OPTIONS]
 
 Options:
   --device DEVICE       Source eMMC block device (e.g. /dev/mmcblk0)
-  --output PATH         Output image path (without .zst extension) or '-' for stdout
-  --version VERSION     Image version string (e.g. v1.0.0)
+  --output PATH         Output image path (without .zst extension)
   --root-partnum N      Root partition number (auto-detected if omitted)
   --boot-partnum N      Boot partition number (auto-detected if omitted; may not exist)
   --buffer-mb N         Extra buffer in MB after shrunk rootfs (default: 64)
@@ -54,10 +51,10 @@ Options:
 
 Examples:
   # Auto-detect layout (recommended):
-  sudo ${SCRIPT_NAME} --device /dev/mmcblk0 --output /mnt/usb/ng-gateway --version v1.0.0
+  sudo ${SCRIPT_NAME} --device /dev/mmcblk0 --output /mnt/usb/ng-gateway-boot
 
   # Explicit partition numbers (override auto-detection):
-  sudo ${SCRIPT_NAME} --device /dev/mmcblk1 --root-partnum 2 --boot-partnum 1 --output /mnt/usb/ng-gateway --version v1.0.0
+  sudo ${SCRIPT_NAME} --device /dev/mmcblk1 --root-partnum 2 --boot-partnum 1 --output /mnt/usb/ng-gateway-boot
 EOF
   exit 0
 }
@@ -66,7 +63,6 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --device)       DEVICE="$2";            shift 2 ;;
     --output)       OUTPUT="$2";            shift 2 ;;
-    --version)      VERSION="$2";           shift 2 ;;
     --root-partnum) USER_ROOT_PARTNUM="$2"; shift 2 ;;
     --boot-partnum) USER_BOOT_PARTNUM="$2"; shift 2 ;;
     --buffer-mb)    BUFFER_MB="$2";         shift 2 ;;
@@ -78,6 +74,7 @@ done
 
 [[ -z "${DEVICE}" ]] && die "Missing --device"
 [[ -z "${OUTPUT}" ]] && die "Missing --output"
+[[ "${OUTPUT}" == "-" ]] && die "Boot image output must include a file manifest and checksum"
 
 # ─── Validate Environment ───
 
@@ -182,7 +179,7 @@ if [[ "${SUNXI_BOOTLOADER}" == "true" ]]; then
   log "Platform:       Allwinner (sunxi) — bootloader overlap protection active"
 fi
 log "Output:         ${OUTPUT}"
-log "Version:        ${VERSION}"
+log "Boot contract:  boot"
 log "Compression:    ${COMPRESSION}"
 log "=========================================="
 log ""
@@ -284,126 +281,109 @@ fi
 
 log "Step 6/6: Exporting image..."
 
-RAW_SHA256_FILE=$(mktemp)
+IMG_PATH="${OUTPUT}.img"
+COMP_PATH="${OUTPUT}.img${COMP_EXT}"
+MANIFEST_PATH="${OUTPUT}.manifest.json"
 
-if [[ "${OUTPUT}" == "-" ]]; then
-  dd if="${DEVICE}" bs=1M count="${TOTAL_BYTES}" iflag=count_bytes status=progress 2>/dev/null \
-    | tee >(sha256sum | awk '{print $1}' > "${RAW_SHA256_FILE}") \
-    | case "${COMPRESSION}" in
-        zstd) zstd -T0 -3 ;;
-        gzip) gzip -c ;;
-        none) cat ;;
-      esac
-else
-  IMG_PATH="${OUTPUT}.img"
-  COMP_PATH="${OUTPUT}.img${COMP_EXT}"
-  MANIFEST_PATH="${OUTPUT}.manifest.json"
+log "  6a) Writing raw image: ${IMG_PATH}"
+dd if="${DEVICE}" bs=1M count="${TOTAL_BYTES}" iflag=count_bytes status=progress \
+  of="${IMG_PATH}" 2>/dev/null
 
-  log "  6a) Writing raw image: ${IMG_PATH}"
-  dd if="${DEVICE}" bs=1M count="${TOTAL_BYTES}" iflag=count_bytes status=progress \
-    of="${IMG_PATH}" 2>/dev/null
-
-  # 6a-sunxi) Stamp Allwinner bootloader back into the raw image.
-  # The resize2fs -M in Step 2 may have relocated ext4 data blocks into
-  # the raw sectors where boot0 and boot_package reside. We restore the
-  # bootloader from the pre-shrink backup to guarantee a bootable image.
-  if [[ "${SUNXI_BOOTLOADER}" == "true" ]] && [[ -n "${SUNXI_BL_BACKUP}" ]]; then
-    log "  6a-sunxi) Restoring Allwinner bootloader into raw image..."
-    restore_sunxi_bootloader "${IMG_PATH}" "${SUNXI_BL_BACKUP}"
-  fi
-
-  RAW_SHA256=$(sha256sum "${IMG_PATH}" | awk '{print $1}')
-  echo "${RAW_SHA256}  $(basename "${IMG_PATH}")" > "${IMG_PATH}.sha256"
-  RAW_BYTES=$(stat -c%s "${IMG_PATH}" 2>/dev/null || stat -f%z "${IMG_PATH}" 2>/dev/null)
-  log "  Raw image: ${IMG_PATH} (${TOTAL_MB} MB)"
-  log "  SHA256:    ${IMG_PATH}.sha256"
-
-  COMP_SHA256=""
-  COMP_BYTES=""
-  if [[ "${COMPRESSION}" != "none" ]]; then
-    log "  6b) Compressing: ${COMP_PATH}"
-    case "${COMPRESSION}" in
-      zstd) zstd -T0 -3 "${IMG_PATH}" -o "${COMP_PATH}" 2>/dev/null ;;
-      gzip) gzip -c "${IMG_PATH}" > "${COMP_PATH}" ;;
-    esac
-    COMP_SHA256=$(sha256sum "${COMP_PATH}" | awk '{print $1}')
-    COMP_BYTES=$(stat -c%s "${COMP_PATH}" 2>/dev/null || stat -f%z "${COMP_PATH}" 2>/dev/null)
-    echo "${COMP_SHA256}  $(basename "${COMP_PATH}")" > "${COMP_PATH}.sha256"
-    log "  Compressed: ${COMP_PATH} ($(( ${COMP_BYTES} / 1048576 )) MB)"
-    log "  SHA256:     ${COMP_PATH}.sha256"
-  fi
-
-  # Step 6c: Generate layout-aware manifest.
-  log "  6c) Generating manifest..."
-
-  KERNEL_VER=$(uname -r 2>/dev/null || echo "unknown")
-  OS_INFO=$(lsb_release -ds 2>/dev/null || head -1 /etc/os-release 2>/dev/null || echo "unknown")
-  ROOT_SIZE_MB="${TARGET_PART_MB}"
-
-  # Build partition list dynamically based on detected layout.
-  PARTITIONS_JSON="["
-  if [[ "${BOOT_SEPARATE}" == "true" ]] && [[ -n "${BOOT_PARTNUM}" ]]; then
-    BOOT_SIZE_MB=$(parted -ms "${DEVICE}" unit MB print 2>/dev/null \
-      | awk -F: "/^${BOOT_PARTNUM}:/{gsub(/MB/,\"\",\$4); print \$4}" || echo "256")
-    PARTITIONS_JSON+="{\"number\": ${BOOT_PARTNUM}, \"label\": \"boot\", \"fs\": \"${BOOT_FS}\", \"size_mb\": ${BOOT_SIZE_MB}}, "
-  fi
-  PARTITIONS_JSON+="{\"number\": ${ROOT_PARTNUM}, \"label\": \"rootfs\", \"fs\": \"${ROOT_FS}\", \"size_mb\": ${ROOT_SIZE_MB}}"
-  PARTITIONS_JSON+="]"
-
-  # Detect board model from device-tree if available, fall back to hostname.
-  BOARD_MODEL=""
-  if [[ -f /proc/device-tree/model ]]; then
-    BOARD_MODEL=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
-  fi
-  if [[ -f /sys/firmware/devicetree/base/model ]]; then
-    BOARD_MODEL=$(tr -d '\0' < /sys/firmware/devicetree/base/model 2>/dev/null || true)
-  fi
-  [[ -z "${BOARD_MODEL}" ]] && BOARD_MODEL=$(hostname 2>/dev/null || echo "unknown")
-
-  jq -n \
-    --arg version "${VERSION}" \
-    --arg created_at "$(date -Iseconds)" \
-    --arg source_device "${DEVICE}" \
-    --argjson source_sectors "${TOTAL_SECTORS}" \
-    --argjson source_bytes "${TOTAL_BYTES}" \
-    --arg sha256_raw "${RAW_SHA256}" \
-    --arg compression "${COMPRESSION}" \
-    --arg sha256_compressed "${COMP_SHA256:-}" \
-    --argjson compressed_bytes "${COMP_BYTES:-0}" \
-    --arg partition_table "${DISK_LABEL}" \
-    --argjson root_partnum "${ROOT_PARTNUM}" \
-    --argjson boot_separate "$(if [[ "${BOOT_SEPARATE}" == "true" ]]; then echo true; else echo false; fi)" \
-    --argjson partitions "${PARTITIONS_JSON}" \
-    --argjson sunxi_bootloader "$(if [[ "${SUNXI_BOOTLOADER}" == "true" ]]; then echo true; else echo false; fi)" \
-    --arg ng_gateway_version "${VERSION}" \
-    --arg os "${OS_INFO}" \
-    --arg kernel "${KERNEL_VER}" \
-    --arg board "${BOARD_MODEL}" \
-    '{
-      version: $version,
-      created_at: $created_at,
-      source_device: $source_device,
-      source_sectors: $source_sectors,
-      source_bytes: $source_bytes,
-      sha256_raw: $sha256_raw,
-      compression: $compression,
-      sha256_compressed: $sha256_compressed,
-      compressed_bytes: $compressed_bytes,
-      partition_table: $partition_table,
-      root_partnum: $root_partnum,
-      boot_separate: $boot_separate,
-      partitions: $partitions,
-      sunxi_bootloader: $sunxi_bootloader,
-      ng_gateway_version: $ng_gateway_version,
-      os: $os,
-      kernel: $kernel,
-      board: $board
-    }' > "${MANIFEST_PATH}"
-
-  log "  Manifest: ${MANIFEST_PATH}"
+# 6a-sunxi) Stamp Allwinner bootloader back into the raw image.
+# The resize2fs -M in Step 2 may have relocated ext4 data blocks into
+# the raw sectors where boot0 and boot_package reside. We restore the
+# bootloader from the pre-shrink backup to guarantee a bootable image.
+if [[ "${SUNXI_BOOTLOADER}" == "true" ]] && [[ -n "${SUNXI_BL_BACKUP}" ]]; then
+  log "  6a-sunxi) Restoring Allwinner bootloader into raw image..."
+  restore_sunxi_bootloader "${IMG_PATH}" "${SUNXI_BL_BACKUP}"
 fi
 
-rm -f "${RAW_SHA256_FILE}"
+RAW_SHA256=$(sha256sum "${IMG_PATH}" | awk '{print $1}')
+echo "${RAW_SHA256}  $(basename "${IMG_PATH}")" > "${IMG_PATH}.sha256"
+log "  Raw image: ${IMG_PATH} (${TOTAL_MB} MB)"
+log "  SHA256:    ${IMG_PATH}.sha256"
+
+COMP_SHA256=""
+COMP_BYTES=""
+if [[ "${COMPRESSION}" != "none" ]]; then
+  log "  6b) Compressing: ${COMP_PATH}"
+  case "${COMPRESSION}" in
+    zstd) zstd -T0 -3 "${IMG_PATH}" -o "${COMP_PATH}" 2>/dev/null ;;
+    gzip) gzip -c "${IMG_PATH}" > "${COMP_PATH}" ;;
+  esac
+  COMP_SHA256=$(sha256sum "${COMP_PATH}" | awk '{print $1}')
+  COMP_BYTES=$(stat -c%s "${COMP_PATH}" 2>/dev/null || stat -f%z "${COMP_PATH}" 2>/dev/null)
+  echo "${COMP_SHA256}  $(basename "${COMP_PATH}")" > "${COMP_PATH}.sha256"
+  log "  Compressed: ${COMP_PATH} ($(( ${COMP_BYTES} / 1048576 )) MB)"
+  log "  SHA256:     ${COMP_PATH}.sha256"
+fi
+
+# Step 6c: Generate layout-aware manifest.
+log "  6c) Generating manifest..."
+
+KERNEL_VER=$(uname -r 2>/dev/null || echo "unknown")
+OS_INFO=$(lsb_release -ds 2>/dev/null || head -1 /etc/os-release 2>/dev/null || echo "unknown")
+ROOT_SIZE_MB="${TARGET_PART_MB}"
+
+# Build partition list dynamically based on detected layout.
+PARTITIONS_JSON="["
+if [[ "${BOOT_SEPARATE}" == "true" ]] && [[ -n "${BOOT_PARTNUM}" ]]; then
+  BOOT_SIZE_MB=$(parted -ms "${DEVICE}" unit MB print 2>/dev/null \
+    | awk -F: "/^${BOOT_PARTNUM}:/{gsub(/MB/,\"\",\$4); print \$4}" || echo "256")
+  PARTITIONS_JSON+="{\"number\": ${BOOT_PARTNUM}, \"label\": \"boot\", \"fs\": \"${BOOT_FS}\", \"size_mb\": ${BOOT_SIZE_MB}}, "
+fi
+PARTITIONS_JSON+="{\"number\": ${ROOT_PARTNUM}, \"label\": \"rootfs\", \"fs\": \"${ROOT_FS}\", \"size_mb\": ${ROOT_SIZE_MB}}"
+PARTITIONS_JSON+="]"
+
+# Detect board model from device-tree if available, fall back to hostname.
+BOARD_MODEL=""
+if [[ -f /proc/device-tree/model ]]; then
+  BOARD_MODEL=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
+fi
+if [[ -f /sys/firmware/devicetree/base/model ]]; then
+  BOARD_MODEL=$(tr -d '\0' < /sys/firmware/devicetree/base/model 2>/dev/null || true)
+fi
+[[ -z "${BOARD_MODEL}" ]] && BOARD_MODEL=$(hostname 2>/dev/null || echo "unknown")
+
+jq -n \
+  --arg boot_contract "boot" \
+  --arg created_at "$(date -Iseconds)" \
+  --arg source_device "${DEVICE}" \
+  --argjson source_sectors "${TOTAL_SECTORS}" \
+  --argjson source_bytes "${TOTAL_BYTES}" \
+  --arg sha256_raw "${RAW_SHA256}" \
+  --arg compression "${COMPRESSION}" \
+  --arg sha256_compressed "${COMP_SHA256:-}" \
+  --argjson compressed_bytes "${COMP_BYTES:-0}" \
+  --arg partition_table "${DISK_LABEL}" \
+  --argjson root_partnum "${ROOT_PARTNUM}" \
+  --argjson boot_separate "$(if [[ "${BOOT_SEPARATE}" == "true" ]]; then echo true; else echo false; fi)" \
+  --argjson partitions "${PARTITIONS_JSON}" \
+  --argjson sunxi_bootloader "$(if [[ "${SUNXI_BOOTLOADER}" == "true" ]]; then echo true; else echo false; fi)" \
+  --arg os "${OS_INFO}" \
+  --arg kernel "${KERNEL_VER}" \
+  --arg board "${BOARD_MODEL}" \
+  '{
+    boot_contract: $boot_contract,
+    created_at: $created_at,
+    source_device: $source_device,
+    source_sectors: $source_sectors,
+    source_bytes: $source_bytes,
+    sha256_raw: $sha256_raw,
+    compression: $compression,
+    sha256_compressed: $sha256_compressed,
+    compressed_bytes: $compressed_bytes,
+    partition_table: $partition_table,
+    root_partnum: $root_partnum,
+    boot_separate: $boot_separate,
+    partitions: $partitions,
+    sunxi_bootloader: $sunxi_bootloader,
+    os: $os,
+    kernel: $kernel,
+    board: $board
+  }' > "${MANIFEST_PATH}"
+
+log "  Manifest: ${MANIFEST_PATH}"
 if [[ -n "${SUNXI_BL_BACKUP:-}" ]]; then
   rm -rf "${SUNXI_BL_BACKUP}"
 fi
@@ -413,20 +393,18 @@ log "=========================================="
 log "Golden Image Creation Complete"
 log "=========================================="
 log ""
-if [[ "${OUTPUT}" != "-" ]]; then
-  log "Artifacts:"
-  log "  Raw image:  ${IMG_PATH} (${TOTAL_MB} MB)"
-  [[ -n "${COMP_BYTES:-}" ]] && \
-  log "  Compressed: ${COMP_PATH} ($(( ${COMP_BYTES} / 1048576 )) MB)"
-  log "  Manifest:   ${MANIFEST_PATH}"
-  if [[ "${SUNXI_BOOTLOADER}" == "true" ]]; then
-    log ""
-    log "  Platform:   Allwinner (sunxi) — bootloader embedded in image"
-  fi
+log "Artifacts:"
+log "  Raw image:  ${IMG_PATH} (${TOTAL_MB} MB)"
+[[ -n "${COMP_BYTES:-}" ]] && \
+log "  Compressed: ${COMP_PATH} ($(( ${COMP_BYTES} / 1048576 )) MB)"
+log "  Manifest:   ${MANIFEST_PATH}"
+if [[ "${SUNXI_BOOTLOADER}" == "true" ]]; then
   log ""
-  log "For RKDevTool / Windows mass-production flashing, use the raw .img file."
-  log "For archival or network transfer, use the compressed .img${COMP_EXT} file."
+  log "  Platform:   Allwinner (sunxi) — bootloader embedded in image"
 fi
+log ""
+log "For RKDevTool / Windows mass-production flashing, use the raw .img file."
+log "For archival or network transfer, use the compressed .img${COMP_EXT} file."
 log ""
 log "IMPORTANT: The rootfs partition in this image has been shrunk."
 log "Do NOT resize it back on the golden sample. If you need to boot"

@@ -1,12 +1,14 @@
-mod codec;
+mod connection;
 mod connector;
+mod control;
 mod converter;
+mod error;
+mod framing;
 mod handle;
 mod metadata;
-#[allow(unused)]
-mod protocol;
 mod session;
 mod types;
+mod value_codec;
 
 use connector::S7Connector;
 use converter::S7Converter;

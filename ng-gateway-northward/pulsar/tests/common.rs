@@ -1,5 +1,11 @@
 use async_trait::async_trait;
-use ng_gateway_sdk::{NorthwardRuntimeApi, PointMeta, RuntimeDelta};
+use ng_gateway_sdk::{
+    northward::{
+        model::PointMeta,
+        runtime_api::{NorthwardRuntimeApi, ScopeChange},
+    },
+    southward::RuntimeDelta,
+};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::broadcast;
 
@@ -49,5 +55,9 @@ impl NorthwardRuntimeApi for MockRuntime {
 
     fn list_point_meta(&self) -> Vec<Arc<PointMeta>> {
         self.points.values().cloned().collect()
+    }
+
+    fn subscribe_scope_changes(&self) -> broadcast::Receiver<ScopeChange> {
+        broadcast::channel(1).1
     }
 }

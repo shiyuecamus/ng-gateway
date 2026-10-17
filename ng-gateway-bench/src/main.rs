@@ -1,18 +1,20 @@
+mod control_api;
+mod ingress;
 mod metrics;
 mod protocol;
-mod publisher;
 mod scenarios;
 mod stats;
 
 use anyhow::{anyhow, Context};
 use clap::{Parser, ValueEnum};
+use control_api::ControlApi;
 use metrics::{sample_for, MetricsSummary};
-use ng_gateway_sdk::{NGValue, NorthwardData};
+use ng_gateway_sdk::northward::NorthwardData;
 use protocol::ChannelRuntime;
-use rand::RngExt;
 use scenarios::{Scenario, ScenarioKind, MAX_SCENARIO_ID};
 use stats::{fmt_duration_ms, DurationStats};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,8 +30,8 @@ use tokio::time::MissedTickBehavior;
 /// - Reproduce realistic collection schedules (1s / 100ms).
 /// - Measure end-to-end `collect_data` duration and payload size.
 /// - Provide basic CPU / memory / network summaries.
-/// - Measure downlink latency via driver `write_point` (scenario 7).
-/// - Measure downlink latency via HTTP API `write_point` (scenario 8).
+/// - Observe durable host controls under local collection load (scenario 7).
+/// - Observe durable host controls without local collection (scenario 8).
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 struct Cli {
@@ -54,7 +56,7 @@ struct Cli {
 
     /// Run all scenarios.
     ///
-    /// Scenarios 1–7 always run.  Scenario 8 is included only when `--api-base-url` is provided.
+    /// All eight scenarios require explicit host control arguments when requested together.
     #[arg(long, default_value_t = false)]
     all_scenarios: bool,
 
@@ -71,8 +73,8 @@ struct Cli {
     sample_interval_ms: u64,
 
     // ──────────── Modbus defaults ────────────
-    #[arg(long, default_value = "8.155.153.52")]
-    modbus_host: String,
+    #[arg(long)]
+    modbus_host: Option<String>,
     #[arg(long, default_value_t = 502)]
     modbus_port: u16,
     #[arg(long, default_value_t = 1)]
@@ -91,11 +93,8 @@ struct Cli {
     modbus_tcp_pool_size: u16,
 
     // ──────────── OPC UA defaults ────────────
-    #[arg(
-        long,
-        default_value = "opc.tcp://192.168.66.8:53530/OPCUA/SimulationServer"
-    )]
-    opcua_endpoint: String,
+    #[arg(long)]
+    opcua_endpoint: Option<String>,
     #[arg(long, default_value = "SimulationServer@shiyuecamus-MacBook-Pro")]
     opcua_application_name: String,
     #[arg(
@@ -103,55 +102,44 @@ struct Cli {
         default_value = "urn:shiyuecamus-MacBook-Pro.local:0PCUA:SimulationServer"
     )]
     opcua_application_uri: String,
-    /// NodeId start for `ns=3;i=...`
+    /// Explicit engineering namespace URI for OPC UA collection point identities.
+    #[arg(long)]
+    opcua_namespace_uri: Option<String>,
+    /// Numeric NodeId start within the explicitly supplied namespace URI.
     #[arg(long, default_value_t = 1002)]
     opcua_node_id_start: u32,
 
-    // ──────────── Driver downlink (scenario 7) ────────────
-    /// Downlink point count for scenario 7.
-    #[arg(long, default_value_t = 100)]
-    downlink_points: usize,
-    /// Downlink test iterations for scenario 7.
-    #[arg(long, default_value_t = 50)]
-    downlink_iterations: usize,
-    /// Downlink timeout in milliseconds (per write_point call).
-    #[arg(long, default_value_t = 3000)]
-    downlink_timeout_ms: u64,
-
-    // ──────────── API downlink (scenario 8) ────────────
-    /// Gateway API base URL for scenario 8 (API write-point).
+    // ──────────── Authenticated host controls (scenarios 7 and 8) ────────────
+    /// Gateway API base URL for scenarios 7 and 8.
     ///
-    /// Required for scenario 8.  The gateway must be running and reachable.
+    /// Required for scenarios 7 and 8.  The gateway must be running and reachable.
     /// Example: `http://192.168.1.11:8978`
     #[arg(long)]
     api_base_url: Option<String>,
     /// Username for gateway API login.
-    #[arg(long, default_value = "system_admin")]
-    api_username: String,
+    #[arg(long)]
+    api_username: Option<String>,
     /// Password for gateway API login.
-    #[arg(long, default_value = "system_admin")]
-    api_password: String,
-    /// API version header value.
-    #[arg(long, default_value = "v1")]
-    api_version: String,
-    /// Start device ID for API downlink (inclusive).
-    #[arg(long, default_value_t = 1)]
-    api_device_id_start: i32,
-    /// End device ID for API downlink (inclusive).
+    #[arg(long)]
+    api_password: Option<String>,
+    /// Exact persisted point IDs, repeated or comma-separated; no synthetic device/key mapping.
+    #[arg(long = "control-point-id", value_delimiter = ',')]
+    control_point_ids: Vec<i32>,
+    /// Explicit JSON value sent to each named point, converted by the host's real point type.
+    #[arg(long)]
+    control_value_json: Option<String>,
+    /// Number of sequential host control requests.
     #[arg(long, default_value_t = 100)]
-    api_device_id_end: i32,
-    /// Point key prefix for API downlink (e.g. "p" → keys "p1"…"p1000").
-    #[arg(long, default_value = "p")]
-    api_point_key_prefix: String,
-    /// Points per device for API downlink.
-    #[arg(long, default_value_t = 1000)]
-    api_points_per_device: usize,
-    /// API downlink test iterations (scenario 8).
-    #[arg(long, default_value_t = 100)]
-    api_downlink_iterations: usize,
-    /// API downlink timeout per write in milliseconds.
+    control_iterations: usize,
+    /// Host operation deadline in milliseconds, separate from observation time.
     #[arg(long, default_value_t = 3000)]
-    api_downlink_timeout_ms: u64,
+    control_timeout_ms: u64,
+    /// Total HTTP admission and durable-state observation budget per request.
+    #[arg(long, default_value_t = 10000)]
+    control_observe_timeout_ms: u64,
+    /// Delay between reads of a pending durable operation.
+    #[arg(long, default_value_t = 100)]
+    control_poll_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -185,15 +173,7 @@ async fn main() -> anyhow::Result<()> {
     // Resolve scenario set.
     let scenarios: Vec<Scenario> = if cli.all_scenarios {
         (1u8..=MAX_SCENARIO_ID)
-            .filter_map(|id| {
-                let s = Scenario::from_id(id)?;
-                // Scenario 8 requires API base URL; skip silently if not configured.
-                if s.kind == ScenarioKind::ApiWritePoint && cli.api_base_url.is_none() {
-                    tracing::info!("Skipping scenario {id} (--api-base-url not set)");
-                    return None;
-                }
-                Some(s)
-            })
+            .filter_map(Scenario::from_id)
             .collect()
     } else {
         let id = cli.scenario.ok_or(anyhow!(
@@ -203,11 +183,23 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // Pre-authenticate if any API scenario is requested (reuse token).
-    let need_api = scenarios
-        .iter()
-        .any(|s| s.kind == ScenarioKind::ApiWritePoint);
+    let need_api = scenarios.iter().any(|s| s.kind != ScenarioKind::Collect);
     let api_client = if need_api {
-        Some(build_api_client(&cli).await?)
+        validate_control_args(&cli)?;
+        Some(
+            ControlApi::login(
+                cli.api_base_url
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("--api-base-url is required"))?,
+                cli.api_username
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("--api-username is required"))?,
+                cli.api_password
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("--api-password is required"))?,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -216,7 +208,7 @@ async fn main() -> anyhow::Result<()> {
     for scenario in scenarios.iter() {
         let row = match scenario.kind {
             ScenarioKind::Collect | ScenarioKind::CollectAndDownlink => {
-                run_driver_scenario(&cli, scenario, cli.protocol).await?
+                run_driver_scenario(&cli, scenario, cli.protocol, api_client.as_ref()).await?
             }
             ScenarioKind::ApiWritePoint => {
                 let client = api_client
@@ -251,6 +243,7 @@ async fn run_driver_scenario(
     cli: &Cli,
     scenario: &Scenario,
     protocol: ProtocolOpt,
+    api_client: Option<&ControlApi>,
 ) -> anyhow::Result<BenchRow> {
     let warmup = Duration::from_secs(cli.warmup_secs);
     let duration = Duration::from_secs(cli.duration_secs);
@@ -259,80 +252,96 @@ async fn run_driver_scenario(
     let channels = build_channels(cli, scenario, protocol)
         .await
         .context("build_channels")?;
-    for ch in channels.iter() {
-        ch.start().await.context("driver.start")?;
-    }
-
-    // Warmup phase (no stats).
-    run_collect_phase(&channels, scenario.period_ms, warmup, None).await?;
-
-    // Measurement phase.
-    let collect_fut = run_collect_phase(&channels, scenario.period_ms, duration, Some("measure"));
-    let metrics_fut = sample_for(duration, sample_interval);
-
-    let (_collect_stats, _point_count, _cycle_count, metrics, downlink) = match scenario.kind {
-        ScenarioKind::Collect => {
-            let ((s, p, c), m) = tokio::try_join!(collect_fut, metrics_fut)?;
-            (s, p, c, m, None)
+    let measured = async {
+        for ch in channels.iter() {
+            ch.start().await.context("driver.start")?;
         }
-        ScenarioKind::CollectAndDownlink => {
-            let downlink_fut = async {
-                // Let collectors enter steady state before measuring downlink.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                run_driver_downlink_phase(
-                    &channels,
-                    cli.downlink_points,
-                    cli.downlink_iterations,
-                    cli.downlink_timeout_ms,
-                )
-                .await
-            };
-            let ((s, p, c), m, d) = tokio::try_join!(collect_fut, metrics_fut, downlink_fut)?;
-            (s, p, c, m, Some(d))
-        }
-        // ApiWritePoint handled in run_api_scenario.
-        ScenarioKind::ApiWritePoint => unreachable!(),
-    };
 
-    for ch in channels.iter() {
-        let _ = ch.stop().await;
+        // Warmup phase (no stats).
+        run_collect_phase(&channels, scenario.period_ms, warmup, None).await?;
+
+        // Measurement phase.
+        let (controls_done, completion) =
+            tokio::sync::watch::channel(scenario.kind != ScenarioKind::CollectAndDownlink);
+        let collect_fut =
+            run_collect_phase(&channels, scenario.period_ms, duration, Some(completion));
+        let metrics_fut = sample_for(duration, sample_interval);
+
+        let (collect_stats, point_count, cycle_count, metrics, downlink) = match scenario.kind {
+            ScenarioKind::Collect => {
+                let ((s, p, c), m) = tokio::try_join!(collect_fut, metrics_fut)?;
+                (s, p, c, m, None)
+            }
+            ScenarioKind::CollectAndDownlink => {
+                let downlink_fut = async {
+                    // Let collectors enter steady state before measuring downlink.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let measured = run_api_downlink_phase(
+                        api_client.ok_or_else(|| {
+                            anyhow!("scenario 7 requires authenticated host controls")
+                        })?,
+                        cli,
+                    )
+                    .await;
+                    controls_done.send_replace(true);
+                    measured
+                };
+                let ((s, p, c), m, d) = tokio::try_join!(collect_fut, metrics_fut, downlink_fut)?;
+                (s, p, c, m, Some(d))
+            }
+            // ApiWritePoint handled in run_api_scenario.
+            ScenarioKind::ApiWritePoint => {
+                return Err(anyhow!(
+                    "API-only scenario cannot build local collection runtimes"
+                ))
+            }
+        };
+
+        Ok(BenchRow {
+            protocol: protocol.label().to_string(),
+            scenario_id: scenario.id,
+            collect: Some(CollectInfo {
+                channel_count: scenario.channel_count,
+                devices_per_channel: scenario.devices_per_channel,
+                points_per_device: scenario.points_per_device,
+                period_ms: scenario.period_ms,
+                total_points: scenario.total_points,
+                point_type: "Float32".to_string(),
+                sampled_points: point_count,
+                cycles: cycle_count,
+                collection_latency: collect_stats,
+                avg_cpu_pct: metrics.avg_process_cpu_pct as f64,
+                peak_rss_bytes: metrics.peak_process_rss_bytes,
+                net_rx_bps: metrics.avg_net_rx_bps,
+                net_tx_bps: metrics.avg_net_tx_bps,
+            }),
+            downlink,
+        })
     }
-
-    Ok(BenchRow {
-        protocol: protocol.label().to_string(),
-        scenario_id: scenario.id,
-        collect: Some(CollectInfo {
-            channel_count: scenario.channel_count,
-            devices_per_channel: scenario.devices_per_channel,
-            points_per_device: scenario.points_per_device,
-            period_ms: scenario.period_ms,
-            total_points: scenario.total_points,
-            point_type: "Float32".to_string(),
-            avg_cpu_pct: metrics.avg_process_cpu_pct as f64,
-            peak_rss_bytes: metrics.peak_process_rss_bytes,
-            net_rx_bps: metrics.avg_net_rx_bps,
-            net_tx_bps: metrics.avg_net_tx_bps,
-        }),
-        downlink,
-    })
+    .await;
+    let mut cleanup = Vec::new();
+    for channel in channels.iter().rev() {
+        if let Err(error) = channel.stop().await {
+            cleanup.push(error.to_string());
+        }
+    }
+    if !cleanup.is_empty() {
+        return Err(anyhow!(
+            "benchmark cleanup failed: {}; measurement: {:?}",
+            cleanup.join("; "),
+            measured.as_ref().err()
+        ));
+    }
+    measured
 }
 
 /// Scenario 8: pure HTTP API write-point latency test.
 async fn run_api_scenario(
     cli: &Cli,
     scenario: &Scenario,
-    api_client: &ApiClient,
+    api_client: &ControlApi,
 ) -> anyhow::Result<BenchRow> {
-    let downlink = run_api_downlink_phase(
-        api_client,
-        cli.api_device_id_start,
-        cli.api_device_id_end,
-        &cli.api_point_key_prefix,
-        cli.api_points_per_device,
-        cli.api_downlink_iterations,
-        cli.api_downlink_timeout_ms,
-    )
-    .await?;
+    let downlink = run_api_downlink_phase(api_client, cli).await?;
 
     Ok(BenchRow {
         protocol: cli.protocol.label().to_string(),
@@ -363,7 +372,9 @@ async fn build_channels(
                             devices_per_channel: scenario.devices_per_channel,
                             points_per_device: scenario.points_per_device,
                             period_ms: scenario.period_ms,
-                            host: cli.modbus_host.clone(),
+                            host: cli.modbus_host.clone().ok_or_else(|| {
+                                anyhow!("--modbus-host is required for collection")
+                            })?,
                             port: cli.modbus_port,
                             slave_id_base: cli.modbus_slave_id,
                             slave_id_max: cli.modbus_slave_id_max,
@@ -391,10 +402,15 @@ async fn build_channels(
                             devices_per_channel: scenario.devices_per_channel,
                             points_per_device: scenario.points_per_device,
                             period_ms: scenario.period_ms,
-                            endpoint_url: cli.opcua_endpoint.clone(),
+                            endpoint_url: cli.opcua_endpoint.clone().ok_or_else(|| {
+                                anyhow!("--opcua-endpoint is required for collection")
+                            })?,
                             application_name: cli.opcua_application_name.clone(),
                             application_uri: cli.opcua_application_uri.clone(),
                             node_id_start: cli.opcua_node_id_start,
+                            namespace_uri: cli.opcua_namespace_uri.clone().ok_or_else(|| {
+                                anyhow!("--opcua-namespace-uri is required for collection")
+                            })?,
                         },
                     )
                     .await
@@ -424,15 +440,16 @@ async fn run_collect_phase(
     channels: &[Arc<ChannelRuntime>],
     period_ms: u32,
     duration: Duration,
-    _label: Option<&'static str>,
+    controls_done: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> anyhow::Result<(DurationStats, usize, u64)> {
     let period = Duration::from_millis(period_ms.max(1) as u64);
     let end_at = Instant::now() + duration;
 
-    let mut handles = Vec::with_capacity(channels.len());
+    let mut handles = tokio::task::JoinSet::new();
     for ch in channels.iter() {
         let ch = Arc::clone(ch);
-        handles.push(tokio::spawn(async move {
+        let controls_done = controls_done.clone();
+        handles.spawn(async move {
             let mut stats = DurationStats::default();
             let mut collected_points: usize = 0;
             let mut cycles: u64 = 0;
@@ -440,29 +457,34 @@ async fn run_collect_phase(
             let mut ticker = tokio::time::interval(period);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-            while Instant::now() < end_at {
+            while Instant::now() < end_at
+                || controls_done
+                    .as_ref()
+                    .is_some_and(|done| !*done.borrow() && done.has_changed().is_ok())
+            {
                 ticker.tick().await;
                 let t0 = Instant::now();
                 let res = ch.collect_once().await;
                 let elapsed = t0.elapsed();
 
                 if let Ok(list) = res {
-                    collected_points = collected_points.saturating_add(count_point_values(&list));
+                    collected_points =
+                        collected_points.saturating_add(count_point_values(list.data()));
                 }
                 stats.record(elapsed);
                 cycles = cycles.saturating_add(1);
             }
 
             Ok::<_, anyhow::Error>((stats, collected_points, cycles))
-        }));
+        });
     }
 
     let mut agg = DurationStats::default();
     let mut points: usize = 0;
     let mut cycles: u64 = 0;
 
-    for h in handles {
-        let (s, p, c) = h.await.context("join collect task")??;
+    while let Some(joined) = handles.join_next().await {
+        let (s, p, c) = joined.context("join collect task")??;
         agg.merge_from(&s);
         points = points.saturating_add(p);
         cycles = cycles.saturating_add(c);
@@ -483,273 +505,92 @@ fn count_point_values(list: &[NorthwardData]) -> usize {
         .sum()
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// Driver downlink phase (scenario 7)
-// ───────────────────────────────────────────────────────────────────────────
-
-async fn run_driver_downlink_phase(
-    channels: &[Arc<ChannelRuntime>],
-    downlink_points: usize,
-    iterations: usize,
-    timeout_ms: u64,
-) -> anyhow::Result<DownlinkStats> {
-    let ch = channels
-        .first()
-        .ok_or(anyhow!("no channels available for downlink"))?;
-    let device = ch
-        .devices
-        .first()
-        .cloned()
-        .ok_or(anyhow!("no devices available for downlink"))?;
-
-    let points: Vec<_> = ch
-        .downlink_points
-        .iter()
-        .take(downlink_points.max(1))
-        .cloned()
-        .collect();
-
-    if points.is_empty() {
-        return Err(anyhow!("no downlink points available"));
-    }
-
-    let timeout = Some(Duration::from_millis(timeout_ms.max(1)));
-    let mut stats = DurationStats::default();
-    let mut ok: u64 = 0;
-    let mut fail: u64 = 0;
-
-    for i in 0..iterations.max(1) {
-        let p = points[i % points.len()].clone();
-        let value = NGValue::Float32(123.456);
-        let t0 = Instant::now();
-        let res = ch
-            .write_point_once(Arc::clone(&device), p, value, timeout)
-            .await;
-        let elapsed = t0.elapsed();
-        stats.record(elapsed);
-        match res {
-            Ok(_) => ok += 1,
-            Err(_) => fail += 1,
-        }
-    }
-
-    Ok(DownlinkStats {
-        mode: "driver write_point".to_string(),
-        device_range: None,
-        point_count: points.len(),
-        iterations: iterations.max(1) as u64,
-        ok,
-        fail,
-        min: stats.min(),
-        max: stats.max(),
-        avg: stats.avg(),
-    })
-}
-
-// ───────────────────────────────────────────────────────────────────────────
-// API downlink phase (scenario 8)
-// ───────────────────────────────────────────────────────────────────────────
-
-/// Authenticated HTTP client for gateway API calls.
-struct ApiClient {
-    client: reqwest::Client,
-    /// Full URL for the write-point endpoint.
-    write_url: String,
-    /// Bearer token obtained from login.
-    token: String,
-    /// API version header value.
-    api_version: String,
-}
-
-/// Login response shape (only the fields we need).
-#[derive(serde::Deserialize)]
-struct LoginApiResponse {
-    code: u16,
-    data: Option<LoginData>,
-    message: String,
-}
-
-#[derive(serde::Deserialize)]
-struct LoginData {
-    token: String,
-}
-
-/// Build an authenticated API client by logging into the gateway.
-async fn build_api_client(cli: &Cli) -> anyhow::Result<ApiClient> {
-    let base = cli
-        .api_base_url
-        .as_deref()
-        .ok_or(anyhow!("--api-base-url is required for API downlink"))?;
-    let base = base.trim_end_matches('/');
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("build reqwest client")?;
-
-    let login_url = format!("{base}/api/auth/login");
-    tracing::info!("Logging into gateway API at {login_url}");
-
-    let resp = client
-        .post(&login_url)
-        .header("X-API-Version", cli.api_version.as_str())
-        .json(&serde_json::json!({
-            "username": cli.api_username,
-            "password": cli.api_password,
-        }))
-        .send()
-        .await
-        .context("API login request failed")?;
-
-    let status = resp.status();
-    let body: LoginApiResponse = resp
-        .json()
-        .await
-        .context("failed to parse login response")?;
-
-    if !status.is_success() || body.code != 0 {
+/// Validate the complete caller intent before opening any driver or HTTP connection.
+fn validate_control_args(cli: &Cli) -> anyhow::Result<()> {
+    if cli.control_point_ids.is_empty()
+        || cli.control_point_ids.iter().any(|id| *id <= 0)
+        || cli.control_point_ids.iter().collect::<BTreeSet<_>>().len()
+            != cli.control_point_ids.len()
+    {
         return Err(anyhow!(
-            "API login failed (HTTP {}): {}",
-            status,
-            body.message
+            "--control-point-id requires distinct positive persisted point IDs"
         ));
     }
-
-    let token = body
-        .data
-        .ok_or(anyhow!("login response missing data"))?
-        .token;
-
-    tracing::info!("API login successful, token acquired");
-
-    Ok(ApiClient {
-        client,
-        write_url: format!("{base}/api/point/write"),
-        token,
-        api_version: cli.api_version.clone(),
-    })
+    let value = cli
+        .control_value_json
+        .as_deref()
+        .ok_or_else(|| anyhow!("--control-value-json is required"))?;
+    if value.len() > 64 * 1024 {
+        return Err(anyhow!(
+            "control value exceeds the benchmark's 64 KiB request budget"
+        ));
+    }
+    serde_json::from_str::<serde_json::Value>(value).context("invalid control JSON value")?;
+    if cli.control_iterations == 0
+        || cli.control_timeout_ms == 0
+        || cli.control_poll_ms == 0
+        || cli.control_observe_timeout_ms <= cli.control_timeout_ms
+        || cli.control_poll_ms > cli.control_observe_timeout_ms
+        || Instant::now()
+            .checked_add(Duration::from_millis(cli.control_observe_timeout_ms))
+            .is_none()
+    {
+        return Err(anyhow!("control counts and deadlines must be positive; observation budget must exceed the operation deadline"));
+    }
+    Ok(())
 }
 
-/// Generic API response shape (we only inspect `code` and `message`).
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WritePointApiResponse {
-    code: u16,
-    message: String,
-}
-
-/// Run API-based downlink phase: send random write-point requests via HTTP.
-///
-/// Each iteration picks a random device and random point within the configured
-/// ranges, sends a `POST /api/point/write`, and records the round-trip latency.
-async fn run_api_downlink_phase(
-    api: &ApiClient,
-    device_id_start: i32,
-    device_id_end: i32,
-    point_key_prefix: &str,
-    points_per_device: usize,
-    iterations: usize,
-    timeout_ms: u64,
-) -> anyhow::Result<DownlinkStats> {
-    let iterations = iterations.max(1);
-    let device_count = (device_id_end - device_id_start + 1).max(1);
-    let points_count = points_per_device.max(1);
-
-    let mut stats = DurationStats::default();
-    let mut ok: u64 = 0;
-    let mut fail: u64 = 0;
-    let mut rng = rand::rng();
-
-    tracing::info!(
-        "Starting API downlink: {} iterations, devices {}..={}, points {prefix}1..{prefix}{pts}",
-        iterations,
-        device_id_start,
-        device_id_end,
-        prefix = point_key_prefix,
-        pts = points_count,
-    );
-
-    for i in 0..iterations {
-        // Random device and point selection.
-        let device_id = device_id_start + rng.random_range(0..device_count);
-        let point_idx = rng.random_range(1..=points_count as i32);
-        let point_key = format!("{}{}", point_key_prefix, point_idx);
-        let value: f32 = rng.random_range(0.0f32..1000.0f32);
-
-        let payload = serde_json::json!({
-            "deviceId": device_id,
-            "pointKey": point_key,
-            "value": value,
-            "timeoutMs": timeout_ms,
-        });
-
-        let t0 = Instant::now();
-        let result = api
-            .client
-            .post(&api.write_url)
-            .header("Authorization", format!("Bearer {}", api.token))
-            .header("X-API-Version", api.api_version.as_str())
-            .json(&payload)
-            .send()
+/// Report durable states separately; API admission never increments service acceptance.
+async fn run_api_downlink_phase(api: &ControlApi, cli: &Cli) -> anyhow::Result<DownlinkStats> {
+    validate_control_args(cli)?;
+    let value: serde_json::Value = serde_json::from_str(
+        cli.control_value_json
+            .as_deref()
+            .ok_or_else(|| anyhow!("--control-value-json is required"))?,
+    )?;
+    let mut admission = DurationStats::default();
+    let mut outcomes = DurationStats::default();
+    let mut states = BTreeMap::<String, u64>::new();
+    for index in 0..cli.control_iterations {
+        let point_id = cli.control_point_ids[index % cli.control_point_ids.len()];
+        let observation = api
+            .measure(
+                point_id,
+                &value,
+                Duration::from_millis(cli.control_timeout_ms),
+                Duration::from_millis(cli.control_observe_timeout_ms),
+                Duration::from_millis(cli.control_poll_ms),
+            )
             .await;
-        let elapsed = t0.elapsed();
-        stats.record(elapsed);
-
-        match result {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    match resp.json::<WritePointApiResponse>().await {
-                        Ok(body) if body.code == 0 => ok += 1,
-                        Ok(body) => {
-                            fail += 1;
-                            if i < 3 {
-                                tracing::warn!(
-                                    "write_point API error (code {}): {}",
-                                    body.code,
-                                    body.message
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            fail += 1;
-                            if i < 3 {
-                                tracing::warn!("failed to parse write_point response: {e}");
-                            }
-                        }
-                    }
-                } else {
-                    fail += 1;
-                    if i < 3 {
-                        let body = resp.text().await.unwrap_or_default();
-                        tracing::warn!("write_point HTTP {status}: {body}");
-                    }
-                }
-            }
-            Err(e) => {
-                fail += 1;
-                if i < 3 {
-                    tracing::warn!("write_point request failed: {e}");
-                }
-            }
+        if let Some(elapsed) = observation.admission {
+            admission.record(elapsed);
+        }
+        let label = if observation.observed_outcome {
+            outcomes.record(observation.elapsed);
+            let state = observation
+                .state
+                .ok_or_else(|| anyhow!("observed outcome omitted its durable state"))?;
+            serde_json::to_value(state)?
+                .as_str()
+                .ok_or_else(|| anyhow!("invalid state encoding"))?
+                .to_string()
+        } else if observation.operation_id.is_some() {
+            "outcomeNotObserved".into()
+        } else {
+            "admissionNotConfirmed".into()
+        };
+        *states.entry(label).or_default() += 1;
+        if let Some(error) = observation.error {
+            tracing::warn!(point_id, operation_id=?observation.operation_id,
+                idempotency_key=%observation.idempotency_key, %error, "Control outcome was not confirmed");
         }
     }
-
-    tracing::info!(
-        "API downlink completed: ok={ok}, fail={fail}, avg={:?}",
-        stats.avg()
-    );
-
     Ok(DownlinkStats {
-        mode: "API write_point".to_string(),
-        device_range: Some(format!("{}..={}", device_id_start, device_id_end)),
-        point_count: points_count,
-        iterations: iterations as u64,
-        ok,
-        fail,
-        min: stats.min(),
-        max: stats.max(),
-        avg: stats.avg(),
+        point_count: cli.control_point_ids.len(),
+        iterations: cli.control_iterations as u64,
+        states,
+        admission,
+        outcomes,
     })
 }
 
@@ -759,16 +600,11 @@ async fn run_api_downlink_phase(
 
 #[derive(Debug, Clone)]
 struct DownlinkStats {
-    mode: String,
-    /// Optional device range label (e.g. "1..=100") for API scenarios.
-    device_range: Option<String>,
     point_count: usize,
     iterations: u64,
-    ok: u64,
-    fail: u64,
-    min: Option<Duration>,
-    max: Option<Duration>,
-    avg: Option<Duration>,
+    states: BTreeMap<String, u64>,
+    admission: DurationStats,
+    outcomes: DurationStats,
 }
 
 /// Collection performance info (scenarios 1–7).
@@ -780,6 +616,9 @@ struct CollectInfo {
     period_ms: u32,
     total_points: usize,
     point_type: String,
+    sampled_points: usize,
+    cycles: u64,
+    collection_latency: DurationStats,
     avg_cpu_pct: f64,
     peak_rss_bytes: u64,
     net_rx_bps: f64,
@@ -809,11 +648,13 @@ fn print_collect_table(rows: &[BenchRow]) {
     println!();
     println!("数据采集性能测试（Markdown 表格）");
     println!();
-    println!("| 场景 | 协议 | Channel数量 | 每个Channel设备数 | 每个设备点位数 | 采集频率 | 总计点位 | 点位类型 | 内存使用(peak RSS) | CPU 使用(avg) | 网络带宽消耗 |");
-    println!("|---:|---|---:|---:|---:|---|---:|---|---|---|---|");
+    println!("| 场景 | 协议 | Channel数量 | 每个Channel设备数 | 每个设备点位数 | 采集频率 | 总计点位 | 点位类型 | 实际采集周期 | 实际采集点值 | 周期平均耗时 | 周期最大耗时 | 内存使用(peak RSS) | CPU 使用(avg) | 网络带宽消耗 |");
+    println!("|---:|---|---:|---:|---:|---|---:|---|---:|---:|---|---|---|---|---|");
 
     for r in collect_rows {
-        let c = r.collect.as_ref().unwrap();
+        let Some(c) = r.collect.as_ref() else {
+            continue;
+        };
         let mem = MetricsSummary::fmt_mib(c.peak_rss_bytes);
         let cpu = format!("{:.2}%", c.avg_cpu_pct);
         let rx = MetricsSummary::fmt_kb_per_sec(c.net_rx_bps);
@@ -821,7 +662,7 @@ fn print_collect_table(rows: &[BenchRow]) {
         let bw = format!("receive：{} transmit：{}", rx, tx);
         let freq = format!("{} ms", c.period_ms);
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.scenario_id,
             r.protocol,
             c.channel_count,
@@ -830,6 +671,10 @@ fn print_collect_table(rows: &[BenchRow]) {
             freq,
             c.total_points,
             c.point_type,
+            c.cycles,
+            c.sampled_points,
+            fmt_duration_ms(c.collection_latency.avg()),
+            fmt_duration_ms(c.collection_latency.max()),
             mem,
             cpu,
             bw
@@ -838,33 +683,83 @@ fn print_collect_table(rows: &[BenchRow]) {
 }
 
 fn print_downlink_table(rows: &[BenchRow]) {
-    let dl_rows: Vec<_> = rows.iter().filter(|r| r.downlink.is_some()).collect();
-    if dl_rows.is_empty() {
-        return;
-    }
-
-    println!();
-    println!("数据下发延迟测试（Markdown 表格）");
-    println!();
-    println!("| 场景 | 协议 | 下发方式 | 设备范围 | 点位数/设备 | 测试次数 | 成功 | 失败 | 最小响应时间 | 最大响应时间 | 平均响应时间 |");
-    println!("|---:|---|---|---|---:|---:|---:|---:|---|---|---|");
-
-    for r in dl_rows {
-        let d = r.downlink.as_ref().unwrap();
-        let device_range = d.device_range.as_deref().unwrap_or("-");
-        println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-            r.scenario_id,
-            r.protocol,
-            d.mode,
-            device_range,
-            d.point_count,
-            d.iterations,
-            d.ok,
-            d.fail,
-            fmt_duration_ms(d.min),
-            fmt_duration_ms(d.max),
-            fmt_duration_ms(d.avg)
+    println!("\n持久控制结果（服务接受不代表现场值已到位）\n");
+    println!("| 场景 | 协议 | 明确点位数 | 请求数 | 持久结果分类 | 登记平均耗时 | 结果最小/平均/最大耗时 | 未观测结果数 | ");
+    println!("|---:|---|---:|---:|---|---|---|---:|");
+    for row in rows {
+        let Some(data) = &row.downlink else {
+            continue;
+        };
+        let states = data
+            .states
+            .iter()
+            .map(|(state, count)| format!("{state}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let unobserved = data.states.get("outcomeNotObserved").copied().unwrap_or(0)
+            + data
+                .states
+                .get("admissionNotConfirmed")
+                .copied()
+                .unwrap_or(0);
+        let latency = format!(
+            "{} / {} / {}",
+            fmt_duration_ms(data.outcomes.min()),
+            fmt_duration_ms(data.outcomes.avg()),
+            fmt_duration_ms(data.outcomes.max())
         );
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            row.scenario_id,
+            row.protocol,
+            data.point_count,
+            data.iterations,
+            states,
+            fmt_duration_ms(data.admission.avg()),
+            latency,
+            unobserved
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_workloads_require_explicit_persisted_ids_and_values_without_legacy_mapping(
+    ) -> anyhow::Result<()> {
+        let missing = Cli::try_parse_from(["bench", "--scenario", "7"])?;
+        assert!(validate_control_args(&missing).is_err());
+        assert!(missing.modbus_host.is_none() && missing.opcua_endpoint.is_none());
+        assert!(
+            Cli::try_parse_from(["bench", "--scenario", "7", "--downlink-points", "5"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["bench", "--scenario", "8", "--api-device-id-start", "1"])
+                .is_err()
+        );
+        let valid = Cli::try_parse_from([
+            "bench",
+            "--scenario",
+            "8",
+            "--control-point-id",
+            "17,81",
+            "--control-value-json",
+            "true",
+        ])?;
+        validate_control_args(&valid)?;
+        assert_eq!(valid.control_point_ids, vec![17, 81]);
+        let duplicate = Cli::try_parse_from([
+            "bench",
+            "--scenario",
+            "8",
+            "--control-point-id",
+            "17,17",
+            "--control-value-json",
+            "true",
+        ])?;
+        assert!(validate_control_args(&duplicate).is_err());
+        Ok(())
     }
 }

@@ -1,0 +1,20 @@
+{
+  "origin": "https://assets.iec.ch/public/tc57/IEC_61850-8-1.NSD.2003A4.Light.zip",
+  "zip_sha256": "b5b54ab117319fa002276e3dc081c9fbadf0821148a46230ecf68cd95edf853b",
+  "schema_coordinates": {
+    "version": 2017,
+    "revision": "B",
+    "release": 6
+  },
+  "files": {
+    "NSD.xsd": {
+      "bytes": 80251,
+      "sha256": "ba444c3216d3ad0aa752420e8581b67a5fe0b8e887b584a4b406802fd656ea60"
+    },
+    "IECCopyright.xsd": {
+      "bytes": 3180,
+      "sha256": "fcce17347bc949b1bda0a218c03628d1ffcde50716d643815be22adde60af31a"
+    }
+  },
+  "runtime_authority": false
+}

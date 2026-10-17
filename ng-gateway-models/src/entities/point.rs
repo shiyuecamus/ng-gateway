@@ -5,7 +5,7 @@ use crate::{
     entities::NGEntity,
     enums::common::{AccessMode, DataPointType, DataType, EntityType},
 };
-use ng_gateway_sdk::{PointModel, Transform};
+use ng_gateway_sdk::{southward::model::PointModel, transform::Transform};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -46,8 +46,6 @@ pub struct Model {
 
 impl From<Model> for PointModel {
     fn from(value: Model) -> Self {
-        // Backward compatibility: if transform_scale is missing but legacy `scale` exists,
-        // treat it as transform.scale.
         Self {
             id: value.id,
             device_id: value.device_id,

@@ -1,0 +1,175 @@
+//! Exact scalar, source-quality and freshness regressions.
+
+use super::{NativeValue, OpcUaCodec};
+use chrono::Utc;
+use ng_gateway_sdk::{
+    error::{DriverError, DriverResult},
+    sample::{Freshness, QualityValidity, SampleUpdateKind},
+    southward::types::DataType,
+    transform::Transform,
+    value::NGValue,
+};
+use opcua::types::{DataValue, DateTime, StatusCode, UAString, Variant};
+use std::sync::Arc;
+
+/// The UA null-date sentinel means absent time even when an encoding mask includes it.
+#[test]
+fn null_source_and_server_timestamps_remain_unavailable() {
+    let data = DataValue {
+        source_timestamp: Some(DateTime::null()),
+        server_timestamp: Some(DateTime::null()),
+        ..Default::default()
+    };
+    let received = Utc::now();
+    let sample = OpcUaCodec::point_sample(
+        1,
+        Arc::from("value"),
+        Ok(Some(NGValue::Boolean(true))),
+        &data,
+        received,
+    );
+    assert_eq!(sample.source_time, None);
+    assert_eq!(sample.protocol_time, None);
+    assert_eq!(sample.received_time, Some(received));
+}
+
+#[test]
+fn invalid_observation_preserves_missing_source_time() {
+    let protocol_time = DateTime::from(Utc::now());
+    let data = DataValue {
+        status: Some(StatusCode::BadNoCommunication),
+        server_timestamp: Some(protocol_time),
+        ..Default::default()
+    };
+    let sample = OpcUaCodec::point_sample(1, Arc::from("temperature"), Ok(None), &data, Utc::now());
+    assert_eq!(sample.source_time, None);
+    assert_eq!(
+        sample.protocol_time.map(|time| time.time),
+        Some(protocol_time.as_chrono())
+    );
+    assert_eq!(sample.source_quality.validity, QualityValidity::Invalid);
+    assert_eq!(sample.value, None);
+}
+
+#[test]
+fn omitted_status_is_the_defined_good_code_without_inventing_source_time() {
+    let data = DataValue {
+        value: Some(Variant::Int32(7)),
+        status: None,
+        ..Default::default()
+    };
+    let sample = OpcUaCodec::point_sample(
+        1,
+        Arc::from("value"),
+        Ok(Some(NGValue::Int32(7))),
+        &data,
+        Utc::now(),
+    );
+    assert_eq!(sample.source_quality.validity, QualityValidity::Good);
+    assert_eq!(
+        sample
+            .source_quality
+            .raw
+            .as_ref()
+            .map(|raw| raw.bytes.as_ref()),
+        Some([0, 0, 0, 0].as_slice())
+    );
+    assert_eq!(sample.source_time, None);
+}
+
+#[test]
+fn integer_wire_values_preserve_all_bits_before_logical_projection() -> DriverResult<()> {
+    for (wire, kind, expected) in [
+        (
+            Variant::Int64(9_007_199_254_740_993),
+            DataType::Int64,
+            NGValue::Int64(9_007_199_254_740_993),
+        ),
+        (
+            Variant::Int64(i64::MAX),
+            DataType::Int64,
+            NGValue::Int64(i64::MAX),
+        ),
+        (
+            Variant::Int64(i64::MIN),
+            DataType::Int64,
+            NGValue::Int64(i64::MIN),
+        ),
+        (
+            Variant::UInt64(u64::MAX),
+            DataType::UInt64,
+            NGValue::UInt64(u64::MAX),
+        ),
+    ] {
+        assert_eq!(
+            NativeValue::try_from(&wire)?.project(kind, kind, &Transform::default())?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn int128_uses_string_without_a_floating_conversion() -> DriverResult<()> {
+    let input = Variant::String(UAString::from(i128::MAX.to_string()));
+    assert_eq!(
+        NativeValue::try_from(&input)?.project(
+            DataType::Int128,
+            DataType::Int128,
+            &Transform::default()
+        )?,
+        NGValue::Int128(i128::MAX)
+    );
+    assert!(matches!(
+        NativeValue::try_from(&Variant::Double(1.0))?.project(
+            DataType::Int128,
+            DataType::Int128,
+            &Transform::default()
+        ),
+        Err(DriverError::ValidationError(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn wrong_wire_type_is_stale_instead_of_a_fabricated_observation() -> DriverResult<()> {
+    let value = Variant::Double(1.0);
+    let failure = NativeValue::try_from(&value)?.project(
+        DataType::Int32,
+        DataType::Int32,
+        &Transform::default(),
+    );
+    assert!(matches!(failure, Err(DriverError::ValidationError(_))));
+    let sample = OpcUaCodec::point_sample(
+        1,
+        Arc::from("value"),
+        failure.map(Some),
+        &DataValue::default(),
+        Utc::now(),
+    );
+    assert_eq!(sample.freshness, Freshness::Stale);
+    assert_eq!(sample.update_kind, SampleUpdateKind::Freshness);
+    assert_eq!(sample.value, None);
+    assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
+    assert_eq!(sample.received_time, None);
+    Ok(())
+}
+
+#[test]
+fn text_aliases_share_one_owner_after_wire_validation() -> DriverResult<()> {
+    let input = Variant::String("value".into());
+    let native = NativeValue::try_from(&input)?;
+    assert!(matches!(
+        native.project(DataType::Int64, DataType::Int64, &Transform::default()),
+        Err(DriverError::ValidationError(_))
+    ));
+    let first = native.project(DataType::String, DataType::String, &Transform::default())?;
+    let second = native.project(DataType::String, DataType::String, &Transform::default())?;
+    let (NGValue::String(first), NGValue::String(second)) = (first, second) else {
+        return Err(DriverError::ValidationError(
+            "text projection changed wire type".into(),
+        ));
+    };
+    assert!(Arc::ptr_eq(&first, &second));
+    Ok(())
+}

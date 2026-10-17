@@ -1,5 +1,7 @@
 use clap::Parser;
-use ng_gateway_sdk::{DriverSchemas, FieldError, FlattenEntity, ValidatedRow, ValidationCode};
+use ng_gateway_sdk::ui_schema::{
+    DriverSchemas, FieldError, FlattenEntity, ValidatedRow, ValidationCode,
+};
 use std::{
     collections::{HashMap, HashSet},
     ffi::CStr,

@@ -85,6 +85,15 @@ docker run -d --name ng-gateway \
 
 在仓库根目录：
 
+IEC 61850 原件导入及对应测试需要通过完整 schema 能力探针的 XSD 后端。先用 Python 3、CMake 与本机 C 工具链构建固定校验器（下例为 Apple Silicon；Linux 使用相应 `aarch64-unknown-linux-gnu` 或 `x86_64-unknown-linux-gnu`）：
+
+```bash
+python3 scripts/build-xsd-validator.py --target aarch64-apple-darwin --output target/xsd-validator/aarch64-apple-darwin
+export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/aarch64-apple-darwin/xmllint"
+```
+
+该变量是已有 `[general.engineering].validator_path` 的环境配置入口，必须指向绝对路径；测试与宿主均实际执行 schema 正／反校验，旧系统后端不能自动替代。离线原包及明确交叉工具链的使用方法见 [Linux 打包说明](deploy/linux/README.md)。
+
 ```bash
 # 构建后端 + drivers/plugins（开发期建议跳过 UI build）
 cargo xtask build --profile debug --without-ui
@@ -100,6 +109,15 @@ cd ng-gateway-ui
 pnpm install
 pnpm dev:antd
 ```
+
+时间语义的原生端到端回归位于 `ng-gateway-ui/apps/web-antd/e2e/time-semantics.spec.ts`，覆盖监控、MQTT 和独立 OPC UA 读取。测试专用环境变量：
+
+- `NG_TEST_NATIVE_ARTIFACT_DIR`：同批构建的主程序及驱动、插件所在绝对目录；未设置时使用 `target/release`，避免并行验收互相覆盖制品。
+- `NG_TIME_OPCUA_PYTHON`：安装了固定版本 `asyncua==1.1.5` 的 Python 可执行文件绝对路径，供独立 OPC UA 参考客户端使用。
+- `NG_MODBUS_REFERENCE_PEER`、`NG_IEC104_REFERENCE_PEER_BIN`：从仓库对应测试夹具及固定参考库构建的独立对端程序；缺少对端或 Python 环境时，这两条原生旅程明确跳过。
+- Kafka/Pulsar 真实链路使用 `e2e/fixtures/time-brokers.compose.yaml`：在项目根目录执行 `docker compose -f ng-gateway-ui/apps/web-antd/e2e/fixtures/time-brokers.compose.yaml up -d --wait`，测试结束执行相同命令的 `down`。实例只绑定本机回环地址，测试会停止并重启带专属标签的实例；请勿复用业务 broker。
+- `NG_TIME_BROKER_PYTHON`：安装 `e2e/fixtures/broker-time-requirements.txt` 中固定依赖的独立 Python 环境，包含 Kafka 默认 LZ4 压缩的解码器。配合 `NG_TIME_KAFKA_BOOTSTRAP=127.0.0.1:39092`、`NG_TIME_KAFKA_CONTAINER=ng-time-broker-kafka-1`、`NG_TIME_PULSAR_URL=pulsar://127.0.0.1:36650`、`NG_TIME_PULSAR_CONTAINER=ng-time-broker-pulsar-1`，扩展同一旅程，验证四种消息格式和 broker 离线期间的状态变化在恢复后仍保留原始时间。五项必须一起设置；全部未设置时仅运行原有 MQTT/OPC UA 旅程。
+- broker 重启旅程固定南向首次断连后的状态，并为 Pulsar 配置 60 秒总关闭预算，以容纳测试机上的真实 JVM 重启。原生关闭仍必须收到 broker 确认；无 ACK 或超出预算时严格失败，不将断开连接当成确认成功。
 
 ## 🧩 驱动 / 插件二开
 

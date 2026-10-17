@@ -1,6 +1,7 @@
+use super::pk_auto;
 use crate::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{NewCasbin, NewRoleWithId, NewUserWithId},
+    domain::prelude::{NewCasbin, NewRoleWithId},
     enums::common::EntityType,
     idens::role::Role,
     initializer::{
@@ -8,10 +9,9 @@ use crate::{
     },
 };
 use ng_gateway_macros::SeedableInitializer;
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
-
-use super::user::User;
 
 #[derive(DeriveIden, SeedableInitializer)]
 #[seedable(meta(
@@ -35,7 +35,6 @@ pub enum Casbin {
 fn create_casbin_rule_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Casbin::Table)
-        .if_not_exists()
         .col(pk_auto(Casbin::Id))
         .col(ColumnDef::new(Casbin::Ptype).string())
         .col(ColumnDef::new(Casbin::V0).string())
@@ -48,10 +47,6 @@ fn create_casbin_rule_table(_: DatabaseBackend) -> TableCreateStatement {
 }
 
 async fn get_casbin_rule_seed_data(ctx: &mut InitContext) -> Result<Option<Vec<NewCasbin>>, DbErr> {
-    let users = ctx
-        .get::<NewUserWithId>(User::Table.name())
-        .map_err(|e| DbErr::Custom(format!("Failed to get user: {e}")))?;
-
     let roles = ctx
         .get::<NewRoleWithId>(Role::Table.name())
         .map_err(|e| DbErr::Custom(format!("Failed to get role: {e}")))?;
@@ -59,17 +54,9 @@ async fn get_casbin_rule_seed_data(ctx: &mut InitContext) -> Result<Option<Vec<N
     let system_admin_role = roles
         .iter()
         .find(|r| r.code == SYSTEM_ADMIN_ROLE_CODE)
-        .unwrap();
+        .ok_or_else(|| DbErr::Custom("boot administrator role is missing".into()))?;
 
-    let mut rules = users
-        .iter()
-        .map(|user| NewCasbin {
-            ptype: Some("g".to_string()),
-            v0: Some(user.username.clone()),
-            v1: Some(SYSTEM_ADMIN_ROLE_CODE.to_string()),
-            ..Default::default()
-        })
-        .collect::<Vec<_>>();
+    let mut rules = Vec::new();
 
     for entity_type in EntityType::all() {
         let entity_name = entity_type.to_string();

@@ -3,7 +3,7 @@
 pub enum ScenarioKind {
     /// Periodic data collection (采集) workload.
     Collect,
-    /// Collection under load plus control-plane downlink latency via **driver** (下发) workload.
+    /// Collection under load plus durable control latency via the authenticated host API (下发) workload.
     CollectAndDownlink,
     /// Pure API write-point latency test (no local driver/channel setup).
     ///

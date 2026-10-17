@@ -17,6 +17,7 @@ license: "Apache-2.0"
 depends:
   - ca-certificates
   - systemd
+  - util-linux
 recommends:
   - hostapd
   - dnsmasq
@@ -29,6 +30,8 @@ contents:
     dst: /opt/ng-gateway/bin/ng-gateway-bin
   - src: {{ROOTFS_DIR}}/opt/ng-gateway/gateway.toml
     dst: /opt/ng-gateway/gateway.toml
+  - src: {{ROOTFS_DIR}}/opt/ng-gateway/libexec/*
+    dst: /opt/ng-gateway/libexec/
 
   # Builtin drivers/plugins (may include a `.keep` placeholder).
   - src: {{ROOTFS_DIR}}/opt/ng-gateway/drivers/builtin/*

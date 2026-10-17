@@ -114,7 +114,8 @@ pub trait InMemoryNodeManagerImpl: Send + Sync + 'static {
         address_space: &RwLock<AddressSpace>,
         items: &mut [&mut &mut CreateMonitoredItem],
     ) {
-        let to_read: Vec<_> = items.iter().map(|r| r.item_to_monitor()).collect();
+        let source_reads: Vec<_> = items.iter().map(|request| request.source_read()).collect();
+        let to_read: Vec<_> = source_reads.iter().collect();
         let values = self
             .read_values(
                 context,
@@ -127,7 +128,7 @@ pub trait InMemoryNodeManagerImpl: Send + Sync + 'static {
 
         for (value, node) in values.into_iter().zip(items.iter_mut()) {
             if value.status() != StatusCode::BadAttributeIdInvalid {
-                node.set_initial_value(value);
+                node.set_initial_source_value(value);
             }
             node.set_status(StatusCode::Good);
         }

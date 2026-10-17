@@ -2382,7 +2382,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 .then(b.signal_quality.cmp(&a.signal_quality))
         });
         results.dedup_by(|a, b| a.ssid == b.ssid);
-        results.sort_unstable_by(|a, b| b.signal_quality.cmp(&a.signal_quality));
+        results.sort_unstable_by_key(|ap| std::cmp::Reverse(ap.signal_quality));
 
         Ok(results)
     }

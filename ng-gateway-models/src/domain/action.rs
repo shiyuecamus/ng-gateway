@@ -1,7 +1,12 @@
 use super::common::{PageParams, SortParams, TimeRangeParams};
-use crate::entities::action::{ActiveModel, Parameter, Parameters};
-use crate::enums::common::DataType;
-use ng_gateway_sdk::{DriverError, FromValidatedRow, RowMappingContext, ValidatedRow};
+use crate::{
+    entities::action::{ActiveModel, Parameter, Parameters},
+    enums::common::DataType,
+};
+use ng_gateway_sdk::{
+    error::DriverError,
+    ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
+};
 use sea_orm::{DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, ModelTrait};
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::*;
@@ -51,7 +56,7 @@ pub struct ActionInfo {
 }
 
 /// Payload to create a new action
-#[derive(Clone, Debug, PartialEq, Deserialize, DeriveIntoActiveModel, Validate)]
+#[derive(Clone, Debug, PartialEq, Deserialize, DeriveIntoActiveModel, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewAction {
     /// Device id
@@ -167,7 +172,7 @@ impl FromValidatedRow for NewAction {
 }
 
 /// Payload to update an existing action
-#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Deserialize, Validate)]
+#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Deserialize, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAction {
     /// Action id

@@ -28,7 +28,7 @@ helm install my-gateway ./ng-gateway -f my-values.yaml
 
 # Install with custom values and set parameters
 helm install my-gateway ./ng-gateway \
-  --set gateway.image.tag=v1.0.0 \
+  --set gateway.image.tag=0.0.0-boot \
   --set gateway.service.type=NodePort
 ```
 
@@ -179,6 +179,14 @@ gateway:
       
       # Northward communication
       northward:
+        extensionStore:
+          maxPending: 128
+          maxBytes: 16777216
+          maxRequestBytes: 262144
+          maxResultBytes: 262144
+          maxKeys: 256
+          maxJsonDepth: 32
+          requestTimeoutMs: 5000
         queueCapacity: 10000
         appSyncStartTimeout: 2000
       
@@ -188,7 +196,6 @@ gateway:
         maxConcurrentCollections: 200
         retryAttempts: 3
         retryDelay: 1000
-        outboundQueueCapacity: 10000
 
       # Logging runtime configuration
       logging:
@@ -215,9 +222,10 @@ gateway:
         mode: "allow_all"
       
       jwt:
-        secret: "ng-gateway"
-        expire: 3600000
+        signingKeyFile: ""
+        ttlSeconds: 3600
         issuer: "ng-gateway"
+        audience: "ng-gateway-console"
     
     # Cache
     cache:
@@ -381,4 +389,3 @@ For offline installation, see the offline packaging script documentation.
 For issues and questions, please refer to:
 - [Project README](../../../README.md)
 - [Deploy README](../../README.md)
-

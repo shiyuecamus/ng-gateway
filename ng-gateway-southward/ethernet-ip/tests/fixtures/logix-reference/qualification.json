@@ -1,0 +1,25 @@
+{
+  "repository": "https://github.com/CristianMori/EthernetIpSharp",
+  "commit": "2e0b6bb25991c48945bf8642ff03c5bc78f77228",
+  "sdk_version": "8.0.426",
+  "files": {
+    "src/EthernetIPSharp.Logix/TagServices.cs": {
+      "original": "990912e074af226630e56a89afd342926c530d2a81edf02789cb4f938f59bd08",
+      "qualified": "c4f6990ec8120053eac68029e965b922d3e2be28da076cd00cad69bb7a26dc42"
+    },
+    "src/EthernetIPSharp.Logix/TemplateObject.cs": {
+      "original": "73a8b36714981485eae041ffc2b7e66aac3b58507ed24f24d147b2359f5ff909",
+      "qualified": "76cebad1ea77c04feef474b830994843130a2a166d5ee67429e296dc1fafe9a0"
+    },
+    "src/EthernetIPSharp.Logix/SymbolObject.cs": {
+      "original": "75aadd62db6f1b9fc6d53118cabfcee493d5804a6b1899dc5ce0b8d2fb5d9024",
+      "qualified": "ba3dc3203c6c35e0e93ff418871739e872da84c0ddbf9bc47caf7192a3144354"
+    },
+    "src/EthernetIPSharp.Logix/LogixDispatcher.cs": {
+      "original": "4fa6f5fc54af302918eaf362355271fd215ae0b64c5a01bcc65d1bbf1f67d291",
+      "qualified": "05c37dd12c50e222ece2497735dd928cede7101767283d093d92f13b27c233da"
+    }
+  },
+  "scope": "Owned reference only. Corrections to structure descriptors, Template length/rank, Symbol cursor dispatch and program namespaces are compared with PM020I and the unmodified original TagClient. Controller indications and stdin faults are explicit simulations, not a real PLC generation oracle.",
+  "authority": "https://literature.rockwellautomation.com/idc/groups/literature/documents/pm/1756-pm020_-en-p.pdf"
+}

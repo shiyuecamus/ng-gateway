@@ -1,6 +1,6 @@
 [package]
 name = "ng-plugin-pulsar"
-version = "0.1.0"
+version = "0.0.0-boot"
 edition = "2021"
 publish = false
 rust-version = { workspace = true }
@@ -9,7 +9,7 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ng-gateway-sdk = "0.1"
+ng-gateway-sdk = "=0.0.0-boot"
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-util = { workspace = true, features = ["rt", "io"] }
 serde = { workspace = true, features = ["derive"] }
@@ -29,7 +29,12 @@ once_cell = { workspace = true }
 handlebars = "6.3.2"
 
 # Pulsar client
-pulsar = { version = "6.6.0", default-features = false, features = [
+pulsar = { version = "=6.6.0", default-features = false, features = [
   "tokio-runtime",
   "compression",
 ] }
+
+[dev-dependencies]
+# Match the patched Pulsar client's generated protocol messages in local peer tests.
+prost = "0.13.4"
+reqwest = { workspace = true }

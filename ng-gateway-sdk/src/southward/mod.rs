@@ -1,18 +1,28 @@
-pub(crate) mod codec;
+pub mod capability;
+pub mod codec;
 pub mod concurrency;
 pub mod log;
-pub(crate) mod model;
+pub mod model;
+pub mod opcua_client;
+pub mod preparation;
 pub mod probe;
 pub mod supervised;
 
-pub use concurrency::CollectorConcurrencyProfile;
 pub mod transport;
-pub(crate) mod types;
-pub(crate) mod validation;
+pub mod types;
+pub mod validation;
 pub mod wire;
 
-use crate::{ConnectionState, DriverResult, NGValue, NorthwardData, Transform};
+use crate::{
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
+    control_binding::{ControlBinding, PhysicalAuthorityId},
+    error::DriverResult,
+    supervision::state::ConnectionState,
+    transform::Transform,
+    value::NGValue,
+};
 use async_trait::async_trait;
+use concurrency::CollectorConcurrencyProfile;
 use downcast_rs::{impl_downcast, DowncastSync};
 use model::{
     ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, PointModel, SouthwardInitContext,
@@ -20,20 +30,6 @@ use model::{
 use std::{fmt, fmt::Debug, sync::Arc};
 use tokio::sync::watch;
 use types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status};
-
-/// Driver-layer execute result (Driver -> Gateway).
-#[derive(Debug, Clone)]
-pub struct ExecuteResult {
-    pub outcome: ExecuteOutcome,
-    /// Optional structured payload (low-frequency control plane).
-    pub payload: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecuteOutcome {
-    Completed,
-    Queued,
-}
 
 /// Define and export a driver factory and metadata (UiSchema) for dynamic loading.
 ///
@@ -46,28 +42,17 @@ pub enum ExecuteOutcome {
 /// Usage example in an external driver crate (no proc-macro dependency required):
 ///
 /// ```ignore
-/// use ng_gateway_sdk::{SouthwardDriverFactory, DriverSchemas, ng_driver_define_factory};
+/// use ng_gateway_sdk::ng_driver_factory;
+/// use crate::{connector::MyConnector, converter::MyConverter, metadata::build_metadata};
 ///
-/// fn build_metadata() -> DriverSchemas { /* ... */ }
-///
-/// pub struct MyFactory;
-/// impl SouthwardDriverFactory for MyFactory { /* ... */ }
-///
-/// // Standard usage (default buffer = 100)
+/// // MyConverter implements `SouthwardModelConverter + Default`.
 /// ng_driver_factory!(
 ///     name = "Modbus",
 ///     description = "Modbus protocol driver",
 ///     driver_type = "modbus",
 ///     component = MyConnector,
-///     metadata_fn = build_metadata
-/// );
-///
-/// // High-concurrency usage (custom buffer)
-/// ng_driver_factory!(
-///     name = "Advanced Driver",
-///     driver_type = "advanced",
-///     component = MyConnector,
 ///     metadata_fn = build_metadata,
+///     model_convert = MyConverter,
 ///     channel_capacity = 500
 /// );
 /// ```
@@ -100,34 +85,42 @@ macro_rules! ng_driver_factory {
             }
         }
 
-        #[$crate::export::async_trait::async_trait]
-        impl $crate::DriverFactory for __NgComponentDriverFactory {
+        #[::async_trait::async_trait]
+        impl $crate::southward::DriverFactory for __NgComponentDriverFactory {
+            fn capabilities(&self)->&'static [$crate::southward::capability::Definition] {
+                <$component as $crate::supervision::protocol::Connector>::driver_capabilities()
+            }
+            fn preparation_bytes(&self, channel: &dyn $crate::southward::RuntimeChannel) -> $crate::error::DriverResult<usize> {
+                <$component as $crate::supervision::protocol::Connector>::preparation_bytes(channel)
+            }
+            async fn prepare_configuration(&self, context: $crate::southward::preparation::Context) -> $crate::error::DriverResult<Option<::std::sync::Arc<dyn $crate::southward::preparation::Resources>>> {
+                <$component as $crate::supervision::protocol::Connector>::prepare_configuration(context).await
+            }
             async fn create_driver(
                 &self,
-                ctx: $crate::SouthwardInitContext,
-            ) -> $crate::DriverResult<Box<dyn $crate::Driver>> {
+                ctx: $crate::southward::model::SouthwardInitContext,
+            ) -> $crate::error::DriverResult<Box<dyn $crate::southward::Driver>> {
                 // Compile-time contract checks (clear error messages for implementers).
-                fn __assert_handle_is_southward_handle<H: $crate::SouthwardHandle>() {}
-                __assert_handle_is_southward_handle::<<$component as $crate::supervision::Connector>::Handle>();
+                fn __assert_handle_is_southward_handle<H: $crate::southward::supervised::SouthwardHandle>() {}
+                __assert_handle_is_southward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
 
                 // Compile-time contract check:
                 // `Connector::InitContext` MUST be exactly `SouthwardInitContext`.
                 fn __assert_init_ctx_is_southward_init_context<C>()
                 where
-                    C: $crate::supervision::Connector<InitContext = $crate::SouthwardInitContext>,
+                    C: $crate::supervision::protocol::Connector<InitContext = $crate::southward::model::SouthwardInitContext>,
                 {
                 }
                 __assert_init_ctx_is_southward_init_context::<$component>();
 
-                use $crate::export::tracing::info_span;
-                let span = info_span!(
+                let span = ::tracing::info_span!(
                     "southward-driver",
                     channel_id = ctx.channel_id,
                     driver_type = $driver_type
                 );
 
                 let observer = ctx.observer_factory.create_southward(
-                    $crate::supervision::SouthwardObserverLabels {
+                    $crate::supervision::observer::SouthwardObserverLabels {
                         channel_id: ctx.channel_id,
                         driver_kind: ::std::sync::Arc::<str>::from($driver_type),
                     }
@@ -146,30 +139,32 @@ macro_rules! ng_driver_factory {
                 // connector is free to use any tokio primitive during
                 // construction (`tokio::spawn`, `tokio::time`, `tokio::fs`,
                 // `tokio::task::spawn_blocking`).
-                let connector = <$component as $crate::supervision::Connector>::new(ctx).await?;
+                let ingress = ::std::sync::Arc::clone(&ctx.ingress);
+                let connector = <$component as $crate::supervision::protocol::Connector>::new(ctx).await?;
                 // Best-effort concurrency profile BEFORE handle is published.
-                let concurrency_profile: $crate::CollectorConcurrencyProfile =
-                    <$component as $crate::supervision::Connector>::collector_concurrency_profile_hint(&connector);
+                let concurrency_profile: $crate::southward::concurrency::CollectorConcurrencyProfile =
+                    <$component as $crate::supervision::protocol::Connector>::collector_concurrency_profile_hint(&connector);
 
-                let params = $crate::supervision::SupervisorParams {
+                let params = $crate::supervision::r#loop::SupervisorParams {
                     retry_policy,
-                    reconnect_queue: 8,
+                    ..$crate::supervision::r#loop::SupervisorParams::default()
                 };
-                let (loop_, _state_rx) = $crate::supervision::SupervisorLoop::new_with_span(
+                let (supervisor, _) = $crate::supervision::r#loop::SupervisorLoop::new_with_span(
                     connector,
                     params,
                     observer,
                     span,
+                    Some(ingress),
                 );
 
-                let driver = $crate::SupervisedDriver::new_with_concurrency_profile(loop_, concurrency_profile);
+                let driver = $crate::southward::supervised::SupervisedDriver::new_with_concurrency_profile(supervisor, concurrency_profile);
                 Ok(Box::new(driver))
             }
 
             fn convert_runtime_channel(
                 &self,
-                channel: $crate::ChannelModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimeChannel>> {
+                channel: $crate::southward::model::ChannelModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimeChannel>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_channel(
                     &self.model_convert,
                     channel,
@@ -178,8 +173,8 @@ macro_rules! ng_driver_factory {
 
             fn convert_runtime_device(
                 &self,
-                device: $crate::DeviceModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimeDevice>> {
+                device: $crate::southward::model::DeviceModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimeDevice>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_device(
                     &self.model_convert,
                     device,
@@ -188,8 +183,8 @@ macro_rules! ng_driver_factory {
 
             fn convert_runtime_point(
                 &self,
-                point: $crate::PointModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimePoint>> {
+                point: $crate::southward::model::PointModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimePoint>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_point(
                     &self.model_convert,
                     point,
@@ -198,8 +193,8 @@ macro_rules! ng_driver_factory {
 
             fn convert_runtime_action(
                 &self,
-                action: $crate::ActionModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimeAction>> {
+                action: $crate::southward::model::ActionModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimeAction>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_action(
                     &self.model_convert,
                     action,
@@ -240,33 +235,41 @@ macro_rules! ng_driver_factory {
             }
         }
 
-        #[$crate::export::async_trait::async_trait]
-        impl $crate::DriverFactory for __NgComponentDriverFactory {
+        #[::async_trait::async_trait]
+        impl $crate::southward::DriverFactory for __NgComponentDriverFactory {
+            fn capabilities(&self)->&'static [$crate::southward::capability::Definition] {
+                <$component as $crate::supervision::protocol::Connector>::driver_capabilities()
+            }
+            fn preparation_bytes(&self, channel: &dyn $crate::southward::RuntimeChannel) -> $crate::error::DriverResult<usize> {
+                <$component as $crate::supervision::protocol::Connector>::preparation_bytes(channel)
+            }
+            async fn prepare_configuration(&self, context: $crate::southward::preparation::Context) -> $crate::error::DriverResult<Option<::std::sync::Arc<dyn $crate::southward::preparation::Resources>>> {
+                <$component as $crate::supervision::protocol::Connector>::prepare_configuration(context).await
+            }
             async fn create_driver(
                 &self,
-                ctx: $crate::SouthwardInitContext,
-            ) -> $crate::DriverResult<Box<dyn $crate::Driver>> {
-                fn __assert_handle_is_southward_handle<H: $crate::SouthwardHandle>() {}
-                __assert_handle_is_southward_handle::<<$component as $crate::supervision::Connector>::Handle>();
+                ctx: $crate::southward::model::SouthwardInitContext,
+            ) -> $crate::error::DriverResult<Box<dyn $crate::southward::Driver>> {
+                fn __assert_handle_is_southward_handle<H: $crate::southward::supervised::SouthwardHandle>() {}
+                __assert_handle_is_southward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
 
                 // Compile-time contract check:
                 // `Connector::InitContext` MUST be exactly `SouthwardInitContext`.
                 fn __assert_init_ctx_is_southward_init_context<C>()
                 where
-                    C: $crate::supervision::Connector<InitContext = $crate::SouthwardInitContext>,
+                    C: $crate::supervision::protocol::Connector<InitContext = $crate::southward::model::SouthwardInitContext>,
                 {
                 }
                 __assert_init_ctx_is_southward_init_context::<$component>();
 
-                use $crate::export::tracing::info_span;
-                let span = info_span!(
+                let span = ::tracing::info_span!(
                     "southward-driver",
                     channel_id = ctx.channel_id,
                     driver_type = $driver_type
                 );
 
                 let observer = ctx.observer_factory.create_southward(
-                    $crate::supervision::SouthwardObserverLabels {
+                    $crate::supervision::observer::SouthwardObserverLabels {
                         channel_id: ctx.channel_id,
                         driver_kind: ::std::sync::Arc::<str>::from($driver_type),
                     }
@@ -277,30 +280,32 @@ macro_rules! ng_driver_factory {
 
                 // SAFETY: this future is polled on the driver's own NG_RUNTIME
                 // (the FFI wrapper guarantees the runtime hop).
-                let connector = <$component as $crate::supervision::Connector>::new(ctx).await?;
+                let ingress = ::std::sync::Arc::clone(&ctx.ingress);
+                let connector = <$component as $crate::supervision::protocol::Connector>::new(ctx).await?;
                 // Best-effort concurrency profile BEFORE handle is published.
-                let concurrency_profile: $crate::CollectorConcurrencyProfile =
-                    <$component as $crate::supervision::Connector>::collector_concurrency_profile_hint(&connector);
+                let concurrency_profile: $crate::southward::concurrency::CollectorConcurrencyProfile =
+                    <$component as $crate::supervision::protocol::Connector>::collector_concurrency_profile_hint(&connector);
 
-                let params = $crate::supervision::SupervisorParams {
+                let params = $crate::supervision::r#loop::SupervisorParams {
                     retry_policy,
-                    reconnect_queue: 8,
+                    ..$crate::supervision::r#loop::SupervisorParams::default()
                 };
-                let (loop_, _state_rx) = $crate::supervision::SupervisorLoop::new_with_span(
+                let (supervisor, _) = $crate::supervision::r#loop::SupervisorLoop::new_with_span(
                     connector,
                     params,
                     observer,
                     span,
+                    Some(ingress),
                 );
 
-                let driver = $crate::SupervisedDriver::new_with_concurrency_profile(loop_, concurrency_profile);
+                let driver = $crate::southward::supervised::SupervisedDriver::new_with_concurrency_profile(supervisor, concurrency_profile);
                 Ok(Box::new(driver))
             }
 
             fn convert_runtime_channel(
                 &self,
-                channel: $crate::ChannelModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimeChannel>> {
+                channel: $crate::southward::model::ChannelModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimeChannel>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_channel(
                     &self.model_convert,
                     channel,
@@ -309,8 +314,8 @@ macro_rules! ng_driver_factory {
 
             fn convert_runtime_device(
                 &self,
-                device: $crate::DeviceModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimeDevice>> {
+                device: $crate::southward::model::DeviceModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimeDevice>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_device(
                     &self.model_convert,
                     device,
@@ -319,8 +324,8 @@ macro_rules! ng_driver_factory {
 
             fn convert_runtime_point(
                 &self,
-                point: $crate::PointModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimePoint>> {
+                point: $crate::southward::model::PointModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimePoint>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_point(
                     &self.model_convert,
                     point,
@@ -329,8 +334,8 @@ macro_rules! ng_driver_factory {
 
             fn convert_runtime_action(
                 &self,
-                action: $crate::ActionModel,
-            ) -> $crate::DriverResult<std::sync::Arc<dyn $crate::RuntimeAction>> {
+                action: $crate::southward::model::ActionModel,
+            ) -> $crate::error::DriverResult<std::sync::Arc<dyn $crate::southward::RuntimeAction>> {
                 <$model_convert as $crate::supervision::converter::SouthwardModelConverter>::convert_runtime_action(
                     &self.model_convert,
                     action,
@@ -351,52 +356,45 @@ macro_rules! ng_driver_factory {
     // Private core to eliminate duplication. Accepts Option description.
     (@core name = $name:expr, description = $desc_opt:expr, driver_type = $driver_type:expr, factory_ty = $factory:ty, metadata_fn = $metadata_fn:path, channel_capacity = $cap:expr) => {
         #[no_mangle]
-        pub extern "C" fn ng_driver_api_version() -> u32 {
-            $crate::sdk::sdk_api_version()
+        pub extern "C" fn ng_driver_boot_contract() -> *const ::std::os::raw::c_char {
+            $crate::sdk::SDK_BOOT_CONTRACT_CSTR.as_ptr().cast()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_driver_sdk_version() -> *const ::std::os::raw::c_char {
-            static SDK_VER: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized($crate::sdk::SDK_VERSION))
-            };
-            SDK_VER.as_ptr()
+            $crate::sdk::SDK_VERSION_CSTR.as_ptr().cast()
+        }
+
+        #[no_mangle]
+        pub extern "C" fn ng_driver_build_id() -> *const ::std::os::raw::c_char {
+            $crate::sdk::SDK_BUILD_ID_CSTR.as_ptr().cast()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_driver_version() -> *const ::std::os::raw::c_char {
-            static VER: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized(env!("CARGO_PKG_VERSION")))
-            };
+            static VER: ::std::sync::LazyLock<::std::ffi::CString> =
+                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized(env!("CARGO_PKG_VERSION")));
             VER.as_ptr()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_driver_type() -> *const ::std::os::raw::c_char {
-            static TYPE_STR: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized($driver_type))
-            };
+            static TYPE_STR: ::std::sync::LazyLock<::std::ffi::CString> =
+                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($driver_type));
             TYPE_STR.as_ptr()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_driver_name() -> *const ::std::os::raw::c_char {
-            static NAME_STR: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized($name))
-            };
+            static NAME_STR: ::std::sync::LazyLock<::std::ffi::CString> =
+                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($name));
             NAME_STR.as_ptr()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_driver_description() -> *const ::std::os::raw::c_char {
-            static DESC_STR: $crate::export::once_cell::sync::Lazy<Option<::std::ffi::CString>> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $desc_opt.map($crate::ffi::cstring_sanitized))
-            };
+            static DESC_STR: ::std::sync::LazyLock<Option<::std::ffi::CString>> =
+                ::std::sync::LazyLock::new(|| $desc_opt.map($crate::ffi::util::cstring_sanitized));
             match DESC_STR.as_ref() {
                 Some(c) => c.as_ptr(),
                 None => ::std::ptr::null(),
@@ -406,15 +404,12 @@ macro_rules! ng_driver_factory {
         // Lazily materialize metadata JSON bytes inside the plugin to avoid
         // allocations across the FFI boundary. Host copies immediately.
         #[doc(hidden)]
-        pub static NG_DRIVER_METADATA_JSON: $crate::export::once_cell::sync::Lazy<Vec<u8>> = {
-            use $crate::export::once_cell::sync::Lazy;
-            use $crate::export::serde_json;
-            Lazy::new(|| {
-                let md: $crate::DriverSchemas = $metadata_fn();
+        pub static NG_DRIVER_METADATA_JSON: ::std::sync::LazyLock<Vec<u8>> =
+            ::std::sync::LazyLock::new(|| {
+                let md: $crate::ui_schema::DriverSchemas = $metadata_fn();
                 // MUST NOT panic across FFI boundaries; return empty metadata on serialization error.
-                serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
-            })
-        };
+                ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
+            });
 
         /// Expose pointer and length to metadata JSON bytes. Ownership stays in plugin.
         #[no_mangle]
@@ -423,7 +418,7 @@ macro_rules! ng_driver_factory {
             out_len: *mut usize,
         ) {
             // Safe because we only write to provided pointers and the source slice is static.
-            $crate::ffi::write_slice_ptr_len(out_ptr, out_len, &NG_DRIVER_METADATA_JSON);
+            $crate::ffi::util::write_slice_ptr_len(out_ptr, out_len, &NG_DRIVER_METADATA_JSON);
         }
 
         /// Register the host log sink (FFI callback) for this driver library.
@@ -432,8 +427,8 @@ macro_rules! ng_driver_factory {
         /// The host MUST call this before `ng_driver_init_tracing` so the driver can start
         /// flushing bridged logs immediately after initialization.
         #[no_mangle]
-        pub extern "C" fn ng_driver_set_log_sink(sink: $crate::log::LogSinkV1) -> u32 {
-          $crate::southward::log::set_log_sink(sink)
+        pub extern "C" fn ng_driver_set_log_sink(sink: $crate::log::LogSink) {
+            $crate::southward::log::set_log_sink(sink)
         }
 
         /// Set the driver's runtime max log level (dynamic).
@@ -450,32 +445,27 @@ macro_rules! ng_driver_factory {
         pub extern "C" fn ng_driver_get_max_level() -> u8 {
             $crate::southward::log::get_max_level()
         }
-
-
-
         #[no_mangle]
-        pub extern "C" fn create_driver_factory() -> *mut dyn $crate::DriverFactory {
+        pub extern "C" fn create_driver_factory() -> *mut dyn $crate::southward::DriverFactory {
             // The runtime-aware wrapper needs to clone its `inner` factory
             // into the spawned construction task, so we hold the inner as
             // an `Arc` and pass that into the wrapper.
-            let inner: ::std::sync::Arc<dyn $crate::DriverFactory> =
+            let inner: ::std::sync::Arc<dyn $crate::southward::DriverFactory> =
                 ::std::sync::Arc::new(<$factory as ::core::default::Default>::default());
             let rt_handle = NG_RUNTIME.as_ref().map(|rt| rt.handle().clone());
-            let wrapper: Box<dyn $crate::DriverFactory> =
-                Box::new($crate::ffi::RuntimeAwareDriverFactory::new(inner, $cap, rt_handle));
+            let wrapper: Box<dyn $crate::southward::DriverFactory> =
+                Box::new($crate::ffi::runtime_aware::RuntimeAwareDriverFactory::new(inner, $cap, rt_handle));
             Box::into_raw(wrapper)
         }
 
         #[doc(hidden)]
-        pub static NG_RUNTIME: $crate::export::once_cell::sync::Lazy<Option<tokio::runtime::Runtime>> = {
-            use $crate::export::once_cell::sync::Lazy;
-            Lazy::new(|| $crate::ffi::build_runtime(concat!($driver_type, "-driver")))
-        };
+        pub static NG_RUNTIME: ::std::sync::LazyLock<Option<tokio::runtime::Runtime>> =
+            ::std::sync::LazyLock::new(|| $crate::ffi::util::build_runtime(concat!($driver_type, "-driver")));
 
         /// Initialize tracing for this driver library.
         ///
         /// This installs a lightweight subscriber + bridge layer that captures `tracing`
-        /// (and optionally `log`) records and flushes them to the host via `LogSinkV1`.
+        /// (and optionally `log`) records and flushes them to the host via `LogSink`.
         ///
         /// # Arguments
         ///
@@ -485,7 +475,7 @@ macro_rules! ng_driver_factory {
             let Some(rt) = NG_RUNTIME.as_ref() else {
                 return;
             };
-            $crate::log::init_driver_tracing(rt.handle().clone(), debug);
+            $crate::southward::log::init_driver_tracing(rt.handle().clone(), debug);
         }
     };
 }
@@ -536,7 +526,7 @@ pub enum RuntimeDelta {
 ///
 /// `create_driver` is asynchronous. When the host loads a `cdylib` driver,
 /// the macro-generated entrypoint (`create_driver_factory`) wraps the
-/// concrete factory in [`crate::ffi::RuntimeAwareDriverFactory`], which:
+/// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwareDriverFactory`], which:
 ///
 /// - spawns the inner construction future onto the driver's own
 ///   `NG_RUNTIME` (so driver authors see driver tokio TLS for the entire
@@ -551,6 +541,32 @@ pub enum RuntimeDelta {
 /// up partial state via `Drop`.
 #[async_trait]
 pub trait DriverFactory: DowncastSync + Send + Sync {
+    /// Static observational contracts, available before initializing a native connector.
+    fn capabilities(&self) -> &'static [capability::Definition] {
+        &[]
+    }
+    /// Logical reservation for immutable material, including compilation staging and retained output.
+    /// Zero means this channel needs no material compilation. This method performs no IO.
+    fn preparation_bytes(&self, _: &dyn RuntimeChannel) -> DriverResult<usize> {
+        Ok(0)
+    }
+    /// Compile exact resources without sockets, acquisition leases or durable side effects.
+    /// The host retains this future through actual IO completion, including abandoned callers.
+    async fn prepare_configuration(
+        &self,
+        context: preparation::Context,
+    ) -> DriverResult<Option<Arc<dyn preparation::Resources>>> {
+        context.check()?;
+        Ok(None)
+    }
+    /// Verify compiled resources on the same native runtime as their compiler.
+    async fn verify_configuration(
+        &self,
+        resources: Arc<dyn preparation::Resources>,
+        context: preparation::Context,
+    ) -> DriverResult<()> {
+        resources.verify(context).await
+    }
     /// Create a new driver instance with initialization context.
     ///
     /// Implementations should perform any one-shot bootstrap that lives
@@ -585,6 +601,24 @@ pub trait DriverFactory: DowncastSync + Send + Sync {
 /// and connection management.
 #[async_trait]
 pub trait Driver: DowncastSync + Send + Sync {
+    /// Invoke a bounded, read-only driver capability on the owning runtime.
+    async fn invoke_capability(
+        &self,
+        capability_id: &str,
+        _: bytes::Bytes,
+        _: capability::Context,
+    ) -> DriverResult<capability::Reply> {
+        Err(crate::error::DriverError::CapabilityNotSupported {
+            capability_id: capability_id.to_owned(),
+        })
+    }
+
+    /// Resolve the complete physical exclusion set without I/O or side effects.
+    fn resolve_control_binding(
+        &self,
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding>;
     /// Start the driver (asynchronous).
     ///
     /// Spawn workers, establish connections to field buses/devices, and begin periodic tasks.
@@ -620,7 +654,11 @@ pub trait Driver: DowncastSync + Send + Sync {
     ///   `items.len() == 1`.
     /// - If `collection_group_key()` returns `Some(k)`, the Collector guarantees all items
     ///   in the slice belong to the same `k`.
-    async fn collect_data(&self, items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>>;
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: crate::collection::CollectionContext,
+    ) -> DriverResult<crate::collection::CollectionOutcome>;
 
     /// Collection concurrency capability profile for this driver instance.
     ///
@@ -641,7 +679,8 @@ pub trait Driver: DowncastSync + Send + Sync {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult>;
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome>;
 
     /// Write a single point (control-plane).
     ///
@@ -651,32 +690,14 @@ pub trait Driver: DowncastSync + Send + Sync {
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult>;
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome>;
 
     /// Subscribe to structured connection state updates.
     ///
     /// Implementations must return a `watch::Receiver<Arc<ConnectionState>>` which reflects
     /// the driver's current connectivity as a **snapshot stream** (watch semantics).
     fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>>;
-
-    /// Apply runtime delta (default no-op)
-    async fn apply_runtime_delta(&self, _delta: RuntimeDelta) -> DriverResult<()> {
-        Ok(())
-    }
-}
-
-/// Driver-layer write result (Driver -> Gateway).
-#[derive(Debug, Clone)]
-pub struct WriteResult {
-    pub outcome: WriteOutcome,
-    pub applied_value: Option<NGValue>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteOutcome {
-    Applied,
-    Queued,
 }
 
 pub trait DriverConfig: DowncastSync + Send + Sync + Debug {}
@@ -809,8 +830,8 @@ pub trait RuntimeParameter: DowncastSync + Send + Sync + Debug {
     /// Get the parameter's required status
     fn required(&self) -> bool;
 
-    /// Get the parameter's default value
-    fn default_value(&self) -> Option<serde_json::Value>;
+    /// Borrow the immutable configured default without copying its payload.
+    fn default_value(&self) -> Option<&serde_json::Value>;
 
     /// Get the parameter's max value
     fn max_value(&self) -> Option<f64>;
@@ -848,8 +869,8 @@ pub trait RuntimeAction: DowncastSync + Send + Sync + Debug {
     /// Get the action's command
     fn command(&self) -> &str;
 
-    /// Get input parameters for this action
-    fn input_parameters(&self) -> Vec<Arc<dyn RuntimeParameter>>;
+    /// Borrow the immutable parameter snapshot admitted during configuration.
+    fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>];
 }
 
 /// A stable "physical collection group" identifier for grouping devices within a protocol driver.

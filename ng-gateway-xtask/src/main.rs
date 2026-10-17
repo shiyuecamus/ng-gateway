@@ -1,11 +1,55 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Write,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Child, Command, ExitCode, Stdio},
 };
+
+#[path = "../../ng-gateway-sdk/build_environment.rs"]
+mod build_environment;
+mod build_inputs;
+mod protocol_boundary;
+mod sdk_public_paths;
+
+const BUILD_MANIFEST: &str = "ng-plugin-build-manifest.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ArtifactReceipt {
+    filename: String,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BuildManifest {
+    build_id: String,
+    artifacts: Vec<ArtifactReceipt>,
+}
+
+/// Do not leave Cargo running after a receipt parsing or filesystem failure.
+struct BuildProcess(Child);
+
+impl Drop for BuildProcess {
+    fn drop(&mut self) {
+        match self.0.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => eprintln!("Failed to inspect build process during cleanup: {error}"),
+        }
+        if let Err(error) = self.0.kill() {
+            eprintln!("Failed to stop build process during cleanup: {error}");
+        }
+        if let Err(error) = self.0.wait() {
+            eprintln!("Failed to reap build process during cleanup: {error}");
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "ng-gateway-xtask")]
@@ -17,6 +61,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Verify that protocol kernels are plain libraries with approved infrastructure dependencies.
+    CheckProtocolBoundaries,
+    /// Reject SDK public aliases and dependency re-exports from factory macros.
+    CheckSdkPublicPaths,
     /// Build drivers and plugins, then deploy them
     Build {
         /// Build profile (debug/release)
@@ -126,6 +174,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
+        Commands::CheckProtocolBoundaries => {
+            workspace_root().and_then(|root| protocol_boundary::check(&root))
+        }
+        Commands::CheckSdkPublicPaths => {
+            workspace_root().and_then(|root| sdk_public_paths::check(&root))
+        }
         Commands::Build {
             profile,
             without_ui,
@@ -149,9 +203,7 @@ fn main() -> ExitCode {
             no_deploy,
             cargo_args: &cargo_args,
         }),
-        Commands::Deploy { profile, target } => {
-            deploy_command(&profile, target.as_deref())
-        }
+        Commands::Deploy { profile, target } => deploy_command(&profile, target.as_deref()),
         Commands::Clean { all } => clean_command(all),
     };
 
@@ -287,21 +339,33 @@ fn ui_build_and_pack(
     Ok(())
 }
 
-/// Pack a directory into a zip file (deterministic ordering).
+/// Stream a deterministic archive; unchanged output never mutates its watched parent.
 fn pack_dir_to_zip(dir: &Path, out_zip: &Path) -> Result<()> {
     if !dir.exists() || !dir.is_dir() {
         anyhow::bail!("dist dir not found: {}", dir.display());
+    }
+    if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        anyhow::bail!("UI source directory must not be a symlink");
+    }
+    let parent = out_zip
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if fs::canonicalize(parent)?.starts_with(fs::canonicalize(dir)?) {
+        anyhow::bail!("UI archive output must be outside its input directory");
     }
 
     let mut entries = Vec::<PathBuf>::new();
     collect_files_recursively(dir, &mut entries)?;
     entries.sort();
 
-    let file = fs::File::create(out_zip)
-        .with_context(|| format!("Failed to create zip file: {}", out_zip.display()))?;
-
-    let mut zip = zip::ZipWriter::new(file);
+    // Anonymous system-temp storage is outside watched package parents. Creating
+    // a sibling candidate even for an unchanged pack would invalidate Cargo.
+    let mut candidate = tempfile::tempfile()?;
+    let mut zip = zip::ZipWriter::new(&mut candidate);
     let options = zip::write::SimpleFileOptions::default()
+        // The unified zip `time` feature otherwise chooses wall-clock time.
+        .last_modified_time(zip::DateTime::default())
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o644);
 
@@ -309,16 +373,77 @@ fn pack_dir_to_zip(dir: &Path, out_zip: &Path) -> Result<()> {
         let rel = path
             .strip_prefix(dir)
             .with_context(|| format!("Failed to compute relative path: {}", path.display()))?;
-        let name = rel.to_string_lossy().replace('\\', "/");
-        let bytes = fs::read(&path)
+        let name = rel
+            .to_str()
+            .context("UI archive path is not UTF-8")?
+            .replace('\\', "/");
+        let mut input = fs::File::open(&path)
             .with_context(|| format!("Failed to read file for zip: {}", path.display()))?;
 
         zip.start_file(name, options)?;
-        zip.write_all(&bytes)?;
+        io::copy(&mut input, &mut zip)?;
     }
 
     zip.finish()?;
+    candidate.seek(SeekFrom::Start(0))?;
+    if archive_matches(&mut candidate, out_zip)? {
+        return Ok(());
+    }
+    let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
+    candidate.seek(SeekFrom::Start(0))?;
+    io::copy(&mut candidate, replacement.as_file_mut())?;
+    match fs::metadata(out_zip) {
+        Ok(metadata) => replacement
+            .as_file()
+            .set_permissions(metadata.permissions())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            replacement
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    replacement.as_file().sync_all()?;
+    replacement.persist(out_zip).with_context(|| {
+        format!(
+            "Failed to atomically replace UI archive: {}",
+            out_zip.display()
+        )
+    })?;
     Ok(())
+}
+
+/// Compare complete bytes through fixed-size buffers; metadata alone never admits reuse.
+fn archive_matches(candidate: &mut fs::File, output: &Path) -> Result<bool> {
+    match fs::symlink_metadata(output) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!("UI archive output must not be a symlink")
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let mut existing = match fs::File::open(output) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if candidate.metadata()?.len() != existing.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left = [0_u8; 64 * 1024];
+    let mut right = [0_u8; 64 * 1024];
+    loop {
+        let count = candidate.read(&mut left)?;
+        if count == 0 {
+            return Ok(true);
+        }
+        existing.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] {
+            return Ok(false);
+        }
+    }
 }
 
 fn collect_files_recursively(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -328,6 +453,9 @@ fn collect_files_recursively(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let entry = entry?;
         let path = entry.path();
         let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            anyhow::bail!("UI archive input must not be a symlink: {}", path.display());
+        }
         if ty.is_dir() {
             collect_files_recursively(&path, out)?;
         } else if ty.is_file() {
@@ -339,10 +467,20 @@ fn collect_files_recursively(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 
 /// Build drivers and plugins, then deploy them
 fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
+    if !matches!(args.profile, "debug" | "release") {
+        anyhow::bail!("Supported build profiles are debug and release");
+    }
+    if args.cargo_args.iter().any(|argument| {
+        argument.starts_with("--message-format") || argument.starts_with("--profile")
+    }) {
+        anyhow::bail!("xtask owns --message-format and --profile; use the xtask profile option");
+    }
     println!("🔍 Discovering drivers and plugins...");
     println!();
 
     let workspace_root = workspace_root()?;
+
+    build_inputs::validate(&workspace_root, args.cargo_args)?;
 
     if args.build_ui {
         println!("🎨 Building UI assets...");
@@ -398,6 +536,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     let mut cmd = Command::new(&cargo_program);
     cmd.current_dir(&workspace_root);
     cmd.arg("build");
+    cmd.arg("--message-format=json-render-diagnostics");
 
     if args.profile == "release" {
         cmd.arg("--release");
@@ -410,6 +549,23 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
 
     // Add main binary
     cmd.arg("-p").arg("ng-gateway-bin");
+
+    // One Cargo invocation owns the host and every shipped plugin. SDK build.rs
+    // derives the shared identity using this selection plus actual compiler inputs.
+    let mut packages = drivers
+        .iter()
+        .chain(plugins.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    packages.push("ng-gateway-bin".to_owned());
+    packages.sort();
+    let context = serde_json::json!({
+        "schema": 1,
+        "packages": packages,
+        "profile": args.profile,
+        "cargo_args": args.cargo_args,
+    });
+    cmd.env("NG_GATEWAY_BUILD_CONTEXT", serde_json::to_string(&context)?);
 
     // Add user-provided cargo arguments
     for arg in args.cargo_args {
@@ -436,11 +592,12 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
         }
     }
 
-    let status = cmd.status().context("Failed to execute cargo build")?;
-
-    if !status.success() {
-        anyhow::bail!("Build failed");
-    }
+    let (manifest, source_dir) = run_build(&mut cmd)?;
+    fs::create_dir_all(&source_dir)?;
+    fs::write(
+        source_dir.join(BUILD_MANIFEST),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
 
     println!();
     println!("✅ Build completed successfully");
@@ -449,67 +606,202 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     // Deploy drivers and plugins
     // Deploy only makes sense when we built drivers/plugins.
     if !args.bin_only && !args.no_deploy {
-        let target = extract_target_triple(args.cargo_args);
-        deploy_command(args.profile, target.as_deref())?;
+        deploy_from(&workspace_root, &source_dir, &manifest)?;
     }
 
     Ok(())
 }
 
-/// Resolve the shared-library extension for a Cargo target triple.
-///
-/// Prefer the *build target* over the host OS: when cross-compiling from
-/// macOS to `*-linux-*`, artifacts are `.so`, not `.dylib`.
-fn library_extension_for_target(target: Option<&str>) -> &'static str {
+/// Record only artifacts reported by the successful shared Cargo invocation.
+fn run_build(command: &mut Command) -> Result<(BuildManifest, PathBuf)> {
+    let mut process = BuildProcess(
+        command
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("Failed to execute cargo build")?,
+    );
+    let child = &mut process.0;
+    let stdout = child.stdout.take().context("Cargo stdout was not piped")?;
+    let mut build_ids = BTreeSet::new();
+    let mut artifacts = BTreeMap::new();
+    let mut source_dir = None;
+    for line in BufReader::new(stdout).lines() {
+        let line = line?;
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            println!("{line}");
+            continue;
+        };
+        match message["reason"].as_str() {
+            Some("build-script-executed") => {
+                if let Some(environment) = message["env"].as_array() {
+                    for entry in environment {
+                        if entry[0].as_str() == Some("NG_SDK_BUILD_ID") {
+                            let id = entry[1]
+                                .as_str()
+                                .context("Invalid SDK build identity output")?;
+                            build_ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+            Some("compiler-artifact") => {
+                if let Some(executable) = message["executable"].as_str() {
+                    if message["target"]["name"].as_str() == Some("ng-gateway-bin") {
+                        let executable = Path::new(executable);
+                        record_artifact(executable, &mut artifacts)?;
+                        source_dir = executable.parent().map(Path::to_path_buf);
+                    }
+                }
+                if let Some(filenames) = message["filenames"].as_array() {
+                    for filename in filenames.iter().filter_map(serde_json::Value::as_str) {
+                        let path = Path::new(filename);
+                        let name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("");
+                        if (name.starts_with("libng_driver_")
+                            || name.starts_with("libng_plugin_")
+                            || name.starts_with("ng_driver_")
+                            || name.starts_with("ng_plugin_"))
+                            && matches!(
+                                path.extension().and_then(|ext| ext.to_str()),
+                                Some("so" | "dylib" | "dll")
+                            )
+                        {
+                            record_artifact(path, &mut artifacts)?;
+                        }
+                    }
+                }
+            }
+            Some("compiler-message") => {
+                if let Some(rendered) = message["message"]["rendered"].as_str() {
+                    eprint!("{rendered}");
+                }
+            }
+            _ => {}
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        anyhow::bail!("Build failed");
+    }
+    if build_ids.len() != 1 {
+        anyhow::bail!(
+            "Shared build must produce exactly one SDK identity, observed {}",
+            build_ids.len()
+        );
+    }
+    let build_id = build_ids
+        .into_iter()
+        .next()
+        .context("Missing SDK build identity")?;
+    if artifacts.is_empty() {
+        anyhow::bail!("Shared build did not report host or plugin artifacts");
+    }
+    let manifest = BuildManifest {
+        build_id,
+        artifacts: artifacts
+            .into_iter()
+            .map(|(filename, sha256)| ArtifactReceipt { filename, sha256 })
+            .collect(),
+    };
+    let source_dir = source_dir.context("Cargo did not report the gateway executable directory")?;
+    validate_artifacts(&source_dir, &manifest)?;
+    Ok((manifest, source_dir))
+}
+
+fn record_artifact(path: &Path, artifacts: &mut BTreeMap<String, String>) -> Result<()> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid artifact filename")?;
+    let sha256 = artifact_checksum(path)?;
+    if let Some(previous) = artifacts.insert(filename.to_owned(), sha256.clone()) {
+        if previous != sha256 {
+            anyhow::bail!("Cargo reported conflicting artifacts named {filename}");
+        }
+    }
+    Ok(())
+}
+
+fn artifact_checksum(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn build_output_dir(workspace_root: &Path, profile: &str, target: Option<&str>) -> PathBuf {
+    let target_dir = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"));
+    let target_dir = if target_dir.is_absolute() {
+        target_dir
+    } else {
+        workspace_root.join(target_dir)
+    };
     match target {
-        Some(triple) if triple.contains("windows") || triple.contains("win32") => "dll",
-        Some(triple) if triple.contains("apple-darwin") || triple.contains("macos") => "dylib",
-        Some(_) => "so",
-        None if cfg!(target_os = "macos") => "dylib",
-        None if cfg!(target_os = "windows") => "dll",
-        None => "so",
+        Some(triple) => target_dir.join(triple).join(profile),
+        None => target_dir.join(profile),
     }
 }
 
 /// Deploy built drivers and plugins
 fn deploy_command(profile: &str, target: Option<&str>) -> Result<()> {
+    let workspace_root = workspace_root()?;
+    let source_dir = build_output_dir(&workspace_root, profile, target);
+    let manifest: BuildManifest = serde_json::from_slice(
+        &fs::read(source_dir.join(BUILD_MANIFEST))
+            .context("Missing shared build manifest; run cargo xtask build before deployment")?,
+    )?;
+    deploy_from(&workspace_root, &source_dir, &manifest)
+}
+
+fn deploy_from(workspace_root: &Path, source_dir: &Path, manifest: &BuildManifest) -> Result<()> {
     println!("📦 Deploying drivers and plugins...");
     println!();
-
-    let workspace_root = workspace_root()?;
-    let target_dir = if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
-        PathBuf::from(target_dir)
-    } else {
-        workspace_root.join("target")
-    };
-    let source_dir = match target {
-        Some(triple) => target_dir.join(triple).join(profile),
-        None => target_dir.join(profile),
-    };
+    validate_artifacts(source_dir, manifest)?;
 
     println!("   Source: {}", source_dir.display());
     println!();
 
-    // Use the Cargo *target* triple (not the host OS) so cross-builds from
-    // macOS correctly pick up Linux `.so` driver/plugin libraries.
-    let lib_extension = library_extension_for_target(target);
+    let lib_extension = manifest
+        .artifacts
+        .iter()
+        .find_map(|artifact| {
+            Path::new(&artifact.filename)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| matches!(*extension, "so" | "dylib" | "dll"))
+        })
+        .context("Shared build manifest has no dynamic plugins")?;
+    let prefix = if lib_extension == "dll" { "" } else { "lib" };
 
     // Deploy drivers
     let drivers_dest = workspace_root.join("drivers").join("builtin");
     let drivers_count = deploy_libraries(
-        &source_dir,
+        source_dir,
         &drivers_dest,
-        &format!("libng_driver_*.{}", lib_extension),
+        &format!("{prefix}ng_driver_*.{lib_extension}"),
         "drivers",
+        manifest,
     )?;
 
     // Deploy plugins
     let plugins_dest = workspace_root.join("plugins").join("builtin");
     let plugins_count = deploy_libraries(
-        &source_dir,
+        source_dir,
         &plugins_dest,
-        &format!("libng_plugin_*.{}", lib_extension),
+        &format!("{prefix}ng_plugin_*.{lib_extension}"),
         "plugins",
+        manifest,
     )?;
 
     println!();
@@ -623,6 +915,7 @@ fn deploy_libraries(
     dest_dir: &Path,
     pattern: &str,
     category: &str,
+    manifest: &BuildManifest,
 ) -> Result<usize> {
     // Create destination directory
     fs::create_dir_all(dest_dir)
@@ -630,22 +923,67 @@ fn deploy_libraries(
 
     let mut copied_count = 0;
 
-    if let Ok(entries) = fs::read_dir(source_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
-                if matches_pattern(filename, pattern) {
-                    let dest_path = dest_dir.join(filename);
-                    fs::copy(&path, &dest_path)
-                        .with_context(|| format!("Failed to copy {}", filename))?;
-                    println!("   ✓ {} → {}", filename, category);
-                    copied_count += 1;
-                }
+    let mut deployed = BTreeSet::new();
+    for artifact in &manifest.artifacts {
+        if matches_pattern(&artifact.filename, pattern) {
+            let path = source_dir.join(&artifact.filename);
+            let dest_path = dest_dir.join(&artifact.filename);
+            fs::copy(&path, &dest_path)
+                .with_context(|| format!("Failed to copy {}", artifact.filename))?;
+            println!("   ✓ {} → {}", artifact.filename, category);
+            deployed.insert(artifact.filename.as_str());
+            copied_count += 1;
+        }
+    }
+    // Builtin directories are managed by xtask. Never keep libraries from a
+    // different build cohort beside the artifacts just verified and deployed.
+    for entry in fs::read_dir(dest_dir)? {
+        let entry = entry?;
+        if let Some(filename) = entry.file_name().to_str() {
+            if matches_pattern(filename, pattern) && !deployed.contains(filename) {
+                fs::remove_file(entry.path())?;
             }
         }
     }
 
     Ok(copied_count)
+}
+
+fn validate_artifacts(source_dir: &Path, manifest: &BuildManifest) -> Result<()> {
+    if manifest.build_id.len() != 64
+        || !manifest
+            .build_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        anyhow::bail!("Invalid SDK identity in shared build manifest");
+    }
+    let mut filenames = BTreeSet::new();
+    let mut host_present = false;
+    for artifact in &manifest.artifacts {
+        let path = Path::new(&artifact.filename);
+        if path.components().count() != 1
+            || path.file_name().and_then(|name| name.to_str()) != Some(&artifact.filename)
+            || !filenames.insert(&artifact.filename)
+        {
+            anyhow::bail!("Invalid or duplicate artifact name in shared build manifest");
+        }
+        host_present |= matches!(
+            artifact.filename.as_str(),
+            "ng-gateway-bin" | "ng-gateway-bin.exe"
+        );
+        let checksum = artifact_checksum(&source_dir.join(path))?;
+        if checksum != artifact.sha256 {
+            anyhow::bail!(
+                "Artifact {} differs from the shared build manifest; rebuild the complete cohort",
+                artifact.filename
+            );
+        }
+    }
+    if !host_present {
+        anyhow::bail!("Shared build manifest has no gateway host binary");
+    }
+    Ok(())
 }
 
 /// Get workspace root directory
@@ -684,4 +1022,195 @@ fn matches_pattern(filename: &str, pattern: &str) -> bool {
     let suffix = pattern_parts[1];
 
     filename.starts_with(prefix) && filename.ends_with(suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn create() -> Result<Self> {
+            let path = env::temp_dir().join(format!(
+                "ng-xtask-receipt-{}-{}",
+                std::process::id(),
+                NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn recorded_build(directory: &Path) -> Result<BuildManifest> {
+        let mut records = BTreeMap::new();
+        for name in ["ng-gateway-bin", "libng_driver_test.so"] {
+            let path = directory.join(name);
+            fs::write(&path, format!("current build: {name}"))?;
+            record_artifact(&path, &mut records)?;
+        }
+        Ok(BuildManifest {
+            build_id: "a".repeat(64),
+            artifacts: records
+                .into_iter()
+                .map(|(filename, sha256)| ArtifactReceipt { filename, sha256 })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn deployment_refuses_replaced_or_missing_host_and_plugins() -> Result<()> {
+        let directory = TestDirectory::create()?;
+        let mut manifest = recorded_build(&directory.0)?;
+        validate_artifacts(&directory.0, &manifest)?;
+        fs::write(directory.0.join("libng_driver_test.so"), "old plugin")?;
+        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        manifest
+            .artifacts
+            .retain(|artifact| artifact.filename != "libng_driver_test.so");
+        fs::remove_file(directory.0.join("ng-gateway-bin"))?;
+        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deployment_copies_only_receipted_libraries_and_removes_stale_builtins() -> Result<()> {
+        let directory = TestDirectory::create()?;
+        let manifest = recorded_build(&directory.0)?;
+        fs::write(
+            directory.0.join("libng_driver_stale.so"),
+            "old source artifact",
+        )?;
+        let destination = directory.0.join("builtin");
+        fs::create_dir(&destination)?;
+        fs::write(
+            destination.join("libng_driver_previous.so"),
+            "previous cohort",
+        )?;
+        validate_artifacts(&directory.0, &manifest)?;
+        assert_eq!(
+            deploy_libraries(
+                &directory.0,
+                &destination,
+                "libng_driver_*.so",
+                "drivers",
+                &manifest
+            )?,
+            1
+        );
+        assert!(destination.join("libng_driver_test.so").is_file());
+        assert!(!destination.join("libng_driver_stale.so").exists());
+        assert!(!destination.join("libng_driver_previous.so").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_rejects_path_traversal_and_missing_host() -> Result<()> {
+        let directory = TestDirectory::create()?;
+        let mut manifest = recorded_build(&directory.0)?;
+        manifest.artifacts[0].filename = "../outside".to_owned();
+        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        manifest.artifacts.clear();
+        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn identical_ui_archive_preserves_output_and_parent_timestamps() -> Result<()> {
+        let directory = TestDirectory::create()?;
+        let dist = directory.0.join("dist");
+        fs::create_dir(&dist)?;
+        fs::write(dist.join("index.html"), b"same UI")?;
+        let output = directory.0.join("ui.zip");
+        pack_dir_to_zip(&dist, &output)?;
+        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::open(&output)?.set_times(fs::FileTimes::new().set_modified(timestamp))?;
+        let before = fs::metadata(&output)?.modified()?;
+        let parent_before = fs::metadata(&directory.0)?.modified()?;
+        let original = fs::read(&output)?;
+        // ZIP's DOS timestamp has two-second resolution. Short repeat tests can
+        // accidentally conceal wall-clock timestamps enabled by another crate.
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        pack_dir_to_zip(&dist, &output)?;
+        let mut archive = zip::ZipArchive::new(fs::File::open(&output)?)?;
+        assert_eq!(
+            archive.by_index_raw(0)?.last_modified(),
+            Some(zip::DateTime::default())
+        );
+        assert_eq!(fs::read(&output)?, original);
+        assert_eq!(fs::metadata(&output)?.modified()?, before);
+        assert_eq!(fs::metadata(&directory.0)?.modified()?, parent_before);
+        Ok(())
+    }
+
+    #[test]
+    fn ui_archive_tracks_add_edit_remove_without_stale_members() -> Result<()> {
+        let directory = TestDirectory::create()?;
+        let dist = directory.0.join("dist");
+        fs::create_dir(&dist)?;
+        fs::write(dist.join("index.html"), b"initial UI")?;
+        let output = directory.0.join("ui.zip");
+        pack_dir_to_zip(&dist, &output)?;
+        let initial = fs::read(&output)?;
+        fs::write(dist.join("extra.js"), b"new script")?;
+        pack_dir_to_zip(&dist, &output)?;
+        assert_ne!(fs::read(&output)?, initial);
+        fs::write(dist.join("index.html"), b"changed UI")?;
+        pack_dir_to_zip(&dist, &output)?;
+        let mut archive = zip::ZipArchive::new(fs::File::open(&output)?)?;
+        let mut bytes = Vec::new();
+        archive.by_name("index.html")?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"changed UI");
+        assert_eq!(archive.len(), 2);
+        drop(archive);
+        fs::remove_file(dist.join("extra.js"))?;
+        fs::write(dist.join("index.html"), b"initial UI")?;
+        pack_dir_to_zip(&dist, &output)?;
+        assert_eq!(fs::read(&output)?, initial);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_ui_pack_preserves_prior_archive_and_rejects_symlinks() -> Result<()> {
+        let directory = TestDirectory::create()?;
+        let dist = directory.0.join("dist");
+        fs::create_dir(&dist)?;
+        fs::write(dist.join("index.html"), b"valid UI")?;
+        let output = directory.0.join("ui.zip");
+        pack_dir_to_zip(&dist, &output)?;
+        let initial = fs::read(&output)?;
+        let before = fs::metadata(&output)?.modified()?;
+        std::os::unix::fs::symlink(dist.join("index.html"), dist.join("linked.html"))?;
+        assert!(pack_dir_to_zip(&dist, &output).is_err());
+        assert_eq!(fs::read(&output)?, initial);
+        assert_eq!(fs::metadata(&output)?.modified()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_comparison_checks_bytes_beyond_the_first_buffer() -> Result<()> {
+        let directory = TestDirectory::create()?;
+        let output = directory.0.join("existing.zip");
+        let mut data = vec![b'a'; 150_000];
+        fs::write(&output, &data)?;
+        let mut candidate = tempfile::tempfile()?;
+        io::copy(&mut data.as_slice(), &mut candidate)?;
+        candidate.seek(SeekFrom::Start(0))?;
+        assert!(archive_matches(&mut candidate, &output)?);
+        data[140_000] = b'b';
+        fs::write(&output, data)?;
+        candidate.seek(SeekFrom::Start(0))?;
+        assert!(!archive_matches(&mut candidate, &output)?);
+        Ok(())
+    }
 }

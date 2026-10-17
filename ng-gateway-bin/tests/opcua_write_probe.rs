@@ -1,0 +1,105 @@
+//! An independent certificate-free OPC UA client for the real gateway fixture.
+//! The ignored test is run by the IEC/OPC UA browser journey with a live endpoint.
+
+use opcua::{
+    client::{ClientBuilder, IdentityToken},
+    types::{
+        EndpointDescription, MessageSecurityMode, NodeId, ReadValueId, StatusCode,
+        TimestampsToReturn, UserTokenPolicy, Variant, WriteValue,
+    },
+};
+use std::{env, error::Error, io, time::Duration};
+use tempfile::TempDir;
+use tokio::time::timeout;
+
+#[tokio::test]
+#[ignore = "requires a running boot gateway with a scoped OPC UA Server and fixed IEC peer"]
+async fn anonymous_none_client_writes_control_only_iec_point() -> Result<(), Box<dyn Error>> {
+    let endpoint = env::var("NG_UA_TEST_ENDPOINT")?;
+    let namespace_uri = env::var("NG_UA_TEST_NAMESPACE_URI")?;
+    let node_path = env::var("NG_UA_TEST_NODE_PATH")?;
+    let mode = env::var("NG_UA_TEST_MODE")?;
+    let pki = TempDir::new()?;
+    let mut client = ClientBuilder::new()
+        .application_name("Independent anonymous control probe")
+        .application_uri("urn:ng:independent:anonymous-control-probe")
+        .product_uri("urn:ng:independent:probe")
+        .pki_dir(pki.path())
+        .create_sample_keypair(false)
+        .trust_server_certs(false)
+        .verify_server_certs(false)
+        .session_retry_limit(0)
+        .client()
+        .map_err(|errors| io::Error::other(format!("OPC UA client config: {errors:?}")))?;
+    let description: EndpointDescription = (
+        endpoint.as_str(),
+        "None",
+        MessageSecurityMode::None,
+        UserTokenPolicy::anonymous(),
+    )
+        .into();
+    let (session, event_loop) = timeout(
+        Duration::from_secs(10),
+        client.connect_to_matching_endpoint(description, IdentityToken::Anonymous),
+    )
+    .await??;
+    let owner = tokio::spawn(event_loop.run());
+    let result = async {
+        if !timeout(Duration::from_secs(10), session.wait_for_connection()).await? {
+            return Err(io::Error::other("anonymous OPC UA session did not activate").into());
+        }
+        timeout(Duration::from_secs(10), session.read_namespace_array()).await??;
+        let namespace_index = session
+            .get_namespace_index_from_cache(&namespace_uri)
+            .ok_or_else(|| io::Error::other("gateway point namespace is absent"))?;
+        let node = NodeId::new(namespace_index, node_path);
+        match mode.as_str() {
+            "write" => {
+                let results = timeout(
+                    Duration::from_secs(10),
+                    session.write(&[WriteValue::value_attr(node, Variant::Boolean(true))]),
+                )
+                .await?
+                .map_err(|status| io::Error::other(format!("OPC UA Write service: {status}")))?;
+                if results != [StatusCode::Good] {
+                    return Err(io::Error::other(format!(
+                        "IEC enhanced control did not confirm protocol success: {results:?}"
+                    ))
+                    .into());
+                }
+                println!("OPC_UA_ANONYMOUS_WRITE=Good");
+            }
+            "absent" | "present" => {
+                let values = timeout(
+                    Duration::from_secs(10),
+                    session.read(&[ReadValueId::from(node)], TimestampsToReturn::Neither, 0.0),
+                )
+                .await?
+                .map_err(|status| io::Error::other(format!("OPC UA Read service: {status}")))?;
+                let actual = values.first().and_then(|value| value.status);
+                if mode == "absent" && actual != Some(StatusCode::BadNodeIdUnknown) {
+                    return Err(io::Error::other(format!(
+                        "revoked control node remains in the address space: {actual:?}"
+                    ))
+                    .into());
+                }
+                if mode == "present" && actual == Some(StatusCode::BadNodeIdUnknown) {
+                    return Err(io::Error::other("resubscribed control node is absent").into());
+                }
+                println!("OPC_UA_SCOPE_{}={actual:?}", mode.to_uppercase());
+            }
+            _ => return Err(io::Error::other("unknown OPC UA peer probe mode").into()),
+        }
+        Ok::<(), Box<dyn Error>>(())
+    }
+    .await;
+    let disconnect = timeout(Duration::from_secs(5), session.disconnect()).await;
+    let stopped = timeout(Duration::from_secs(5), owner).await;
+    result?;
+    disconnect?.map_err(|status| io::Error::other(format!("OPC UA disconnect: {status}")))?;
+    let status = stopped??;
+    if status != StatusCode::Good {
+        return Err(io::Error::other(format!("OPC UA event owner: {status}")).into());
+    }
+    Ok(())
+}

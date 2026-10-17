@@ -17,7 +17,7 @@ workspace = true
 [dependencies.ng-gateway-utils]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "0.1"
+version = "=0.0.0-boot"
 
 # ORM
 [dependencies.sea-orm]
@@ -33,4 +33,23 @@ workspace = true
 
 # JSON
 [dependencies.serde_json]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.sha2]
+workspace = true
+
+[dev-dependencies.tokio]
+workspace = true
+
+
+[dependencies.hex]
+workspace = true
+
+[dev-dependencies.tempfile]
 workspace = true

@@ -1,12 +1,12 @@
-mod codec;
+mod connection;
 mod connector;
+mod control;
 mod converter;
 mod handle;
 mod metadata;
-mod protocol;
 mod session;
-mod typed_api;
 mod types;
+mod value_codec;
 
 use connector::McConnector;
 use converter::McConverter;

@@ -11,6 +11,7 @@ use super::{
     super::lifecycle::StartPolicy,
     actor::{AppActor, AppActorParams, AppIo},
     bus::NorthwardEventsBus,
+    configuration::bounded_error,
     manager::NGNorthwardManager,
     observer::NorthwardAppObserverFactory,
     runtime_api::CoreNorthwardRuntimeApi,
@@ -18,14 +19,17 @@ use super::{
 };
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
+    domain::configuration::ConfigurationState,
     entities::prelude::{AppModel, AppSubModel},
     enums::common::Status,
 };
-use ng_gateway_sdk::{NorthwardInitContext, PluginFactory};
+use ng_gateway_repository::app_configuration::AppConfigurationRepository;
+use ng_gateway_sdk::northward::{NorthwardInitContext, PluginFactory};
+use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 impl NGNorthwardManager {
     /// Initialize topology from DB models with global events channel.
@@ -40,6 +44,7 @@ impl NGNorthwardManager {
         &self,
         topology: Vec<(AppModel, Option<AppSubModel>)>,
         northward_events_bus: &Arc<NorthwardEventsBus>,
+        db: &DatabaseConnection,
     ) -> NGResult<()> {
         info!(
             "Initializing northward topology with {} apps",
@@ -49,62 +54,68 @@ impl NGNorthwardManager {
         let mut started = 0;
         let mut failed = 0;
 
-        let topology: Vec<(AppModel, Option<AppSubModel>)> = topology
-            .into_iter()
-            .filter(|(app, _)| app.status == Status::Enabled)
-            .collect();
-
         for (app, sub) in topology {
+            let revision = app
+                .validate_configuration()
+                .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+            AppConfigurationRepository::mark_activating(db, app.id, revision)
+                .await
+                .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+            if app.status == Status::Disabled {
+                AppConfigurationRepository::mark_applied(
+                    db,
+                    app.id,
+                    revision,
+                    ConfigurationState::Disabled,
+                )
+                .await
+                .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+                continue;
+            }
             match self
-                .prepare_app_runtime(&app, sub, CancellationToken::new())
+                .create_app_with_policy(
+                    &app,
+                    sub,
+                    Arc::clone(northward_events_bus),
+                    CancellationToken::new(),
+                    StartPolicy::BackgroundConnection,
+                )
                 .await
             {
-                Ok((actor, pending_plan)) => {
-                    // Start the actor with AsyncFireAndForget policy (non-blocking)
-                    match self
-                        .start_app_with_policy(&actor, StartPolicy::AsyncFireAndForget)
-                        .await
+                Ok(()) => {
+                    if let Err(error) = AppConfigurationRepository::mark_applied(
+                        db,
+                        app.id,
+                        revision,
+                        ConfigurationState::Active,
+                    )
+                    .await
                     {
-                        Ok(_) => {
-                            // Start event bridge (forwards plugin events to global channel)
-                            self.start_app_event_bridge(
-                                app.id,
-                                &actor,
-                                Arc::clone(northward_events_bus),
-                            );
-
-                            self.app_actors.insert(app.id, Arc::clone(&actor));
-
-                            if let Some(plan) = pending_plan {
-                                if let Err(e) = self.execute_subscription_sync(app.id, plan).await {
-                                    warn!(
-                                        error = %e,
-                                        app_id = app.id,
-                                        "Failed to synchronize subscription state during bootstrap"
-                                    );
-                                }
-                            }
-
-                            started += 1;
-                            info!("App {} started successfully (async)", app.id);
-                        }
-                        Err(e) => {
-                            error!("Failed to start app {}: {}", app.id, e);
-                            actor.stop().await;
-                            self.router.remove(app.id);
-                            failed += 1;
-                        }
+                        self.stop_and_remove_app(app.id).await?;
+                        return Err(NGError::ConfigurationError(error.to_string()));
                     }
+                    started += 1;
+                    info!(app_id = app.id, "Northward actor started asynchronously");
                 }
-                Err(e) => {
-                    error!("Failed to create app {} actor: {}", app.id, e);
+                Err(error) => {
+                    AppConfigurationRepository::mark_failed(
+                        db,
+                        app.id,
+                        revision,
+                        &bounded_error(&error.to_string()),
+                    )
+                    .await
+                    .map_err(|write_error| {
+                        NGError::ConfigurationError(format!(
+                        "app {} restore failed: {error}; could not persist failure: {write_error}",
+                        app.id
+                    ))
+                    })?;
                     failed += 1;
+                    error!(app_id = app.id, %error, "Northward actor initialization failed; incomplete cleanup remains quarantined");
                 }
             }
         }
-
-        // Update metrics based on current registry (only successfully registered apps)
-        self.refresh_metrics_from_registry();
 
         info!(
             "Northward topology initialized: {} started, {} failed",
@@ -152,7 +163,7 @@ impl NGNorthwardManager {
         let factory: Arc<dyn PluginFactory + Send + Sync> = self
             .plugin_registry
             .get(&app.plugin_id)
-            .map(|r| Arc::clone(r.value()))
+            .map(|r| Arc::clone(r.value().factory()))
             .ok_or(NGError::Error(format!(
                 "Plugin {} not found in registry",
                 app.plugin_id
@@ -187,9 +198,11 @@ impl NGNorthwardManager {
             events_tx,
             // Core runtime metadata API for high-throughput encoding paths.
             // Backed by southward runtime indexes (no DB access on hot path).
-            runtime: Arc::new(CoreNorthwardRuntimeApi::new(Arc::clone(
-                &self.southward_manager,
-            ))),
+            runtime: Arc::new(CoreNorthwardRuntimeApi::new(
+                Arc::clone(&self.southward_manager),
+                Arc::clone(&self.router),
+                app.id,
+            )),
             retry_policy: app.retry_policy,
             observer_factory,
         };
@@ -227,6 +240,7 @@ impl NGNorthwardManager {
 
         // Create AppActor with initialized plugin
         Ok(Arc::new(AppActor::new(AppActorParams {
+            host_runtime: self.host_runtime.clone(),
             app_id: app.id,
             app_name: app.name.clone(),
             plugin_id: app.plugin_id,
@@ -236,7 +250,7 @@ impl NGNorthwardManager {
             queue_policy: app.queue_policy,
             shutdown_token,
             io,
-        })))
+        })?))
     }
 
     /// Prepare app runtime: create actor + update router + compute sync plan.

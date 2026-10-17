@@ -1,17 +1,16 @@
+pub mod boot;
 mod cache;
-mod migration;
 mod sql;
 
 use crate::cache::moka::MokaCache;
 use async_trait::async_trait;
-use migration::{Migrator, MigratorTrait};
 use ng_gateway_error::{
     init::InitContextError,
     storage::{CacheError, StorageError},
     NGResult,
 };
 use ng_gateway_models::{
-    cache::{NGBaseCache, UserRoleCache, JWT_BLACKLIST_CACHE_NAME, USER_ROLE_CACHE_NAME},
+    cache::NGBaseCache,
     settings::{CacheType, Settings},
     CacheProvider, DbManager,
 };
@@ -35,9 +34,10 @@ impl DbManager for NGDbManager {
                 InitContextError::Primitive(format!("Failed to init SQLite database: {e}"))
             })?;
 
-            // Run database migrations
-            Migrator::up(&db, None).await.map_err(|e| {
-                InitContextError::Primitive(format!("Failed to migrate SQLite database: {e}"))
+            boot::initialize(&db).await.map_err(|e| {
+                InitContextError::Primitive(format!(
+                    "Failed to initialize SQLite boot database: {e}"
+                ))
             })?;
 
             db
@@ -89,23 +89,6 @@ impl NGCacheProvider {
             caches: HashMap::new(),
         }
     }
-
-    #[inline]
-    #[instrument(name = "init-caches", skip_all)]
-    fn init_caches(&mut self, settings: &Settings) {
-        self.create_cache::<UserRoleCache>(
-            USER_ROLE_CACHE_NAME,
-            Some(10_000),
-            Some(Duration::from_secs(settings.web.jwt.expire as u64)),
-        )
-        .expect("Failed to initialize user role cache");
-        self.create_cache::<()>(
-            JWT_BLACKLIST_CACHE_NAME,
-            Some(10_000),
-            Some(Duration::from_secs(settings.web.jwt.expire as u64)),
-        )
-        .expect("Failed to initialize jwt blacklist cache");
-    }
 }
 
 #[async_trait]
@@ -113,12 +96,11 @@ impl CacheProvider for NGCacheProvider {
     #[inline]
     #[instrument(name = "init-cache-provider", skip(settings))]
     async fn init(settings: &Settings) -> NGResult<Arc<Self>, InitContextError> {
-        let mut provider = Self::new(
+        let provider = Self::new(
             &settings.cache.prefix,
             &settings.cache.delimiter,
             settings.cache.r#type,
         );
-        provider.init_caches(settings);
         Ok(Arc::new(provider))
     }
 

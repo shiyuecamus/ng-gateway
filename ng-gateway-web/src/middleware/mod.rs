@@ -1,15 +1,14 @@
 pub(crate) mod auth;
-pub(crate) mod casbin;
+pub(crate) mod authorization;
 pub(crate) mod cors;
 
 use actix_web::{dev::Payload, Error, FromRequest, HttpMessage, HttpRequest};
 use futures::future::{ready, Ready};
-use ng_gateway_models::{cache::UserRoleCache, domain::prelude::Claims};
+use ng_gateway_models::authentication::AuthenticatedPrincipal;
 
 #[derive(Debug, Clone, Default)]
 pub struct RequestContext {
-    pub grant: Option<Claims>,
-    pub roles: Option<UserRoleCache>,
+    pub principal: Option<AuthenticatedPrincipal>,
 }
 
 impl FromRequest for RequestContext {
@@ -18,11 +17,8 @@ impl FromRequest for RequestContext {
 
     fn from_request(req: &HttpRequest, _: &mut Payload) -> Self::Future {
         let mut ctx = RequestContext::default();
-        if let Some(grant) = req.extensions().get::<Claims>().cloned() {
-            ctx.grant = Some(grant);
-        }
-        if let Some(roles) = req.extensions().get::<UserRoleCache>().cloned() {
-            ctx.roles = Some(roles);
+        if let Some(grant) = req.extensions().get::<AuthenticatedPrincipal>().cloned() {
+            ctx.principal = Some(grant);
         }
         ready(Ok(ctx))
     }

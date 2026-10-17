@@ -1,0 +1,6 @@
+Maintained native dependency: async-opcua-core-namespace exactly 0.18.0.
+Upstream FreeOpcUa/async-opcua commit 5b854e3e2ff225038367d57807de3b36b5dd7c6c.
+Original MPL-2.0 source notices and LICENSE.md are retained.
+Maintained changes migrate NumericRange to its actual definition module and
+keep raw service/audit String fields independent of checked semantic ranges.
+No gateway SDK dependency or compatibility export is introduced.

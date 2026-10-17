@@ -24,13 +24,29 @@ data:
   {{- if $config.general.caKeyPath }}
   NG__GENERAL__CA_KEY_PATH: {{ $config.general.caKeyPath | quote }}
   {{- end }}
+  {{- if hasKey $config.general "shutdownTimeoutMs" }}
+  NG__GENERAL__SHUTDOWN_TIMEOUT_MS: {{ $config.general.shutdownTimeoutMs | quote }}
+  {{- end }}
+  {{- range $key, $value := $config.general.nativeLibraries }}
+  NG__GENERAL__NATIVE_LIBRARIES__{{ $key | snakecase | upper }}: {{ $value | int64 | quote }}
+  {{- end }}
+  {{- range $key, $value := $config.general.control }}
+  NG__GENERAL__CONTROL__{{ $key | snakecase | upper }}: {{ $value | int64 | quote }}
+  {{- end }}
+  {{- range $key := list "ingressMaxSampleBytes" "ingressMaxChannelBytes" "ingressMaxStateBytes" "ingressMaxPendingBytes" "ingressRetryIntervalMs" "configurationMaxPending" "configurationMaxPendingBytes" }}
+  {{- if hasKey $config.general.southward $key }}
+  NG__GENERAL__SOUTHWARD__{{ $key | snakecase | upper }}: {{ index $config.general.southward $key | int64 | quote }}
+  {{- end }}
+  {{- end }}
+  {{- range $key := list "eventsMaxPending" "eventsMaxBytes" "eventMaxBytes" "eventsMaxInFlight" "eventMaxDepth" }}
+  {{- if hasKey $config.general.northward $key }}
+  NG__GENERAL__NORTHWARD__{{ $key | snakecase | upper }}: {{ index $config.general.northward $key | int64 | quote }}
+  {{- end }}
+  {{- end }}
   {{- if $config.general.southward }}
   {{- if $runtimeEnvEnabled }}
   {{- if $config.general.southward.startTimeoutMs }}
   NG__GENERAL__SOUTHWARD__START_TIMEOUT_MS: {{ $config.general.southward.startTimeoutMs | quote }}
-  {{- end }}
-  {{- if hasKey $config.general.southward "deviceChangeCacheTtlMs" }}
-  NG__GENERAL__SOUTHWARD__DEVICE_CHANGE_CACHE_TTL_MS: {{ $config.general.southward.deviceChangeCacheTtlMs | quote }}
   {{- end }}
   {{- if hasKey $config.general.southward "snapshotGcIntervalMs" }}
   NG__GENERAL__SOUTHWARD__SNAPSHOT_GC_INTERVAL_MS: {{ $config.general.southward.snapshotGcIntervalMs | quote }}
@@ -44,6 +60,9 @@ data:
   {{- end }}
   {{- end }}
   {{- if $config.general.northward }}
+  {{- range $key, $value := $config.general.northward.extensionStore }}
+  NG__GENERAL__NORTHWARD__EXTENSION_STORE__{{ $key | snakecase | upper }}: {{ $value | int64 | quote }}
+  {{- end }}
   {{- if $runtimeEnvEnabled }}
   {{- if $config.general.northward.queueCapacity }}
   NG__GENERAL__NORTHWARD__QUEUE_CAPACITY: {{ $config.general.northward.queueCapacity | quote }}
@@ -60,9 +79,6 @@ data:
   {{- end }}
   {{- if $config.general.collector.maxConcurrentCollections }}
   NG__GENERAL__COLLECTOR__MAX_CONCURRENT_COLLECTIONS: {{ $config.general.collector.maxConcurrentCollections | quote }}
-  {{- end }}
-  {{- if $config.general.collector.outboundQueueCapacity }}
-  NG__GENERAL__COLLECTOR__OUTBOUND_QUEUE_CAPACITY: {{ $config.general.collector.outboundQueueCapacity | quote }}
   {{- end }}
   {{- if $config.general.collector.retryPolicy }}
   {{- if hasKey $config.general.collector.retryPolicy "maxAttempts" }}
@@ -193,12 +209,91 @@ data:
   NG__WEB__CORS__MODE: {{ $config.web.cors.mode | quote }}
   {{- end }}
   {{- end }}
-  {{- if $config.web.jwt }}
-  {{- if $config.web.jwt.secret }}
-  NG__WEB__JWT__SECRET: {{ $config.web.jwt.secret | quote }}
+  {{- if $config.web.authentication }}
+  {{- if hasKey $config.web.authentication "maxPending" }}
+  NG__WEB__AUTHENTICATION__MAX_PENDING: {{ $config.web.authentication.maxPending | int64 | quote }}
   {{- end }}
-  {{- if $config.web.jwt.expire }}
-  NG__WEB__JWT__EXPIRE: {{ $config.web.jwt.expire | quote }}
+  {{- if hasKey $config.web.authentication "maxCryptoWorkers" }}
+  NG__WEB__AUTHENTICATION__MAX_CRYPTO_WORKERS: {{ $config.web.authentication.maxCryptoWorkers | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "requestTimeoutMs" }}
+  NG__WEB__AUTHENTICATION__REQUEST_TIMEOUT_MS: {{ $config.web.authentication.requestTimeoutMs | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "loginBurst" }}
+  NG__WEB__AUTHENTICATION__LOGIN_BURST: {{ $config.web.authentication.loginBurst | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "loginRefillMs" }}
+  NG__WEB__AUTHENTICATION__LOGIN_REFILL_MS: {{ $config.web.authentication.loginRefillMs | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "loginAccountBurst" }}
+  NG__WEB__AUTHENTICATION__LOGIN_ACCOUNT_BURST: {{ $config.web.authentication.loginAccountBurst | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "loginAccountRefillMs" }}
+  NG__WEB__AUTHENTICATION__LOGIN_ACCOUNT_REFILL_MS: {{ $config.web.authentication.loginAccountRefillMs | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxLoginAccounts" }}
+  NG__WEB__AUTHENTICATION__MAX_LOGIN_ACCOUNTS: {{ $config.web.authentication.maxLoginAccounts | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxSessions" }}
+  NG__WEB__AUTHENTICATION__MAX_SESSIONS: {{ $config.web.authentication.maxSessions | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxSessionsPerUser" }}
+  NG__WEB__AUTHENTICATION__MAX_SESSIONS_PER_USER: {{ $config.web.authentication.maxSessionsPerUser | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxPolicyEntries" }}
+  NG__WEB__AUTHENTICATION__MAX_POLICY_ENTRIES: {{ $config.web.authentication.maxPolicyEntries | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxPolicyBytes" }}
+  NG__WEB__AUTHENTICATION__MAX_POLICY_BYTES: {{ $config.web.authentication.maxPolicyBytes | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "allowedWsOrigins" }}
+  {{- if $config.web.authentication.allowedWsOrigins }}
+  NG__WEB__AUTHENTICATION__ALLOWED_WS_ORIGINS: {{ $config.web.authentication.allowedWsOrigins | join "," | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsMessagesPerSecond" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_MESSAGES_PER_SECOND: {{ $config.web.authentication.maxWsMessagesPerSecond | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsTickets" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_TICKETS: {{ $config.web.authentication.maxWsTickets | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsTicketsPerSession" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_TICKETS_PER_SESSION: {{ $config.web.authentication.maxWsTicketsPerSession | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "wsTicketTtlMs" }}
+  NG__WEB__AUTHENTICATION__WS_TICKET_TTL_MS: {{ $config.web.authentication.wsTicketTtlMs | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsConnections" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_CONNECTIONS: {{ $config.web.authentication.maxWsConnections | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsConnectionsPerSession" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_CONNECTIONS_PER_SESSION: {{ $config.web.authentication.maxWsConnectionsPerSession | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsSubscriptions" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_SUBSCRIPTIONS: {{ $config.web.authentication.maxWsSubscriptions | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsSnapshotEntries" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_SNAPSHOT_ENTRIES: {{ $config.web.authentication.maxWsSnapshotEntries | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsFrameBytes" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_FRAME_BYTES: {{ $config.web.authentication.maxWsFrameBytes | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "maxWsBatchBytes" }}
+  NG__WEB__AUTHENTICATION__MAX_WS_BATCH_BYTES: {{ $config.web.authentication.maxWsBatchBytes | int64 | quote }}
+  {{- end }}
+  {{- if hasKey $config.web.authentication "wsAckTimeoutMs" }}
+  NG__WEB__AUTHENTICATION__WS_ACK_TIMEOUT_MS: {{ $config.web.authentication.wsAckTimeoutMs | int64 | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if $config.web.jwt }}
+  {{- if $config.web.jwt.signingKeyFile }}
+  NG__WEB__JWT__SIGNING_KEY_FILE: {{ $config.web.jwt.signingKeyFile | quote }}
+  {{- end }}
+  {{- if $config.web.jwt.ttlSeconds }}
+  NG__WEB__JWT__TTL_SECONDS: {{ $config.web.jwt.ttlSeconds | quote }}
+  {{- end }}
+  {{- if $config.web.jwt.audience }}
+  NG__WEB__JWT__AUDIENCE: {{ $config.web.jwt.audience | quote }}
   {{- end }}
   {{- if $config.web.jwt.issuer }}
   NG__WEB__JWT__ISSUER: {{ $config.web.jwt.issuer | quote }}
@@ -239,4 +334,3 @@ data:
   {{- end }}
   {{- end }}
 {{- end }}
-

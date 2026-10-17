@@ -1,10 +1,14 @@
 mod common;
 
 use common::{build_init_context, build_test_topology_for_version, init_tracing};
-use ng_driver_dlt645::{Dl645Connector, Dl645Version};
+use ng_driver_dlt645::connector::Dl645Connector;
+use ng_driver_dlt645::types::Dl645Version;
 use ng_gateway_sdk::{
-    supervision::{Connector, SupervisorLoop, SupervisorParams},
-    Driver, SupervisedDriver,
+    southward::{supervised::SupervisedDriver, Driver},
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
 };
 use std::{
     sync::Arc,
@@ -41,6 +45,7 @@ async fn reconnect_and_collect() {
 
     let (ctx, device_arc, runtime_points) = build_init_context(channel, device, points);
 
+    let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <Dl645Connector as Connector>::new(ctx)
         .await
         .unwrap_or_else(|e| panic!("create connector failed: {e}"));
@@ -48,6 +53,7 @@ async fn reconnect_and_collect() {
         connector,
         SupervisorParams::default(),
         tracing::Span::current(),
+        Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<Dl645Connector> = SupervisedDriver::new(loop_);
 
@@ -80,10 +86,15 @@ async fn reconnect_and_collect() {
     while start.elapsed() < duration {
         iteration = iteration.saturating_add(1);
         let res = driver
-            .collect_data(&[(Arc::clone(&device_arc), runtime_points.clone())])
+            .collect_data(
+                &[(Arc::clone(&device_arc), runtime_points.clone())],
+                collection_context(&[(Arc::clone(&device_arc), runtime_points.clone())])
+                    .expect("valid collection fixture context"),
+            )
             .await;
         match res {
-            Ok(values) => {
+            Ok(outcome) => {
+                let values = outcome.data();
                 tracing::info!(
                     target: "dlt645::test",
                     iteration,
@@ -113,4 +124,25 @@ async fn reconnect_and_collect() {
             "Dl645Driver::stop (1997) returned error"
         );
     }
+}
+
+/// Issue an explicit collection identity for this external read-only fixture.
+fn collection_context(
+    items: &[ng_gateway_sdk::southward::CollectItem],
+) -> ng_gateway_sdk::error::DriverResult<ng_gateway_sdk::collection::CollectionContext> {
+    ng_gateway_sdk::collection::CollectionContext::new(
+        ng_gateway_sdk::collection::CollectionIdentity {
+            generation: ng_gateway_sdk::ingress::IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            },
+            attempt: 1,
+        },
+        ng_gateway_sdk::collection::CollectionPoint::from_items(items)?,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        tokio_util::sync::CancellationToken::new(),
+        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            16 * 1024 * 1024,
+        )),
+    )
 }

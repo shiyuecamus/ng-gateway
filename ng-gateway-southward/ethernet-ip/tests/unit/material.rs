@@ -1,0 +1,159 @@
+use super::*;
+use crate::{pool::EipSessionPool, test_support::fixture::connected};
+use ng_gateway_sdk::{
+    southward::{
+        model::ConnectionPolicy,
+        types::{CollectionType, ReportType, Status},
+    },
+    supervision::protocol::Connector,
+};
+use std::time::{Duration, Instant};
+use tokio::{io::AsyncReadExt, sync::Semaphore};
+use tokio_util::sync::CancellationToken;
+
+fn channel(pool_size: u8) -> anyhow::Result<EthernetIpChannel> {
+    Ok(EthernetIpChannel {
+        id: 1,
+        name: "host catalog quota".into(),
+        driver_id: 1,
+        collection_type: CollectionType::Collection,
+        report_type: ReportType::Always,
+        period: Some(1000),
+        status: Status::Enabled,
+        connection_policy: ConnectionPolicy::default(),
+        config: serde_json::from_value(
+            serde_json::json!({"host":"127.0.0.1","poolSize":pool_size,
+            "controllerProfile":"logix5000","controllerIdentity":{"vendorId":1,"deviceType":14,"productCode":4660,"revisionMajor":32,"revisionMinor":2,"serialNumber":1985229328}}),
+        )?,
+    })
+}
+
+fn admitted(channel: &EthernetIpChannel, budget: &Arc<Semaphore>) -> anyhow::Result<Prepared> {
+    let bytes = channel.config.catalog_capacity_bytes()?;
+    let permit = Arc::clone(budget).try_acquire_many_owned(u32::try_from(bytes)?)?;
+    let resources: Arc<dyn Resources> = Arc::new(CatalogCapacity::new(channel)?);
+    Ok(Prepared::new(resources, Arc::new(permit)))
+}
+
+#[tokio::test]
+async fn actual_host_quota_survives_close_until_the_last_slot_retires() -> anyhow::Result<()> {
+    let channel = channel(1)?;
+    let bytes = channel.config.catalog_capacity_bytes()?;
+    let budget = Arc::new(Semaphore::new(bytes));
+    let prepared = admitted(&channel, &budget)?;
+    let policy = CatalogCapacity::check(&prepared, &channel)?;
+    assert!(Arc::clone(&budget).try_acquire_owned().is_err());
+    let capacity = CatalogCapacity::claim(&prepared, &channel)?;
+    assert!(matches!(
+        CatalogCapacity::claim(&prepared, &channel),
+        Err(DriverError::ResourceExhausted { .. })
+    ));
+    let (client, mut peer) =
+        connected(rust_ethernet_ip::request::MessagingMode::UnconnectedSend).await?;
+    let pool = Arc::new(EipSessionPool::new(
+        vec![client],
+        CancellationToken::new(),
+        capacity,
+    )?);
+    let slot = pool.pick()?;
+    let locked = slot.client.lock().await;
+    let mut closing = Box::pin(pool.close());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut closing)
+            .await
+            .is_err()
+    );
+    assert!(policy.active_pool.load(Ordering::Acquire));
+    drop(locked);
+    closing.await;
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
+        0
+    );
+    drop(prepared);
+    drop(pool);
+    assert_eq!(
+        budget.available_permits(),
+        0,
+        "an escaped slot must retain host admission"
+    );
+    assert!(policy.active_pool.load(Ordering::Acquire));
+    drop(slot);
+    assert_eq!(budget.available_permits(), bytes);
+    assert!(!policy.active_pool.load(Ordering::Acquire));
+    let readmitted = admitted(&channel, &budget)?;
+    assert!(CatalogCapacity::claim(&readmitted, &channel).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn compilation_binds_capacity_policy_without_network_or_business_identity(
+) -> anyhow::Result<()> {
+    let original = channel(2)?;
+    let bytes = <crate::connector::EthernetIpConnector as Connector>::preparation_bytes(&original)?;
+    let budget = Arc::new(Semaphore::new(bytes));
+    let prepared = admitted(&original, &budget)?;
+    let mut same = original.clone();
+    same.id = 99;
+    same.name = "another disposable name".into();
+    assert!(prepared.resources().accepts(&same));
+    for field in 0..5 {
+        let mut changed = original.clone();
+        match field {
+            0 => changed.config.max_metadata_bytes += 1,
+            1 => changed.config.pool_size = 1,
+            2 => changed.config.controller_identity.serial_number ^= 1,
+            3 => changed.config.host = "another.invalid".into(),
+            _ => changed.config.max_response_bytes -= 1,
+        }
+        assert!(!prepared.resources().accepts(&changed));
+        assert!(CatalogCapacity::check(&prepared, &changed).is_err());
+    }
+    let expired = Context {
+        channel: Arc::new(original),
+        originals: Arc::new(ng_gateway_sdk::engineering::Unavailable),
+        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        deadline: Instant::now() - Duration::from_secs(1),
+        cancel: CancellationToken::new(),
+    };
+    assert!(prepared.resources().verify(expired).await.is_err());
+    Ok(())
+}
+
+#[test]
+fn a_slot_count_cannot_expand_the_admitted_pool() -> anyhow::Result<()> {
+    let channel = channel(2)?;
+    let bytes = channel.config.catalog_capacity_bytes()?;
+    let budget = Arc::new(Semaphore::new(bytes));
+    let prepared = admitted(&channel, &budget)?;
+    let permit = CatalogCapacity::claim(&prepared, &channel)?;
+    assert!(permit.check_count(2).is_ok());
+    assert!(permit.check_count(1).is_err());
+    assert!(permit.check_count(3).is_err());
+    drop(permit);
+    assert!(CatalogCapacity::claim(&prepared, &channel).is_ok());
+    let mut overflow = channel;
+    overflow.config.max_metadata_bytes = usize::MAX;
+    assert!(overflow.config.catalog_capacity_bytes().is_err());
+    Ok(())
+}
+
+#[test]
+fn channel_generations_share_one_host_byte_limit_before_compilation() -> anyhow::Result<()> {
+    let first = channel(1)?;
+    let mut next = channel(2)?;
+    next.id = 2;
+    let first_bytes = first.config.catalog_capacity_bytes()?;
+    let next_bytes = next.config.catalog_capacity_bytes()?;
+    let budget = Arc::new(Semaphore::new(first_bytes + next_bytes - 1));
+    let first_owner = admitted(&first, &budget)?;
+    assert!(admitted(&next, &budget).is_err());
+    assert_eq!(budget.available_permits(), next_bytes - 1);
+    drop(first_owner);
+    let next_owner = admitted(&next, &budget)?;
+    assert_eq!(budget.available_permits(), first_bytes - 1);
+    drop(next_owner);
+    assert_eq!(budget.available_permits(), first_bytes + next_bytes - 1);
+    Ok(())
+}

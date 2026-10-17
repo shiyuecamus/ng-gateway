@@ -6,7 +6,9 @@
 
 use super::config::ThingsBoardPluginConfig;
 use ng_gateway_sdk::{
-    supervision::converter::NorthwardModelConverter, NorthwardError, NorthwardResult, PluginConfig,
+    error::{NorthwardError, NorthwardResult},
+    northward::PluginConfig,
+    supervision::converter::NorthwardModelConverter,
 };
 use std::sync::Arc;
 
@@ -24,5 +26,22 @@ impl NorthwardModelConverter for ThingsBoardConverter {
                 reason: e.to_string(),
             })?;
         Ok(Arc::new(config))
+    }
+
+    fn validate_config_transition(
+        &self,
+        previous: &dyn PluginConfig,
+        candidate: &dyn PluginConfig,
+    ) -> NorthwardResult<()> {
+        if previous.downcast_ref::<ThingsBoardPluginConfig>().is_none()
+            || candidate
+                .downcast_ref::<ThingsBoardPluginConfig>()
+                .is_none()
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message: "ThingsBoard plugin config type changed".into(),
+            });
+        }
+        Ok(())
     }
 }

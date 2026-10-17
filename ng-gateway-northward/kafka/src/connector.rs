@@ -16,12 +16,17 @@ use super::{
     session::{connect_kafka_producer, KafkaSession, KafkaSessionArgs},
 };
 use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
     northward::{
         downlink::{build_route_table, DownlinkKind, DownlinkRoute, DownlinkRouteTable},
         runtime_api::NorthwardRuntimeApi,
+        NorthwardEvent, NorthwardInitContext,
     },
-    supervision::{Connector, FailureKind, FailurePhase, Session, SessionContext},
-    NorthwardError, NorthwardEvent, NorthwardInitContext, NorthwardResult, RetryPolicy,
+    retry::RetryPolicy,
+    supervision::{
+        protocol::{Connector, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
 };
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -49,6 +54,7 @@ impl KafkaConnector {
                 message: "Failed to downcast to KafkaPluginConfig".to_string(),
             })?;
 
+        config.validate()?;
         let downlink_routes = build_downlink_routes(&config.downlink)
             .map_err(|e| NorthwardError::ConfigurationError { message: e })?;
 
@@ -119,6 +125,9 @@ impl Connector for KafkaConnector {
                 outbound_tx,
             )),
             producer,
+            producer_close_timeout: std::time::Duration::from_millis(
+                self.config.uplink.producer.close_timeout_ms,
+            ),
             outbound_rx,
             conn: self.config.connection.clone(),
             downlink_routes: self.downlink_routes.clone(),
@@ -134,6 +143,7 @@ impl Connector for KafkaConnector {
         err: &<Self::Session as Session>::Error,
     ) -> FailureKind {
         match err {
+            NorthwardError::ShutdownIncomplete { .. } => FailureKind::ShutdownIncomplete,
             NorthwardError::ConfigurationError { .. } => FailureKind::Fatal,
             _ => FailureKind::Retryable,
         }

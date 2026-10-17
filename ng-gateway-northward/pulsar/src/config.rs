@@ -1,4 +1,7 @@
-use ng_gateway_sdk::PluginConfig;
+use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
+    northward::{template::validate_stream_routing_template, PluginConfig},
+};
 use serde::{Deserialize, Serialize};
 
 // Re-export SDK types used in configuration
@@ -22,6 +25,27 @@ pub struct PulsarPluginConfig {
 
 impl PluginConfig for PulsarPluginConfig {}
 
+impl PulsarPluginConfig {
+    /// Preserve one stable stream route throughout a connection attempt.
+    pub(crate) fn validate(&self) -> NorthwardResult<()> {
+        self.uplink.producer.validate()?;
+        for mapping in [
+            &self.uplink.device_connected,
+            &self.uplink.device_disconnected,
+            &self.uplink.telemetry,
+            &self.uplink.attributes,
+        ] {
+            if mapping.enabled {
+                validate_stream_routing_template(&mapping.topic)
+                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
+                validate_stream_routing_template(&mapping.key)
+                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Pulsar transport configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,58 +66,53 @@ pub enum PulsarAuthConfig {
     },
 }
 
+/// Native producers are owned and closed explicitly; payload batching is host-owned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PulsarProducerConfig {
-    /// Producer compression algorithm.
-    ///
-    /// NOTE: Defaults to LZ4 for a good throughput/CPU trade-off in gateway workloads.
+    /// Native payload compression; no hidden SDK batching worker is enabled.
     #[serde(default)]
     pub compression: PulsarCompression,
-    /// Enable batching for throughput.
-    ///
-    /// NOTE: Defaults to `false` to avoid surprising latency/ordering behaviors for new users.
-    #[serde(default = "PulsarProducerConfig::default_batching_enabled")]
-    pub batching_enabled: bool,
-    /// Flush batch when N messages accumulated.
-    ///
-    /// NOTE: This value is only applied when `batching_enabled = true`.
-    #[serde(default = "PulsarProducerConfig::default_batching_max_messages")]
-    pub batching_max_messages: Option<u32>,
-    /// Flush batch when total bytes exceed this.
-    ///
-    /// NOTE: This value is only applied when `batching_enabled = true`.
-    #[serde(default = "PulsarProducerConfig::default_batching_max_bytes")]
-    pub batching_max_bytes: Option<u32>,
-    /// Flush batch when delay exceeds this.
-    ///
-    /// NOTE: This value is only applied when `batching_enabled = true`.
-    #[serde(default = "PulsarProducerConfig::default_batching_max_publish_delay_ms")]
-    pub batching_max_publish_delay_ms: Option<u32>,
+    /// Maximum logical topic routes retained per connection attempt.
+    #[serde(default = "PulsarProducerConfig::default_max_cached_topics")]
+    pub max_cached_topics: usize,
+    /// Maximum individually owned physical producers per connection attempt.
+    #[serde(default = "PulsarProducerConfig::default_max_physical_producers")]
+    pub max_physical_producers: usize,
+    /// Combined route-key and physical-topic UTF-8 bytes, including native copies.
+    #[serde(default = "PulsarProducerConfig::default_max_cached_topic_bytes")]
+    pub max_cached_topic_bytes: usize,
+    /// Total deadline for closing the producer cache; failure remains unconfirmed.
+    #[serde(default = "PulsarProducerConfig::default_close_timeout_ms")]
+    pub close_timeout_ms: u64,
 }
 
 impl PulsarProducerConfig {
-    fn default_batching_enabled() -> bool {
-        true
+    fn default_max_cached_topics() -> usize {
+        256
+    }
+    fn default_max_physical_producers() -> usize {
+        256
+    }
+    fn default_max_cached_topic_bytes() -> usize {
+        256 * 1024
+    }
+    fn default_close_timeout_ms() -> u64 {
+        10_000
     }
 
-    /// Default batch max messages for gateway uplink (only used when batching is enabled).
-    #[inline]
-    fn default_batching_max_messages() -> Option<u32> {
-        Some(1000)
-    }
-
-    /// Default batch max bytes for gateway uplink (only used when batching is enabled).
-    #[inline]
-    fn default_batching_max_bytes() -> Option<u32> {
-        // 128 KiB
-        Some(128 * 1024)
-    }
-
-    /// Default batch max delay for gateway uplink (only used when batching is enabled).
-    #[inline]
-    fn default_batching_max_publish_delay_ms() -> Option<u32> {
-        Some(10)
+    /// Reject zero resource bounds before a network connection is attempted.
+    pub fn validate(&self) -> Result<(), ng_gateway_sdk::error::NorthwardError> {
+        if self.max_cached_topics == 0
+            || self.max_physical_producers == 0
+            || self.max_cached_topic_bytes == 0
+            || self.close_timeout_ms == 0
+        {
+            return Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError {
+                message: "Pulsar producer cache and close budgets must be positive".into(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -101,11 +120,10 @@ impl Default for PulsarProducerConfig {
     fn default() -> Self {
         Self {
             compression: PulsarCompression::default(),
-            batching_enabled: PulsarProducerConfig::default_batching_enabled(),
-            batching_max_messages: PulsarProducerConfig::default_batching_max_messages(),
-            batching_max_bytes: PulsarProducerConfig::default_batching_max_bytes(),
-            batching_max_publish_delay_ms:
-                PulsarProducerConfig::default_batching_max_publish_delay_ms(),
+            max_cached_topics: Self::default_max_cached_topics(),
+            max_physical_producers: Self::default_max_physical_producers(),
+            max_cached_topic_bytes: Self::default_max_cached_topic_bytes(),
+            close_timeout_ms: Self::default_close_timeout_ms(),
         }
     }
 }

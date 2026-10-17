@@ -4,13 +4,18 @@ use ng_gateway_sdk::{
             decode_event, AckPolicy, DownlinkKind, DownlinkMessageMeta, DownlinkPayloadConfig,
             DownlinkRoute, EventDownlink, FailurePolicy, MappedDownlinkFilterConfig,
         },
+        model::{PointMeta, TelemetryData},
         payload::{
             build_context, encode_uplink_payload, MappedJsonConfig, UplinkEventKind,
             UplinkPayloadConfig,
         },
+        runtime_api::NorthwardRuntimeApi,
+        NorthwardData, NorthwardEvent,
     },
-    AccessMode, DataPointType, DataType, NGValue, NorthwardData, NorthwardEvent,
-    NorthwardRuntimeApi, PointMeta, PointValue, TelemetryData, Transform,
+    sample::PointSample,
+    southward::types::{AccessMode, DataPointType, DataType},
+    transform::Transform,
+    value::NGValue,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -42,12 +47,13 @@ fn test_uplink_mapped_json() {
     let data = NorthwardData::Telemetry(TelemetryData::new(
         1,
         "dev1",
-        vec![PointValue {
-            point_id: 101,
-            point_key: "temp".into(),
-            value: NGValue::Float64(23.5),
-            ts: None,
-        }],
+        vec![PointSample::observed(
+            101,
+            "temp".into(),
+            NGValue::Float64(23.5),
+            chrono::Utc::now(),
+        )
+        .with_source_time(None)],
     ));
 
     // 2. Configure MappedJson
@@ -58,7 +64,7 @@ fn test_uplink_mapped_json() {
     // Input has `data.Telemetry.values`. Find item with point_key='temp' and take value.
     mapping.insert(
         "readings.temperature".to_string(),
-        "data.Telemetry.values[?point_key=='temp'].value | [0]".to_string(),
+        "data.Telemetry.values[?pointKey=='temp'].value | [0]".to_string(),
     );
     // Static value or event kind (event_kind is at root)
     mapping.insert("meta.type".to_string(), "event_kind".to_string());
@@ -68,11 +74,11 @@ fn test_uplink_mapped_json() {
     // 3. Build Context
     let ctx = build_context(
         1,
-        "test-app",
-        "pulsar",
+        &Arc::from("test-app"),
+        &Arc::from("pulsar"),
         UplinkEventKind::Telemetry,
         &data,
-        &(runtime.clone() as Arc<dyn NorthwardRuntimeApi>),
+        &(Arc::clone(&runtime) as Arc<dyn NorthwardRuntimeApi>),
     )
     .expect("failed to build context");
 
@@ -92,19 +98,29 @@ fn test_uplink_mapped_json() {
     // EnvelopeKind serializes to string (snake_case usually).
     // Let's check output.
 
-    assert_eq!(output["device"]["id"], "dev1");
-    assert_eq!(output["readings"]["temperature"], 23.5);
+    assert_eq!(output["mapped"]["device"]["id"], "dev1");
+    assert_eq!(output["mapped"]["readings"]["temperature"], 23.5);
     // event_kind for Telemetry is "telemetry"
-    assert_eq!(output["meta"]["type"], "telemetry");
+    assert_eq!(output["mapped"]["meta"]["type"], "telemetry");
+    assert_eq!(output["sampleContract"], "boot");
+    assert_eq!(output["samples"]["kind"], "telemetry");
+    assert_eq!(output["samples"]["values"][0]["value"], 23.5);
+    assert_eq!(
+        output["samples"]["values"][0]["sourceQuality"]["validity"],
+        "unknown"
+    );
+    assert!(output["samples"]["values"][0].get("receivedTime").is_some());
 }
 
 #[test]
 fn test_downlink_mapped_json() {
     // 1. Setup Downlink Route with nested JMESPath expressions
     let mut mapping = MappedJsonConfig::new();
-    mapping.insert("request_id".to_string(), "header.req_id".to_string());
-    mapping.insert("point_id".to_string(), "body.params.pid".to_string());
+    mapping.insert("requestId".to_string(), "header.req_id".to_string());
+    mapping.insert("idempotencyKey".to_string(), "header.intent_id".to_string());
+    mapping.insert("pointId".to_string(), "body.params.pid".to_string());
     mapping.insert("value".to_string(), "body.params.val".to_string());
+    mapping.insert("valueType".to_string(), "body.params.valueType".to_string());
     mapping.insert("timestamp".to_string(), "header.ts".to_string());
 
     let route = DownlinkRoute {
@@ -126,13 +142,15 @@ fn test_downlink_mapped_json() {
     let input_json = json!({
         "header": {
             "req_id": "req-nested-123",
+            "intent_id": "intent-nested-456",
             "ts": now_str
         },
         "body": {
             "cmd": "write",
             "params": {
                 "pid": 101,
-                "val": 55.5
+                "val": 55.5,
+                "valueType": DataType::Float64
             }
         }
     });
@@ -151,6 +169,7 @@ fn test_downlink_mapped_json() {
     // 4. Verify
     if let NorthwardEvent::WritePoint(wp) = event {
         assert_eq!(wp.request_id, "req-nested-123");
+        assert_eq!(wp.idempotency_key, "intent-nested-456");
         assert_eq!(wp.point_id, 101);
         assert_eq!(wp.value, NGValue::Float64(55.5));
     } else {
@@ -162,9 +181,11 @@ fn test_downlink_mapped_json() {
 fn test_downlink_mapped_json_with_filter() {
     // 1. Setup Filtered Route
     let mut mapping = MappedJsonConfig::new();
-    mapping.insert("request_id".to_string(), "rid".to_string());
-    mapping.insert("point_id".to_string(), "pid".to_string());
+    mapping.insert("requestId".to_string(), "rid".to_string());
+    mapping.insert("idempotencyKey".to_string(), "intent".to_string());
+    mapping.insert("pointId".to_string(), "pid".to_string());
     mapping.insert("value".to_string(), "v".to_string());
+    mapping.insert("valueType".to_string(), "valueType".to_string());
     mapping.insert("timestamp".to_string(), "ts".to_string());
 
     let route = DownlinkRoute {
@@ -195,8 +216,10 @@ fn test_downlink_mapped_json_with_filter() {
     let match_json = json!({
       "type": "write",
       "rid": "r1",
+      "intent": "i1",
       "pid": 200,
-      "v": 10,
+      "v": "10",
+      "valueType": DataType::Int64,
       "ts": now_str
     });
     let match_bytes = serde_json::to_vec(&match_json).unwrap();
@@ -207,8 +230,9 @@ fn test_downlink_mapped_json_with_filter() {
 
     if let NorthwardEvent::WritePoint(wp) = event {
         assert_eq!(wp.request_id, "r1");
+        assert_eq!(wp.idempotency_key, "i1");
         assert_eq!(wp.point_id, 200);
-        // JSON "10" (integer) -> deserializes to Int64(10) via NGValue deserializer
+        // Declared Int64 plus canonical decimal string reconstructs the exact type.
         assert_eq!(wp.value, NGValue::Int64(10));
     } else {
         panic!("unexpected event");
@@ -220,4 +244,56 @@ fn test_downlink_mapped_json_with_filter() {
 
     let result = decode_event(&route, &meta, &mismatch_bytes).expect("decode shouldn't fail");
     assert!(result.is_none(), "should be ignored due to filter");
+}
+
+#[test]
+fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut mapping = MappedJsonConfig::new();
+    for field in [
+        "requestId",
+        "idempotencyKey",
+        "pointId",
+        "valueType",
+        "value",
+        "timestamp",
+    ] {
+        mapping.insert(field.into(), field.into());
+    }
+    let route = DownlinkRoute {
+        kind: DownlinkKind::WritePoint,
+        mapping: EventDownlink {
+            enabled: true,
+            topic: "cmd".into(),
+            payload: DownlinkPayloadConfig::MappedJson {
+                config: mapping,
+                filter: MappedDownlinkFilterConfig::None,
+            },
+            ack_policy: AckPolicy::OnSuccess,
+            failure_policy: FailurePolicy::Drop,
+        },
+    };
+    let meta = DownlinkMessageMeta {
+        key: None,
+        properties: None,
+    };
+    for value in [
+        NGValue::Int64(i64::MIN),
+        NGValue::UInt64(u64::MAX),
+        NGValue::Int128(i128::MAX),
+        NGValue::String(Arc::from("18446744073709551615")),
+    ] {
+        let wire = json!({"requestId":"correlation-1","idempotencyKey":"intent-1","pointId":7,"valueType":value.data_type(),"value":value,"timestamp":chrono::Utc::now()});
+        let Some(NorthwardEvent::WritePoint(decoded)) =
+            decode_event(&route, &meta, &serde_json::to_vec(&wire)?)?
+        else {
+            return Err("missing declared typed write event".into());
+        };
+        assert_eq!(decoded.value, value);
+    }
+    let old_number = json!({"requestId":"correlation-2","idempotencyKey":"intent-2","pointId":7,"valueType":DataType::UInt64,"value":9007199254740993_u64,"timestamp":chrono::Utc::now()});
+    assert!(decode_event(&route, &meta, &serde_json::to_vec(&old_number)?).is_err());
+    let untyped = json!({"requestId":"correlation-3","idempotencyKey":"intent-3","pointId":7,"value":"18446744073709551615","timestamp":chrono::Utc::now()});
+    assert!(decode_event(&route, &meta, &serde_json::to_vec(&untyped)?).is_err());
+    Ok(())
 }

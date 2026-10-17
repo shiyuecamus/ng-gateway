@@ -17,14 +17,3 @@ pub mod r#loop;
 pub mod observer;
 pub mod protocol;
 pub mod state;
-
-pub use handle::HandleCell;
-pub use observer::{
-    NoopObserver, NoopObserverFactory, NorthwardObserverLabels, Observer, ObserverFactory,
-    SouthwardObserverLabels,
-};
-pub use protocol::{Connector, ReconnectHandle, RunOutcome, Session, SessionContext};
-pub use r#loop::{SupervisorHandle, SupervisorLoop, SupervisorParams};
-pub use state::{
-    ConnectionState, FailureKind, FailurePhase, FailureReport, Phase, RetryBudgetSnapshot,
-};

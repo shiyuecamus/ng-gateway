@@ -5,7 +5,7 @@ use crate::{
     entities::NGEntity,
     enums::common::{EntityType, Status},
 };
-use ng_gateway_sdk::DeviceModel;
+use ng_gateway_sdk::southward::model::DeviceModel;
 use sea_orm::{entity::prelude::*, ActiveValue};
 use serde::{Deserialize, Serialize};
 

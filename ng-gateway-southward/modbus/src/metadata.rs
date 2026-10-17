@@ -1,5 +1,8 @@
 use ng_gateway_sdk::{
-    ui_text, DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, Union, UnionCase,
+    ui_schema::{
+        DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, Union, UnionCase,
+    },
+    ui_text,
 };
 use serde_json::json;
 
@@ -178,18 +181,6 @@ fn build_channel_nodes() -> Vec<Node> {
                                 data_type: UiDataType::Enum {
                                     items: vec![
                                         EnumItem {
-                                            key: json!(DataBits::Five as u8),
-                                            label: ui_text!(en = "5", zh = "5"),
-                                        },
-                                        EnumItem {
-                                            key: json!(DataBits::Six as u8),
-                                            label: ui_text!(en = "6", zh = "6"),
-                                        },
-                                        EnumItem {
-                                            key: json!(DataBits::Seven as u8),
-                                            label: ui_text!(en = "7", zh = "7"),
-                                        },
-                                        EnumItem {
                                             key: json!(DataBits::Eight as u8),
                                             label: ui_text!(en = "8", zh = "8"),
                                         },
@@ -259,7 +250,7 @@ fn build_channel_nodes() -> Vec<Node> {
                                         },
                                     ],
                                 },
-                                default_value: Some(json!(Parity::None as u8)),
+                                default_value: Some(json!(Parity::Even as u8)),
                                 order: Some(6),
                                 ui: None,
                                 rules: Some(Rules {
@@ -373,10 +364,10 @@ fn build_channel_nodes() -> Vec<Node> {
                 ui: None,
                 rules: Some(Rules {
                     min: Some(RuleValue::WithMessage {
-                        value: 1.0,
+                        value: 0.0,
                         message: Some(ui_text!(
-                            en = "Register merge gap must be greater than 0",
-                            zh = "寄存器合并间隙必须大于0"
+                            en = "Unbound register gap must be nonnegative",
+                            zh = "未绑定寄存器间隙必须大于等于0"
                         )),
                     }),
                     max: Some(RuleValue::WithMessage {
@@ -425,10 +416,10 @@ fn build_channel_nodes() -> Vec<Node> {
                 ui: None,
                 rules: Some(Rules {
                     min: Some(RuleValue::WithMessage {
-                        value: 1.0,
+                        value: 0.0,
                         message: Some(ui_text!(
-                            en = "Bit merge gap must be greater than 0",
-                            zh = "位合并间隙必须大于0"
+                            en = "Unbound bit gap must be nonnegative",
+                            zh = "未绑定 bit 间隙必须大于等于0"
                         )),
                     }),
                     max: Some(RuleValue::WithMessage {
@@ -441,6 +432,36 @@ fn build_channel_nodes() -> Vec<Node> {
                     ..Default::default()
                 }),
                 when: None,
+            })),
+            Node::Field(Box::new(Field {
+                path: "maxPlanningInputs".into(), label: ui_text!(en = "Maximum Original Fields", zh = "最大原始字段数"),
+                data_type: UiDataType::Integer, default_value: Some(json!(4096)),
+                order: Some(12), ui: None,
+                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+            })),
+            Node::Field(Box::new(Field {
+                path: "maxPlanningReferences".into(), label: ui_text!(en = "Maximum PDU Field References", zh = "最大 PDU 字段引用数"),
+                data_type: UiDataType::Integer, default_value: Some(json!(65536)),
+                order: Some(13), ui: None,
+                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+            })),
+            Node::Field(Box::new(Field {
+                path: "maxCollectionBytes".into(), label: ui_text!(en = "Maximum Native Value Bytes", zh = "最大原始值字节数"),
+                data_type: UiDataType::Integer, default_value: Some(json!(16777216)),
+                order: Some(14), ui: None,
+                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+            })),
+            Node::Field(Box::new(Field {
+                path: "maxPendingOperations".into(), label: ui_text!(en = "Maximum Active And Waiting Operations", zh = "最大运行及等待操作数"),
+                data_type: UiDataType::Integer, default_value: Some(json!(32)),
+                order: Some(15), ui: None,
+                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+            })),
+            Node::Field(Box::new(Field {
+                path: "maxPendingBytes".into(), label: ui_text!(en = "Maximum Pending Native Bytes", zh = "最大等待及运行原始字节数"),
+                data_type: UiDataType::Integer, default_value: Some(json!(33554432)),
+                order: Some(16), ui: None,
+                rules: Some(Rules { min: Some(RuleValue::Value(260.0)), ..Default::default() }), when: None,
             })),
         ]
 }
@@ -462,15 +483,15 @@ fn build_device_nodes() -> Vec<Node> {
             min: Some(RuleValue::WithMessage {
                 value: 1.0,
                 message: Some(ui_text!(
-                    en = "Slave ID must be greater than 1",
-                    zh = "从站ID必须大于1"
+                    en = "Unit ID must be at least 1",
+                    zh = "Unit ID 必须大于等于1"
                 )),
             }),
             max: Some(RuleValue::WithMessage {
-                value: 247.0,
+                value: 255.0,
                 message: Some(ui_text!(
-                    en = "Slave ID must be less than 247",
-                    zh = "从站ID必须小于247"
+                    en = "TCP Unit ID is at most 255; RTU is at most 247",
+                    zh = "TCP Unit ID 最大255；RTU 最大247"
                 )),
             }),
             ..Default::default()
@@ -565,15 +586,15 @@ fn build_point_nodes() -> Vec<Node> {
                 min: Some(RuleValue::WithMessage {
                     value: 1.0,
                     message: Some(ui_text!(
-                        en = "Quantity must be greater than 1",
-                        zh = "数量必须大于1"
+                        en = "Quantity must be at least 1",
+                        zh = "数量必须大于等于1"
                     )),
                 }),
                 max: Some(RuleValue::WithMessage {
-                    value: 125.0,
+                    value: 65535.0,
                     message: Some(ui_text!(
-                        en = "Quantity must be less than 125",
-                        zh = "数量必须小于125"
+                        en = "Original field quantity must be at most 65535",
+                        zh = "原始字段数量必须小于等于65535"
                     )),
                 }),
                 ..Default::default()

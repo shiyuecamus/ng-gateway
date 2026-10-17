@@ -5,16 +5,24 @@
 //! - `connect()`: establishes transport and returns an attempt-scoped `Dl645Session`.
 
 use super::{
+    bus::{Bus, Config, MeterBus},
     handle::Dl645Handle,
-    protocol::session::{Dl645Session as ProtoSession, Dl645SessionImpl, SessionConfig},
     session::Dl645Session,
     types::{Dl645Channel, Dl645Connection},
 };
 use ng_gateway_sdk::{
-    connect_serial_metered, connect_tcp_metered_with_timeout,
-    supervision::{Connector, Session, SessionContext},
-    DriverError, DriverResult, FailureKind, FailurePhase, SerialConnectConfig,
-    SouthwardInitContext, SouthwardTransportMeter,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::SouthwardInitContext,
+        transport::{
+            connect_serial_metered, connect_tcp_metered_with_timeout, SerialConnectConfig,
+            SouthwardTransportMeter,
+        },
+    },
+    supervision::{
+        protocol::{Connector, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -27,15 +35,21 @@ pub struct Dl645Connector {
 }
 
 impl Dl645Connector {
-    #[inline]
-    fn build_session_cfg(&self) -> SessionConfig {
-        SessionConfig::new(
-            self.channel.config.wakeup_preamble.clone(),
-            self.channel.config.version,
-        )
+    fn bus_config(&self) -> Config {
+        Config {
+            version: self.channel.config.version.into(),
+            wakeup_preamble: self.channel.config.wakeup_preamble.clone(),
+            response: ng_proto_dlt645::read::Limits {
+                frames: self.channel.config.max_response_frames,
+                bytes: self.channel.config.max_response_bytes,
+            },
+            noise_bytes: self.channel.config.max_noise_bytes,
+            pending_requests: self.channel.config.max_pending_requests,
+        }
     }
 
-    async fn connect_once(&self, ctx: &SessionContext) -> DriverResult<Arc<dyn ProtoSession>> {
+    async fn connect_once(&self, ctx: &SessionContext) -> DriverResult<Arc<dyn Bus>> {
+        self.bus_config().validate().map_err(DriverError::from)?;
         match &self.channel.config.connection {
             Dl645Connection::Serial {
                 port,
@@ -55,10 +69,9 @@ impl Dl645Connector {
                     Arc::clone(&self.transport_meter),
                 )
                 .map_err(|e| DriverError::SessionError(e.to_string()))?;
-                Ok(Arc::new(Dl645SessionImpl::new(
-                    io,
-                    self.build_session_cfg(),
-                )))
+                Ok(Arc::new(
+                    MeterBus::with_stream(io, self.bus_config()).map_err(DriverError::from)?,
+                ))
             }
             Dl645Connection::Tcp { host, port } => {
                 let addr = format!("{host}:{port}")
@@ -79,10 +92,9 @@ impl Dl645Connector {
                     }
                     res = fut => res.map_err(|e| DriverError::SessionError(format!("TCP connect failed: {e}")))?,
                 };
-                Ok(Arc::new(Dl645SessionImpl::new(
-                    io,
-                    self.build_session_cfg(),
-                )))
+                Ok(Arc::new(
+                    MeterBus::with_stream(io, self.bus_config()).map_err(DriverError::from)?,
+                ))
             }
         }
     }

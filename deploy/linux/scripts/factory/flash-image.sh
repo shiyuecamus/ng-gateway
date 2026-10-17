@@ -6,12 +6,12 @@ set -euo pipefail
 # Flash a compressed NG Gateway golden image to a target eMMC device.
 #
 # Usage:
-#   sudo bash flash-image.sh --image /mnt/usb/ng-gateway-v1.0.0.img.zst --device /dev/mmcblk1
+#   sudo bash flash-image.sh --image /mnt/usb/ng-gateway-boot.img.zst --device /dev/mmcblk1
 #
 # Safety:
 #   - Refuses to write to the boot device (prevents bricking the running system)
 #   - Requires explicit confirmation (unless --yes is passed)
-#   - Verifies checksum before writing (if available)
+#   - Requires the boot manifest and two matching SHA-256 records before writing
 
 SCRIPT_NAME="$(basename "$0")"
 LOG_TAG="[flash]"
@@ -23,7 +23,6 @@ source "${SCRIPT_DIR}/../shared/_common.sh"
 IMAGE=""
 DEVICE=""
 BLOCK_SIZE="4M"
-SKIP_VERIFY=0
 AUTO_YES=0
 
 usage() {
@@ -34,12 +33,11 @@ Options:
   --image PATH        Path to the compressed image file (.img.zst, .img.gz, or .img)
   --device DEVICE     Target eMMC block device (e.g. /dev/mmcblk1)
   --bs BLOCK_SIZE     dd block size (default: 4M)
-  --skip-verify       Skip SHA256 verification
   --yes               Skip confirmation prompt
   -h, --help          Show this help
 
 Example:
-  sudo ${SCRIPT_NAME} --image /mnt/usb/ng-gateway-v1.0.0.img.zst --device /dev/mmcblk1
+  sudo ${SCRIPT_NAME} --image /mnt/usb/ng-gateway-boot.img.zst --device /dev/mmcblk1
 EOF
   exit 0
 }
@@ -49,7 +47,6 @@ while [[ $# -gt 0 ]]; do
     --image)       IMAGE="$2";      shift 2 ;;
     --device)      DEVICE="$2";     shift 2 ;;
     --bs)          BLOCK_SIZE="$2"; shift 2 ;;
-    --skip-verify) SKIP_VERIFY=1;   shift ;;
     --yes)         AUTO_YES=1;      shift ;;
     -h|--help)     usage ;;
     *)             die "Unknown option: $1" ;;
@@ -83,8 +80,12 @@ case "${IMAGE}" in
   *.zst) require_commands zstd;  COMP_TOOL="zstd" ;;
   *.gz)  require_commands gzip;  COMP_TOOL="gzip" ;;
   *.img) COMP_TOOL="none" ;;
-  *)     warn "Unknown extension — treating as raw image"; COMP_TOOL="none" ;;
+  *)     die "Unsupported boot image suffix: ${IMAGE}" ;;
 esac
+
+MANIFEST_PATH="$(boot_manifest_path "${IMAGE}")"
+verify_boot_image_artifact "${IMAGE}" "${MANIFEST_PATH}"
+ROOT_PARTNUM=$(jq -er '.root_partnum' "${MANIFEST_PATH}")
 
 DEVICE_SIZE=$(blockdev --getsize64 "${DEVICE}" 2>/dev/null || echo "unknown")
 DEVICE_SIZE_GB="unknown"
@@ -111,26 +112,9 @@ if [[ ${AUTO_YES} -eq 0 ]]; then
   [[ "${confirm}" == "yes" ]] || die "Aborted by user"
 fi
 
-# ─── Step 1: Verify checksum ───
+# ─── Step 1: Confirm the already verified boot artifact ───
 
-if [[ ${SKIP_VERIFY} -eq 0 ]]; then
-  SHA256_FILE="${IMAGE}.sha256"
-  if [[ -f "${SHA256_FILE}" ]]; then
-    log "Step 1/3: Verifying SHA256 checksum..."
-    EXPECTED=$(awk '{print $1}' "${SHA256_FILE}")
-    ACTUAL=$(sha256sum "${IMAGE}" | awk '{print $1}')
-    if [[ "${EXPECTED}" == "${ACTUAL}" ]]; then
-      log "  Checksum OK: ${ACTUAL}"
-    else
-      die "Checksum MISMATCH! Expected: ${EXPECTED}  Actual: ${ACTUAL}"
-    fi
-  else
-    log "Step 1/3: No .sha256 file found — skipping verification"
-    warn "Consider generating a checksum for production use"
-  fi
-else
-  log "Step 1/3: Checksum verification skipped (--skip-verify)"
-fi
+log "Step 1/3: Boot manifest and SHA-256 verified"
 
 # ─── Step 2: Flash image ───
 
@@ -167,33 +151,7 @@ fi
 
 # Identify rootfs partition for quick fsck.
 # Priority: manifest root_partnum > auto-detect > skip.
-ROOT_PARTNUM=""
-MANIFEST_PATH=""
-
-# Try to locate the manifest alongside the image file.
-IMAGE_BASE="${IMAGE}"
-IMAGE_BASE="${IMAGE_BASE%.zst}"
-IMAGE_BASE="${IMAGE_BASE%.gz}"
-IMAGE_BASE="${IMAGE_BASE%.img}"
-if [[ -f "${IMAGE_BASE}.manifest.json" ]]; then
-  MANIFEST_PATH="${IMAGE_BASE}.manifest.json"
-elif [[ -f "${IMAGE%.zst}.manifest.json" ]]; then
-  MANIFEST_PATH="${IMAGE%.zst}.manifest.json"
-fi
-
-if [[ -n "${MANIFEST_PATH}" ]] && command -v jq >/dev/null 2>&1; then
-  ROOT_PARTNUM=$(jq -r '.root_partnum // empty' "${MANIFEST_PATH}" 2>/dev/null || true)
-  if [[ -n "${ROOT_PARTNUM}" ]]; then
-    log "  Root partition from manifest: partition ${ROOT_PARTNUM}"
-  fi
-fi
-
-if [[ -z "${ROOT_PARTNUM}" ]]; then
-  if detect_disk_layout "${DEVICE}" 2>/dev/null; then
-    ROOT_PARTNUM="${_DL_ROOT_PARTNUM}"
-    log "  Root partition auto-detected: partition ${ROOT_PARTNUM}"
-  fi
-fi
+log "  Root partition from manifest: partition ${ROOT_PARTNUM}"
 
 if [[ -n "${ROOT_PARTNUM}" ]]; then
   ROOT_PART=$(partition_path "${DEVICE}" "${ROOT_PARTNUM}")

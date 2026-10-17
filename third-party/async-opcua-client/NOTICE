@@ -1,0 +1,14 @@
+This directory contains a maintained fork of async-opcua-client 0.18.0.
+Upstream: https://github.com/FreeOpcUa/async-opcua
+Upstream authors: Adam Lock and Einar Omang, as listed in Cargo.toml.
+The upstream source copyright and SPDX notices have been retained.
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. A copy is provided in LICENSE.md and at https://mozilla.org/MPL/2.0/.
+Local modifications to the covered source files remain under MPL-2.0.
+
+The corresponding modified source is included in this directory. Distributors
+of an executable containing this fork must provide recipients with access to
+the corresponding covered source used for that build and retain these notices,
+as required by MPL-2.0 sections 3.1 through 3.4. The workspace license declaration
+does not replace the license of this component.

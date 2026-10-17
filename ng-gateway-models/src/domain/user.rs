@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::{
     DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, IntoActiveModel, ModelTrait,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_aux::prelude::*;
 use serde_json::Value as Json;
 use validator::Validate;
@@ -66,6 +66,7 @@ impl From<UserModel> for UserInfo {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInfoWithRoles {
+    pub must_change_password: bool,
     pub id: i32,
     pub username: String,
     pub nickname: String,
@@ -82,6 +83,7 @@ pub struct UserInfoWithRoles {
 impl From<UserInfo> for UserInfoWithRoles {
     fn from(user: UserInfo) -> Self {
         Self {
+            must_change_password: false,
             id: user.id,
             username: user.username,
             nickname: user.nickname,
@@ -98,7 +100,7 @@ impl From<UserInfo> for UserInfoWithRoles {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, DeriveIntoActiveModel, Validate)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewUser {
     pub username: String,
     pub password: String,
@@ -131,25 +133,18 @@ impl SeedableTrait for NewUserWithId {
 }
 
 #[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Deserialize, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateUser {
     pub id: i32,
     pub nickname: String,
+    #[serde(default, deserialize_with = "nullable_patch")]
     pub avatar: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_patch")]
     pub phone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_patch")]
     pub email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_patch")]
     pub additional_info: Option<Option<Json>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Validate)]
-#[serde(rename_all = "camelCase")]
-pub struct ChangeUserPassword {
-    pub id: i32,
-    #[serde(default)]
-    #[validate(required(message = "Old password is required"))]
-    pub old_password: Option<String>,
-    #[serde(default)]
-    #[validate(required(message = "New password is required"))]
-    pub new_password: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Validate)]
@@ -162,13 +157,16 @@ pub struct ResetUserPassword {
 }
 
 #[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Validate, Deserialize)]
-pub struct ChangeUserPasswordWithId {
-    pub id: i32,
-    pub password: String,
-}
-
-#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Validate, Deserialize)]
 pub struct ChangeUserStatus {
     pub id: i32,
     pub status: Status,
+}
+
+/// An explicit JSON null clears a nullable column; an absent field leaves it unchanged.
+fn nullable_patch<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }

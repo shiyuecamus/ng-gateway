@@ -7,7 +7,7 @@
 
 use dashmap::DashMap;
 use ng_gateway_models::RealtimeMonitorHub;
-use ng_gateway_sdk::NorthwardData;
+use ng_gateway_sdk::northward::NorthwardData;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 

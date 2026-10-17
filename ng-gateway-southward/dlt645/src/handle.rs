@@ -5,71 +5,54 @@
 //!
 //! Design:
 //! - The transport is established by `Dl645Connector`.
-//! - A concrete protocol session (`dyn protocol::session::Dl645Session`) is attached/detached by
+//! - A concrete protocol session (`dyn bus::Bus`) is attached/detached by
 //!   `Dl645Session` (supervision layer).
 //! - Data-plane methods fail fast with `ServiceUnavailable` when no active session exists.
 
 use super::{
-    codec::Dl645Codec,
-    protocol::{
-        error::ProtocolError,
-        frame::{encode_address_from_str, Dl645Address, Dl645BaudRate, Dl645Body, Dl645TypedFrame},
-        session::{
-            BroadcastTimeSyncParams, ClearEventsParams, ClearMaxDemandParams, ClearMeterParams,
-            Dl645Session as ProtoSession, FreezeParams, ReadDataParams, UpdateBaudRateParams,
-            WriteAddressParams, WriteDataParams,
-        },
-    },
+    bus::Bus,
+    error::Error,
     types::{
         Dl645Action, Dl645Channel, Dl645Device, Dl645FunctionCode, Dl645Parameter, Dl645Point,
-        Dl645Version,
     },
+    value_codec::Dl645ValueCodec,
 };
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use bytes::Bytes;
 use ng_gateway_sdk::{
-    downcast_parameters, supervision::ReconnectHandle, AccessMode, AttributeData, CollectItem,
-    DataPointType, DriverError, DriverResult, ExecuteOutcome, ExecuteResult, NGValue,
-    NGValueCastError, NorthwardData, PointValue, RuntimeAction, RuntimeDelta, RuntimeDevice,
-    RuntimeParameter, RuntimePoint, SouthwardHandle, TelemetryData, WriteOutcome, WriteResult,
-};
-use serde_json::json;
-use std::{
-    future::Future,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
+    control::{ControlContext, ControlOutcome, ControlSendPhase},
+    error::{DriverError, DriverResult},
+    northward::{
+        model::{AttributeData, TelemetryData},
+        NorthwardData,
     },
-    time::Duration,
+    sample::PointSample,
+    southward::{
+        supervised::SouthwardHandle,
+        types::{AccessMode, DataPointType, DataType},
+        validation::downcast_parameters,
+        CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    supervision::protocol::ReconnectHandle,
+    value::NGValue,
 };
+use ng_proto_dlt645::{
+    address::Address,
+    di::Di,
+    error::Error as NativeError,
+    request::{Request, Security},
+};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+#[path = "../tests/unit/handle.rs"]
+mod control_tests;
 
 /// Concrete session wrapper needed for `ArcSwapOption` (trait objects are unsized).
-pub struct SessionHandle(pub Arc<dyn ProtoSession>);
-
-impl From<ProtocolError> for DriverError {
-    /// Map protocol-level errors into the gateway's `DriverError` domain.
-    ///
-    /// - Codec/structural issues are treated as `CodecError`.
-    /// - Semantic and device-level exceptions are mapped to `ExecutionError`.
-    /// - Timeouts are mapped to `Timeout`, preserving the duration.
-    /// - Transport/IO failures are mapped to `SessionError` so that the supervisor
-    ///   can treat them as fatal for the underlying link.
-    fn from(err: ProtocolError) -> Self {
-        match err {
-            ProtocolError::InvalidFrame(_)
-            | ProtocolError::ChecksumMismatch
-            | ProtocolError::InvalidControl(_)
-            | ProtocolError::FrameTooLarge(_) => DriverError::CodecError(err.to_string()),
-            ProtocolError::Exception(_) | ProtocolError::Semantic(_) => {
-                DriverError::ExecutionError(err.to_string())
-            }
-            ProtocolError::Timeout(d) => DriverError::Timeout(d),
-            ProtocolError::Transport(msg) => DriverError::SessionError(msg),
-            ProtocolError::Io(e) => DriverError::SessionError(e.to_string()),
-        }
-    }
-}
+pub struct SessionHandle(pub Arc<dyn Bus>);
 
 /// DL/T 645 data-plane handle.
 pub struct Dl645Handle {
@@ -77,10 +60,6 @@ pub struct Dl645Handle {
     inner: Arc<Dl645Channel>,
     /// Current active protocol session (lock-free access).
     session: ArcSwapOption<SessionHandle>,
-    /// Timeout-based reconnect threshold.
-    timeout_reconnect_threshold: u32,
-    /// Consecutive timeouts observed on the data-plane.
-    consecutive_timeouts: AtomicU64,
     /// Best-effort reconnect request handle (injected by `Dl645Session::init`).
     reconnect: OnceLock<ReconnectHandle>,
 }
@@ -90,31 +69,30 @@ impl Dl645Handle {
     #[inline]
     pub fn new(inner: Arc<Dl645Channel>) -> Self {
         Self {
-            timeout_reconnect_threshold: inner.config.max_timeouts,
             inner,
             session: ArcSwapOption::from(None),
-            consecutive_timeouts: AtomicU64::new(0),
             reconnect: OnceLock::new(),
         }
     }
 
     /// Attach protocol session for this attempt.
     #[inline]
-    pub(crate) fn attach_session(&self, session: Arc<dyn ProtoSession>) {
+    pub(crate) fn attach_session(&self, session: Arc<dyn Bus>) {
         self.session.store(Some(Arc::new(SessionHandle(session))));
-        self.consecutive_timeouts.store(0, Ordering::Release);
     }
 
     /// Detach protocol session (best-effort).
     #[inline]
     pub(crate) fn detach_session(&self) {
         self.session.store(None);
-        self.consecutive_timeouts.store(0, Ordering::Release);
     }
 
     /// Inject reconnect handle (best-effort, idempotent).
     #[inline]
-    pub(crate) fn set_reconnect(&self, reconnect: ng_gateway_sdk::supervision::ReconnectHandle) {
+    pub(crate) fn set_reconnect(
+        &self,
+        reconnect: ng_gateway_sdk::supervision::protocol::ReconnectHandle,
+    ) {
         let _ = self.reconnect.set(reconnect);
     }
 
@@ -126,491 +104,276 @@ impl Dl645Handle {
     }
 
     #[inline]
-    fn load_session(&self) -> DriverResult<Arc<dyn ProtoSession>> {
+    fn load_session(&self) -> DriverResult<Arc<dyn Bus>> {
         self.session
             .load_full()
             .map(|h| Arc::clone(&h.0))
             .ok_or(DriverError::ServiceUnavailable)
     }
 
-    /// Apply protocol error policy:
-    /// - timeout counter + threshold-based reconnect
-    /// - transport/io reconnect
-    #[inline]
-    fn on_proto_error(&self, err: &ProtocolError) {
-        match err {
-            ProtocolError::Timeout(_) => {
-                let new_count = self
-                    .consecutive_timeouts
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1);
-                let threshold = self.timeout_reconnect_threshold;
-                if threshold > 0 && new_count >= threshold as u64 {
-                    self.try_request_reconnect("dlt645 timeout threshold reached");
-                    self.consecutive_timeouts.store(0, Ordering::Release);
+    /// Only a complete peer exception or queue admission failure preserves the current stream.
+    fn on_bus_error(&self, error: &Error) {
+        if !matches!(
+            error,
+            Error::Capacity | Error::Native(NativeError::Exception { .. })
+        ) {
+            self.try_request_reconnect("dlt645 original bus lease retired");
+        }
+    }
+
+    pub(crate) fn prepare_control(
+        &self,
+        parameter: &Dl645Parameter,
+        value: &NGValue,
+        address: Address,
+        security: Security,
+    ) -> DriverResult<Request> {
+        let version = self.inner.config.version.into();
+        let native = |error: NativeError| DriverError::ValidationError(error.to_string());
+        if matches!(
+            parameter.function_code,
+            Dl645FunctionCode::ClearMaxDemand | Dl645FunctionCode::ClearMeter
+        ) && (parameter.wire_data_type() != DataType::Boolean
+            || parameter.logical_data_type() != DataType::Boolean
+            || !parameter.transform.is_identity_numeric()
+            || !matches!(value, NGValue::Boolean(true)))
+        {
+            return Err(DriverError::ValidationError(
+                "DL/T645 clear requires an explicit true Boolean execution value without transforms"
+                    .into(),
+            ));
+        }
+        let request = match parameter.function_code {
+            Dl645FunctionCode::WriteData => {
+                let di = parameter.di.ok_or_else(|| {
+                    DriverError::ConfigurationError("DL/T645 WriteData requires DI".into())
+                })?;
+                Request::write(
+                    version,
+                    address,
+                    Di(di),
+                    &Dl645ValueCodec::encode_parameter_value(parameter, value)?,
+                    security,
+                )
+            }
+            Dl645FunctionCode::Freeze => {
+                let NGValue::String(pattern) = value else {
+                    return Err(DriverError::ValidationError(
+                        "Freeze requires MMDDhhmm".into(),
+                    ));
+                };
+                if pattern.len() != 8 || !pattern.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(DriverError::ValidationError(
+                        "Freeze requires eight decimal digits, including explicit cyclic 99 fields"
+                            .into(),
+                    ));
+                }
+                let mut bytes = [0; 4];
+                for (index, pair) in pattern.as_bytes().chunks_exact(2).enumerate() {
+                    bytes[3 - index] = ((pair[0] - b'0') << 4) | (pair[1] - b'0');
+                }
+                Request::freeze(version, address, bytes)
+            }
+            Dl645FunctionCode::ClearMaxDemand => Request::clear_maximum(version, address, security),
+            Dl645FunctionCode::ClearMeter => Request::clear_meter(version, address, security),
+            Dl645FunctionCode::ClearEvents => {
+                let NGValue::String(di) = value else {
+                    return Err(DriverError::ValidationError(
+                        "Event clear requires complete hexadecimal DI".into(),
+                    ));
+                };
+                if di.len() != 8 || !di.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(DriverError::ValidationError(
+                        "DL/T645 event clear requires the complete eight-digit hexadecimal DI"
+                            .into(),
+                    ));
+                }
+                Request::clear_events(
+                    version,
+                    address,
+                    di.parse::<Di>().map_err(native)?,
+                    security,
+                )
+            }
+            _ => {
+                return Err(DriverError::ValidationError(
+                    "DL/T645 function has no governed native execution path".into(),
+                ))
+            }
+        };
+        request.map_err(native)
+    }
+
+    async fn dispatch_controls(
+        &self,
+        requests: Vec<Request>,
+        context: ControlContext,
+        phase: ControlSendPhase,
+    ) -> DriverResult<ControlOutcome> {
+        let session = self.load_session()?;
+        context.before_send(phase).await?;
+        let total = requests.len();
+        let mut progress = crate::control::WriteProgress {
+            total,
+            ..Default::default()
+        };
+        for request in requests {
+            if let Err(error) = context.remaining() {
+                return progress.outcome(Some(error.to_string()));
+            }
+            progress.attempted += 1;
+            match session
+                .control(request, context.deadline(), context.cancellation().clone())
+                .await
+            {
+                Ok(true) => progress.accepted += 1,
+                Ok(false) => progress.unconfirmed += 1,
+                Err(Error::Native(NativeError::Exception { raw })) => {
+                    progress.rejection = Some(format!("0x{raw:02x}"));
+                    return progress.outcome(None);
+                }
+                Err(Error::NotSent(reason)) => {
+                    progress.attempted -= 1;
+                    progress.not_sent += 1;
+                    return progress.outcome(Some(reason));
+                }
+                Err(error) => {
+                    self.try_request_reconnect("dlt645 control transport invalidated");
+                    return progress.outcome(Some(error.to_string()));
                 }
             }
-            ProtocolError::Transport(_) | ProtocolError::Io(_) => {
-                self.try_request_reconnect("dlt645 transport/io error");
-            }
-            _ => {}
         }
-    }
-
-    /// Run a DL/T 645 operation against the current session with unified
-    /// error handling, reconnect semantics and metrics.
-    async fn run_op<T, F, Fut>(
-        &self,
-        op_timeout: Duration,
-        _op_label: &'static str,
-        op: F,
-    ) -> DriverResult<T>
-    where
-        F: FnOnce(Arc<dyn ProtoSession>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, ProtocolError>> + Send + 'static,
-        T: Send + 'static,
-    {
-        let sess = match self.load_session() {
-            Ok(s) => s,
-            Err(e) => {
-                self.try_request_reconnect("dlt645 no active session");
-                return Err(e);
-            }
-        };
-
-        match tokio::time::timeout(op_timeout, op(sess)).await {
-            Ok(Ok(v)) => {
-                self.consecutive_timeouts.store(0, Ordering::Release);
-                Ok(v)
-            }
-            Ok(Err(proto_err)) => {
-                self.on_proto_error(&proto_err);
-                Err(proto_err.into())
-            }
-            Err(_) => {
-                let proto_err = ProtocolError::Timeout(op_timeout);
-                self.on_proto_error(&proto_err);
-                Err(proto_err.into())
-            }
-        }
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_write_data(
-        &self,
-        security_params: (u32, Option<u32>),
-        param: &Dl645Parameter,
-        value: &NGValue,
-        address: Dl645Address,
-        version: Dl645Version,
-        timeout: Duration,
-    ) -> DriverResult<()> {
-        let (password, operator_code) = security_params;
-        let di_u32 = param.di.ok_or(DriverError::ConfigurationError(
-            "DL/T 645 write data parameter missing DI".to_string(),
-        ))?;
-
-        let value_bytes = Dl645Codec::encode_parameter_value(param, value)?;
-
-        self.run_op::<(), _, _>(timeout, "write_data", move |session| {
-            let vb = value_bytes;
-            async move {
-                session
-                    .write_data(
-                        WriteDataParams {
-                            version,
-                            address,
-                            di: di_u32,
-                            value_bytes: vb,
-                            password,
-                            operator_code,
-                        },
-                        timeout,
-                        1,
-                    )
-                    .await
-                    .map(|_| ())
-            }
-        })
-        .await
-    }
-
-    #[inline]
-    async fn handle_write_address(
-        &self,
-        value: &NGValue,
-        address: Dl645Address,
-    ) -> DriverResult<()> {
-        let new_addr_str = match value {
-            NGValue::String(s) => s.as_ref(),
-            _ => {
-                return Err(DriverError::ConfigurationError(
-                    "DL/T 645 write address expects string value".to_string(),
-                ))
-            }
-        };
-
-        if new_addr_str.len() != 12 || !new_addr_str.chars().all(|c| c.is_ascii_digit()) {
-            return Err(DriverError::ConfigurationError(
-                "DL/T 645 write address value must be a 12-digit decimal string".to_string(),
-            ));
-        }
-
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-        let new_addr = encode_address_from_str(new_addr_str)?;
-        let version = self.inner.config.version;
-
-        self.run_op::<(), _, _>(timeout, "write_address", move |session| async move {
-            session
-                .write_address(
-                    WriteAddressParams::from_new_address(version, address, new_addr)?,
-                    timeout,
-                )
-                .await
-                .map(|_| ())
-        })
-        .await
-    }
-
-    #[inline]
-    async fn handle_broadcast_time_sync(&self, value: &NGValue) -> DriverResult<()> {
-        let ts_secs: i64 = value.try_into().map_err(|e: NGValueCastError| {
-            DriverError::ConfigurationError(format!(
-                "DL/T 645 time sync expects Unix timestamp seconds: {e}"
-            ))
-        })?;
-
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-        let ts = ts_secs;
-        let version = self.inner.config.version;
-
-        self.run_op::<(), _, _>(timeout, "broadcast_time_sync", move |session| async move {
-            session
-                .broadcast_time_sync(
-                    BroadcastTimeSyncParams::from_unix_secs(version, ts)?,
-                    timeout,
-                )
-                .await
-                .map(|_| ())
-        })
-        .await
-    }
-
-    #[inline]
-    async fn handle_update_baud_rate(
-        &self,
-        value: &NGValue,
-        address: Dl645Address,
-        version: Dl645Version,
-    ) -> DriverResult<()> {
-        let baud: u64 = value.try_into().map_err(|e: NGValueCastError| {
-            DriverError::ConfigurationError(format!(
-                "DL/T 645 update baud rate expects number value: {e}"
-            ))
-        })?;
-
-        let plain_code: u8 = Dl645BaudRate::try_from(baud as u32)
-            .map(|rate| rate.as_code(version))
-            .map_err(|_| {
-                DriverError::ConfigurationError(format!("Invalid DL/T 645 baud rate: {baud}"))
-            })?;
-
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-
-        self.run_op::<(), _, _>(timeout, "update_baud_rate", move |session| async move {
-            session
-                .update_baud_rate(
-                    UpdateBaudRateParams {
-                        version,
-                        address,
-                        code: plain_code,
-                    },
-                    timeout,
-                )
-                .await
-                .map(|_| ())
-        })
-        .await
-    }
-
-    #[inline]
-    async fn handle_freeze(
-        &self,
-        value: &NGValue,
-        address: Dl645Address,
-        version: Dl645Version,
-    ) -> DriverResult<()> {
-        if matches!(version, Dl645Version::V1997) {
-            return Err(DriverError::ConfigurationError(
-                "DL/T 645 freeze is not supported for version V1997".to_string(),
-            ));
-        }
-        let freeze_str = match value {
-            NGValue::String(s) => s.as_ref(),
-            _ => {
-                return Err(DriverError::ConfigurationError(
-                    "DL/T 645 freeze expects string value".to_string(),
-                ))
-            }
-        };
-        if freeze_str.len() != 8 || !freeze_str.chars().all(|c| c.is_ascii_digit()) {
-            return Err(DriverError::ConfigurationError(
-                "DL/T 645 freeze value must be 8 decimal digits (MMDDhhmm)".to_string(),
-            ));
-        }
-
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-        let freeze_pattern = freeze_str.to_string();
-
-        self.run_op::<(), _, _>(timeout, "freeze", move |session| {
-            let pattern = freeze_pattern;
-            async move {
-                session
-                    .freeze(
-                        FreezeParams::from_pattern_str(version, address, &pattern)?,
-                        timeout,
-                    )
-                    .await
-                    .map(|_| ())
-            }
-        })
-        .await
-    }
-
-    #[inline]
-    async fn handle_clear_max_demand(
-        &self,
-        security_params: (u32, Option<u32>),
-        address: Dl645Address,
-        version: Dl645Version,
-    ) -> DriverResult<()> {
-        let (password, operator_code) = security_params;
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-
-        self.run_op::<(), _, _>(timeout, "clear_max_demand", move |session| async move {
-            session
-                .clear_max_demand(
-                    ClearMaxDemandParams {
-                        version,
-                        address,
-                        password,
-                        operator_code,
-                    },
-                    timeout,
-                )
-                .await
-                .map(|_| ())
-        })
-        .await
-    }
-
-    #[inline]
-    async fn handle_clear_meter(
-        &self,
-        security_params: (u32, Option<u32>),
-        address: Dl645Address,
-        version: Dl645Version,
-    ) -> DriverResult<()> {
-        let (password, operator_code) = security_params;
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-
-        self.run_op::<(), _, _>(timeout, "clear_meter", move |session| async move {
-            session
-                .clear_meter(
-                    ClearMeterParams {
-                        version,
-                        address,
-                        password,
-                        operator_code,
-                    },
-                    timeout,
-                )
-                .await
-                .map(|_| ())
-        })
-        .await
-    }
-
-    #[inline]
-    async fn handle_clear_events(
-        &self,
-        value: &NGValue,
-        security_params: (u32, Option<u32>),
-        address: Dl645Address,
-        version: Dl645Version,
-    ) -> DriverResult<()> {
-        let (password, operator_code) = security_params;
-        let di_str = match value {
-            NGValue::String(s) => s.as_ref(),
-            _ => {
-                return Err(DriverError::ConfigurationError(
-                    "DL/T 645 clear events expects hex string value".to_string(),
-                ))
-            }
-        };
-
-        if di_str.len() != 8 || !di_str.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(DriverError::ConfigurationError(
-                "DL/T 645 clear events value must be 8 hex characters".to_string(),
-            ));
-        }
-
-        let di_u32 = u32::from_str_radix(di_str, 16).map_err(|_| {
-            DriverError::ConfigurationError(
-                "DL/T 645 clear events value must be valid 32-bit hex".to_string(),
-            )
-        })?;
-
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-
-        self.run_op::<(), _, _>(timeout, "clear_events", move |session| async move {
-            session
-                .clear_events(
-                    ClearEventsParams {
-                        version,
-                        address,
-                        di: di_u32,
-                        password,
-                        operator_code,
-                    },
-                    timeout,
-                )
-                .await
-                .map(|_| ())
-        })
-        .await
+        progress.outcome(None)
     }
 }
 
 #[async_trait]
 impl SouthwardHandle for Dl645Handle {
-    async fn collect_data(&self, items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>> {
-        let (device, data_points) = items.first().ok_or(DriverError::ValidationError(
-            "collect_data called with empty items".to_string(),
-        ))?;
-        if items.len() != 1 {
-            return Err(DriverError::ConfigurationError(
-                "DL/T 645 driver does not support grouped collection".to_string(),
-            ));
-        }
+    fn resolve_control_binding(
+        &self,
+        authority_id: ng_gateway_sdk::control_binding::PhysicalAuthorityId,
+        request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
+    ) -> DriverResult<ng_gateway_sdk::control_binding::ControlBinding> {
+        crate::control::resolve(self, self.inner.config.version, authority_id, request)
+    }
 
-        let d = device
-            .downcast_ref::<Dl645Device>()
-            .ok_or(DriverError::InvalidEntity(
-                "Device is not a DL/T 645 device in this driver".to_string(),
-            ))?;
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: ng_gateway_sdk::collection::CollectionContext,
+    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        let data = context
+            .run(async {
+                let (device, data_points) = items.first().ok_or(DriverError::ValidationError(
+                    "collect_data called with empty items".to_string(),
+                ))?;
+                if items.len() != 1 {
+                    return Err(DriverError::ConfigurationError(
+                        "DL/T 645 driver does not support grouped collection".to_string(),
+                    ));
+                }
 
-        let version = self.inner.config.version;
-        let device_id = d.id;
-        let device_name = d.device_name.clone();
+                let d = device
+                    .downcast_ref::<Dl645Device>()
+                    .ok_or(DriverError::InvalidEntity(
+                        "Device is not a DL/T 645 device in this driver".to_string(),
+                    ))?;
 
-        let concrete_points = data_points
-            .iter()
-            .filter_map(|p| Arc::clone(p).downcast_arc::<Dl645Point>().ok())
-            .collect::<Vec<_>>();
-        if concrete_points.is_empty() {
-            return Ok(Vec::new());
-        }
+                let session = self.load_session()?;
+                let device_id = d.id;
+                let device_name = d.device_name.clone();
 
-        let mut result = Vec::with_capacity(concrete_points.len());
+                let mut concrete_points = data_points
+                    .iter()
+                    .map(|point| {
+                        Arc::clone(point).downcast_arc::<Dl645Point>().map_err(|_| {
+                            DriverError::InvalidEntity(
+                                "Collection contains a non-DL/T645 point".into(),
+                            )
+                        })
+                    })
+                    .collect::<DriverResult<Vec<_>>>()?;
+                if concrete_points.is_empty() {
+                    return Ok(Vec::new());
+                }
 
-        for point in concrete_points.iter() {
-            let timeout_ms = self.inner.connection_policy.read_timeout_ms;
-            let timeout = Duration::from_millis(timeout_ms.max(1));
-            let di = point.di;
-            let address = d.address;
+                concrete_points.sort_by_key(|point| point.di);
+                let mut result = Vec::with_capacity(concrete_points.len());
 
-            let op_res = self
-                .run_op(timeout, "read_data", move |session| async move {
-                    let logical = session
-                        .read_data(
-                            ReadDataParams {
-                                version,
-                                address,
-                                di,
-                            },
-                            timeout,
-                            8,
-                        )
-                        .await?;
+                for points in concrete_points.chunk_by(|left, right| left.di == right.di) {
+                    let timeout_ms = self.inner.connection_policy.read_timeout_ms;
+                    let timeout = context.timeout(Duration::from_millis(timeout_ms.max(1)))?;
+                    let di = points[0].di;
+                    let address = d.address;
 
-                    match logical.frames.last() {
-                        Some(last) => Ok(Dl645TypedFrame {
-                            address: logical.address,
-                            control: last.control,
-                            body: Dl645Body::Raw(Bytes::from(logical.payload)),
-                        }),
-                        None => Err(ProtocolError::Semantic(
-                            "DL/T 645 logical response contained no frames".to_string(),
-                        )),
-                    }
-                })
-                .await;
+                    let deadline = (Instant::now() + timeout).min(context.deadline());
+                    let op_res = session
+                        .read(address, Di(di), deadline, context.cancellation().clone())
+                        .await;
 
-            match op_res {
-                Ok(resp) => {
-                    let value = match Dl645Codec::decode_point_value(version, point, &resp) {
-                        Ok(v) => v,
+                    match op_res {
+                        Ok(resp) => {
+                            for point in points {
+                                let value =
+                                    match Dl645ValueCodec::decode_point_value(point, &resp.data) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                device_id,
+                                                point = %point.key,
+                                                error = %e,
+                                                "DL/T 645 decode value error"
+                                            );
+                                            continue;
+                                        }
+                                    };
+
+                                match point.r#type {
+                                    DataPointType::Telemetry => {
+                                        let data = TelemetryData::new(
+                                            device_id,
+                                            device_name.clone(),
+                                            vec![PointSample::observed(
+                                                point.id,
+                                                Arc::<str>::from(point.key.as_str()),
+                                                value,
+                                                resp.received_at,
+                                            )],
+                                        );
+                                        result.push(NorthwardData::Telemetry(data));
+                                    }
+                                    DataPointType::Attribute => {
+                                        let data = AttributeData::new_client_attributes(
+                                            device_id,
+                                            device_name.clone(),
+                                            vec![PointSample::observed(
+                                                point.id,
+                                                Arc::<str>::from(point.key.as_str()),
+                                                value,
+                                                resp.received_at,
+                                            )],
+                                        );
+                                        result.push(NorthwardData::Attributes(data));
+                                    }
+                                }
+                            }
+                        }
                         Err(e) => {
+                            self.on_bus_error(&e);
                             tracing::warn!(
                                 device_id,
-                                point = %point.key,
+                                di,
                                 error = %e,
-                                "DL/T 645 decode value error"
+                                "DL/T 645 request error"
                             );
-                            continue;
-                        }
-                    };
-
-                    match point.r#type {
-                        DataPointType::Telemetry => {
-                            let data = TelemetryData::new(
-                                device_id,
-                                device_name.clone(),
-                                vec![PointValue {
-                                    point_id: point.id,
-                                    point_key: Arc::<str>::from(point.key.as_str()),
-                                    value,
-                                    ts: None,
-                                }],
-                            );
-                            result.push(NorthwardData::Telemetry(data));
-                        }
-                        DataPointType::Attribute => {
-                            let data = AttributeData::new_client_attributes(
-                                device_id,
-                                device_name.clone(),
-                                vec![PointValue {
-                                    point_id: point.id,
-                                    point_key: Arc::<str>::from(point.key.as_str()),
-                                    value,
-                                    ts: None,
-                                }],
-                            );
-                            result.push(NorthwardData::Attributes(data));
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        device_id,
-                        point = %point.key,
-                        error = %e,
-                        "DL/T 645 request error"
-                    );
-                }
-            }
-        }
 
-        Ok(result)
+                Ok(result)
+            })
+            .await?;
+        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
     }
 
     async fn execute_action(
@@ -618,81 +381,50 @@ impl SouthwardHandle for Dl645Handle {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult> {
-        let d = device
-            .downcast_ref::<Dl645Device>()
-            .ok_or(DriverError::InvalidEntity(
-                "Device is not a DL/T 645 device in this driver".to_string(),
-            ))?;
-        let action = action
-            .downcast_ref::<Dl645Action>()
-            .ok_or(DriverError::InvalidEntity(
-                "Action is not a DL/T 645 action in this driver".to_string(),
-            ))?;
-
-        let resolved = downcast_parameters::<Dl645Parameter>(parameters)?;
-
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-        let version = self.inner.config.version;
-        let address = d.address;
-
-        let security_params = d.security_params()?;
-
-        for (param, value) in resolved.iter() {
-            match param.function_code {
-                Dl645FunctionCode::WriteData => {
-                    self.handle_write_data(
-                        security_params,
-                        param,
-                        value,
-                        address,
-                        version,
-                        timeout,
-                    )
-                    .await?;
-                }
-                Dl645FunctionCode::WriteAddress => {
-                    self.handle_write_address(value, address).await?;
-                }
-                Dl645FunctionCode::BroadcastTimeSync => {
-                    self.handle_broadcast_time_sync(value).await?;
-                }
-                Dl645FunctionCode::UpdateBaudRate => {
-                    self.handle_update_baud_rate(value, address, version)
-                        .await?;
-                }
-                Dl645FunctionCode::Freeze => {
-                    self.handle_freeze(value, address, version).await?;
-                }
-                Dl645FunctionCode::ClearMaxDemand => {
-                    self.handle_clear_max_demand(security_params, address, version)
-                        .await?;
-                }
-                Dl645FunctionCode::ClearMeter => {
-                    self.handle_clear_meter(security_params, address, version)
-                        .await?;
-                }
-                Dl645FunctionCode::ClearEvents => {
-                    self.handle_clear_events(value, security_params, address, version)
-                        .await?;
-                }
-                other => {
-                    return Err(DriverError::ConfigurationError(format!(
-                        "DL/T 645 execute_action unsupported function code: {:?}",
-                        other
-                    )));
-                }
-            }
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let authorization = context.target();
+        if authorization.channel_id != self.inner.id
+            || authorization.device_id != device.id()
+            || device.channel_id() != self.inner.id
+        {
+            return Err(DriverError::InvalidStateError(
+                "Control context does not own this driver/device route".into(),
+            ));
+        }
+        let actual = self.resolve_control_binding(
+            authorization.binding.authority_id,
+            ng_gateway_sdk::control::ControlBindingRequest::Action {
+                device: device.as_ref(),
+                action: action.as_ref(),
+                parameters: &parameters,
+            },
+        )?;
+        if !authorization.binding.covers(&actual) {
+            return Err(DriverError::InvalidStateError(
+                "Control authorization does not cover the current physical write plan".into(),
+            ));
         }
 
-        Ok(ExecuteResult {
-            outcome: ExecuteOutcome::Completed,
-            payload: Some(json!({
-                "status": "ok",
-                "action": action.name,
-            })),
-        })
+        let device = device
+            .downcast_ref::<Dl645Device>()
+            .ok_or_else(|| DriverError::InvalidEntity("Device is not DL/T645".into()))?;
+        action
+            .downcast_ref::<Dl645Action>()
+            .ok_or_else(|| DriverError::InvalidEntity("Action is not DL/T645".into()))?;
+        let parameters = downcast_parameters::<Dl645Parameter>(parameters)?;
+        if parameters.is_empty() {
+            return Err(DriverError::ValidationError(
+                "DL/T645 action has no parameters".into(),
+            ));
+        }
+        let security = device.security_params()?;
+        let mut requests = Vec::with_capacity(parameters.len());
+        for (parameter, value) in &parameters {
+            requests.push(self.prepare_control(parameter, value, device.address, security)?);
+        }
+        self.dispatch_controls(requests, context, ControlSendPhase::Action)
+            .await
     }
 
     async fn write_point(
@@ -700,34 +432,42 @@ impl SouthwardHandle for Dl645Handle {
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult> {
-        let d = device
-            .downcast_ref::<Dl645Device>()
-            .ok_or(DriverError::InvalidEntity(
-                "Device is not a DL/T 645 device in this driver".to_string(),
-            ))?;
-        let point = point
-            .downcast_ref::<Dl645Point>()
-            .ok_or(DriverError::InvalidEntity(
-                "Point is not a DL/T 645 point in this driver".to_string(),
-            ))?;
-
-        if !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite) {
-            return Err(DriverError::ValidationError(
-                "point is not writeable".to_string(),
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let authorization = context.target();
+        if authorization.channel_id != self.inner.id
+            || authorization.device_id != device.id()
+            || device.channel_id() != self.inner.id
+        {
+            return Err(DriverError::InvalidStateError(
+                "Control context does not own this driver/device route".into(),
+            ));
+        }
+        let actual = self.resolve_control_binding(
+            authorization.binding.authority_id,
+            ng_gateway_sdk::control::ControlBindingRequest::Point {
+                device: device.as_ref(),
+                point: point.as_ref(),
+                value,
+            },
+        )?;
+        if !authorization.binding.covers(&actual) {
+            return Err(DriverError::InvalidStateError(
+                "Control authorization does not cover the current physical write plan".into(),
             ));
         }
 
-        let timeout_ms = timeout_ms
-            .unwrap_or(self.inner.connection_policy.write_timeout_ms)
-            .max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-        let version = self.inner.config.version;
-        let address = d.address;
-        let security_params = d.security_params()?;
-
-        // Per design: write_point is fixed to WriteData(DI).
+        let d = device
+            .downcast_ref::<Dl645Device>()
+            .ok_or_else(|| DriverError::InvalidEntity("Device is not DL/T645".into()))?;
+        let point = point
+            .downcast_ref::<Dl645Point>()
+            .ok_or_else(|| DriverError::InvalidEntity("Point is not DL/T645".into()))?;
+        if !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite) {
+            return Err(DriverError::ValidationError(
+                "point is not writeable".into(),
+            ));
+        }
         let param = Dl645Parameter {
             name: point.name.clone(),
             key: point.key.clone(),
@@ -737,21 +477,14 @@ impl SouthwardHandle for Dl645Handle {
             max_value: point.max_value,
             min_value: point.min_value,
             decimals: point.decimals,
+            bcd_bytes: point.bcd_bytes,
+            bcd_signed: point.bcd_signed,
             function_code: Dl645FunctionCode::WriteData,
             di: Some(point.di),
             transform: point.transform,
         };
-
-        self.handle_write_data(security_params, &param, value, address, version, timeout)
-            .await?;
-
-        Ok(WriteResult {
-            outcome: WriteOutcome::Applied,
-            applied_value: Some(value.clone()),
-        })
-    }
-
-    async fn apply_runtime_delta(&self, _delta: RuntimeDelta) -> DriverResult<()> {
-        Ok(())
+        let request = self.prepare_control(&param, value, d.address, d.security_params()?)?;
+        self.dispatch_controls(vec![request], context, ControlSendPhase::ParameterWrite)
+            .await
     }
 }

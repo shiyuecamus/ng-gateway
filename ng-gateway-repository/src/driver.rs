@@ -1,7 +1,14 @@
-use crate::get_db_connection;
+use crate::{
+    control_authority::ControlAuthorityRepository, control_operation::ControlError,
+    get_db_connection,
+};
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{DriverInfo, DriverPageParams, PageResult},
+    domain::{
+        control::ControlCapacity,
+        driver::{DriverArtifactIdentity, DriverArtifactIdentityError},
+        prelude::{DriverInfo, DriverPageParams, PageResult},
+    },
     entities::driver::{
         ActiveModel as DriverActiveModel, Column as DriverColumn, Entity as Driver,
         Model as DriverModel,
@@ -9,8 +16,8 @@ use ng_gateway_models::{
     enums::common::{OsArch, OsType},
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QueryTrait,
+    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
+    EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
 };
 
 /// Repository for driver operations
@@ -31,33 +38,67 @@ impl DriverRepository {
         }
     }
 
-    /// Update existing driver
-    pub async fn update<C>(driver: DriverActiveModel, db: Option<&C>) -> StorageResult<DriverModel>
-    where
-        C: ConnectionTrait,
-    {
-        match db {
-            Some(conn) => Ok(driver.update(conn).await?),
-            None => {
-                let conn = get_db_connection().await?;
-                Ok(driver.update(&conn).await?)
-            }
-        }
+    /// Update within the lifecycle owner's transaction, freezing every physical alias.
+    pub async fn update(
+        driver: DriverActiveModel,
+        transaction: &DatabaseTransaction,
+        limits: &ControlCapacity,
+    ) -> Result<DriverModel, DriverMutationError> {
+        let id = match &driver.id {
+            ActiveValue::Set(id) | ActiveValue::Unchanged(id) => *id,
+            ActiveValue::NotSet => return Err(DriverMutationError::MissingId),
+        };
+        let routes = ControlAuthorityRepository::guard_driver_mutation(transaction, id).await?;
+        let previous = Driver::find_by_id(id)
+            .one(transaction)
+            .await?
+            .ok_or(DriverMutationError::NotFound(id))?;
+        let artifact = DriverArtifactIdentity {
+            checksum: changed_value(&driver.checksum, &previous.checksum).clone(),
+            driver_type: changed_value(&driver.driver_type, &previous.driver_type).clone(),
+            version: changed_value(&driver.version, &previous.version).clone(),
+            boot_contract: changed_value(&driver.boot_contract, &previous.boot_contract).clone(),
+            sdk_version: changed_value(&driver.sdk_version, &previous.sdk_version).clone(),
+            os_type: *changed_value(&driver.os_type, &previous.os_type),
+            os_arch: *changed_value(&driver.os_arch, &previous.os_arch),
+            size: *changed_value(&driver.size, &previous.size),
+        };
+        artifact.validate()?;
+        let updated = driver.update(transaction).await?;
+        ControlAuthorityRepository::invalidate_changed_configuration_routes(
+            transaction,
+            &routes,
+            "system:driver-lifecycle",
+            limits,
+        )
+        .await?;
+        Ok(updated)
     }
 
-    /// Delete driver by ID
-    pub async fn delete<C>(id: i32, db: Option<&C>) -> StorageResult<()>
-    where
-        C: ConnectionTrait,
-    {
-        match db {
-            Some(conn) => {
-                Driver::delete_by_id(id).exec(conn).await?;
-            }
-            None => {
-                let conn = get_db_connection().await?;
-                Driver::delete_by_id(id).exec(&conn).await?;
-            }
+    /// Deletion cannot race a channel association or erase an unresolved physical route.
+    /// File/library lifecycle remains the caller's responsibility outside this DB transaction.
+    pub async fn delete(
+        id: i32,
+        transaction: &DatabaseTransaction,
+    ) -> Result<(), DriverMutationError> {
+        ControlAuthorityRepository::guard_driver_mutation(transaction, id).await?;
+        if Driver::find_by_id(id).one(transaction).await?.is_none() {
+            return Err(DriverMutationError::NotFound(id));
+        }
+        if ng_gateway_models::entities::channel::Entity::find()
+            .select_only()
+            .column(ng_gateway_models::entities::channel::Column::Id)
+            .filter(ng_gateway_models::entities::channel::Column::DriverId.eq(id))
+            .into_tuple::<i32>()
+            .one(transaction)
+            .await?
+            .is_some()
+        {
+            return Err(DriverMutationError::InUse(id));
+        }
+        let deleted = Driver::delete_by_id(id).exec(transaction).await?;
+        if deleted.rows_affected != 1 {
+            return Err(DriverMutationError::NotFound(id));
         }
         Ok(())
     }
@@ -108,9 +149,11 @@ impl DriverRepository {
     }
 
     /// Find driver by ID
-    pub async fn find_by_id(id: i32) -> StorageResult<Option<DriverModel>> {
-        let db = get_db_connection().await?;
-        Ok(Driver::find_by_id(id).one(&db).await?)
+    pub async fn find_by_id<C: ConnectionTrait>(
+        db: &C,
+        id: i32,
+    ) -> StorageResult<Option<DriverModel>> {
+        Ok(Driver::find_by_id(id).one(db).await?)
     }
 
     /// Find driver info by ID (partial projection)
@@ -224,5 +267,44 @@ impl DriverRepository {
     pub async fn exists_by_id(id: i32) -> StorageResult<bool> {
         let db = get_db_connection().await?;
         Ok(Driver::find_by_id(id).count(&db).await? > 0)
+    }
+}
+
+/// Physical-control conflicts remain typed rather than inferred from SQLite error text.
+#[derive(Debug, thiserror::Error)]
+pub enum DriverMutationError {
+    #[error(transparent)]
+    Database(#[from] DbErr),
+    #[error(transparent)]
+    Control(#[from] ControlError),
+    #[error(transparent)]
+    Artifact(#[from] DriverArtifactIdentityError),
+    #[error("driver mutation requires an explicit persisted id")]
+    MissingId,
+    #[error("driver {0} does not exist")]
+    NotFound(i32),
+    #[error("driver {0} still has configured channels")]
+    InUse(i32),
+}
+
+impl From<DriverMutationError> for ng_gateway_error::NGError {
+    fn from(error: DriverMutationError) -> Self {
+        match error {
+            DriverMutationError::Control(error) => error.into(),
+            DriverMutationError::InUse(_) => Self::ConfigurationConflict(error.to_string()),
+            DriverMutationError::Database(error) => error.into(),
+            error => Self::ConfigurationError(error.to_string()),
+        }
+    }
+}
+
+/// Only Set fields participate in SeaORM UPDATE; Unchanged and NotSet keep stored identity.
+fn changed_value<'a, T>(proposed: &'a ActiveValue<T>, stored: &'a T) -> &'a T
+where
+    T: Into<sea_orm::Value>,
+{
+    match proposed {
+        ActiveValue::Set(value) => value,
+        _ => stored,
     }
 }

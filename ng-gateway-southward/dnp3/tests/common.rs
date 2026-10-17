@@ -1,11 +1,18 @@
 use ng_driver_dnp3::types::{
-    Dnp3Action, Dnp3Channel, Dnp3ChannelConfig, Dnp3CommandType, Dnp3Connection, Dnp3Device,
-    Dnp3Parameter, Dnp3Point, Dnp3PointGroup,
+    Dnp3Action, Dnp3Channel, Dnp3ChannelConfig, Dnp3CommandType, Dnp3Connection, Dnp3ControlMode,
+    Dnp3Device, Dnp3Parameter, Dnp3Point, Dnp3PointGroup,
 };
 use ng_gateway_sdk::{
-    supervision::NoopObserverFactory, AccessMode, CollectionType, ConnectionPolicy, DataPointType,
-    DataType, NoopSouthwardTransportMeter, NorthwardData, NorthwardPublisher, ReportType,
-    RuntimeChannel, RuntimeDevice, RuntimePoint, SouthwardInitContext, Status, Transform,
+    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress},
+    northward::NorthwardData,
+    southward::{
+        model::{ConnectionPolicy, SouthwardInitContext},
+        transport::noop::NoopSouthwardTransportMeter,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::observer::NoopObserverFactory,
+    transform::Transform,
 };
 use std::{
     collections::HashMap,
@@ -22,25 +29,25 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     match m.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
-            tracing::error!("CapturingPublisher mutex poisoned; recovering inner value");
+            tracing::error!("CapturingIngress mutex poisoned; recovering inner value");
             poisoned.into_inner()
         }
     }
 }
 
-/// A publisher that captures received data for verification.
+/// A ingress that captures received data for verification.
 #[derive(Debug)]
-pub struct CapturingPublisher {
+pub struct CapturingIngress {
     pub received_data: Arc<Mutex<Vec<NorthwardData>>>,
 }
 
-impl Default for CapturingPublisher {
+impl Default for CapturingIngress {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CapturingPublisher {
+impl CapturingIngress {
     pub fn new() -> Self {
         Self {
             received_data: Arc::new(Mutex::new(Vec::new())),
@@ -58,10 +65,61 @@ impl CapturingPublisher {
     }
 }
 
-impl NorthwardPublisher for CapturingPublisher {
-    fn try_publish(&self, data: Arc<NorthwardData>) -> ng_gateway_sdk::NorthwardResult<()> {
-        lock_unpoisoned(&self.received_data).push((*data).clone());
-        Ok(())
+impl SampleIngress for CapturingIngress {
+    fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+        // This observation-only fixture has no authoritative withdrawal owner.
+        Err(IngressError::RetirementUnconfirmed)
+    }
+
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
+        Ok(IngressGeneration {
+            config_epoch: 1,
+            session_epoch: 1,
+        })
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        data: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
+        lock_unpoisoned(&self.received_data).extend(data.iter().cloned());
+        Ok(IngressReceipt {
+            accepted_samples: 0,
+            changed_samples: 0,
+        })
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: std::time::Instant,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+        let mut recorded = lock_unpoisoned(&self.received_data);
+        let admitted_at = std::time::Instant::now();
+        if admitted_at >= deadline {
+            return Err(IngressError::AdmissionExpired);
+        }
+        recorded.extend_from_slice(data);
+        Ok(ng_gateway_sdk::ingress::TimedIngressReceipt {
+            receipt: IngressReceipt {
+                accepted_samples: data
+                    .iter()
+                    .map(|item| match item {
+                        NorthwardData::Telemetry(data) => data.values.len(),
+                        _ => 0,
+                    })
+                    .sum(),
+                changed_samples: 0,
+            },
+            admitted_at,
+        })
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
 }
 
@@ -95,6 +153,11 @@ pub fn build_test_topology(
         response_timeout_ms: 5000,
         integrity_scan_interval_ms: 10000,
         event_scan_interval_ms: 1000,
+        max_points: 4096,
+        max_read_fragments: 64,
+        max_read_bytes: 1024 * 1024,
+        max_fragment_objects: 16384,
+        max_fragment_bytes: 4 * 1024 * 1024,
     };
 
     let channel = Dnp3Channel {
@@ -136,6 +199,7 @@ pub fn build_test_topology(
             transform: Transform::default(),
             group: Dnp3PointGroup::BinaryInput,
             index: 0,
+            control_mode: None,
         },
         Dnp3Point {
             id: 2,
@@ -151,6 +215,7 @@ pub fn build_test_topology(
             transform: Transform::default(),
             group: Dnp3PointGroup::AnalogInput,
             index: 0,
+            control_mode: None,
         },
         Dnp3Point {
             id: 3,
@@ -167,6 +232,7 @@ pub fn build_test_topology(
             transform: Transform::default(),
             group: Dnp3PointGroup::OctetString,
             index: 0,
+            control_mode: None,
         },
     ];
 
@@ -181,10 +247,10 @@ pub fn build_test_actions(device_id: i32) -> Vec<Dnp3Action> {
             device_id,
             name: "Control Relay 0".to_string(),
             command: "control_relay".to_string(),
-            input_parameters: vec![Dnp3Parameter {
+            input_parameters: vec![Arc::new(Dnp3Parameter {
                 name: "Value".to_string(),
                 key: "value".to_string(),
-                data_type: DataType::Boolean,
+                data_type: DataType::UInt8,
                 required: true,
                 default_value: None,
                 max_value: None,
@@ -192,18 +258,19 @@ pub fn build_test_actions(device_id: i32) -> Vec<Dnp3Action> {
                 transform: Transform::default(),
                 group: Dnp3CommandType::CROB,
                 index: 0,
+                control_mode: Some(Dnp3ControlMode::SelectBeforeOperate),
                 // CROB-only fields. Tests keep them empty so driver defaults are exercised.
                 crob_count: None,
                 crob_on_time_ms: None,
                 crob_off_time_ms: None,
-            }],
+            })],
         },
         Dnp3Action {
             id: 2,
             device_id,
             name: "Analog Output 0".to_string(),
             command: "analog_output".to_string(),
-            input_parameters: vec![Dnp3Parameter {
+            input_parameters: vec![Arc::new(Dnp3Parameter {
                 name: "Value".to_string(),
                 key: "value".to_string(),
                 data_type: DataType::Float32,
@@ -214,11 +281,12 @@ pub fn build_test_actions(device_id: i32) -> Vec<Dnp3Action> {
                 transform: Transform::default(),
                 group: Dnp3CommandType::AnalogOutputCommand,
                 index: 0,
+                control_mode: Some(Dnp3ControlMode::SelectBeforeOperate),
                 // CROB-only fields. Not applicable for analog outputs.
                 crob_count: None,
                 crob_on_time_ms: None,
                 crob_off_time_ms: None,
-            }],
+            })],
         },
     ]
 }
@@ -237,7 +305,7 @@ pub fn build_init_context(
     channel: Dnp3Channel,
     device: Dnp3Device,
     points: Vec<Dnp3Point>,
-    publisher: Arc<dyn NorthwardPublisher>,
+    ingress: Arc<dyn SampleIngress>,
 ) -> InitContextBundle {
     let channel_id = channel.id;
     let device_id = device.id;
@@ -256,10 +324,21 @@ pub fn build_init_context(
     points_by_device.insert(device_id, runtime_points_vec);
 
     let ctx = SouthwardInitContext {
+        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            64 * 1024 * 1024,
+        )),
+        prepared: None,
+        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        ethernet_captures:
+            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
+                16,
+                64 * 1024 * 1024,
+            )
+            .expect("valid test Ethernet interface registry"),
         devices: vec![Arc::clone(&device_arc)],
         points_by_device,
         runtime_channel,
-        publisher,
+        ingress,
         channel_id,
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         observer_factory: Arc::new(NoopObserverFactory),

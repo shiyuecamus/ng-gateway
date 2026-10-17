@@ -37,27 +37,24 @@ use super::{
     SubscriptionCache,
 };
 
-pub use {
-    attributes::{ParsedReadValueId, ParsedWriteValue, ReadNode, WriteNode},
-    build::NodeManagerBuilder,
-    context::{
-        RequestContext, RequestContextInner, TypeTreeForUser, TypeTreeForUserStatic,
-        TypeTreeReadContext,
-    },
-    history::{HistoryNode, HistoryResult, HistoryUpdateDetails, HistoryUpdateNode},
-    method::MethodCall,
-    monitored_items::{MonitoredItemRef, MonitoredItemUpdateRef},
-    node_management::{AddNodeItem, AddReferenceItem, DeleteNodeItem, DeleteReferenceItem},
-    query::{ParsedNodeTypeDescription, ParsedQueryDataDescription, QueryRequest},
-    utils::*,
-    view::{
-        impl_translate_browse_paths_using_browse, AddReferenceResult, BrowseNode, BrowsePathItem,
-        ExternalReference, ExternalReferenceRequest, NodeMetadata, RegisterNodeItem,
-    },
+pub use attributes::{ParsedReadValueId, ParsedWriteValue, ReadNode, WriteNode};
+pub use build::NodeManagerBuilder;
+pub use context::{
+    RequestContext, RequestContextInner, TypeTreeForUser, TypeTreeForUserStatic,
+    TypeTreeReadContext,
+};
+pub use history::{HistoryNode, HistoryResult, HistoryUpdateDetails, HistoryUpdateNode};
+pub use method::MethodCall;
+pub use monitored_items::{MonitoredItemRef, MonitoredItemUpdateRef};
+pub use node_management::{AddNodeItem, AddReferenceItem, DeleteNodeItem, DeleteReferenceItem};
+pub use query::{ParsedNodeTypeDescription, ParsedQueryDataDescription, QueryRequest};
+pub use utils::*;
+pub use view::{
+    impl_translate_browse_paths_using_browse, AddReferenceResult, BrowseNode, BrowsePathItem,
+    ExternalReference, ExternalReferenceRequest, NodeMetadata, RegisterNodeItem,
 };
 
-pub(crate) use context::resolve_external_references;
-pub(crate) use context::DefaultTypeTreeGetter;
+pub(crate) use context::{resolve_external_references, DefaultTypeTreeGetter};
 pub(crate) use history::HistoryReadDetails;
 pub(crate) use query::QueryContinuationPoint;
 pub(crate) use view::{BrowseContinuationPoint, ExternalReferencesContPoint};

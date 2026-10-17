@@ -15,6 +15,17 @@ pub mod relation;
 pub mod role;
 pub mod user;
 
+use sea_orm::sea_query::{ColumnDef, IntoIden};
+
+pub(crate) fn pk_auto<T: IntoIden>(name: T) -> ColumnDef {
+    ColumnDef::new(name)
+        .integer()
+        .not_null()
+        .auto_increment()
+        .primary_key()
+        .take()
+}
+
 #[allow(unused)]
 const INIT_SYSTEM_ORDER: i32 = 0;
 const INIT_MENU_ORDER: i32 = INIT_SYSTEM_ORDER + 1;

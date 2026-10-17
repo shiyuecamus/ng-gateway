@@ -2,10 +2,16 @@ use ng_driver_ethernet_ip::types::{
     EthernetIpChannel, EthernetIpChannelConfig, EthernetIpDevice, EthernetIpPoint,
 };
 use ng_gateway_sdk::{
-    supervision::NoopObserverFactory, AccessMode, CollectionType, ConnectionPolicy,
-    ConnectionState, DataPointType, DataType, NoopSouthwardTransportMeter, NorthwardData,
-    NorthwardPublisher, ReportType, RuntimeChannel, RuntimeDevice, RuntimePoint,
-    SouthwardInitContext, Status, Transform,
+    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress},
+    northward::NorthwardData,
+    southward::{
+        model::{ConnectionPolicy, SouthwardInitContext},
+        transport::noop::NoopSouthwardTransportMeter,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::{observer::NoopObserverFactory, state::ConnectionState},
+    transform::Transform,
 };
 use std::{
     collections::HashMap,
@@ -14,16 +20,49 @@ use std::{
 };
 use tracing::Level;
 
-/// Simple no-op northward publisher used only for testing.
+/// Simple no-op northward ingress used only for testing.
 ///
 /// This implementation discards all published data but ensures that the driver
-/// can be wired with a valid publisher without blocking.
+/// can be wired with a valid ingress without blocking.
 #[derive(Debug)]
-pub struct TestPublisher;
+pub struct TestIngress;
 
-impl NorthwardPublisher for TestPublisher {
-    fn try_publish(&self, _data: Arc<NorthwardData>) -> ng_gateway_sdk::NorthwardResult<()> {
-        Ok(())
+impl SampleIngress for TestIngress {
+    fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+        // This observation-only fixture has no authoritative withdrawal owner.
+        Err(IngressError::RetirementUnconfirmed)
+    }
+
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
+        Ok(IngressGeneration {
+            config_epoch: 1,
+            session_epoch: 1,
+        })
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
+        Ok(IngressReceipt {
+            accepted_samples: 0,
+            changed_samples: 0,
+        })
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+        _: std::time::Instant,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
 }
 
@@ -48,27 +87,15 @@ pub fn init_tracing() {
 /// Build a minimal Ethernet/IP channel, device and points for integration testing.
 ///
 /// Parameters:
-/// - `host/port/slot/timeout_ms`: PLC endpoint and timeouts.
-/// - `tag_names`: tag names to read/write (e.g., `"Program:Main.MyTag"`).
+/// - `channel_config`: complete explicit endpoint, service contract, identity and limits.
+/// - `tags`: exact native wire names and types, without an implicit dynamic cast.
 pub fn build_test_topology(
-    host: String,
-    port: u16,
-    slot: u8,
-    timeout_ms: u64,
-    tag_names: &[String],
+    channel_config: EthernetIpChannelConfig,
+    tags: &[(String, DataType)],
     access_mode: AccessMode,
-) -> (EthernetIpChannel, EthernetIpDevice, Vec<EthernetIpPoint>) {
+) -> ng_gateway_sdk::error::DriverResult<(EthernetIpChannel, EthernetIpDevice, Vec<EthernetIpPoint>)>
+{
     let connection_policy = ConnectionPolicy::default();
-
-    let channel_config = EthernetIpChannelConfig {
-        host,
-        port,
-        slot,
-        timeout: timeout_ms,
-        pool_size: 1,
-        batch_size: 50,
-        max_timeouts: 3,
-    };
 
     let channel = EthernetIpChannel {
         id: 1,
@@ -90,27 +117,28 @@ pub fn build_test_topology(
         status: Status::Enabled,
     };
 
-    let points: Vec<EthernetIpPoint> = tag_names
+    let points: Vec<EthernetIpPoint> = tags
         .iter()
         .enumerate()
-        .map(|(idx, tag)| EthernetIpPoint {
-            id: (idx + 1) as i32,
-            device_id: device.id,
-            name: format!("point_{idx}"),
-            key: tag.clone(),
-            r#type: DataPointType::Telemetry,
-            // The driver converts PLC scalar types to NGValue dynamically; for tests we keep it generic.
-            data_type: DataType::String,
-            access_mode,
-            unit: None,
-            min_value: None,
-            max_value: None,
-            transform: Transform::default(),
-            tag_name: tag.clone(),
+        .map(|(idx, (tag, data_type))| {
+            EthernetIpPoint::try_from(ng_gateway_sdk::southward::model::PointModel {
+                id: (idx + 1) as i32,
+                device_id: device.id,
+                name: format!("point_{idx}"),
+                key: tag.clone(),
+                r#type: DataPointType::Telemetry,
+                data_type: *data_type,
+                access_mode,
+                unit: None,
+                min_value: None,
+                max_value: None,
+                transform: Transform::default(),
+                driver_config: serde_json::json!({"tagName":tag,"addressKind":"scalar"}),
+            })
         })
-        .collect();
+        .collect::<ng_gateway_sdk::error::DriverResult<_>>()?;
 
-    (channel, device, points)
+    Ok((channel, device, points))
 }
 
 /// Bundle type for convenience in integration tests.
@@ -121,11 +149,11 @@ pub type InitContextBundle = (
 );
 
 /// Build a `SouthwardInitContext` and runtime device/points from the test topology.
-pub fn build_init_context(
+pub async fn build_init_context(
     channel: EthernetIpChannel,
     device: EthernetIpDevice,
     points: Vec<EthernetIpPoint>,
-) -> InitContextBundle {
+) -> ng_gateway_sdk::error::DriverResult<InitContextBundle> {
     let channel_id = channel.id;
     let device_id = device.id;
 
@@ -141,17 +169,48 @@ pub fn build_init_context(
     let mut points_by_device: HashMap<i32, Vec<Arc<dyn RuntimePoint>>> = HashMap::new();
     points_by_device.insert(device_id, runtime_points_vec);
 
+    let bytes = <ng_driver_ethernet_ip::connector::EthernetIpConnector as ng_gateway_sdk::supervision::protocol::Connector>::preparation_bytes(runtime_channel.as_ref())?;
+    let capacity = Arc::new(tokio::sync::Semaphore::new(bytes))
+        .try_acquire_many_owned(u32::try_from(bytes).map_err(|_| {
+            ng_gateway_sdk::error::DriverError::ConfigurationError(
+                "fixture capacity overflow".into(),
+            )
+        })?)
+        .map_err(|_| ng_gateway_sdk::error::DriverError::ResourceExhausted {
+            resource: "fixture catalog quota".into(),
+        })?;
+    let resources = <ng_driver_ethernet_ip::connector::EthernetIpConnector as ng_gateway_sdk::supervision::protocol::Connector>::prepare_configuration(
+        ng_gateway_sdk::southward::preparation::Context {
+            channel: Arc::clone(&runtime_channel),
+            originals: Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        }).await?.ok_or_else(|| ng_gateway_sdk::error::DriverError::ConfigurationError("fixture compiler returned no catalog quota".into()))?;
+    let prepared =
+        ng_gateway_sdk::southward::preparation::Prepared::new(resources, Arc::new(capacity));
     let ctx = SouthwardInitContext {
+        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            64 * 1024 * 1024,
+        )),
+        prepared: Some(prepared),
+        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        ethernet_captures:
+            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
+                16,
+                64 * 1024 * 1024,
+            )
+            .expect("valid test Ethernet interface registry"),
         devices: vec![Arc::clone(&device_arc)],
         points_by_device,
         runtime_channel,
-        publisher: Arc::new(TestPublisher),
+        ingress: Arc::new(TestIngress),
         channel_id,
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         observer_factory: Arc::new(NoopObserverFactory),
     };
 
-    (ctx, device_arc, runtime_points)
+    Ok((ctx, device_arc, runtime_points))
 }
 
 /// Wait until connection state becomes `Connected` or timeout.
@@ -180,4 +239,21 @@ pub async fn wait_connected(
             "timeout waiting for Ethernet/IP driver to connect; please check PLC/simulator endpoint"
         )),
     }
+}
+
+/// Load an explicitly supplied manual-device configuration. There is no lab
+/// identity or LAN endpoint fallback. Set NG_EIP_TEST_CHANNEL_CONFIG to the full
+/// channel driver JSON, including controllerProfile and controllerIdentity.
+pub fn manual_channel_config() -> ng_gateway_sdk::error::DriverResult<EthernetIpChannelConfig> {
+    let raw = std::env::var("NG_EIP_TEST_CHANNEL_CONFIG").map_err(|_| {
+        ng_gateway_sdk::error::DriverError::ConfigurationError(
+            "Set NG_EIP_TEST_CHANNEL_CONFIG to a complete explicit manual-device channel JSON"
+                .into(),
+        )
+    })?;
+    serde_json::from_str(&raw).map_err(|error| {
+        ng_gateway_sdk::error::DriverError::ConfigurationError(format!(
+            "Invalid manual-device channel JSON: {error}"
+        ))
+    })
 }

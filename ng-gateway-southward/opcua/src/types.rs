@@ -1,17 +1,21 @@
-use super::codec::OpcUaCodec;
+use super::node_ref::OpcUaNodeRef;
 use ng_gateway_sdk::{
-    AccessMode, CollectionType, ConnectionPolicy, DataPointType, DataType, DriverConfig,
-    DriverError, NGValue, ReportType, RuntimeAction, RuntimeChannel, RuntimeDevice,
-    RuntimeParameter, RuntimePoint, Status, Transform,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::ConnectionPolicy,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    transform::Transform,
 };
 use opcua::{
     client::{IssuedTokenWrapper, Password},
     crypto::{PrivateKey, X509},
-    types::{ByteString, NodeId, StatusCode, Variant},
+    types::{ByteString, NodeId, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
 
 /// OPC UA channel
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,7 +36,7 @@ pub struct OpcUaChannel {
 
 /// OPC UA channel configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpcUaChannelConfig {
     /// Application name
     pub application_name: String,
@@ -46,8 +50,10 @@ pub struct OpcUaChannelConfig {
     pub security_policy: SecurityPolicy,
     /// Security mode
     pub security_mode: SecurityMode,
-    /// Data reading mode
-    pub read_mode: OpcUaReadMode,
+    /// Explicitly pinned server application certificates in PEM form.
+    /// Each secure channel accepts only an exact certificate in this list.
+    #[serde(default)]
+    pub trusted_server_certs: Vec<String>,
     /// Session timeout
     #[serde(default = "OpcUaChannelConfig::default_session_timeout_ms")]
     pub session_timeout: u32,
@@ -60,6 +66,16 @@ pub struct OpcUaChannelConfig {
     /// Batch size for create/modify/delete monitored items
     #[serde(default = "OpcUaChannelConfig::default_subscribe_batch_size")]
     pub subscribe_batch_size: usize,
+    /// Maximum native Read futures driven concurrently by one collection.
+    #[serde(default = "OpcUaChannelConfig::default_max_concurrent_reads")]
+    pub max_concurrent_reads: usize,
+    /// Maximum ordinary native services retained by the current association.
+    /// Publish and secure-channel maintenance have independent admission.
+    #[serde(default = "OpcUaChannelConfig::default_max_pending_service_requests")]
+    pub max_pending_service_requests: NonZeroUsize,
+    /// Maximum native Publish futures retained by this channel's session.
+    #[serde(default = "OpcUaChannelConfig::default_max_pending_publish_requests")]
+    pub max_pending_publish_requests: NonZeroUsize,
     /// Number of consecutive read timeouts before requesting a reconnect.
     ///
     /// A single timeout may be caused by the server processing a complex node;
@@ -70,6 +86,49 @@ pub struct OpcUaChannelConfig {
 }
 
 impl OpcUaChannelConfig {
+    /// Finite adapter policy, independent of optional server operation limits.
+    pub(crate) const MAX_PENDING_SERVICE_REQUESTS: usize = 256;
+
+    /// Bound ordinary services above one Read window and one Session KeepAlive.
+    pub(crate) fn validate(&self) -> DriverResult<()> {
+        if !(1..=64).contains(&self.max_concurrent_reads) {
+            return Err(DriverError::ConfigurationError(
+                "OPC UA maxConcurrentReads must be between 1 and 64".into(),
+            ));
+        }
+        let services = self.max_pending_service_requests.get();
+        if !(2..=Self::MAX_PENDING_SERVICE_REQUESTS).contains(&services) {
+            return Err(DriverError::ConfigurationError(format!(
+                "OPC UA maxPendingServiceRequests must be between 2 and {}",
+                Self::MAX_PENDING_SERVICE_REQUESTS,
+            )));
+        }
+        if services <= self.max_concurrent_reads {
+            return Err(DriverError::ConfigurationError(format!(
+                "OPC UA maxPendingServiceRequests must exceed maxConcurrentReads ({}) to retain Session KeepAlive capacity",
+                self.max_concurrent_reads,
+            )));
+        }
+        if self.max_pending_publish_requests.get() > 64 {
+            return Err(DriverError::ConfigurationError(
+                "OPC UA maxPendingPublishRequests must be between 1 and 64".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn default_max_pending_service_requests() -> NonZeroUsize {
+        opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT
+    }
+
+    fn default_max_pending_publish_requests() -> NonZeroUsize {
+        opcua::client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS
+    }
+
+    fn default_max_concurrent_reads() -> usize {
+        4
+    }
+
     fn default_session_timeout_ms() -> u32 {
         30000
     }
@@ -184,7 +243,7 @@ pub struct OpcUaPoint {
     pub max_value: Option<f64>,
     #[serde(default)]
     pub transform: Transform,
-    pub node_id: String,
+    pub node_id: OpcUaNodeRef,
 }
 
 impl RuntimePoint for OpcUaPoint {
@@ -246,7 +305,7 @@ pub struct OpcUaParameter {
     pub min_value: Option<f64>,
     #[serde(default)]
     pub transform: Transform,
-    pub node_id: String,
+    pub node_id: OpcUaNodeRef,
 }
 
 impl RuntimeParameter for OpcUaParameter {
@@ -266,8 +325,8 @@ impl RuntimeParameter for OpcUaParameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<serde_json::Value> {
-        self.default_value.clone()
+    fn default_value(&self) -> Option<&serde_json::Value> {
+        self.default_value.as_ref()
     }
 
     fn max_value(&self) -> Option<f64> {
@@ -284,14 +343,13 @@ impl RuntimeParameter for OpcUaParameter {
 }
 
 /// OpcUa-specific action
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct OpcUaAction {
     pub id: i32,
     pub device_id: i32,
     pub name: String,
     pub command: String,
-    pub input_parameters: Vec<OpcUaParameter>,
+    pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
 }
 
 impl RuntimeAction for OpcUaAction {
@@ -311,11 +369,8 @@ impl RuntimeAction for OpcUaAction {
         &self.command
     }
 
-    fn input_parameters(&self) -> Vec<Arc<dyn RuntimeParameter>> {
-        self.input_parameters
-            .iter()
-            .map(|p| Arc::new(p.clone()) as Arc<dyn RuntimeParameter>)
-            .collect()
+    fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
+        &self.input_parameters
     }
 }
 
@@ -419,16 +474,6 @@ impl From<SecurityMode> for opcua::types::MessageSecurityMode {
     }
 }
 
-/// OPC UA data reading modes
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
-#[repr(i16)]
-pub enum OpcUaReadMode {
-    /// Use subscriptions for real-time data
-    Subscribe = 0,
-    /// Periodic read requests
-    Read = 1,
-}
-
 /// Metadata for a monitored point used in subscription callbacks.
 #[derive(Debug, Clone)]
 pub(super) struct PointMeta {
@@ -436,22 +481,6 @@ pub(super) struct PointMeta {
     pub device_id: i32,
     /// Full point definition for consistent behavior
     pub point: Arc<OpcUaPoint>,
-}
-
-impl PointMeta {
-    #[inline]
-    pub(super) fn kind(&self) -> DataPointType {
-        self.point.r#type
-    }
-
-    #[inline]
-    pub(super) fn coerce(&self, variant: &Variant) -> Option<NGValue> {
-        OpcUaCodec::coerce_variant_value(
-            variant,
-            self.point.logical_data_type(),
-            &self.point.transform,
-        )
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -463,9 +492,7 @@ pub(super) struct DeviceMeta {
 /// Immutable snapshot for zero-lock publishing path
 #[derive(Debug, Clone, Default)]
 pub(super) struct PointSnapshot {
-    pub node_to_meta: HashMap<NodeId, PointMeta>,
-    pub point_id_to_node: HashMap<i32, NodeId>,
-    pub device_to_nodes: HashMap<i32, Vec<NodeId>>,
+    pub node_to_meta: HashMap<NodeId, Vec<PointMeta>>,
     /// Device metadata mapping for dynamic lookup at publish time
     pub devices: HashMap<i32, DeviceMeta>,
 }

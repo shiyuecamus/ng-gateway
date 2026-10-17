@@ -1,10 +1,11 @@
+use super::pk_auto;
 use crate::{
     enums::common::Status,
     initializer::{InitContext, NGInitializer},
 };
 use ng_gateway_macros::UnseedableInitializer;
+use sea_orm::sea_query::*;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, UnseedableInitializer)]
 #[unseedable(meta(
@@ -24,12 +25,16 @@ pub enum App {
     Status,
     CreatedAt,
     UpdatedAt,
+    DesiredRevision,
+    AppliedRevision,
+    ConfigurationState,
+    ActivationError,
+    ConfigurationUpdatedAt,
 }
 
 fn create_app_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(App::Table)
-        .if_not_exists()
         .col(pk_auto(App::Id))
         .col(
             ColumnDef::new(App::PluginId)
@@ -84,6 +89,48 @@ fn create_app_table(_: DatabaseBackend) -> TableCreateStatement {
                 .timestamp()
                 .default(Expr::current_timestamp())
                 .comment("更新时间"),
+        )
+        .col(
+            ColumnDef::new(App::DesiredRevision)
+                .big_integer()
+                .not_null()
+                .default(1)
+                .check(Expr::col(App::DesiredRevision).gt(0)),
+        )
+        .col(
+            ColumnDef::new(App::AppliedRevision).big_integer().check(
+                Expr::col(App::AppliedRevision)
+                    .is_null()
+                    .or(Expr::col(App::AppliedRevision)
+                        .gt(0)
+                        .and(Expr::col(App::AppliedRevision).lte(Expr::col(App::DesiredRevision)))),
+            ),
+        )
+        .col(
+            ColumnDef::new(App::ConfigurationState)
+                .string()
+                .not_null()
+                .default("pending")
+                .check(Expr::col(App::ConfigurationState).is_in([
+                    "pending",
+                    "activating",
+                    "active",
+                    "disabled",
+                    "failed",
+                ])),
+        )
+        .col(
+            ColumnDef::new(App::ActivationError).string().check(
+                Expr::col(App::ActivationError)
+                    .is_null()
+                    .or(Expr::cust("length(CAST(activation_error AS BLOB)) <= 4096")),
+            ),
+        )
+        .col(
+            ColumnDef::new(App::ConfigurationUpdatedAt)
+                .timestamp()
+                .not_null()
+                .default(Expr::current_timestamp()),
         )
         .to_owned()
 }

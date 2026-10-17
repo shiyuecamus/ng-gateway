@@ -10,12 +10,14 @@ rust-version = { workspace = true }
 workspace = true
 [dependencies.ng-gateway-models]
 workspace = true
-
-
-# ORM and Migrations
-[dependencies.sea-orm]
+[dependencies.ng-gateway-sdk]
 workspace = true
-[dependencies.sea-orm-migration]
+[dependencies.rand]
+workspace = true
+
+
+# ORM
+[dependencies.sea-orm]
 workspace = true
 
 # Logging
@@ -52,4 +54,7 @@ workspace = true
 
 # In-memory cache
 [dependencies.moka]
+workspace = true
+
+[dev-dependencies.tempfile]
 workspace = true

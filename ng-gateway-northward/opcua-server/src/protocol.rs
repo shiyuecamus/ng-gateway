@@ -42,7 +42,11 @@
 //! - all entries parse cleanly
 //! - the canonical `host:port/path` triplet is unique across the list
 
-use ng_gateway_sdk::{AccessMode, DataPointType, DataType, NorthwardError, PointMeta};
+use ng_gateway_sdk::{
+    error::NorthwardError,
+    northward::model::PointMeta,
+    southward::types::{AccessMode, DataPointType, DataType},
+};
 use opcua::types::NodeId;
 use std::collections::HashSet;
 use url::Url;
@@ -95,6 +99,7 @@ pub fn opcua_data_type_name(data_type: DataType) -> &'static str {
         DataType::Int32 => INT32,
         DataType::UInt32 => UINT32,
         DataType::Int64 => INT64,
+        DataType::Int128 => STRING,
         DataType::UInt64 => UINT64,
         DataType::Float32 => FLOAT,
         DataType::Float64 => DOUBLE,
@@ -145,6 +150,7 @@ pub fn data_type_label(data_type: DataType) -> &'static str {
         DataType::Int32 => "int32",
         DataType::UInt32 => "uint32",
         DataType::Int64 => "int64",
+        DataType::Int128 => "int128",
         DataType::UInt64 => "uint64",
         DataType::Float32 => "float32",
         DataType::Float64 => "float64",

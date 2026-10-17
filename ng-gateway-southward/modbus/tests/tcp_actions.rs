@@ -1,16 +1,27 @@
 mod common;
+#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
+mod control_context;
+#[path = "support/manual_settings.rs"]
+mod manual_settings;
 
-use common::{
-    build_init_context, build_modbus_tcp_topology, init_tracing, TestPointConfig, SLAVE_ID,
-    SLAVE_IP, SLAVE_PORT,
-};
+use common::{build_init_context, build_modbus_tcp_topology, init_tracing, TestPointConfig};
+use manual_settings::{SLAVE_ID, SLAVE_IP, SLAVE_PORT};
 use ng_driver_modbus::{
+    connector::ModbusConnector,
     types::{ModbusAction, ModbusFunctionCode, ModbusParameter},
-    ModbusConnector,
 };
 use ng_gateway_sdk::{
-    supervision::{Connector, SupervisorLoop, SupervisorParams},
-    AccessMode, DataType, Driver, NGValue, RuntimeAction, SupervisedDriver, Transform,
+    southward::{
+        supervised::SupervisedDriver,
+        types::{AccessMode, DataType},
+        Driver, RuntimeAction,
+    },
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
+    transform::Transform,
+    value::NGValue,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -32,7 +43,7 @@ fn get_test_action(device_id: i32) -> ModbusAction {
         device_id,
         name: "write_hr0".to_string(),
         command: "write".to_string(),
-        input_parameters: vec![ModbusParameter {
+        input_parameters: vec![Arc::new(ModbusParameter {
             name: "value".to_string(),
             key: "value".to_string(),
             data_type: DataType::UInt16,
@@ -44,7 +55,7 @@ fn get_test_action(device_id: i32) -> ModbusAction {
             function_code: ModbusFunctionCode::WriteSingleRegister,
             address: 0,
             quantity: 1,
-        }],
+        })],
     }
 }
 
@@ -65,6 +76,7 @@ async fn test_modbus_tcp_actions() {
     let (ctx, device_arc, _runtime_points) = build_init_context(channel, device, points);
 
     // 3. 创建驱动实例
+    let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <ModbusConnector as Connector>::new(ctx)
         .await
         .unwrap_or_else(|e| panic!("Failed to create ModbusConnector: {e}"));
@@ -72,6 +84,7 @@ async fn test_modbus_tcp_actions() {
         connector,
         SupervisorParams::default(),
         tracing::Span::current(),
+        Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<ModbusConnector> = SupervisedDriver::new(loop_);
 
@@ -117,11 +130,23 @@ async fn test_modbus_tcp_actions() {
 
     let params = vec![(Arc::clone(&action_param_def[0]), param_value)];
 
+    let binding = driver
+        .resolve_control_binding(
+            control_context::authority_id(),
+            ng_gateway_sdk::control::ControlBindingRequest::Action {
+                device: device_arc.as_ref(),
+                action: test_action.as_ref(),
+                parameters: &params,
+            },
+        )
+        .expect("valid Modbus action has a complete physical binding");
+
     match driver
         .execute_action(
             Arc::clone(&device_arc),
             Arc::clone(&test_action) as Arc<dyn RuntimeAction>,
             params,
+            control_context::context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
         )
         .await
     {

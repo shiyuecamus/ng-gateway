@@ -6,17 +6,19 @@
 //!
 //! # Performance & safety
 //! - Called on **control-plane** transitions only (low frequency).
-//! - MUST be non-blocking: uses `try_send` for event emission.
-//! - Avoids allocations on hot paths; minor allocations are acceptable here.
+//! - Performs bounded synchronous memory updates and no blocking I/O.
+//! - Coalesced wake-ups refer consumers to authoritative state.
 
-use super::{bus::SouthwardDataBus, index::RuntimeIndex};
+use super::ingress::ChannelSampleIngress;
 use crate::observer::{CompositeObserver, CoreObserverFactory};
 use chrono::Utc;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
 use ng_gateway_sdk::{
-    supervision::{Observer, ObserverFactory, RetryBudgetSnapshot, SouthwardObserverLabels},
-    ConnectionState, DeviceConnectedData, DeviceDisconnectedData, NorthwardData, Phase,
-    SouthwardTransportMeter,
+    southward::transport::SouthwardTransportMeter,
+    supervision::{
+        observer::{Observer, ObserverFactory, SouthwardObserverLabels},
+        state::{ConnectionState, Phase, RetryBudgetSnapshot},
+    },
 };
 use std::{
     sync::{
@@ -60,8 +62,7 @@ pub(crate) struct SouthwardChannelObserverFactory {
     channel_id: i32,
     prom: Arc<SouthwardChannelMetricHandles>,
     metrics_hub: Arc<NGMetricsHub>,
-    index: Arc<RuntimeIndex>,
-    outbound: Arc<SouthwardDataBus>,
+    ingress: Arc<ChannelSampleIngress>,
 }
 
 impl SouthwardChannelObserverFactory {
@@ -70,15 +71,13 @@ impl SouthwardChannelObserverFactory {
         channel_id: i32,
         prom: Arc<SouthwardChannelMetricHandles>,
         metrics_hub: Arc<NGMetricsHub>,
-        index: Arc<RuntimeIndex>,
-        outbound: Arc<SouthwardDataBus>,
+        ingress: Arc<ChannelSampleIngress>,
     ) -> Self {
         Self {
             channel_id,
             prom,
             metrics_hub,
-            index,
-            outbound,
+            ingress,
         }
     }
 }
@@ -97,8 +96,7 @@ impl ObserverFactory for SouthwardChannelObserverFactory {
             channel_id: self.channel_id,
             prom: Arc::clone(&self.prom),
             metrics_hub: Arc::clone(&self.metrics_hub),
-            index: Arc::clone(&self.index),
-            outbound: Arc::clone(&self.outbound),
+            ingress: Arc::clone(&self.ingress),
             last_phase: AtomicU8::new(u8::from(Phase::Disconnected)),
             last_connected: AtomicU8::new(0),
         });
@@ -112,24 +110,21 @@ struct SouthwardChannelObserver {
     channel_id: i32,
     prom: Arc<SouthwardChannelMetricHandles>,
     metrics_hub: Arc<NGMetricsHub>,
-    index: Arc<RuntimeIndex>,
-    outbound: Arc<SouthwardDataBus>,
+    ingress: Arc<ChannelSampleIngress>,
     last_phase: AtomicU8,
     last_connected: AtomicU8,
 }
 
 impl Observer for SouthwardChannelObserver {
     fn on_state(&self, state: &ConnectionState) {
+        if let Err(error) = self.ingress.on_state(state) {
+            tracing::debug!(channel_id = self.channel_id, %error, "Ignoring state from inactive or replaced ingress binding");
+            return;
+        }
         let now = u8::from(state.phase);
         let prev = self.last_phase.swap(now, Ordering::AcqRel);
         if prev == now {
             return;
-        }
-
-        // Update manager snapshot state & activity timestamps (best-effort).
-        if let Some(mut entry) = self.index.channels.get_mut(&self.channel_id) {
-            entry.set_state(Arc::new(state.clone()));
-            entry.touch_activity(Utc::now());
         }
 
         let is_connected = state.is_connected();
@@ -159,58 +154,13 @@ impl Observer for SouthwardChannelObserver {
             self.prom.inc_disconnect();
         }
 
-        // Emit device lifecycle events on boundary transitions.
-        match state.phase {
-            Phase::Connected => {
-                self.emit_device_events(true);
-            }
-            Phase::Disconnected | Phase::Failed => {
-                self.emit_device_events(false);
-            }
-            _ => {}
-        }
+        // Ingress committed the index and freshness under its generation guard.
+        self.ingress.notify();
     }
 
-    fn on_failure(&self, _report: &ng_gateway_sdk::FailureReport) {
-        // Failure counts are handled by phase transitions; keep this as a hook for future use.
+    fn on_failure(&self, _: &ng_gateway_sdk::supervision::state::FailureReport) {
+        // Failure counts are handled by phase transitions.
     }
 
-    fn on_backoff(&self, _delay: Duration, _budget: &RetryBudgetSnapshot) {}
-}
-
-impl SouthwardChannelObserver {
-    #[inline]
-    fn emit_device_events(&self, connected: bool) {
-        let Some(set_ref) = self.index.channel_devices.get(&self.channel_id) else {
-            return;
-        };
-
-        let tx = self.outbound.sender();
-        for device_id in set_ref.iter().copied() {
-            let Some(dev) = self.index.devices.get(&device_id) else {
-                continue;
-            };
-            let (device_name, device_type) = (
-                dev.config.device_name().to_string(),
-                dev.config.device_type().to_string(),
-            );
-
-            let event = if connected {
-                NorthwardData::DeviceConnected(DeviceConnectedData {
-                    device_id,
-                    device_name,
-                    device_type,
-                })
-            } else {
-                NorthwardData::DeviceDisconnected(DeviceDisconnectedData {
-                    device_id,
-                    device_name,
-                    device_type,
-                })
-            };
-
-            // Best-effort, non-blocking.
-            let _ = tx.try_send(Arc::new(event));
-        }
-    }
+    fn on_backoff(&self, _: Duration, _: &RetryBudgetSnapshot) {}
 }

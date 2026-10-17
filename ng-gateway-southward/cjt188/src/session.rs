@@ -7,23 +7,22 @@
 //! Reconnect requests are issued from the data-plane (`Cjt188Handle`) via the
 //! injected `ReconnectHandle`, and the supervisor loop will cancel the attempt.
 
-use super::{handle::Cjt188Handle, protocol::session::Cjt188Session as ProtoSession};
+use super::{bus::Bus, handle::Cjt188Handle};
 use ng_gateway_sdk::{
-    supervision::{RunOutcome, Session, SessionContext},
-    DriverError,
+    error::DriverError,
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use std::sync::Arc;
 
 /// CJ/T 188 attempt session.
 pub struct Cjt188Session {
     handle: Arc<Cjt188Handle>,
-    proto_session: Arc<dyn ProtoSession>,
+    proto_session: Arc<dyn Bus>,
 }
 
 impl Cjt188Session {
     /// Create an attempt session from a connected protocol session.
-    #[inline]
-    pub fn new(handle: Arc<Cjt188Handle>, proto_session: Arc<dyn ProtoSession>) -> Self {
+    pub fn new(handle: Arc<Cjt188Handle>, proto_session: Arc<dyn Bus>) -> Self {
         Self {
             handle,
             proto_session,
@@ -36,7 +35,6 @@ impl Session for Cjt188Session {
     type Handle = Cjt188Handle;
     type Error = DriverError;
 
-    #[inline]
     fn handle(&self) -> &Arc<Self::Handle> {
         &self.handle
     }
@@ -49,11 +47,18 @@ impl Session for Cjt188Session {
         Ok(())
     }
 
-    async fn run(self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        // The supervisor loop will cancel this attempt when reconnect is requested.
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
         ctx.cancel.cancelled().await;
-        self.handle.detach_session();
-        let _ = self.proto_session.close().await;
         Ok(RunOutcome::Disconnected)
+    }
+
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        self.handle.detach_session();
+        self.proto_session
+            .close()
+            .await
+            .map_err(|error| DriverError::ShutdownIncomplete {
+                reason: error.to_string(),
+            })
     }
 }

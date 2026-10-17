@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "domain": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[A-Za-z0-9_]+$"
+    },
+    "item": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[A-Za-z0-9_]+\\$(RP|BR)\\$[A-Za-z0-9_]+$"
+    }
+  },
+  "required": ["domain", "item"],
+  "additionalProperties": false
+}

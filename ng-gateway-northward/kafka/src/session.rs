@@ -6,29 +6,32 @@
 
 use super::{
     config::{
-        KafkaAcks, KafkaCompression, KafkaConnectionConfig, KafkaProducerConfig,
-        KafkaSaslMechanism, KafkaSecurityProtocol,
+        KafkaCompression, KafkaConnectionConfig, KafkaProducerConfig, KafkaSaslMechanism,
+        KafkaSecurityProtocol,
     },
     handle::{KafkaHandle, OutboundPublish},
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use ng_gateway_sdk::{
+    delivery::{DeliveryConfirmation, DeliveryError},
+    error::NorthwardError,
     northward::{
         codec::DecodeError,
         downlink::{decode_event, AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, KeyValue},
+        NorthwardEvent,
     },
-    supervision::{RunOutcome, Session, SessionContext},
-    NorthwardError, NorthwardEvent, RetryController, RetryDecision, RetryPolicy,
+    retry::{RetryController, RetryDecision, RetryPolicy},
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use rdkafka::{
     consumer::{CommitMode, Consumer, StreamConsumer},
     error::KafkaError,
     message::{BorrowedMessage, Header, Headers, OwnedHeaders},
-    producer::{FutureProducer, FutureRecord},
+    producer::{FutureProducer, FutureRecord, Producer, PurgeConfig},
     ClientConfig, Message,
 };
-use std::{collections::HashMap, str, sync::Arc};
+use std::{collections::HashMap, str, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, Instrument};
@@ -36,8 +39,13 @@ use tracing::{debug, warn, Instrument};
 /// Kafka supervised session for a single attempt.
 pub struct KafkaSession {
     handle: Arc<KafkaHandle>,
-    producer: FutureProducer,
-    outbound_rx: mpsc::Receiver<OutboundPublish>,
+    producer: Option<FutureProducer>,
+    producer_close_timeout: Duration,
+    outbound_rx: Option<mpsc::Receiver<OutboundPublish>>,
+    publisher_task: Option<tokio::task::JoinHandle<Result<(), NorthwardError>>>,
+    consumer_task: Option<tokio::task::JoinHandle<()>>,
+    attempt_cancel: Option<CancellationToken>,
+    shutdown_error: Option<String>,
     conn: KafkaConnectionConfig,
     downlink_routes: Option<Arc<DownlinkRouteTable>>,
     events_tx: mpsc::Sender<NorthwardEvent>,
@@ -54,6 +62,8 @@ pub struct KafkaSessionArgs {
     pub handle: Arc<KafkaHandle>,
     /// Connected Kafka producer created in `connect()`.
     pub producer: FutureProducer,
+    /// Bound for native queue purge/flush, separate from delivery deadlines.
+    pub producer_close_timeout: Duration,
     /// Attempt-scoped outbound publish queue.
     pub outbound_rx: mpsc::Receiver<OutboundPublish>,
     /// Connection config snapshot for this attempt.
@@ -73,8 +83,13 @@ impl KafkaSession {
     pub fn new(args: KafkaSessionArgs) -> Self {
         Self {
             handle: args.handle,
-            producer: args.producer,
-            outbound_rx: args.outbound_rx,
+            producer: Some(args.producer),
+            producer_close_timeout: args.producer_close_timeout,
+            outbound_rx: Some(args.outbound_rx),
+            publisher_task: None,
+            consumer_task: None,
+            attempt_cancel: None,
+            shutdown_error: None,
             conn: args.conn,
             downlink_routes: args.downlink_routes,
             events_tx: args.events_tx,
@@ -98,114 +113,145 @@ impl Session for KafkaSession {
         Ok(())
     }
 
-    async fn run(mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        let cancel = ctx.cancel.clone();
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
+        let producer = self.producer.take().ok_or(NorthwardError::NotConnected)?;
+        let mut outbound_rx = self
+            .outbound_rx
+            .take()
+            .ok_or(NorthwardError::NotConnected)?;
+        self.attempt_cancel = Some(ctx.cancel.clone());
+        let publisher_cancel = ctx.cancel.child_token();
         let reconnect = ctx.reconnect.clone();
-
-        // Publisher task owns Kafka I/O.
-        let producer = self.producer;
-        let mut outbound_rx = self.outbound_rx;
         let app_id = self.app_id;
-        let publisher_cancel = cancel.child_token();
-        let publisher_reconnect = reconnect.clone();
-        let publisher_task = tokio::spawn(
+        let close_timeout = self.producer_close_timeout;
+        self.publisher_task = Some(tokio::spawn(
             async move {
+                let producer = producer;
                 spawn_publisher_loop(
-                    app_id,
                     producer,
                     &mut outbound_rx,
-                    publisher_reconnect,
+                    reconnect,
                     publisher_cancel,
+                    close_timeout,
                 )
-                .await;
+                .await
             }
             .in_current_span(),
-        );
-
-        // Optional downlink consumer supervisor loop (best-effort, self-healing).
-        let consumer_task = if let Some(routes) = self.downlink_routes.take() {
-            if routes.topics.is_empty() {
-                None
-            } else {
-                let conn = self.conn.clone();
-                let events_tx = self.events_tx.clone();
-                let retry_policy = self.retry_policy;
-                let consumer_cancel = cancel.child_token();
-                Some(tokio::spawn(
-                    async move {
-                        run_consumer_supervisor(
-                            app_id,
-                            conn,
-                            routes,
-                            events_tx,
-                            retry_policy,
-                            consumer_cancel,
-                        )
-                        .await;
-                    }
-                    .in_current_span(),
-                ))
-            }
-        } else {
-            None
-        };
-
-        // Publisher and consumer are treated as peers:
-        // - If either task exits unexpectedly, the session is considered unhealthy.
-        // - We request an immediate reconnect to rebuild both sides.
-        let outcome = if let Some(mut consumer_task) = consumer_task {
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => RunOutcome::Disconnected,
-                res = publisher_task => {
-                    let _ = res; // JoinError is logged/handled by supervisor error accounting.
-                    RunOutcome::ReconnectRequested(Arc::<str>::from("kafka publisher task exited"))
+        ));
+        if let Some(routes) = self
+            .downlink_routes
+            .take()
+            .filter(|routes| !routes.topics.is_empty())
+        {
+            let connection = self.conn.clone();
+            let events_tx = self.events_tx.clone();
+            let retry_policy = self.retry_policy;
+            let cancel = ctx.cancel.child_token();
+            self.consumer_task = Some(tokio::spawn(
+                async move {
+                    run_consumer_supervisor(
+                        app_id,
+                        connection,
+                        routes,
+                        events_tx,
+                        retry_policy,
+                        cancel,
+                    )
+                    .await;
                 }
-                res = &mut consumer_task => {
-                    let _ = res;
-                    RunOutcome::ReconnectRequested(Arc::<str>::from("kafka consumer task exited"))
-                }
-            }
-        } else {
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => RunOutcome::Disconnected,
-                res = publisher_task => {
-                    let _ = res;
-                    RunOutcome::ReconnectRequested(Arc::<str>::from("kafka publisher task exited"))
-                }
-            }
-        };
-
-        // Best-effort join on cancellation path.
-        if matches!(outcome, RunOutcome::Disconnected) {
-            // Allow tasks to observe cancellation and exit.
-            let _ = cancel.cancel();
-        } else {
-            // Trigger reconnect quickly from inside session (best-effort).
-            let _ = reconnect.try_request_reconnect("peer task exited");
+                .in_current_span(),
+            ));
         }
+        let publisher = self
+            .publisher_task
+            .as_mut()
+            .ok_or(NorthwardError::NotConnected)?;
+        let result = if let Some(consumer) = self.consumer_task.as_mut() {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => return Ok(RunOutcome::Disconnected),
+                result = publisher => Some(result),
+                result = consumer => {
+                    if let Err(error) = result { self.shutdown_error = Some(format!("Kafka consumer owner failed: {error}")); }
+                    self.consumer_task = None;
+                    None
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => return Ok(RunOutcome::Disconnected),
+                result = publisher => Some(result),
+            }
+        };
+        if let Some(result) = result {
+            self.publisher_task = None;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.shutdown_error = Some(error.to_string()),
+                Err(error) => {
+                    self.shutdown_error = Some(format!("Kafka publisher owner failed: {error}"))
+                }
+            }
+        }
+        Ok(RunOutcome::ReconnectRequested(Arc::from(
+            "kafka native peer exited",
+        )))
+    }
 
-        Ok(outcome)
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        if let Some(cancel) = &self.attempt_cancel {
+            cancel.cancel();
+        }
+        self.outbound_rx = None;
+        if let Some(producer) = self.producer.take() {
+            self.publisher_task = Some(tokio::spawn({
+                let timeout = self.producer_close_timeout;
+                async move { close_kafka_producer(producer, timeout).await }
+            }));
+        }
+        if let Some(task) = self.publisher_task.as_mut() {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.shutdown_error = Some(error.to_string()),
+                Err(error) => {
+                    self.shutdown_error =
+                        Some(format!("Kafka publisher cleanup owner failed: {error}"))
+                }
+            }
+            self.publisher_task = None;
+        }
+        if let Some(task) = self.consumer_task.as_mut() {
+            if let Err(error) = task.await {
+                self.shutdown_error = Some(format!("Kafka consumer cleanup owner failed: {error}"));
+            }
+            self.consumer_task = None;
+        }
+        match &self.shutdown_error {
+            Some(reason) => Err(NorthwardError::ShutdownIncomplete {
+                reason: reason.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 }
 
 async fn spawn_publisher_loop(
-    app_id: i32,
     producer: FutureProducer,
     rx: &mut mpsc::Receiver<OutboundPublish>,
-    reconnect: ng_gateway_sdk::supervision::ReconnectHandle,
+    reconnect: ng_gateway_sdk::supervision::protocol::ReconnectHandle,
     cancel: CancellationToken,
-) {
+    close_timeout: Duration,
+) -> Result<(), NorthwardError> {
     /// Publisher loop owns the send-path side effects (Kafka I/O + delivery receipts).
     ///
     /// Design goals:
-    /// - Keep `process_data()` CPU-only and non-blocking for high throughput.
+    /// - Keep `submit_delivery()` CPU-only and non-blocking for high throughput.
     /// - Centralize error handling / reconnect triggers.
     /// - Bound in-flight delivery awaits to avoid unbounded task growth.
     const MAX_INFLIGHT_DELIVERIES: usize = 1024;
 
     let mut inflight = JoinSet::new();
 
-    loop {
+    'publisher: loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             maybe = rx.recv() => {
@@ -213,7 +259,10 @@ async fn spawn_publisher_loop(
 
                 while inflight.len() >= MAX_INFLIGHT_DELIVERIES {
                     tokio::select! {
-                        _ = cancel.cancelled() => break,
+                        _ = cancel.cancelled() => {
+                            p.completion.complete(Err(DeliveryError::Disconnected));
+                            break 'publisher;
+                        },
                         _ = inflight.join_next() => {}
                     }
                 }
@@ -228,29 +277,36 @@ async fn spawn_publisher_loop(
                 }
                 record = record.headers(headers);
 
+                if std::time::Instant::now() >= p.deadline {
+                    p.completion.complete(Err(DeliveryError::TimedOut));
+                    continue;
+                }
                 match producer.send_result(record) {
                     Ok(delivery_f) => {
-                        let reconnect = reconnect.clone();
-                        let topic = p.topic;
+                        let cancellation = cancel.clone();
+                        let delivery_reconnect = reconnect.clone();
                         inflight.spawn(async move {
-                            match delivery_f.await {
-                                Ok(Ok(_delivery)) => {
-                                    debug!(app_id, topic=%topic, "kafka delivery ok");
-                                }
-                                Ok(Err((e, _msg))) => {
-                                    warn!(app_id, topic=%topic, error=%e, "kafka delivery failed");
-                                    let _ = reconnect.try_request_reconnect(e.to_string());
-                                }
-                                Err(e) => {
-                                    warn!(app_id, topic=%topic, error=%e, "kafka delivery future cancelled");
-                                    let _ = reconnect.try_request_reconnect(format!("delivery future cancelled: {e}"));
-                                }
+                            let result = tokio::select! {
+                                _ = cancellation.cancelled() => Err(DeliveryError::Disconnected),
+                                _ = tokio::time::sleep_until(p.deadline.into()) => Err(DeliveryError::TimedOut),
+                                result = delivery_f => match result {
+                                    Ok(Ok(_)) => Ok(DeliveryConfirmation::BrokerAcknowledged),
+                                    Ok(Err((error, _))) => Err(DeliveryError::Transient(error.to_string())),
+                                    Err(error) => Err(DeliveryError::Transient(error.to_string())),
+                                },
+                            };
+                            match &result {
+                                Err(DeliveryError::Transient(message)) => { let _ = delivery_reconnect.try_request_reconnect(message.clone()); }
+                                Err(DeliveryError::TimedOut) => { let _ = delivery_reconnect.try_request_reconnect("native delivery deadline elapsed"); }
+                                _ => {}
                             }
+                            p.completion.complete(result);
                         }.in_current_span());
                     }
-                    Err((e, _owned_msg)) => {
-                        warn!(app_id, topic=%p.topic, error=%e, "kafka send_result failed");
-                        let _ = reconnect.try_request_reconnect(e.to_string());
+                    Err((error, _)) => {
+                        let message = error.to_string();
+                        p.completion.complete(Err(DeliveryError::Transient(message.clone())));
+                        let _ = reconnect.try_request_reconnect(message);
                     }
                 }
             }
@@ -258,6 +314,31 @@ async fn spawn_publisher_loop(
     }
 
     while inflight.join_next().await.is_some() {}
+    close_kafka_producer(producer, close_timeout).await
+}
+
+/// Exactly one bounded blocking close job belongs to each native attempt.
+/// It must finish before a replacement producer can be constructed.
+async fn close_kafka_producer(
+    producer: FutureProducer,
+    timeout: Duration,
+) -> Result<(), NorthwardError> {
+    tokio::task::spawn_blocking(move || {
+        producer.purge(PurgeConfig::default().queue().inflight());
+        let result = producer
+            .flush(timeout)
+            .map_err(|error| NorthwardError::ShutdownIncomplete {
+                reason: format!("Kafka native purge/flush was not confirmed: {error}"),
+            });
+        // Drop joins librdkafka's polling thread and destroys the native client.
+        // Broker requests already received remain outside cancellation guarantees.
+        drop(producer);
+        result
+    })
+    .await
+    .map_err(|error| NorthwardError::ShutdownIncomplete {
+        reason: format!("Kafka native close owner failed: {error}"),
+    })?
 }
 
 #[inline]
@@ -285,9 +366,11 @@ async fn run_consumer_supervisor(
         if cancel.is_cancelled() {
             break;
         }
-        match run_downlink_consumer_session(app_id, &conn, routes.as_ref(), &events_tx, &cancel)
-            .await
-        {
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return,
+            result = run_downlink_consumer_session(app_id, &conn, routes.as_ref(), &events_tx, &cancel) => result,
+        };
+        match result {
             Ok(()) => {
                 retry.reset();
                 break;
@@ -547,14 +630,8 @@ fn apply_sasl_config(cfg: &mut ClientConfig, sasl: &crate::config::KafkaSaslConf
 }
 
 fn apply_producer_config(cfg: &mut ClientConfig, producer_cfg: &KafkaProducerConfig) {
-    cfg.set(
-        "acks",
-        match producer_cfg.acks {
-            KafkaAcks::None => "0",
-            KafkaAcks::One => "1",
-            KafkaAcks::All => "all",
-        },
-    );
+    cfg.set("acks", "all");
+    cfg.set("enable.idempotence", "true");
 
     cfg.set(
         "compression.type",
@@ -585,12 +662,8 @@ fn apply_producer_config(cfg: &mut ClientConfig, producer_cfg: &KafkaProducerCon
         "max.in.flight.requests.per.connection",
         producer_cfg.max_inflight.to_string(),
     );
-    cfg.set(
-        "enable.idempotence",
-        if producer_cfg.enable_idempotence {
-            "true"
-        } else {
-            "false"
-        },
-    );
 }
+
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod native_tests;

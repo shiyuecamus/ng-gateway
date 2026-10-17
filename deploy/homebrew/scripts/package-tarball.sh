@@ -5,7 +5,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 HB_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="${VERSION:-$(date +%Y%m%d-%H%M%S)}"
+if [[ "${VERSION:-0.0.0-boot}" != "0.0.0-boot" ]]; then
+  echo "错误: 仅支持 boot 制品标签 0.0.0-boot"
+  exit 1
+fi
+VERSION="0.0.0-boot"
 
 uname_s="$(uname -s | tr '[:upper:]' '[:lower:]')"
 uname_m="$(uname -m)"
@@ -98,6 +102,20 @@ echo "[stage] binary + resources"
 cp -f "$bin_path" "${root}/bin/ng-gateway-bin"
 chmod +x "${root}/bin/ng-gateway-bin"
 
+xsd_output="${target_dir}/xsd-validator/${target_triple}"
+xsd_arguments=(--target "${target_triple}" --output "${xsd_output}")
+if [[ -n "${XSD_VALIDATOR_SOURCE_ARCHIVE:-}" ]]; then
+  xsd_arguments+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
+fi
+if [[ -n "${XSD_VALIDATOR_CMAKE_TOOLCHAIN:-}" ]]; then
+  xsd_arguments+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
+fi
+python3 "${REPO_ROOT}/scripts/build-xsd-validator.py" "${xsd_arguments[@]}"
+mkdir -p "${root}/libexec"
+for resource in xmllint libxml2-Copyright xsd-validator-manifest.json; do
+  cp -f "${xsd_output}/${resource}" "${root}/libexec/${resource}"
+done
+
 # Default config for Homebrew (embedded UI mode)
 cp -f "${HB_DIR}/resources/gateway.toml" "${root}/gateway.toml"
 
@@ -137,5 +155,4 @@ echo "=========================================="
 echo "tarball: ${tarball}"
 echo "sha256:  $(cat "$sha_file")"
 echo ""
-
 

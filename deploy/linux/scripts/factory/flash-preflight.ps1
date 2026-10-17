@@ -1,6 +1,5 @@
 param(
     [string]$FactoryRoot = "D:\ng-gateway-factory",
-    [string]$ImageVersion = "v1.0.0",
     [string]$LoaderFile = "rk3588_spl_loader_v1.15.113.bin"
 )
 
@@ -46,15 +45,15 @@ function Read-ExpectedSha256 {
 }
 
 try {
-    $imageDir = Join-Path $FactoryRoot ("images\" + "ng-gateway-" + $ImageVersion)
+    $imageDir = Join-Path $FactoryRoot "images\ng-gateway-boot"
     $loaderPath = Join-Path $FactoryRoot ("loader\" + $LoaderFile)
-    $rawImagePath = Join-Path $imageDir ("ng-gateway-" + $ImageVersion + ".img")
-    $rawSha256Path = Join-Path $imageDir ("ng-gateway-" + $ImageVersion + ".img.sha256")
-    $manifestPath = Join-Path $imageDir ("ng-gateway-" + $ImageVersion + ".manifest.json")
+    $rawImagePath = Join-Path $imageDir "ng-gateway-boot.img"
+    $rawSha256Path = Join-Path $imageDir "ng-gateway-boot.img.sha256"
+    $manifestPath = Join-Path $imageDir "ng-gateway-boot.manifest.json"
 
     Write-Info "NG Gateway flash preflight"
     Write-Info "Factory root: $FactoryRoot"
-    Write-Info "Image version: $ImageVersion"
+    Write-Info "Boot contract: boot"
     Write-Host ""
 
     Assert-Exists -Path $loaderPath -Label "RK3588 loader"
@@ -80,15 +79,15 @@ try {
     Write-Info "Validating manifest..."
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 
-    if ($manifest.version -ne $ImageVersion) {
-        throw "Manifest version mismatch. Expected=$ImageVersion Actual=$($manifest.version)"
+    if ($manifest.boot_contract -ne "boot") {
+        throw "Manifest boot contract mismatch. Actual=$($manifest.boot_contract)"
     }
 
     if ($manifest.sha256_raw -and ($manifest.sha256_raw.ToLowerInvariant() -ne $actualSha256)) {
         throw "Manifest sha256_raw mismatch. Manifest=$($manifest.sha256_raw) Actual=$actualSha256"
     }
 
-    Write-Pass "Manifest version and sha256_raw verified"
+    Write-Pass "Manifest boot contract and sha256_raw verified"
     Write-Host ""
     Write-Host "----------------------------------------" -ForegroundColor DarkGray
     Write-Host "Factory image preflight passed." -ForegroundColor Green

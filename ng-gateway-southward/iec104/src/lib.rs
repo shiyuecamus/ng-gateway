@@ -1,9 +1,14 @@
+pub mod connection;
 mod connector;
+mod control;
 mod converter;
+mod error;
+mod framing;
 mod handle;
 mod metadata;
-pub mod protocol;
+mod query;
 mod session;
+mod time;
 mod types;
 
 use connector::Iec104Connector;

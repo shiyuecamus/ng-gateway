@@ -1,6 +1,8 @@
 use ng_gateway_sdk::{
-    ui_text, EnumItem, Field, Group, Node, PluginConfigSchemas, RuleValue, Rules, UiDataType,
-    UiProps,
+    ui_schema::{
+        EnumItem, Field, Group, Node, PluginConfigSchemas, RuleValue, Rules, UiDataType, UiProps,
+    },
+    ui_text,
 };
 use serde_json::json;
 
@@ -103,11 +105,8 @@ pub(super) fn build_metadata() -> PluginConfigSchemas {
                     order: Some(4),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "OPC UA Application URI. MUST stay distinct from Namespace URI. \
-                                  Changing this value triggers automatic certificate regeneration on \
-                                  next start (the old certificate is archived).",
-                            zh = "OPC UA Application URI，必须与 Namespace URI 不同。修改此值后下次启动 \
-                                  会自动重新生成证书（旧证书归档保留）。"
+                            en = "OPC UA Application URI. Keep it distinct from Namespace URI. Changing it requires a staged operator certificate rotation; restarting never silently replaces the customer-trusted identity.",
+                            zh = "OPC UA Application URI 必须与 Namespace URI 不同。修改后须分阶段完成证书轮换；重启不会暗中替换客户已信任的身份。"
                         )),
                         ..Default::default()
                     }),
@@ -138,13 +137,24 @@ pub(super) fn build_metadata() -> PluginConfigSchemas {
                     order: Some(6),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "Optional. JSON array of trusted client application instance \
-                                  certificates. Each item can be PEM (BEGIN/END CERTIFICATE) or \
-                                  base64 DER. Materialized into the plugin PKI trust store \
-                                  (trusted/) on startup.",
-                            zh = "可选。受信客户端「应用实例证书」列表（JSON 数组）。每项可填 PEM \
-                                  （含 BEGIN/END CERTIFICATE）或 base64 编码的 DER。插件启动时写入 \
-                                  PKI 信任库 trusted/ 目录。"
+                            en = "JSON array of exact client application certificate pins in PEM or base64 DER form. The server exposes only a signed and encrypted endpoint; an empty list accepts no clients. Removing a pin revokes it when the plugin restarts.",
+                            zh = "客户端应用实例证书的 PEM 或 base64 DER 列表（JSON 数组），按证书精确固定。服务端只开放签名加密端点；空列表不接受客户端。删除证书后，插件重启即撤销信任。"
+                        )),
+                        ..Default::default()
+                    }),
+                    rules: None,
+                    when: None,
+                })),
+                Node::Field(Box::new(Field {
+                    path: "allow_no_security_endpoint".into(),
+                    label: ui_text!(en = "Allow No-Security Endpoint", zh = "允许无证书端点"),
+                    data_type: UiDataType::Boolean,
+                    default_value: Some(json!(false)),
+                    order: Some(7),
+                    ui: Some(UiProps {
+                        help: Some(ui_text!(
+                            en = "Explicitly allow SecurityPolicy=None for sites whose clients have no certificates. Anonymous clients can write configured writable points through the host control coordinator. Use an isolated site network; the secure endpoint stays available.",
+                            zh = "现场客户端无证书时可显式开启 SecurityPolicy=None。匿名客户端可通过宿主控制协调器写入已配置的可写点。应使用隔离的现场网络；签名加密端点仍保留。"
                         )),
                         ..Default::default()
                     }),
@@ -156,14 +166,11 @@ pub(super) fn build_metadata() -> PluginConfigSchemas {
                     label: ui_text!(en = "Certificate Expiry Warn (days)", zh = "证书到期告警阈值（天）"),
                     data_type: UiDataType::Integer,
                     default_value: Some(json!(30)),
-                    order: Some(7),
+                    order: Some(8),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "Days-to-expiry threshold below which the certificate-expiry \
-                                  monitor emits a Warning. Below 3 days it escalates to Critical \
-                                  and (if certificate self-management is enabled) auto-regenerates.",
-                            zh = "证书剩余有效期 ≤ 此天数时发出 Warning 日志；剩余 ≤ 3 天时升级为 Critical \
-                                  并触发自动续签（生成新证书并归档旧证书）。"
+                            en = "Days-to-expiry threshold below which the monitor emits a warning. Below 3 days it escalates to critical. Restarting never silently replaces a certificate trusted by customers; an operator must stage renewal.",
+                            zh = "证书剩余有效期低于此阈值时告警，低于3天升级为严重告警。重启不会暗中替换客户已信任的证书；操作员必须分阶段完成轮换。"
                         )),
                         ..Default::default()
                     }),
@@ -232,16 +239,44 @@ pub(super) fn build_metadata() -> PluginConfigSchemas {
                     order: Some(3),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "Overall timeout for a single OPC UA Write request (enqueue + southward write).",
-                            zh = "单次 OPC UA 写入请求的整体超时（入队 + 南向写入）。"
+                            en = "Overall timeout for one OPC UA Write (enqueue + southward write). Standard Write has no durable caller identity: every invocation is a new control intent; retries across calls or connections cannot be deduplicated.",
+                            zh = "单次 OPC UA 写入的整体超时（入队 + 南向写入）。标准 Write 不提供持久业务身份，每次调用均为新控制意图，跨调用或连接的重试无法去重。"
                         )),
                         ..Default::default()
                     }),
                     rules: Some(Rules {
-                        min: Some(RuleValue::Value(0.0)),
+                        min: Some(RuleValue::Value(1.0)),
                         max: Some(RuleValue::Value(600_000.0)),
                         ..Default::default()
                     }),
+                    when: None,
+                })),
+                Node::Field(Box::new(Field {
+                    path: "write_max_pending".into(),
+                    label: ui_text!(en = "Outstanding Host Writes", zh = "待宿主确认的写入上限"),
+                    data_type: UiDataType::Integer,
+                    default_value: Some(json!(64)), order: Some(4),
+                    ui: Some(UiProps { help: Some(ui_text!(
+                        en = "Shared across sessions. After admission, a host response releases the slot even if the client has disconnected. A lost response keeps bounded backpressure instead of admitting unlimited requests.",
+                        zh = "所有会话共享。请求入队后由宿主响应释放额度，客户端退出不会提前释放。响应丢失时保持有界背压，不再无限接收。"
+                    )), ..Default::default() }),
+                    rules: Some(Rules { min: Some(RuleValue::Value(1.0)), max: Some(RuleValue::Value(4096.0)), ..Default::default() }),
+                    when: None,
+                })),
+                Node::Field(Box::new(Field {
+                    path: "write_max_pending_value_bytes".into(),
+                    label: ui_text!(en = "Outstanding Write Value Bytes", zh = "待确认写入值的总字节上限"),
+                    data_type: UiDataType::Integer,
+                    default_value: Some(json!(4 * 1024 * 1024)), order: Some(5), ui: None,
+                    rules: Some(Rules { min: Some(RuleValue::Value(16.0)), max: Some(RuleValue::Value(268_435_456.0)), ..Default::default() }),
+                    when: None,
+                })),
+                Node::Field(Box::new(Field {
+                    path: "write_max_value_bytes".into(),
+                    label: ui_text!(en = "Single Write Value Bytes", zh = "单次写入值的字节上限"),
+                    data_type: UiDataType::Integer,
+                    default_value: Some(json!(64 * 1024)), order: Some(6), ui: None,
+                    rules: Some(Rules { min: Some(RuleValue::Value(16.0)), max: Some(RuleValue::Value(1_048_576.0)), ..Default::default() }),
                     when: None,
                 })),
             ],

@@ -1,0 +1,226 @@
+//! Shared authentication and authorization authority for HTTP, streams and controls.
+
+use crate::{
+    domain::auth::{Claims, LoginRequest, LoginResponse},
+    enums::common::{EntityType, Operation},
+};
+use async_trait::async_trait;
+use ng_gateway_error::auth::AuthError;
+use std::sync::Arc;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+/// A newly seeded account has no usable password until protected bootstrap completes.
+pub const UNINITIALIZED_PASSWORD: &str = "bootstrap:uninitialized";
+
+/// Permission namespaces are explicit; API, resource and scope policies do not alias.
+#[derive(Clone, Debug)]
+pub enum Permission {
+    /// Evaluate alternatives against one immutable authorization revision.
+    Any(Vec<Permission>),
+    /// Every permission must hold in the same immutable snapshot.
+    All(Vec<Permission>),
+    /// At least one of these enabled canonical role codes must belong to the user.
+    AnyRole(Vec<String>),
+    /// An operation on one declared resource type.
+    Resource { resource: String, operation: String },
+    /// Access to one named scope.
+    Scope(String),
+}
+
+/// A decision is tied to the graph revision used by a durable dispatch grant.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthorizationDecision {
+    /// Whether the exact permission is currently held.
+    pub allowed: bool,
+    /// Credential identity observed while evaluating the permission.
+    pub credential_generation: i64,
+    /// Transactional permission graph version.
+    pub policy_revision: i64,
+}
+
+/// Validated server authority is separate from serialized JWT claims.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedPrincipal {
+    pub user_id: i32,
+    pub claims: Claims,
+    pub credential_generation: i64,
+    pub bootstrap_required: bool,
+}
+
+/// Live transports retain the lease; the authority keeps only a weak reference.
+#[derive(Debug)]
+pub struct AuthenticatedSessionLease {
+    pub principal: AuthenticatedPrincipal,
+    pub cancellation: CancellationToken,
+}
+
+/// A registered control retains user authority, independently of login session lifetime.
+#[derive(Debug)]
+pub struct ControlAuthorizationLease {
+    /// Immutable SQL user identity.
+    pub user_id: i32,
+    /// Credential version at admission; passwords and status changes invalidate it.
+    pub credential_generation: i64,
+    /// Exact operation permission, including explicit alternatives.
+    pub permission: Permission,
+    /// Revokes future native sends; previously submitted effects remain evidence.
+    pub cancellation: CancellationToken,
+}
+
+/// The session is required until the operation's first durable registration.
+#[derive(Clone, Copy, Debug)]
+pub struct ControlRegistrationSession {
+    pub session_id: uuid::Uuid,
+    pub user_id: i32,
+    pub credential_generation: i64,
+}
+impl TryFrom<&AuthenticatedPrincipal> for ControlRegistrationSession {
+    type Error = AuthError;
+    fn try_from(principal: &AuthenticatedPrincipal) -> Result<Self, Self::Error> {
+        Ok(Self {
+            session_id: uuid::Uuid::parse_str(&principal.claims.jti)
+                .map_err(|_| AuthError::InvalidSession)?,
+            user_id: principal.user_id,
+            credential_generation: principal.credential_generation,
+        })
+    }
+}
+
+/// A dispatch transaction must still observe this authorization revision and credential.
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchAuthorization {
+    pub user_id: i32,
+    pub credential_generation: i64,
+    pub policy_revision: i64,
+}
+
+impl Permission {
+    /// Standard management/control authority shared by endpoint and dispatch checks.
+    pub fn operation(
+        resource: crate::enums::common::EntityType,
+        operation: crate::enums::common::Operation,
+        scope: &str,
+    ) -> Self {
+        Self::Any(vec![
+            Self::AnyRole(vec![crate::constants::SYSTEM_ADMIN_ROLE_CODE.into()]),
+            Self::Resource {
+                resource: resource.to_string(),
+                operation: operation.to_string(),
+            },
+            Self::Scope(scope.into()),
+        ])
+    }
+}
+
+/// Concrete identity changes are owned through commit, revocation and stream notification.
+/// Password-bearing variants deliberately do not implement Debug or Serialize.
+pub enum IdentityMutation {
+    CreateUser(crate::domain::user::NewUser),
+    UpdateUser(crate::domain::user::UpdateUser),
+    DeleteUser(i32),
+    ResetPassword {
+        user_id: i32,
+        password: String,
+    },
+    SetUserStatus(crate::domain::user::ChangeUserStatus),
+    CreateRole(crate::domain::role::NewRole),
+    UpdateRole(crate::domain::role::UpdateRole),
+    DeleteRole(i32),
+    SetRoleStatus(crate::domain::role::ChangeRoleStatus),
+    SetUserRoles {
+        user_id: i32,
+        role_ids: Vec<i32>,
+    },
+    SetRolePermissions {
+        role_id: i32,
+        permissions: Vec<RolePermission>,
+    },
+}
+
+/// A stored role grant has an explicit namespace; no executable expression is accepted.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RolePermission {
+    pub kind: String,
+    pub resource: String,
+    pub operation: String,
+}
+
+impl IdentityMutation {
+    /// Identity grants and role editing are administrative authority, not ordinary user editing.
+    pub fn permission(&self) -> Permission {
+        match self {
+            Self::CreateUser(_) => {
+                Permission::operation(EntityType::User, Operation::Create, "user:create")
+            }
+            Self::UpdateUser(_) | Self::SetUserStatus(_) => {
+                Permission::operation(EntityType::User, Operation::Write, "user:write")
+            }
+            Self::DeleteUser(_) => {
+                Permission::operation(EntityType::User, Operation::Delete, "user:delete")
+            }
+            Self::ResetPassword { .. } => Permission::operation(
+                EntityType::User,
+                Operation::ResetPassword,
+                "user:reset-password",
+            ),
+            _ => Permission::AnyRole(vec![crate::constants::SYSTEM_ADMIN_ROLE_CODE.into()]),
+        }
+    }
+}
+
+/// The gateway owns cryptographic work, credential state and live session revocation.
+#[async_trait]
+pub trait AuthenticationAuthority: Send + Sync {
+    /// Validate bounded credentials and persist an idempotent login before minting a token.
+    async fn login(&self, request: LoginRequest) -> Result<LoginResponse, AuthError>;
+    /// Validate signature and the matching persisted active session.
+    async fn authenticate(&self, token: &str) -> Result<AuthenticatedPrincipal, AuthError>;
+    /// Revoke an ordinary session without retracting already registered control intent.
+    async fn logout(&self, principal: &AuthenticatedPrincipal) -> Result<(), AuthError>;
+    /// Change only the authenticated principal's credential and finish bootstrap.
+    async fn change_password(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        old_password: String,
+        new_password: String,
+    ) -> Result<(), AuthError>;
+    /// Commit a permission/identity change and complete live revocation despite caller cancellation.
+    async fn mutate(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        mutation: IdentityMutation,
+    ) -> Result<(), AuthError>;
+    /// Evaluate current enabled membership using immutable user identity.
+    async fn authorize(
+        &self,
+        user_id: i32,
+        credential_generation: i64,
+        permission: &Permission,
+    ) -> Result<AuthorizationDecision, AuthError>;
+    /// Observe revocation/expiry of a validated session; stream owners retain the token.
+    async fn session_lease(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<Arc<AuthenticatedSessionLease>, AuthError>;
+    /// Register a control permission independently from session logout and expiry.
+    async fn control_lease(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        permission: Permission,
+    ) -> Result<Arc<ControlAuthorizationLease>, AuthError>;
+    /// Re-evaluate a registered control before a transactional native-stage grant.
+    async fn dispatch_authorization(
+        &self,
+        lease: &ControlAuthorizationLease,
+    ) -> Result<DispatchAuthorization, AuthError>;
+    /// A policy change wakes streams so they re-evaluate their current permission.
+    fn policy_events(&self) -> watch::Receiver<i64>;
+    /// Refresh and publish committed authentication changes before acknowledging a mutation.
+    async fn refresh(&self) -> Result<(), AuthError>;
+    /// Whether installation credentials are ready to admit new control operations.
+    fn control_ready(&self) -> bool;
+    /// Drain admitted authentication work and revoke streams before database shutdown.
+    async fn stop(&self) -> Result<(), AuthError>;
+}

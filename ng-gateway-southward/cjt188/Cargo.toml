@@ -1,6 +1,6 @@
 [package]
 name = "ng-driver-cjt188"
-version = "0.1.0"
+version = "0.0.0-boot"
 edition = "2021"
 publish = false
 rust-version = { workspace = true }
@@ -9,7 +9,8 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ng-gateway-sdk = "0.1"
+ng-proto-cjt188 = { path = "../../ng-gateway-protocols/cjt188" }
+ng-gateway-sdk = "=0.0.0-boot"
 tokio = { version = "1.47", features = ["full", "tracing"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_repr = { version = "0.1" }
@@ -17,13 +18,13 @@ serde_json = { version = "1.0" }
 async-trait = { version = "0.1" }
 chrono = { version = "0.4" }
 tokio-serial = "5.4"
-backoff = { version = "0.4" }
 futures = { version = "0.3" }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 tracing = { version = "0.1" }
 bytes = { version = "1.7" }
 thiserror = { version = "2.0" }
-futures-util = { version = "0.3" }
-tracing-subscriber = { version = "0.3" }
+
 arc-swap = { version = "1.7" }
-hex.workspace = true
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3" }

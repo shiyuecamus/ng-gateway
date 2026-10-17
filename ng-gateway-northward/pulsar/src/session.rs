@@ -5,29 +5,28 @@
 //! - `run()`: drives publisher (uplink) and optional downlink consumer loop.
 
 use super::{
-    config::{
-        AckPolicy, FailurePolicy, PulsarAuthConfig, PulsarCompression, PulsarConnectionConfig,
-        PulsarProducerConfig,
-    },
+    config::{AckPolicy, FailurePolicy, PulsarAuthConfig, PulsarConnectionConfig},
     handle::{OutboundPublish, PulsarHandle},
+    producer::ProducerCache,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use ng_gateway_sdk::{
+    delivery::{DeliveryConfirmation, DeliveryError},
+    error::NorthwardError,
     northward::{
         codec::DecodeError,
         downlink::{decode_event, DownlinkMessageMeta, DownlinkRouteTable, KeyValue},
+        NorthwardEvent,
     },
-    supervision::{RunOutcome, Session, SessionContext},
-    NorthwardError, NorthwardEvent, RetryController, RetryDecision, RetryPolicy,
+    retry::{RetryController, RetryDecision, RetryPolicy},
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use pulsar::{
-    compression::Compression,
-    message::proto::command_subscribe::SubType,
-    producer::{MultiTopicProducer, ProducerOptions},
-    Authentication, ConnectionRetryOptions, Pulsar, TokioExecutor,
+    message::proto::command_subscribe::SubType, Authentication, ConnectionRetryOptions, Pulsar,
+    TokioExecutor,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, Instrument};
@@ -36,8 +35,12 @@ use tracing::{debug, warn, Instrument};
 pub struct PulsarSession {
     handle: Arc<PulsarHandle>,
     pulsar: Pulsar<TokioExecutor>,
-    producer: MultiTopicProducer<TokioExecutor>,
-    outbound_rx: mpsc::Receiver<OutboundPublish>,
+    producer: Option<ProducerCache>,
+    outbound_rx: Option<mpsc::Receiver<OutboundPublish>>,
+    publisher_task: Option<tokio::task::JoinHandle<Result<(), NorthwardError>>>,
+    consumer_task: Option<tokio::task::JoinHandle<()>>,
+    attempt_cancel: Option<CancellationToken>,
+    shutdown_error: Option<String>,
     downlink_routes: Option<Arc<DownlinkRouteTable>>,
     events_tx: mpsc::Sender<NorthwardEvent>,
     retry_policy: RetryPolicy,
@@ -53,8 +56,8 @@ pub struct PulsarSessionArgs {
     pub handle: Arc<PulsarHandle>,
     /// Connected client created in `connect()`.
     pub pulsar: Pulsar<TokioExecutor>,
-    /// Multi-topic producer created in `connect()`.
-    pub producer: MultiTopicProducer<TokioExecutor>,
+    /// Explicit cache of native topic producers owned by this attempt.
+    pub producer: ProducerCache,
     /// Attempt-scoped outbound publish queue.
     pub outbound_rx: mpsc::Receiver<OutboundPublish>,
     /// Optional pre-built downlink routing table.
@@ -73,8 +76,12 @@ impl PulsarSession {
         Self {
             handle: args.handle,
             pulsar: args.pulsar,
-            producer: args.producer,
-            outbound_rx: args.outbound_rx,
+            producer: Some(args.producer),
+            outbound_rx: Some(args.outbound_rx),
+            publisher_task: None,
+            consumer_task: None,
+            attempt_cancel: None,
+            shutdown_error: None,
             downlink_routes: args.downlink_routes,
             events_tx: args.events_tx,
             retry_policy: args.retry_policy,
@@ -96,104 +103,136 @@ impl Session for PulsarSession {
         Ok(())
     }
 
-    async fn run(mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        let cancel = ctx.cancel.clone();
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
+        let producer = self.producer.take().ok_or(NorthwardError::NotConnected)?;
+        let mut outbound_rx = self
+            .outbound_rx
+            .take()
+            .ok_or(NorthwardError::NotConnected)?;
+        self.attempt_cancel = Some(ctx.cancel.clone());
+        let publisher_cancel = ctx.cancel.child_token();
         let reconnect = ctx.reconnect.clone();
         let app_id = self.app_id;
-
-        let publisher_cancel = cancel.child_token();
-        let mut producer = self.producer;
-        let mut outbound_rx = self.outbound_rx;
-        let publisher_reconnect = reconnect.clone();
-        let publisher_task = tokio::spawn(
+        self.publisher_task = Some(tokio::spawn(
             async move {
-                spawn_publisher_loop(
-                    app_id,
-                    &mut producer,
-                    &mut outbound_rx,
-                    publisher_reconnect,
-                    publisher_cancel,
-                )
-                .await;
+                let mut producer = producer;
+                spawn_publisher_loop(&mut producer, &mut outbound_rx, reconnect, publisher_cancel)
+                    .await
             }
             .in_current_span(),
-        );
-
-        let consumer_task = if let Some(routes) = self.downlink_routes.take() {
-            if routes.topics.is_empty() {
-                None
-            } else {
-                let pulsar = self.pulsar.clone();
-                let events_tx = self.events_tx.clone();
-                let retry_policy = self.retry_policy;
-                let consumer_cancel = cancel.child_token();
-                Some(tokio::spawn(
-                    async move {
-                        run_consumer_supervisor(
-                            app_id,
-                            pulsar,
-                            routes,
-                            events_tx,
-                            retry_policy,
-                            consumer_cancel,
-                        )
-                        .await;
-                    }
-                    .in_current_span(),
-                ))
-            }
-        } else {
-            None
-        };
-
-        // Publisher and consumer are treated as peers:
-        // - If either task exits unexpectedly, the session is considered unhealthy.
-        // - We request an immediate reconnect to rebuild both sides.
-        let outcome = if let Some(mut consumer_task) = consumer_task {
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => RunOutcome::Disconnected,
-                res = publisher_task => {
-                    let _ = res;
-                    RunOutcome::ReconnectRequested(Arc::<str>::from("pulsar publisher task exited"))
+        ));
+        if let Some(routes) = self
+            .downlink_routes
+            .take()
+            .filter(|routes| !routes.topics.is_empty())
+        {
+            let connection = self.pulsar.clone();
+            let events_tx = self.events_tx.clone();
+            let retry_policy = self.retry_policy;
+            let cancel = ctx.cancel.child_token();
+            self.consumer_task = Some(tokio::spawn(
+                async move {
+                    run_consumer_supervisor(
+                        app_id,
+                        connection,
+                        routes,
+                        events_tx,
+                        retry_policy,
+                        cancel,
+                    )
+                    .await;
                 }
-                res = &mut consumer_task => {
-                    let _ = res;
-                    RunOutcome::ReconnectRequested(Arc::<str>::from("pulsar consumer task exited"))
-                }
-            }
-        } else {
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => RunOutcome::Disconnected,
-                res = publisher_task => {
-                    let _ = res;
-                    RunOutcome::ReconnectRequested(Arc::<str>::from("pulsar publisher task exited"))
-                }
-            }
-        };
-
-        if matches!(outcome, RunOutcome::Disconnected) {
-            let _ = cancel.cancel();
-        } else {
-            let _ = reconnect.try_request_reconnect("peer task exited");
+                .in_current_span(),
+            ));
         }
+        let publisher = self
+            .publisher_task
+            .as_mut()
+            .ok_or(NorthwardError::NotConnected)?;
+        let result = if let Some(consumer) = self.consumer_task.as_mut() {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => return Ok(RunOutcome::Disconnected),
+                result = publisher => Some(result),
+                result = consumer => {
+                    if let Err(error) = result { self.shutdown_error = Some(format!("Pulsar consumer owner failed: {error}")); }
+                    self.consumer_task = None;
+                    None
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => return Ok(RunOutcome::Disconnected),
+                result = publisher => Some(result),
+            }
+        };
+        if let Some(result) = result {
+            self.publisher_task = None;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.shutdown_error = Some(error.to_string()),
+                Err(error) => {
+                    self.shutdown_error = Some(format!("Pulsar publisher owner failed: {error}"))
+                }
+            }
+        }
+        Ok(RunOutcome::ReconnectRequested(Arc::from(
+            "pulsar native peer exited",
+        )))
+    }
 
-        Ok(outcome)
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        if let Some(cancel) = &self.attempt_cancel {
+            cancel.cancel();
+        }
+        self.outbound_rx = None;
+        if let Some(producer) = self.producer.take() {
+            self.publisher_task = Some(tokio::spawn(async move {
+                let mut producer = producer;
+                producer.close().await
+            }));
+        }
+        if let Some(task) = self.publisher_task.as_mut() {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.shutdown_error = Some(error.to_string()),
+                Err(error) => {
+                    self.shutdown_error =
+                        Some(format!("Pulsar publisher cleanup owner failed: {error}"))
+                }
+            }
+            self.publisher_task = None;
+        }
+        if let Some(task) = self.consumer_task.as_mut() {
+            if let Err(error) = task.await {
+                self.shutdown_error =
+                    Some(format!("Pulsar consumer cleanup owner failed: {error}"));
+            }
+            self.consumer_task = None;
+        }
+        match &self.shutdown_error {
+            Some(reason) => Err(NorthwardError::ShutdownIncomplete {
+                reason: reason.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 }
 
 async fn spawn_publisher_loop(
-    app_id: i32,
-    producer: &mut MultiTopicProducer<TokioExecutor>,
+    producer: &mut ProducerCache,
     rx: &mut mpsc::Receiver<OutboundPublish>,
-    reconnect: ng_gateway_sdk::supervision::ReconnectHandle,
+    reconnect: ng_gateway_sdk::supervision::protocol::ReconnectHandle,
     cancel: CancellationToken,
-) {
+) -> Result<(), NorthwardError> {
     /// Bound receipt awaits to avoid unbounded task growth.
     const MAX_INFLIGHT_RECEIPTS: usize = 1024;
 
     let mut inflight = JoinSet::new();
 
-    loop {
+    'publisher: loop {
+        if cancel.is_cancelled() {
+            break;
+        }
         tokio::select! {
             _ = cancel.cancelled() => break,
             maybe = rx.recv() => {
@@ -201,30 +240,47 @@ async fn spawn_publisher_loop(
 
                 while inflight.len() >= MAX_INFLIGHT_RECEIPTS {
                     tokio::select! {
-                        _ = cancel.cancelled() => break,
+                        _ = cancel.cancelled() => {
+                            p.completion.complete(Err(DeliveryError::Disconnected));
+                            break 'publisher;
+                        },
                         _ = inflight.join_next() => {}
                     }
                 }
 
-                match producer.send_non_blocking(p.topic.clone(), p.msg).await {
+                if std::time::Instant::now() >= p.deadline {
+                    p.completion.complete(Err(DeliveryError::TimedOut));
+                    continue;
+                }
+                // Native creation/send admission is not cancellation safe. Keep
+                // the attempt owner until it returns; stop remains pending and
+                // no replacement may start while a producer might be created.
+                let send = producer.send(p.topic, p.msg).await;
+                match send {
                     Ok(receipt_f) => {
-                        let reconnect = reconnect.clone();
-                        let topic = p.topic;
+                        let cancellation = cancel.clone();
+                        let delivery_reconnect = reconnect.clone();
                         inflight.spawn(async move {
-                            match receipt_f.await {
-                                Ok(_receipt) => {
-                                    debug!(app_id, topic=%topic, "pulsar send receipt ok");
-                                }
-                                Err(e) => {
-                                    warn!(app_id, topic=%topic, error=%e, "pulsar send receipt failed");
-                                    let _ = reconnect.try_request_reconnect(e.to_string());
-                                }
+                            let result = tokio::select! {
+                                _ = cancellation.cancelled() => Err(DeliveryError::Disconnected),
+                                _ = tokio::time::sleep_until(p.deadline.into()) => Err(DeliveryError::TimedOut),
+                                result = receipt_f => match result {
+                                    Ok(_) => Ok(DeliveryConfirmation::BrokerAcknowledged),
+                                    Err(error) => Err(DeliveryError::Transient(error.to_string())),
+                                },
+                            };
+                            match &result {
+                                Err(DeliveryError::Transient(message)) => { let _ = delivery_reconnect.try_request_reconnect(message.clone()); }
+                                Err(DeliveryError::TimedOut) => { let _ = delivery_reconnect.try_request_reconnect("native delivery deadline elapsed"); }
+                                _ => {}
                             }
+                            p.completion.complete(result);
                         }.in_current_span());
                     }
-                    Err(e) => {
-                        warn!(app_id, topic=%p.topic, error=%e, "pulsar send_non_blocking failed");
-                        let _ = reconnect.try_request_reconnect(e.to_string());
+                    Err(error) => {
+                        let message = error.to_string();
+                        if matches!(&error, DeliveryError::Transient(_)) { let _ = reconnect.try_request_reconnect(message); }
+                        p.completion.complete(Err(error));
                     }
                 }
             }
@@ -232,6 +288,7 @@ async fn spawn_publisher_loop(
     }
 
     while inflight.join_next().await.is_some() {}
+    producer.close().await
 }
 
 async fn run_consumer_supervisor(
@@ -247,15 +304,17 @@ async fn run_consumer_supervisor(
         if cancel.is_cancelled() {
             break;
         }
-        match run_downlink_consumer_session(
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return,
+            result = run_downlink_consumer_session(
             app_id,
             pulsar.clone(),
             Arc::clone(&routes),
             events_tx.clone(),
             cancel.child_token(),
-        )
-        .await
-        {
+        ) => result,
+        };
+        match result {
             Ok(()) => {
                 retry.reset();
                 break;
@@ -339,7 +398,7 @@ async fn run_downlink_consumer_session(
                 for route in route_list.iter() {
                     match decode_event(route, &meta, &msg.payload.data) {
                         Ok(Some(ev)) => {
-                            if events_tx.send(ev).await.is_ok() {
+                            if tokio::select! { _ = cancel.cancelled() => return Ok(()), result = events_tx.send(ev) => result.is_ok() } {
                                 forwarded = true;
                                 break;
                             } else {
@@ -419,33 +478,4 @@ pub(crate) async fn connect_pulsar_client(
 
     builder = builder.with_connection_retry_options(ConnectionRetryOptions::default());
     builder.build().await
-}
-
-/// Build a multi-topic producer for a connected client.
-pub(crate) fn build_multi_topic_producer(
-    pulsar: &Pulsar<TokioExecutor>,
-    producer_cfg: &PulsarProducerConfig,
-) -> MultiTopicProducer<TokioExecutor> {
-    let opts = build_producer_options(producer_cfg);
-    pulsar.producer().with_options(opts).build_multi_topic()
-}
-
-fn build_producer_options(cfg: &PulsarProducerConfig) -> ProducerOptions {
-    let mut opts = ProducerOptions::default();
-    if cfg.batching_enabled {
-        opts.batch_size = cfg.batching_max_messages;
-        opts.batch_byte_size = cfg.batching_max_bytes.map(|v| v as usize);
-        opts.batch_timeout = cfg
-            .batching_max_publish_delay_ms
-            .map(|ms| Duration::from_millis(ms as u64));
-    }
-
-    opts.compression = Some(match cfg.compression {
-        PulsarCompression::None => Compression::None,
-        PulsarCompression::Lz4 => Compression::Lz4(Default::default()),
-        PulsarCompression::Zlib => Compression::Zlib(Default::default()),
-        PulsarCompression::Zstd => Compression::Zstd(Default::default()),
-        PulsarCompression::Snappy => Compression::Snappy(Default::default()),
-    });
-    opts
 }

@@ -7,12 +7,11 @@ set -euo pipefail
 # Unified script replacing the former package-deb.sh and package-rpm.sh.
 #
 # Usage:
-#   PKG_VERSION=1.2.3 TARGET_TRIPLE=aarch64-unknown-linux-gnu PKG_ARCH=arm64 \
+#   TARGET_TRIPLE=aarch64-unknown-linux-gnu PKG_ARCH=arm64 \
 #     bash package.sh --format deb
 #
 # Inputs (env):
-#   RELEASE_TAG    - e.g. v1.2.3 (optional; used for logging only)
-#   PKG_VERSION    - e.g. 1.2.3 (required)
+#   PKG_VERSION    - if supplied, must equal Cargo's 0.0.0-boot
 #   TARGET_TRIPLE  - x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu (required)
 #   PKG_ARCH       - deb: amd64/arm64  |  rpm: x86_64/aarch64 (required)
 #   OUT_DIR        - output directory (default: deploy/linux/dist)
@@ -31,7 +30,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-PKG_VERSION="${PKG_VERSION:-}"
+if [[ "${PKG_VERSION:-0.0.0-boot}" != "0.0.0-boot" ]]; then
+  echo "error: only the boot package contract is supported"
+  exit 1
+fi
+# Debian and RPM use tilde for a prerelease; RPM forbids a hyphen in Version.
+PKG_VERSION="0.0.0~boot"
 TARGET_TRIPLE="${TARGET_TRIPLE:-}"
 PKG_ARCH="${PKG_ARCH:-}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/deploy/linux/dist}"
@@ -40,8 +44,8 @@ if [[ -z "${FORMAT}" ]]; then
   echo "error: missing --format (deb or rpm)"
   exit 1
 fi
-if [[ -z "${PKG_VERSION}" || -z "${TARGET_TRIPLE}" || -z "${PKG_ARCH}" ]]; then
-  echo "error: missing PKG_VERSION/TARGET_TRIPLE/PKG_ARCH"
+if [[ -z "${TARGET_TRIPLE}" || -z "${PKG_ARCH}" ]]; then
+  echo "error: missing TARGET_TRIPLE/PKG_ARCH"
   exit 1
 fi
 

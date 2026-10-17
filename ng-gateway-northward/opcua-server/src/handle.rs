@@ -12,8 +12,10 @@ use super::{
 };
 use async_trait::async_trait;
 use ng_gateway_sdk::{
-    NorthwardData, NorthwardError, NorthwardHandle, NorthwardResult, NorthwardRuntimeApi,
-    PointValue,
+    delivery::{DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    error::{NorthwardError, NorthwardResult},
+    northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle, NorthwardData},
+    sample::PointSample,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -47,7 +49,7 @@ impl OpcuaServerHandle {
         }
     }
 
-    pub(crate) fn schedule_point_nodes(&self, values: &[PointValue]) {
+    pub(crate) fn schedule_point_nodes(&self, values: &[PointSample]) {
         for pv in values {
             if self.node_cache.get_node_id(pv.point_id).is_some() {
                 continue;
@@ -62,9 +64,10 @@ impl OpcuaServerHandle {
             DropPolicy::BlockWithTimeout => {
                 // Best-effort bounded wait; still keep this short to avoid blocking collection.
                 let tx = self.update_tx.clone();
-                let _ = tokio::time::timeout(Duration::from_millis(50), tx.enqueue_blocking(batch))
+                tokio::time::timeout(Duration::from_millis(50), tx.enqueue_blocking(batch))
                     .await
-                    .map_err(|_| NorthwardError::QueueFull)?;
+                    .map_err(|_| NorthwardError::QueueFull)?
+                    .map_err(|_| NorthwardError::NotConnected)?;
                 Ok(())
             }
             _ => self
@@ -77,39 +80,48 @@ impl OpcuaServerHandle {
 
 #[async_trait]
 impl NorthwardHandle for OpcuaServerHandle {
-    async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()> {
-        match data.as_ref() {
-            NorthwardData::Telemetry(t) => {
-                self.schedule_point_nodes(&t.values);
-                let batch = UpdateBatch {
-                    values: Arc::from(t.values.clone().into_boxed_slice()),
-                };
-                self.enqueue_batch(batch).await?;
-            }
-            NorthwardData::Attributes(a) => {
-                let mut all = Vec::with_capacity(
-                    a.client_attributes.len()
-                        + a.shared_attributes.len()
-                        + a.server_attributes.len(),
-                );
-                all.extend_from_slice(&a.client_attributes);
-                all.extend_from_slice(&a.shared_attributes);
-                all.extend_from_slice(&a.server_attributes);
-                self.schedule_point_nodes(&all);
-                let batch = UpdateBatch {
-                    values: Arc::from(all.into_boxed_slice()),
-                };
-                self.enqueue_batch(batch).await?;
-            }
-            NorthwardData::WritePointResponse(resp) => {
-                self.write_dispatch
-                    .on_write_point_response(resp.clone())
-                    .await;
-            }
-            _ => {
-                // ignore
-            }
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        if std::time::Instant::now() >= request.deadline {
+            return Err(NorthwardError::Timeout {
+                timeout_ms: 0,
+                operation: "OPC UA delivery admission".into(),
+            });
         }
-        Ok(())
+        request.validate_json_budget()?;
+        let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
+        match request.data.as_ref() {
+            NorthwardData::Telemetry(telemetry) => {
+                self.schedule_point_nodes(&telemetry.values);
+                self.enqueue_batch(UpdateBatch {
+                    values: Arc::from(telemetry.values.clone()),
+                    completion,
+                    deadline: request.deadline,
+                })
+                .await?;
+            }
+            NorthwardData::Attributes(attributes) => {
+                let values: Vec<_> = attributes
+                    .client_attributes
+                    .iter()
+                    .chain(attributes.shared_attributes.iter())
+                    .chain(attributes.server_attributes.iter())
+                    .cloned()
+                    .collect();
+                self.schedule_point_nodes(&values);
+                self.enqueue_batch(UpdateBatch {
+                    values: Arc::from(values),
+                    completion,
+                    deadline: request.deadline,
+                })
+                .await?;
+            }
+            NorthwardData::WritePointResponse(response) => {
+                self.write_dispatch
+                    .on_write_point_response(response.clone())?;
+                completion.complete(Ok(DeliveryConfirmation::AppliedLocally));
+            }
+            _ => completion.complete(Ok(DeliveryConfirmation::NotApplicable)),
+        }
+        Ok(ticket)
     }
 }

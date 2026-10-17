@@ -1,3 +1,4 @@
+use super::pk_auto;
 use crate::{
     constants::{SYSTEM_ADMIN_ROLE_CODE, SYSTEM_ADMIN_ROLE_NAME},
     domain::prelude::NewRoleWithId,
@@ -7,8 +8,9 @@ use crate::{
     },
 };
 use ng_gateway_macros::SeedableInitializer;
+use sea_orm::sea_query::*;
+use sea_orm::DbErr;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, SeedableInitializer)]
 #[seedable(meta(
@@ -33,7 +35,6 @@ pub enum Role {
 fn create_role_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Role::Table)
-        .if_not_exists()
         .col(pk_auto(Role::Id))
         .col(
             ColumnDef::new(Role::Name)

@@ -4,8 +4,11 @@
 //! Keep this module free of runtime side effects.
 
 use ng_gateway_sdk::{
-    ui_text, EnumItem, Field, Group, Node, Operator, PluginConfigSchemas, RuleValue, Rules,
-    UiDataType, UiProps, UiText, Union, UnionCase, When, WhenEffect,
+    ui_schema::{
+        EnumItem, Field, Group, Node, Operator, PluginConfigSchemas, RuleValue, Rules, UiDataType,
+        UiProps, UiText, Union, UnionCase, When, WhenEffect,
+    },
+    ui_text,
 };
 use serde_json::json;
 
@@ -405,62 +408,30 @@ fn build_uplink_producer_group() -> Node {
         order: Some(2),
         children: vec![
             Node::Field(Box::new(Field {
-                path: "uplink.producer.enableIdempotence".into(),
-                label: ui_text!(en = "Idempotence", zh = "幂等发送"),
-                data_type: UiDataType::Boolean,
-                default_value: Some(json!(true)),
-                order: Some(1),
-                ui: Some(UiProps {
-                    help: Some(ui_text!(
-                        en = "Enable idempotent producer for stronger guarantees.",
-                        zh = "启用幂等 producer 以获得更强的可靠性。"
-                    )),
-                    ..Default::default()
-                }),
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    ..Default::default()
-                }),
-                when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
-                ]),
-            })),
-            Node::Field(Box::new(Field {
-                path: "uplink.producer.acks".into(),
-                label: ui_text!(en = "Acks", zh = "确认策略(acks)"),
-                data_type: UiDataType::Enum {
-                    items: vec![
-                        EnumItem { key: json!("none"), label: ui_text!(en = "0", zh = "0") },
-                        EnumItem { key: json!("one"), label: ui_text!(en = "1", zh = "1") },
-                        EnumItem { key: json!("all"), label: ui_text!(en = "all", zh = "all") },
-                    ],
-                },
-                default_value: Some(json!("all")),
-                order: Some(2),
-                ui: Some(UiProps {
-                    help: Some(ui_text!(
-                        en = "Kafka acks policy. all is recommended for durability.",
-                        zh = "Kafka acks 策略。建议 all 以获得更高可靠性。"
-                    )),
-                    ..Default::default()
-                }),
-                rules: Some(Rules { required: Some(RuleValue::Value(true)), ..Default::default() }),
-                when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
-                ]),
-            })),
-            Node::Field(Box::new(Field {
                 path: "uplink.producer.compression".into(),
                 label: ui_text!(en = "Compression", zh = "压缩"),
                 data_type: UiDataType::Enum {
                     items: vec![
-                        EnumItem { key: json!("none"), label: ui_text!(en = "none", zh = "none") },
-                        EnumItem { key: json!("gzip"), label: ui_text!(en = "gzip", zh = "gzip") },
-                        EnumItem { key: json!("snappy"), label: ui_text!(en = "snappy", zh = "snappy") },
-                        EnumItem { key: json!("lz4"), label: ui_text!(en = "lz4", zh = "lz4") },
-                        EnumItem { key: json!("zstd"), label: ui_text!(en = "zstd", zh = "zstd") },
+                        EnumItem {
+                            key: json!("none"),
+                            label: ui_text!(en = "none", zh = "none"),
+                        },
+                        EnumItem {
+                            key: json!("gzip"),
+                            label: ui_text!(en = "gzip", zh = "gzip"),
+                        },
+                        EnumItem {
+                            key: json!("snappy"),
+                            label: ui_text!(en = "snappy", zh = "snappy"),
+                        },
+                        EnumItem {
+                            key: json!("lz4"),
+                            label: ui_text!(en = "lz4", zh = "lz4"),
+                        },
+                        EnumItem {
+                            key: json!("zstd"),
+                            label: ui_text!(en = "zstd", zh = "zstd"),
+                        },
                     ],
                 },
                 default_value: Some(json!("lz4")),
@@ -471,8 +442,18 @@ fn build_uplink_producer_group() -> Node {
                     ..Default::default()
                 }),
                 when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
                 ]),
             })),
             Node::Field(Box::new(Field {
@@ -487,8 +468,18 @@ fn build_uplink_producer_group() -> Node {
                     ..Default::default()
                 }),
                 when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
                 ]),
             })),
             Node::Field(Box::new(Field {
@@ -498,10 +489,23 @@ fn build_uplink_producer_group() -> Node {
                 default_value: Some(json!(1000)),
                 order: Some(5),
                 ui: None,
-                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }),
+                rules: Some(Rules {
+                    min: Some(RuleValue::Value(1.0)),
+                    ..Default::default()
+                }),
                 when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
                 ]),
             })),
             Node::Field(Box::new(Field {
@@ -511,10 +515,23 @@ fn build_uplink_producer_group() -> Node {
                 default_value: Some(json!(131072)),
                 order: Some(6),
                 ui: None,
-                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }),
+                rules: Some(Rules {
+                    min: Some(RuleValue::Value(1.0)),
+                    ..Default::default()
+                }),
                 when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
                 ]),
             })),
             Node::Field(Box::new(Field {
@@ -524,10 +541,23 @@ fn build_uplink_producer_group() -> Node {
                 default_value: Some(json!(30000)),
                 order: Some(7),
                 ui: None,
-                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }),
+                rules: Some(Rules {
+                    min: Some(RuleValue::Value(1.0)),
+                    ..Default::default()
+                }),
                 when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
                 ]),
             })),
             Node::Field(Box::new(Field {
@@ -537,10 +567,23 @@ fn build_uplink_producer_group() -> Node {
                 default_value: Some(json!(10000)),
                 order: Some(8),
                 ui: None,
-                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }),
+                rules: Some(Rules {
+                    min: Some(RuleValue::Value(1.0)),
+                    ..Default::default()
+                }),
                 when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
                 ]),
             })),
             Node::Field(Box::new(Field {
@@ -551,16 +594,46 @@ fn build_uplink_producer_group() -> Node {
                 order: Some(9),
                 ui: Some(UiProps {
                     help: Some(ui_text!(
-                        en = "max.in.flight.requests.per.connection. Affects ordering when retries happen.",
-                        zh = "max.in.flight.requests.per.connection。重试时可能影响有序性。"
+                        en = "Limited to 1–5; idempotent delivery and acks=all are mandatory.",
+                        zh = "限定 1–5；幂等发送及 acks=all 始终强制开启。"
                     )),
                     ..Default::default()
                 }),
-                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }),
+                rules: Some(Rules {
+                    min: Some(RuleValue::Value(1.0)),
+                    max: Some(RuleValue::Value(5.0)),
+                    ..Default::default()
+                }),
                 when: Some(vec![
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(true), effect: WhenEffect::Visible },
-                    When { target: "uplink.enabled".into(), operator: Operator::Eq, value: json!(false), effect: WhenEffect::Invisible },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: "uplink.enabled".into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
                 ]),
+            })),
+            Node::Field(Box::new(Field {
+                path: "uplink.producer.closeTimeoutMs".into(),
+                label: ui_text!(
+                    en = "Native close timeout (ms)",
+                    zh = "原生关闭超时（毫秒）"
+                ),
+                data_type: UiDataType::Integer,
+                default_value: Some(json!(10000)),
+                order: Some(10),
+                ui: None,
+                rules: Some(Rules {
+                    min: Some(RuleValue::Value(1.0)),
+                    ..Default::default()
+                }),
+                when: None,
             })),
         ],
     })
@@ -575,8 +648,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     let payload_mapped_config_path = format!("uplink.{group_key}.payload.config");
 
     let placeholder_help = ui_text!(
-        en = "Handlebars vars: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{ts_ms}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}",
-        zh = "Handlebars 变量：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{ts_ms}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}"
+        en = "Stable route fields only: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}",
+        zh = "路由仅支持固定标识字段：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}"
     );
 
     // Only telemetry/attributes support kv / timeseries_rows payloads.
@@ -620,8 +693,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
                     order: Some(1),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "When enabled, kv values become objects: values.{key} = { value, data_type }.",
-                            zh = "开启后，kv 的 values 会变为对象：values.{key} = { value, data_type }。"
+                            en = "Values always contain complete sample metadata. This adds the configured point DataType.",
+                            zh = "值始终包含完整样本元数据；开启后额外附带点位配置中的 DataType。"
                         )),
                         ..Default::default()
                     }),
@@ -644,8 +717,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
                     order: Some(1),
                     ui: Some(UiProps {
                         help: Some(ui_text!(
-                            en = "When enabled, each row includes DataType.",
-                            zh = "开启后，每一行会附带DataType。"
+                            en = "Rows always contain complete sample metadata. This adds the configured point DataType.",
+                            zh = "每行始终包含完整样本元数据；开启后额外附带点位配置中的 DataType。"
                         )),
                         ..Default::default()
                     }),
@@ -712,8 +785,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
         id: format!("uplink.{group_key}"),
         label,
         description: Some(ui_text!(
-            en = "event_kind is fixed by the mapping slot.",
-            zh = "event_kind 由映射槽位固定决定。"
+            en = "event_kind is fixed by this slot. V2 command control uses correlationId and idempotencyKey; write control uses requestId, idempotencyKey and valueType. Keep the original business key and parameters on retries.",
+            zh = "event_kind 由映射槽位固定决定。V2 命令控制使用 correlationId 和 idempotencyKey；写点使用 requestId、idempotencyKey 和 valueType。重试必须保留原业务键与参数。"
         )),
         collapsible: true,
         order: Some(order),
@@ -802,8 +875,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
                 order: Some(3),
                 ui: Some(UiProps {
                     help: Some(ui_text!(
-                        en = "Kafka record key. Default keeps per-device ordering.",
-                        zh = "Kafka record key。默认保证同设备有序。"
+                        en = "A nonempty stable key keeps a device stream on one partition within a producer attempt.",
+                        zh = "必须使用非空固定标识键，使设备数据流在一次连接中保持同一分区。"
                     )),
                     ..Default::default()
                 }),
@@ -940,16 +1013,16 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
     let failure_policy_path = format!("downlink.{group_key}.failurePolicy");
 
     let placeholder_help = ui_text!(
-        en = "Exact Kafka topic to subscribe. Templates/wildcards/regex are NOT supported. Put request_id in key/headers/payload, not in topic.",
-        zh = "订阅的 Kafka 精确 Topic（Exact）。不支持模板/通配符/正则。request_id 请放在 key/headers/payload，不要放在 topic。"
+        en = "Exact Kafka subscription topic; templates and wildcards are unsupported. Control payloads must include a caller-owned idempotencyKey, independent of requestId/correlationId; broker message IDs are not business identities.",
+        zh = "订阅 Kafka 精确 Topic，不支持模板或通配符。控制负载必须包含调用方持久保留的 idempotencyKey，与 requestId/correlationId 分离；消息中间件的消息编号不是业务身份。"
     );
 
     Node::Group(Group {
         id: format!("downlink.{group_key}"),
         label,
         description: Some(ui_text!(
-            en = "event_kind is fixed by the mapping slot.",
-            zh = "event_kind 由映射槽位固定决定。"
+            en = "event_kind is fixed by this slot. V2 command control uses correlationId and idempotencyKey; write control uses requestId, idempotencyKey and valueType. Keep the original business key and parameters on retries.",
+            zh = "event_kind 由映射槽位固定决定。V2 命令控制使用 correlationId 和 idempotencyKey；写点使用 requestId、idempotencyKey 和 valueType。重试必须保留原业务键与参数。"
         )),
         collapsible: true,
         order: Some(order),

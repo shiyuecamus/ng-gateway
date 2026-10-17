@@ -1,4 +1,4 @@
-use crate::{NorthwardError, NorthwardResult};
+use crate::error::{NorthwardError, NorthwardResult};
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
 use serde::{de::DeserializeOwned, Serialize};
@@ -19,6 +19,12 @@ use std::collections::HashMap;
 /// Northward plugins may be loaded as `cdylib` and can run on a separate Tokio runtime.
 /// Therefore, plugin code MUST NOT call into host DB/SQLx directly.
 /// This abstraction is designed so the host can implement it via an actor/RPC bridge.
+///
+/// Host admission bounds outstanding request count, encoded bytes, JSON work and
+/// result size. Deadlines include queue wait. Cancelling a waiter does not cancel
+/// an already-started database operation; a mutation timeout is not evidence that
+/// the write failed. The host retains execution ownership through shutdown and
+/// never returns success before the database confirms the operation.
 #[async_trait]
 pub trait ExtensionStore: DowncastSync + Send + Sync {
     /// Delete an extension by key

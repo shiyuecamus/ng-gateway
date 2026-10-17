@@ -43,6 +43,8 @@ pub enum DataType {
     String = 11,
     Binary = 12,
     Timestamp = 13,
+    /// Exact signed 128-bit integer, represented as a decimal string in JSON.
+    Int128 = 14,
 }
 
 impl DataType {
@@ -57,6 +59,7 @@ impl DataType {
                 | DataType::Int32
                 | DataType::UInt32
                 | DataType::Int64
+                | DataType::Int128
                 | DataType::UInt64
                 | DataType::Float32
                 | DataType::Float64

@@ -1,8 +1,9 @@
 use opcua::{
     client::Session,
-    types::{NodeId, ReadValueId, TimestampsToReturn, Variant},
+    types::{NodeId, ReadValueId, StatusCode, TimestampsToReturn, Variant},
 };
-use std::sync::Arc;
+use opcua_client::{services::Read, UARequest};
+use std::{sync::Arc, time::Instant};
 
 /// Unified, best-effort view of OPC UA server capabilities.
 ///
@@ -49,6 +50,8 @@ impl ReadCapacity {
 /// Subscription-related capacity limits reported by the OPC UA server.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SubscriptionCapacity {
+    /// OperationLimits.MaxMonitoredItemsPerCall (ns=0;i=11714).
+    pub max_monitored_items_per_call: Option<u32>,
     /// `Server_ServerCapabilities_MaxSessions` (ns=0;i=24095)
     pub max_sessions: Option<u32>,
     /// `Server_ServerCapabilities_MaxSubscriptions` (ns=0;i=24096)
@@ -71,16 +74,13 @@ impl SubscriptionCapacity {
     }
 }
 
-/// Parse common integer-like variants into u32.
+/// Capacity variables are UInt32; a different native type is unknown evidence.
 ///
 /// Returns `None` if the variant cannot be represented as a non-negative u32.
 #[inline]
 fn variant_to_u32(v: &Variant) -> Option<u32> {
     match v {
         Variant::UInt32(x) => Some(*x),
-        Variant::Int32(x) if *x >= 0 => Some(*x as u32),
-        Variant::UInt64(x) if *x <= u32::MAX as u64 => Some(*x as u32),
-        Variant::Int64(x) if *x >= 0 && *x <= u32::MAX as i64 => Some(*x as u32),
         _ => None,
     }
 }
@@ -88,7 +88,7 @@ fn variant_to_u32(v: &Variant) -> Option<u32> {
 /// Probe a unified set of server capability limits in a **single** `Read` call.
 ///
 /// Any error is logged and results in an empty/default capacity.
-pub(super) async fn probe_capacity(session: &Arc<Session>) -> ServerCapacity {
+pub(super) async fn probe_capacity(session: &Arc<Session>, deadline: Instant) -> ServerCapacity {
     // Read-related:
     // - Server_ServerCapabilities_MaxArrayLength (11702)
     // - Server_ServerCapabilities_MaxStringLength (11703)
@@ -111,28 +111,47 @@ pub(super) async fn probe_capacity(session: &Arc<Session>) -> ServerCapacity {
         ReadValueId::new_value(NodeId::new(0, 24097u32)),
         ReadValueId::new_value(NodeId::new(0, 24098u32)),
         ReadValueId::new_value(NodeId::new(0, 24104u32)),
+        ReadValueId::new_value(NodeId::new(0, 11714u32)),
     ];
 
     let mut out = ServerCapacity::default();
 
-    match session.read(&nodes, TimestampsToReturn::Neither, 0.0).await {
-        Ok(values) => {
+    match Read::new(session)
+        .nodes_to_read(nodes.to_vec())
+        .timestamps_to_return(TimestampsToReturn::Neither)
+        .max_age(0.0)
+        .deadline(deadline)
+        .send(session.channel())
+        .await
+    {
+        Ok(response) => {
+            let Some(values) = response.results else {
+                return out;
+            };
             if values.len() != nodes.len() {
                 tracing::warn!(
                     expected = nodes.len(),
                     actual = values.len(),
                     "OPC UA server capabilities read returned mismatched value count"
                 );
+                return out;
             }
 
             let get_u32 = |idx: usize, label: &str| -> Option<u32> {
+                if !values
+                    .get(idx)?
+                    .status
+                    .unwrap_or(StatusCode::Good)
+                    .is_good()
+                {
+                    return None;
+                }
                 match values.get(idx).and_then(|dv| dv.value.as_ref()) {
                     Some(variant) => {
                         let parsed = variant_to_u32(variant);
                         if parsed.is_none() {
                             tracing::warn!(
                                 label,
-                                variant = ?variant,
                                 "OPC UA server capabilities value has unexpected type"
                             );
                         }
@@ -161,6 +180,8 @@ pub(super) async fn probe_capacity(session: &Arc<Session>) -> ServerCapacity {
                 SubscriptionCapacity::normalize(get_u32(7, "MaxSubscriptionsPerSession"));
             out.subscription.max_monitored_items_per_subscription =
                 SubscriptionCapacity::normalize(get_u32(8, "MaxMonitoredItemsPerSubscription"));
+            out.subscription.max_monitored_items_per_call =
+                SubscriptionCapacity::normalize(get_u32(9, "MaxMonitoredItemsPerCall"));
 
             tracing::info!(
                 // Read

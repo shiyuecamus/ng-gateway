@@ -1,5 +1,5 @@
 use super::model::{AttributeData, TelemetryData};
-use crate::{DataPointType, NorthwardData, PointValue};
+use crate::{northward::NorthwardData, sample::PointSample, southward::types::DataPointType};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
@@ -13,13 +13,13 @@ use std::collections::HashMap;
 ///
 /// # Notes
 /// - The buffer does **not** perform any transformation/typing; drivers should push
-///   already-decoded `PointValue` objects.
+///   already-decoded `PointSample` objects.
 /// - Metadata fields are initialized as empty collections to match existing driver behavior.
 #[derive(Debug, Default)]
 pub struct DeviceBuffers {
     device_name: String,
-    telemetry: Vec<PointValue>,
-    attributes: Vec<PointValue>,
+    telemetry: Vec<PointSample>,
+    attributes: Vec<PointSample>,
 }
 
 impl DeviceBuffers {
@@ -35,7 +35,7 @@ impl DeviceBuffers {
 
     /// Push a decoded point value into the correct bucket by `DataPointType`.
     #[inline]
-    pub fn push(&mut self, kind: DataPointType, value: PointValue) {
+    pub fn push(&mut self, kind: DataPointType, value: PointSample) {
         match kind {
             DataPointType::Telemetry => self.telemetry.push(value),
             DataPointType::Attribute => self.attributes.push(value),
@@ -55,8 +55,8 @@ impl DeviceBuffers {
     /// northward consumers for envelope metadata, Kafka record timestamps, MQTT headers,
     /// topic routing, etc.
     ///
-    /// Per-point source timestamps (`PointValue.ts`) are preserved inside each
-    /// `PointValue` and consumed independently by northward plugins that support
+    /// Per-point source timestamps (`PointSample.source_time`) are preserved inside each
+    /// `PointSample` and consumed independently by northward plugins that support
     /// per-point time-series indexing (e.g. ThingsBoard, OPC UA Server).
     #[inline]
     pub fn into_northward(self, device_id: i32, timestamp: DateTime<Utc>) -> Vec<NorthwardData> {

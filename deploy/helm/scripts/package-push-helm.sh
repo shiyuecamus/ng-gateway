@@ -8,8 +8,11 @@ DIST_DIR="$REPO_ROOT/target/helm-dist"
 
 # Configuration
 REGISTRY="${REGISTRY:-}" # e.g. oci://registry-1.docker.io/myuser
-VERSION="${VERSION:-}"
 PUSH="${PUSH:-true}"
+if [[ -n "${VERSION:-}" ]]; then
+  echo "Error: chart version overrides are not supported by the boot contract."
+  exit 1
+fi
 
 # Proxy handling for Helm
 # Helm respects HTTP_PROXY, HTTPS_PROXY, and NO_PROXY env vars automatically.
@@ -23,14 +26,8 @@ export no_proxy="${NO_PROXY:-}"
 
 if [[ -z "$REGISTRY" ]] && [[ "$PUSH" == "true" ]]; then
   echo "Error: REGISTRY environment variable is required for pushing (e.g. 'oci://registry-1.docker.io/myuser')."
-  echo "Usage: REGISTRY=oci://registry-1.docker.io/username VERSION=0.1.0 ./package-push-helm.sh"
+  echo "Usage: REGISTRY=oci://registry-1.docker.io/username ./package-push-helm.sh"
   exit 1
-fi
-
-if [[ -z "$VERSION" ]]; then
-    # Extract version from Chart.yaml if not provided
-    VERSION=$(grep '^version:' "$CHART_DIR/Chart.yaml" | awk '{print $2}')
-    echo "Version not provided, using version from Chart.yaml: $VERSION"
 fi
 
 echo "[init] Cleaning dist directory: $DIST_DIR"
@@ -40,8 +37,8 @@ mkdir -p "$DIST_DIR"
 echo "[lint] Linting chart..."
 helm lint "$CHART_DIR"
 
-echo "[package] Packaging chart version $VERSION..."
-helm package "$CHART_DIR" --version "$VERSION" --app-version "$VERSION" --destination "$DIST_DIR"
+echo "[package] Packaging boot chart..."
+helm package "$CHART_DIR" --destination "$DIST_DIR"
 
 PACKAGE_FILE=$(find "$DIST_DIR" -name "*.tgz" -type f | head -n 1)
 
@@ -67,4 +64,3 @@ if [[ "$PUSH" == "true" ]]; then
 else
     echo "[skip] Push skipped. Chart available at: $PACKAGE_FILE"
 fi
-

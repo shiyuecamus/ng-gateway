@@ -13,17 +13,21 @@
 use super::{
     config::{DownlinkConfig, PulsarPluginConfig},
     handle::PulsarHandle,
-    session::{
-        build_multi_topic_producer, connect_pulsar_client, PulsarSession, PulsarSessionArgs,
-    },
+    producer::ProducerCache,
+    session::{connect_pulsar_client, PulsarSession, PulsarSessionArgs},
 };
 use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
     northward::{
         downlink::{build_route_table, DownlinkKind, DownlinkRoute, DownlinkRouteTable},
         runtime_api::NorthwardRuntimeApi,
+        NorthwardEvent, NorthwardInitContext,
     },
-    supervision::{Connector, FailureKind, FailurePhase, Session, SessionContext},
-    NorthwardError, NorthwardEvent, NorthwardInitContext, NorthwardResult, RetryPolicy,
+    retry::RetryPolicy,
+    supervision::{
+        protocol::{Connector, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
 };
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -50,6 +54,7 @@ impl PulsarConnector {
                 message: "Failed to downcast to PulsarPluginConfig".to_string(),
             })?;
 
+        config.validate()?;
         let downlink_routes = build_downlink_routes(&config.downlink)
             .map_err(|e| NorthwardError::ConfigurationError { message: e })?;
 
@@ -89,7 +94,7 @@ impl Connector for PulsarConnector {
                 reason: format!("pulsar client build failed: {e}"),
             })?;
 
-        let producer = build_multi_topic_producer(&pulsar, &self.config.uplink.producer);
+        let producer = ProducerCache::new(pulsar.clone(), self.config.uplink.producer.clone())?;
 
         // Attempt-scoped bounded queue for send-path side effects.
         let outbound_capacity = 100usize;
@@ -119,6 +124,7 @@ impl Connector for PulsarConnector {
         err: &<Self::Session as Session>::Error,
     ) -> FailureKind {
         match err {
+            NorthwardError::ShutdownIncomplete { .. } => FailureKind::ShutdownIncomplete,
             NorthwardError::ConfigurationError { .. } => FailureKind::Fatal,
             _ => FailureKind::Retryable,
         }

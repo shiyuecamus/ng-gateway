@@ -3,7 +3,10 @@ use crate::{
     entities::point::ActiveModel,
     enums::common::{AccessMode, DataPointType, DataType},
 };
-use ng_gateway_sdk::{DriverError, FromValidatedRow, RowMappingContext, ValidatedRow};
+use ng_gateway_sdk::{
+    error::DriverError,
+    ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
+};
 use sea_orm::{DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, ModelTrait};
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::*;
@@ -82,7 +85,7 @@ pub struct PointInfo {
 }
 
 /// Payload to create a new point
-#[derive(Clone, Debug, PartialEq, Deserialize, DeriveIntoActiveModel, Validate)]
+#[derive(Clone, Debug, PartialEq, Deserialize, DeriveIntoActiveModel, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewPoint {
     /// Device id
@@ -224,7 +227,7 @@ impl FromValidatedRow for NewPoint {
 }
 
 /// Payload to update an existing point
-#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Deserialize, Validate)]
+#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Deserialize, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePoint {
     /// Point id
@@ -259,36 +262,15 @@ pub struct UpdatePoint {
     pub driver_config: Json,
 }
 
-/// Request payload for writing a value to a single point (control-plane).
-///
-/// Used by `POST /api/point/write` to dispatch a synchronous write
-/// through the gateway to the underlying southward driver.
-///
-/// The `value` field is kept as raw `serde_json::Value` intentionally:
-/// JSON has no concept of f32 vs f64 (or i8 vs i64), so we defer the
-/// conversion to `NGValue` until the gateway resolves the point's
-/// expected `DataType` and calls `NGValue::try_from_json_scalar`.
+/// A write request identifies an immutable configured point and a reusable client intent key.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WritePointPayload {
-    /// Target device identifier (primary key).
-    pub device_id: i32,
-    /// Point key within the device (e.g. `"p1"`).
-    pub point_key: String,
-    /// Raw JSON value to write; converted to `NGValue` by the gateway
-    /// using the point's declared `DataType`.
+    pub expected_channel_id: Option<i32>,
+    pub expected_device_id: Option<i32>,
+    pub point_id: i32,
     pub value: serde_json::Value,
-    /// Optional overall timeout in milliseconds (queue wait + driver I/O).
-    #[serde(default)]
+    pub idempotency_key: String,
     pub timeout_ms: Option<u64>,
-}
-
-/// Response body for a write-point operation.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WritePointResult {
-    /// Whether the write succeeded.
-    pub success: bool,
-    /// End-to-end elapsed time in milliseconds.
-    pub elapsed_ms: u128,
+    pub expected_configuration_revision: Option<String>,
 }

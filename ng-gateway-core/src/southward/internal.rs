@@ -3,7 +3,7 @@
 //! This module contains small, reusable helpers shared by multiple southward submodules.
 //! It is intentionally kept minimal to avoid turning into a "dumping ground".
 
-use ng_gateway_sdk::{RuntimeAction, RuntimePoint};
+use ng_gateway_sdk::southward::{RuntimeAction, RuntimePoint};
 use std::{
     cell::RefCell,
     sync::{Arc, OnceLock},

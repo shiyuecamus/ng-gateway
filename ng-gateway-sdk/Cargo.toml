@@ -1,7 +1,7 @@
 [package]
 name = "ng-gateway-sdk"
 publish = true
-version = "0.1.0"
+version = "0.0.0-boot"
 build = "build.rs"
 edition = "2021"
 authors = ["shiyuecamus <shiyuecamus@gmail.com>"]
@@ -20,9 +20,20 @@ include = [
   "Cargo.toml",
   "README.md",
   "build.rs",
+  "build_support.rs",
+  "build_environment.rs",
+  "boot-contract",
   "src/**",
 ]
 
+
+[build-dependencies]
+sha2 = "0.10"
+serde_json = "1.0"
+
+[[test]]
+name = "sdk_build_identity"
+path = "build_support.rs"
 
 [dependencies]
 # Serialization
@@ -75,6 +86,8 @@ dashmap = { version = "6.1" }
 
 # Libloading
 libloading = { version = "0.9" }
+tempfile = { version = "3.23" }
+libc = { version = "0.2" }
 
 # Binary parsing
 goblin = { version = "0.10" }

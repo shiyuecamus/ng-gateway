@@ -1,20 +1,29 @@
 mod common;
+#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
+mod control_context;
 
 use anyhow::Context;
 use common::{
-    build_init_context, build_test_actions, build_test_topology, init_tracing, CapturingPublisher,
+    build_init_context, build_test_actions, build_test_topology, init_tracing, CapturingIngress,
 };
-use ng_driver_dnp3::Dnp3Connector;
+use ng_driver_dnp3::connector::Dnp3Connector;
 use ng_gateway_sdk::{
-    supervision::{Connector, SupervisorLoop, SupervisorParams},
-    validate_and_resolve_action_inputs, Driver, RuntimeAction, SupervisedDriver,
+    southward::{
+        supervised::SupervisedDriver,
+        validation::{ActionInputLimits, ActionInputs},
+        Driver, RuntimeAction,
+    },
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 /// Integration test for DNP3 actions (Control).
 ///
-/// Requires a running DNP3 Outstation simulator at 127.0.0.1:20000.
+/// Requires an operator-owned simulator selected explicitly with NG_DNP3_MANUAL_HOST.
 /// Config: Master Addr 1, Outstation Addr 1024.
 /// Points:
 /// - Binary Input (Group 1, Index 0)
@@ -24,20 +33,22 @@ use std::{sync::Arc, time::Duration};
 async fn dnp3_execute_actions() -> anyhow::Result<()> {
     init_tracing();
 
-    let host = "8.155.153.52";
+    let host = std::env::var("NG_DNP3_MANUAL_HOST")
+        .context("Set NG_DNP3_MANUAL_HOST to an explicitly owned manual simulator")?;
     let port = 20000;
     let master_addr = 2;
     let outstation_addr = 1;
 
-    let (channel, device, points) = build_test_topology(host, port, master_addr, outstation_addr);
+    let (channel, device, points) = build_test_topology(&host, port, master_addr, outstation_addr);
     let actions = build_test_actions(device.id);
-    let publisher = Arc::new(CapturingPublisher::new());
+    let ingress = Arc::new(CapturingIngress::new());
 
     // We cast to the trait object type expected by build_init_context
-    let pub_trait: Arc<dyn ng_gateway_sdk::NorthwardPublisher> = publisher.clone();
+    let pub_trait: Arc<dyn ng_gateway_sdk::ingress::SampleIngress> = ingress.clone();
 
     let (ctx, device_arc, _runtime_points) = build_init_context(channel, device, points, pub_trait);
 
+    let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <Dnp3Connector as Connector>::new(ctx)
         .await
         .context("Failed to create DNP3 connector")?;
@@ -45,6 +56,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
         connector,
         SupervisorParams::default(),
         tracing::Span::current(),
+        Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<Dnp3Connector> = SupervisedDriver::new(loop_);
 
@@ -95,16 +107,30 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
     // assert!(result.is_ok(), "CROB LatchOn failed: {:?}", result.err());
 
     // 2. Test CROB (Pulse Off / Open) via string (scalar-only path)
-    let params_off = json!("PulseOff");
+    let params_off = json!(u8::from(ng_driver_dnp3::types::ControlCode::PulseOffNul));
 
     tracing::info!("Executing CROB PulseOff...");
     let inputs = crob_action.input_parameters();
-    let typed = validate_and_resolve_action_inputs(&inputs, &Some(params_off))?;
+    let typed = ActionInputs::new(
+        inputs,
+        Some(&params_off),
+        ActionInputLimits::new(64, 64 * 1024)?,
+    )?
+    .resolve()?;
+    let binding = driver.resolve_control_binding(
+        control_context::authority_id(),
+        ng_gateway_sdk::control::ControlBindingRequest::Action {
+            device: device_arc.as_ref(),
+            action: crob_action,
+            parameters: &typed,
+        },
+    )?;
     let result = driver
         .execute_action(
             Arc::clone(&device_arc),
             Arc::new(crob_action.clone()),
             typed,
+            control_context::context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
         )
         .await;
 
@@ -120,9 +146,27 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
 
     tracing::info!("Executing Analog Output...");
     let inputs = ao_action.input_parameters();
-    let typed = validate_and_resolve_action_inputs(&inputs, &Some(ao_params))?;
+    let typed = ActionInputs::new(
+        inputs,
+        Some(&ao_params),
+        ActionInputLimits::new(64, 64 * 1024)?,
+    )?
+    .resolve()?;
+    let binding = driver.resolve_control_binding(
+        control_context::authority_id(),
+        ng_gateway_sdk::control::ControlBindingRequest::Action {
+            device: device_arc.as_ref(),
+            action: &ao_action,
+            parameters: &typed,
+        },
+    )?;
     let result = driver
-        .execute_action(Arc::clone(&device_arc), Arc::new(ao_action), typed)
+        .execute_action(
+            Arc::clone(&device_arc),
+            Arc::new(ao_action),
+            typed,
+            control_context::context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
+        )
         .await;
 
     assert!(result.is_ok(), "Analog Output failed: {:?}", result.err());

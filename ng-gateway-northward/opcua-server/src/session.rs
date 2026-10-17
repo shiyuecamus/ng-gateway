@@ -10,7 +10,6 @@
 //! `String` round-trips on the per-update / per-node hot path.
 
 use super::{
-    codec::value_to_variant,
     handle::OpcuaServerHandle,
     node_cache::NodeCache,
     protocol::make_node_id,
@@ -20,12 +19,18 @@ use super::{
 };
 use async_trait::async_trait;
 use ng_gateway_sdk::{
+    delivery::{DeliveryConfirmation, DeliveryError},
+    error::NorthwardError,
     log::fields as log_fields,
-    supervision::{RunOutcome, Session, SessionContext},
-    NorthwardError, NorthwardRuntimeApi, RuntimeDelta,
+    northward::{
+        model::PointMeta,
+        runtime_api::{NorthwardRuntimeApi, ScopeChange},
+    },
+    southward::RuntimeDelta,
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
-use opcua::types::{DataValue, DateTime, NodeId, StatusCode};
-use std::{sync::Arc, time::Instant};
+use opcua::types::{NodeId, StatusCode};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, Instrument};
@@ -36,6 +41,7 @@ use tracing::{info, Instrument};
 /// automatically cleared when the session ends (`run()` returns, the future is
 /// cancelled, or the session is dropped during error unwind).
 pub struct OpcuaServerSession {
+    app_id: i32,
     handle: Arc<OpcuaServerHandle>,
     server: OpcuaServerRuntime,
     node_build_rx: Option<mpsc::Receiver<i32>>,
@@ -45,10 +51,14 @@ pub struct OpcuaServerSession {
     /// Captured at construction and used during `init()` after server metadata
     /// has been finalized.
     publisher: RuntimePublisher,
+    tasks: tokio::task::JoinSet<()>,
+    cancellation: CancellationToken,
+    shutdown_error: Option<String>,
 }
 
 impl OpcuaServerSession {
     pub fn new(
+        app_id: i32,
         handle: Arc<OpcuaServerHandle>,
         server: OpcuaServerRuntime,
         node_build_rx: mpsc::Receiver<i32>,
@@ -56,12 +66,88 @@ impl OpcuaServerSession {
         publisher: RuntimePublisher,
     ) -> Self {
         Self {
+            app_id,
             handle,
             server,
             node_build_rx: Some(node_build_rx),
             update_rx: Arc::new(Mutex::new(update_rx)),
             publication_guard: None,
             publisher,
+            tasks: tokio::task::JoinSet::new(),
+            cancellation: CancellationToken::new(),
+            shutdown_error: None,
+        }
+    }
+
+    fn remove_point(node_cache: &NodeCache, server: &OpcuaServerRuntime, point_id: i32) {
+        if let Some(node_id) = node_cache.remove_by_point(point_id) {
+            server.remove_node(&node_id);
+        }
+    }
+
+    fn materialize_point(
+        node_cache: &NodeCache,
+        server: &OpcuaServerRuntime,
+        namespace_index: u16,
+        meta: &PointMeta,
+    ) -> Result<NodeId, StatusCode> {
+        let node_id = make_node_id(namespace_index, meta);
+        if node_cache.get_node_id(meta.point_id).as_ref() == Some(&node_id) {
+            return Ok(node_id);
+        }
+        Self::remove_point(node_cache, server, meta.point_id);
+        server.upsert_point_node(meta, &node_id)?;
+        node_cache.upsert(meta.point_id, node_id.clone());
+        Ok(node_id)
+    }
+
+    async fn reconcile_scope(
+        runtime: &dyn NorthwardRuntimeApi,
+        node_cache: &NodeCache,
+        server: &OpcuaServerRuntime,
+        namespace_index: u16,
+    ) {
+        let points = runtime.list_point_meta();
+        let authorized: HashSet<i32> = points.iter().map(|point| point.point_id).collect();
+        for (index, meta) in points.iter().enumerate() {
+            if let Err(error) = Self::materialize_point(node_cache, server, namespace_index, meta) {
+                tracing::warn!(point_id = meta.point_id, %error, "OPC UA scoped point materialization failed");
+            }
+            if index % 128 == 127 {
+                tokio::task::yield_now().await;
+            }
+        }
+        for (point_id, _) in node_cache.snapshot_materialized() {
+            if !authorized.contains(&point_id) {
+                Self::remove_point(node_cache, server, point_id);
+            }
+        }
+    }
+
+    async fn run_scope_listener(
+        app_id: i32,
+        runtime: Arc<dyn NorthwardRuntimeApi>,
+        node_cache: Arc<NodeCache>,
+        shutdown: CancellationToken,
+        server: OpcuaServerRuntime,
+        namespace_index: u16,
+    ) {
+        let mut changes = runtime.subscribe_scope_changes();
+        Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index).await;
+        loop {
+            let changed = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                changed = changes.recv() => changed,
+            };
+            match changed {
+                Ok(ScopeChange::App(changed_app)) if changed_app != app_id => continue,
+                Ok(ScopeChange::App(_) | ScopeChange::All)
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index)
+                        .await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
         }
     }
 
@@ -83,9 +169,11 @@ impl OpcuaServerSession {
             let Some(meta) = runtime.get_point_meta(point_id) else {
                 continue;
             };
-            let node_id = make_node_id(namespace_index, meta.as_ref());
-            server.upsert_point_node(meta.as_ref(), &node_id);
-            node_cache.upsert(meta.point_id, node_id);
+            if let Err(error) =
+                Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref())
+            {
+                tracing::warn!(point_id = meta.point_id, %error, "OPC UA point materialization failed");
+            }
         }
     }
 
@@ -107,20 +195,25 @@ impl OpcuaServerSession {
                     };
                     match delta {
                         RuntimeDelta::PointsChanged { added, updated, removed, .. } => {
-                            for p in added.iter().chain(updated.iter()) {
-                                if node_cache.get_node_id(p.id()).is_none() {
-                                    continue;
-                                }
+                            for p in &added {
                                 if let Some(meta) = runtime.get_point_meta(p.id()) {
-                                    let node_id = make_node_id(namespace_index, meta.as_ref());
-                                    server.upsert_point_node(meta.as_ref(), &node_id);
-                                    node_cache.upsert(meta.point_id, node_id);
+                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref()) {
+                                        tracing::warn!(point_id = meta.point_id, %error, "OPC UA point materialization failed");
+                                    }
+                                } else {
+                                    Self::remove_point(&node_cache, &server, p.id());
+                                }
+                            }
+                            for p in &updated {
+                                Self::remove_point(&node_cache, &server, p.id());
+                                if let Some(meta) = runtime.get_point_meta(p.id()) {
+                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref()) {
+                                        tracing::warn!(point_id = meta.point_id, %error, "OPC UA point reconfiguration failed");
+                                    }
                                 }
                             }
                             for p in removed.iter() {
-                                if let Some(node_id) = node_cache.remove_by_point(p.id()) {
-                                    server.remove_node(&node_id);
-                                }
+                                Self::remove_point(&node_cache, &server, p.id());
                             }
                         }
                         RuntimeDelta::DevicesChanged { .. } => {}
@@ -147,7 +240,13 @@ impl OpcuaServerSession {
                     rx.recv().await
                 } => {
                     let Some(batch) = batch else { break };
-                    apply_batch(&runtime, &node_cache, &server, namespace_index, &batch).await;
+                    let result = if std::time::Instant::now() >= batch.deadline {
+                        Err(DeliveryError::TimedOut)
+                    } else {
+                        apply_batch(&runtime, &node_cache, &server, namespace_index, &batch).await
+                            .map(|()| DeliveryConfirmation::AppliedLocally)
+                    };
+                    batch.completion.complete(result);
                 }
             }
         }
@@ -160,34 +259,34 @@ async fn apply_batch(
     server: &OpcuaServerRuntime,
     namespace_index: u16,
     batch: &UpdateBatch,
-) {
+) -> Result<(), DeliveryError> {
     for pv in batch.values.iter() {
+        if std::time::Instant::now() >= batch.deadline {
+            return Err(DeliveryError::TimedOut);
+        }
+        let Some(meta) = runtime.get_point_meta(pv.point_id) else {
+            OpcuaServerSession::remove_point(node_cache, server, pv.point_id);
+            return Err(DeliveryError::Permanent(format!(
+                "point {} is outside this application's current subscription",
+                pv.point_id
+            )));
+        };
         let node_id: NodeId = match node_cache.get_node_id(pv.point_id) {
             Some(id) => id,
-            None => {
-                let Some(meta) = runtime.get_point_meta(pv.point_id) else {
-                    continue;
-                };
-                let id = make_node_id(namespace_index, meta.as_ref());
-                server.upsert_point_node(meta.as_ref(), &id);
-                node_cache.upsert(meta.point_id, id.clone());
-                id
-            }
+            None => OpcuaServerSession::materialize_point(
+                node_cache,
+                server,
+                namespace_index,
+                meta.as_ref(),
+            )
+            .map_err(|error| DeliveryError::Transient(error.to_string()))?,
         };
-        let variant = value_to_variant(&pv.value);
-        let dv = if let Some(src_ts) = pv.ts {
-            DataValue {
-                value: Some(variant),
-                source_timestamp: Some(DateTime::from(src_ts)),
-                server_timestamp: Some(DateTime::now()),
-                status: Some(StatusCode::Good),
-                ..Default::default()
-            }
-        } else {
-            DataValue::new_now(variant)
-        };
-        server.set_value(&node_id, dv);
+        if let Err(error) = server.set_sample(&node_id, pv) {
+            node_cache.remove_by_point(pv.point_id);
+            return Err(DeliveryError::Transient(error.to_string()));
+        }
     }
+    Ok(())
 }
 
 #[async_trait]
@@ -228,9 +327,29 @@ impl Session for OpcuaServerSession {
 
         let runtime = Arc::clone(&self.handle.runtime);
         let node_cache = Arc::clone(&self.handle.node_cache);
-        let shutdown = ctx.cancel.child_token();
+        let shutdown = self.cancellation.child_token();
+        let server_for_scope = self.server.clone();
+        let app_id = self.app_id;
+        self.tasks.spawn(
+            async move {
+                Self::run_scope_listener(
+                    app_id,
+                    runtime,
+                    node_cache,
+                    shutdown,
+                    server_for_scope,
+                    namespace_index,
+                )
+                .await
+            }
+            .in_current_span(),
+        );
+
+        let runtime = Arc::clone(&self.handle.runtime);
+        let node_cache = Arc::clone(&self.handle.node_cache);
+        let shutdown = self.cancellation.child_token();
         let server_for_builder = self.server.clone();
-        tokio::spawn(
+        self.tasks.spawn(
             async move {
                 Self::run_node_builder(
                     runtime,
@@ -247,9 +366,9 @@ impl Session for OpcuaServerSession {
 
         let runtime = Arc::clone(&self.handle.runtime);
         let node_cache = Arc::clone(&self.handle.node_cache);
-        let shutdown = ctx.cancel.child_token();
+        let shutdown = self.cancellation.child_token();
         let server_for_delta = self.server.clone();
-        tokio::spawn(
+        self.tasks.spawn(
             async move {
                 Self::run_delta_listener(
                     runtime,
@@ -266,9 +385,9 @@ impl Session for OpcuaServerSession {
         let runtime = Arc::clone(&self.handle.runtime);
         let node_cache = Arc::clone(&self.handle.node_cache);
         let update_rx = Arc::clone(&self.update_rx);
-        let shutdown = ctx.cancel.child_token();
+        let shutdown = self.cancellation.child_token();
         let server_for_applier = self.server.clone();
-        tokio::spawn(
+        self.tasks.spawn(
             async move {
                 Self::run_applier(
                     runtime,
@@ -293,8 +412,26 @@ impl Session for OpcuaServerSession {
         Ok(())
     }
 
-    async fn run(self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
         ctx.cancel.cancelled().await;
         Ok(RunOutcome::Disconnected)
+    }
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        self.publication_guard = None;
+        self.cancellation.cancel();
+        while let Some(result) = self.tasks.join_next().await {
+            if let Err(error) = result {
+                self.shutdown_error = Some(format!("OPC UA application task failed: {error}"));
+            }
+        }
+        if let Err(error) = self.server.shutdown().await {
+            self.shutdown_error = Some(error.to_string());
+        }
+        match &self.shutdown_error {
+            Some(reason) => Err(NorthwardError::ShutdownIncomplete {
+                reason: reason.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 }

@@ -1,0 +1,519 @@
+//! Explicit native libmodbus TCP/RTU peer qualification through the real SDK supervisor.
+mod common;
+use common::{build_init_context, build_modbus_tcp_topology, init_tracing};
+use ng_driver_modbus::{
+    connector::ModbusConnector,
+    types::{
+        DataBits, Endianness, ModbusAction, ModbusConnection, ModbusFunctionCode, ModbusParameter,
+        ModbusPoint, Parity, StopBits,
+    },
+};
+use ng_gateway_sdk::{
+    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+    control::{ControlBindingRequest, ControlOutcome},
+    error::DriverResult,
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, PendingIngressBudget, PointPatch,
+        SampleIngress, TimedIngressReceipt,
+    },
+    northward::NorthwardData,
+    sample::QualityValidity,
+    southward::{
+        supervised::SupervisedDriver,
+        types::{AccessMode, DataPointType, DataType},
+        CollectItem, Driver, RuntimeAction, RuntimeParameter,
+    },
+    supervision::{
+        protocol::Connector,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
+    transform::Transform,
+    value::NGValue,
+};
+use serde_json::Value;
+use std::{
+    error::Error,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio_util::sync::CancellationToken;
+#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
+mod control_context;
+/// This read-only fixture owns generation retirement; it never acknowledges Core acceptance.
+#[derive(Debug)]
+struct Generation(AtomicBool);
+impl SampleIngress for Generation {
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
+        if self.0.load(Ordering::Acquire) {
+            Ok(IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            })
+        } else {
+            Err(IngressError::RetirementUnconfirmed)
+        }
+    }
+    fn retire_generation(&self, generation: IngressGeneration) -> Result<(), IngressError> {
+        if generation
+            != (IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            })
+        {
+            return Err(IngressError::RetirementUnconfirmed);
+        }
+        self.0.store(false, Ordering::Release);
+        Ok(())
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+        _: Instant,
+    ) -> Result<TimedIngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
+    }
+}
+fn context(items: &[CollectItem], attempt: u64) -> DriverResult<CollectionContext> {
+    CollectionContext::new(
+        CollectionIdentity {
+            generation: IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            },
+            attempt,
+        },
+        CollectionPoint::from_items(items)?,
+        Instant::now() + Duration::from_secs(2),
+        CancellationToken::new(),
+        Arc::new(PendingIngressBudget::new(1024 * 1024)),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a digest-qualified independent native libmodbus reference peer"]
+async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_and_stop(
+) -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let path = std::env::var("NG_MODBUS_REFERENCE_PEER")?;
+    for (byte_order, word_order, serial) in [
+        (Endianness::BigEndian, Endianness::BigEndian, false),
+        (Endianness::BigEndian, Endianness::LittleEndian, false),
+        (Endianness::LittleEndian, Endianness::BigEndian, false),
+        (Endianness::LittleEndian, Endianness::LittleEndian, false),
+        #[cfg(target_os = "linux")]
+        (Endianness::BigEndian, Endianness::BigEndian, true),
+    ] {
+        let mut command = if serial {
+            let mut command = tokio::process::Command::new("python3");
+            command
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/rtu_bridge.py"
+                ))
+                .arg(&path);
+            command
+        } else {
+            tokio::process::Command::new(&path)
+        };
+        let mut peer = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut lines = BufReader::new(peer.stdout.take().ok_or("no peer output")?).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await??
+            .ok_or("peer did not start")?;
+        let ready: Value = serde_json::from_str(&ready)?;
+        assert_eq!(ready["library"], "3.2.0");
+        let port = u16::try_from(ready["port"].as_u64().unwrap_or(1))?;
+        let (mut channel, device, _) = build_modbus_tcp_topology("127.0.0.1", port, 1, Vec::new());
+        channel.config.connection = if serial {
+            ModbusConnection::Rtu {
+                port: ready["serial"]
+                    .as_str()
+                    .ok_or("no native serial path")?
+                    .into(),
+                baud_rate: 9600,
+                data_bits: DataBits::Eight,
+                stop_bits: StopBits::Two,
+                parity: Parity::None,
+            }
+        } else {
+            ModbusConnection::Tcp {
+                host: "127.0.0.1".into(),
+                port,
+            }
+        };
+        channel.config.byte_order = byte_order;
+        channel.config.word_order = word_order;
+        channel.config.max_batch_registers = 125;
+        channel.config.max_gap_registers = 0;
+        channel.config.max_gap_bits = 0;
+        let point = |id, function_code, address, quantity, data_type, access_mode| ModbusPoint {
+            id,
+            device_id: device.id,
+            name: format!("native-{id}"),
+            key: format!("p{id}"),
+            r#type: DataPointType::Telemetry,
+            data_type,
+            access_mode,
+            unit: None,
+            min_value: None,
+            max_value: None,
+            transform: Transform::default(),
+            function_code,
+            address,
+            quantity,
+        };
+        let mut alias = point(
+            2,
+            ModbusFunctionCode::ReadHoldingRegisters,
+            10,
+            1,
+            DataType::UInt16,
+            AccessMode::Read,
+        );
+        alias.transform = Transform {
+            transform_data_type: Some(DataType::Float64),
+            transform_scale: Some(2.0),
+            ..Transform::default()
+        };
+        let points = vec![
+            point(
+                1,
+                ModbusFunctionCode::ReadHoldingRegisters,
+                10,
+                1,
+                DataType::UInt16,
+                AccessMode::ReadWrite,
+            ),
+            alias,
+            point(
+                3,
+                ModbusFunctionCode::ReadInputRegisters,
+                10,
+                1,
+                DataType::UInt16,
+                AccessMode::Read,
+            ),
+            point(
+                4,
+                ModbusFunctionCode::ReadCoils,
+                10,
+                1,
+                DataType::Boolean,
+                AccessMode::ReadWrite,
+            ),
+            point(
+                5,
+                ModbusFunctionCode::ReadDiscreteInputs,
+                10,
+                1,
+                DataType::Boolean,
+                AccessMode::Read,
+            ),
+            point(
+                6,
+                ModbusFunctionCode::ReadHoldingRegisters,
+                65400,
+                136,
+                DataType::Binary,
+                AccessMode::Read,
+            ),
+            point(
+                7,
+                ModbusFunctionCode::ReadHoldingRegisters,
+                65400,
+                136,
+                DataType::Binary,
+                AccessMode::Read,
+            ),
+            point(
+                8,
+                ModbusFunctionCode::ReadHoldingRegisters,
+                13,
+                1,
+                DataType::UInt16,
+                AccessMode::Read,
+            ),
+            point(
+                9,
+                ModbusFunctionCode::ReadHoldingRegisters,
+                20,
+                2,
+                DataType::UInt32,
+                AccessMode::Read,
+            ),
+            point(
+                10,
+                ModbusFunctionCode::ReadCoils,
+                30,
+                1,
+                DataType::Boolean,
+                AccessMode::Read,
+            ),
+        ];
+        let (mut init, device, points) = build_init_context(channel, device, points);
+        init.ingress = Arc::new(Generation(AtomicBool::new(true)));
+        let ingress = Arc::clone(&init.ingress);
+        let connector = ModbusConnector::new(init).await?;
+        let (owner, _) = SupervisorLoop::new_noop_with_span(
+            connector,
+            SupervisorParams::default(),
+            tracing::Span::current(),
+            Some(ingress),
+        );
+        let driver = SupervisedDriver::new(owner);
+        driver.start().await?;
+        let mut state = driver.subscribe_connection_state();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.borrow().is_connected() {
+                state.changed().await?;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await
+        .inspect_err(|_| {
+            eprintln!(
+                "native serial={serial} connection state: {:?}",
+                state.borrow()
+            );
+        })??;
+        let items = [(Arc::clone(&device), Arc::clone(&points))];
+        let before = driver.collect_data(&items, context(&items, 1)?).await?;
+        assert!(before.fully_observed());
+        let native_samples = before
+            .data()
+            .iter()
+            .flat_map(|data| match data {
+                NorthwardData::Telemetry(data) => data.values.as_slice(),
+                _ => &[],
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(native_samples.len(), 10);
+        assert_eq!(
+            native_samples[0].received_time,
+            native_samples[1].received_time
+        );
+        assert_eq!(
+            native_samples[5].received_time,
+            native_samples[6].received_time
+        );
+        assert_eq!(native_samples[5].value, native_samples[6].value);
+        let mut words = (0..136u16).map(|index| 0x1200 + index).collect::<Vec<_>>();
+        if word_order == Endianness::LittleEndian {
+            words.reverse();
+        }
+        let expected = words
+            .iter()
+            .flat_map(|word| {
+                if byte_order == Endianness::BigEndian {
+                    word.to_be_bytes()
+                } else {
+                    word.to_le_bytes()
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(&native_samples[5].value, Some(NGValue::Binary(value)) if value.as_ref() == expected)
+        );
+        for sample in &native_samples {
+            assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
+            assert!(sample.source_time.is_none());
+        }
+        let value = NGValue::UInt16(0x1234);
+        let binding = driver.resolve_control_binding(
+            control_context::authority_id(),
+            ControlBindingRequest::Point {
+                device: device.as_ref(),
+                point: points[0].as_ref(),
+                value: &value,
+            },
+        )?;
+        let control =
+            control_context::context(device.as_ref(), binding, Duration::from_secs(2), None);
+        assert!(matches!(
+            driver
+                .write_point(Arc::clone(&device), Arc::clone(&points[0]), &value, control)
+                .await?,
+            ControlOutcome::ServiceAccepted { .. }
+        ));
+        let params = vec![
+            (
+                ModbusFunctionCode::WriteSingleCoil,
+                10,
+                1,
+                DataType::Boolean,
+                NGValue::Boolean(true),
+            ),
+            (
+                ModbusFunctionCode::WriteSingleRegister,
+                13,
+                1,
+                DataType::UInt16,
+                NGValue::UInt16(0x5678),
+            ),
+            (
+                ModbusFunctionCode::WriteMultipleCoils,
+                30,
+                9,
+                DataType::Boolean,
+                NGValue::Boolean(true),
+            ),
+            (
+                ModbusFunctionCode::WriteMultipleRegisters,
+                20,
+                2,
+                DataType::UInt32,
+                NGValue::UInt32(0x11223344),
+            ),
+        ];
+        let mut configured = Vec::new();
+        let mut parameters = Vec::new();
+        for (index, (function_code, address, quantity, data_type, value)) in
+            params.into_iter().enumerate()
+        {
+            let parameter = ModbusParameter {
+                name: format!("v{index}"),
+                key: format!("v{index}"),
+                data_type,
+                required: true,
+                default_value: None,
+                max_value: None,
+                min_value: None,
+                transform: Transform::default(),
+                function_code,
+                address,
+                quantity,
+            };
+            configured.push(parameter.clone());
+            parameters.push((Arc::new(parameter) as Arc<dyn RuntimeParameter>, value));
+        }
+        let action: Arc<dyn RuntimeAction> = Arc::new(ModbusAction {
+            id: 1,
+            device_id: device.id(),
+            name: "native action".into(),
+            command: "native_action".into(),
+            input_parameters: configured
+                .into_iter()
+                .map(|parameter| Arc::new(parameter) as Arc<dyn RuntimeParameter>)
+                .collect(),
+        });
+        let binding = driver.resolve_control_binding(
+            control_context::authority_id(),
+            ControlBindingRequest::Action {
+                device: device.as_ref(),
+                action: action.as_ref(),
+                parameters: &parameters,
+            },
+        )?;
+        let control =
+            control_context::context(device.as_ref(), binding, Duration::from_secs(2), None);
+        assert!(
+            matches!(driver.execute_action(Arc::clone(&device), action, parameters, control).await?, ControlOutcome::ServiceAccepted { response: Some(evidence) } if evidence["acceptedRequests"] == 4 && evidence["notAttemptedRequests"] == 0)
+        );
+        let after = driver.collect_data(&items, context(&items, 2)?).await?;
+        let samples = after
+            .data()
+            .iter()
+            .flat_map(|data| match data {
+                NorthwardData::Telemetry(data) => data.values.as_slice(),
+                _ => &[],
+            })
+            .collect::<Vec<_>>();
+        for (id, expected) in [
+            (1, NGValue::UInt16(0x1234)),
+            (2, NGValue::Float64(9320.0)),
+            (4, NGValue::Boolean(true)),
+            (8, NGValue::UInt16(0x5678)),
+            (9, NGValue::UInt32(0x11223344)),
+            (10, NGValue::Boolean(true)),
+        ] {
+            assert_eq!(
+                samples
+                    .iter()
+                    .find(|sample| sample.point_id == id)
+                    .ok_or("missing readback")?
+                    .value,
+                Some(expected)
+            );
+        }
+        driver.stop().await?;
+        assert!(!driver.subscribe_connection_state().borrow().is_connected());
+        let mut requests = Vec::new();
+        let report = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = lines
+                    .next_line()
+                    .await?
+                    .ok_or("native peer report missing")?;
+                let value: Value = serde_json::from_str(&line)?;
+                if value.get("function").is_some() {
+                    requests.push(value.clone());
+                }
+                if value["active"] == 0 {
+                    break Ok::<_, Box<dyn Error>>(value);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(report["reads"], 18);
+        assert_eq!(report["writes"], 5);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["function"] == 3 && request["address"] == 10)
+                .count(),
+            2
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["function"] == 3
+                    && request["address"] == 65400
+                    && request["quantityOrValue"] == 125)
+                .count(),
+            2
+        );
+        if serial {
+            for pair in requests.windows(2) {
+                let previous = pair[0]["atNs"].as_u64().ok_or("missing native time")?;
+                let current = pair[1]["atNs"].as_u64().ok_or("missing native time")?;
+                assert!(
+                    current - previous >= 4_000_000,
+                    "RTU requests bypassed configured t3.5"
+                );
+            }
+        }
+        eprintln!(
+            "native libmodbus serial={serial} {byte_order:?}/{word_order:?} original requests/readbacks/stop: {}",
+            serde_json::json!({"report":report,"requests":requests})
+        );
+        if !serial {
+            peer.kill().await?;
+        }
+        tokio::time::timeout(Duration::from_secs(5), peer.wait()).await??;
+    }
+    Ok(())
+}

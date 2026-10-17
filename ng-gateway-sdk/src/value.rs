@@ -1,9 +1,13 @@
-use crate::DataType;
+use crate::southward::types::DataType;
 use base64::Engine as _;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use std::{borrow::Cow, sync::Arc};
+use serde::{Serialize, Serializer};
+use std::{
+    borrow::Cow,
+    fmt::{self, Display},
+    str::FromStr,
+    sync::Arc,
+};
 
 /// Error returned when converting an `NGValue` into a concrete Rust primitive.
 ///
@@ -97,7 +101,11 @@ pub enum NGValue {
     UInt16(u16),
     Int32(i32),
     UInt32(u32),
+    /// Exact signed 64-bit integer; JSON uses a canonical decimal string.
     Int64(i64),
+    /// Exact signed 128-bit integer; JSON uses a decimal string.
+    Int128(i128),
+    /// Exact unsigned 64-bit integer; JSON uses a canonical decimal string.
     UInt64(u64),
     Float32(f32),
     Float64(f64),
@@ -111,6 +119,7 @@ pub enum NGValue {
 /// # Semantics (must be stable)
 /// This implementation is intentionally aligned with `NGValue::to_json_value(NGValueJsonOptions::default())`:
 /// - `Binary` is encoded as **hex** string
+/// - `Int64`, `UInt64` and `Int128` are canonical decimal strings requiring declared type metadata
 /// - `Timestamp` is encoded as **Unix milliseconds** number
 /// - Non-finite floats (NaN/Inf) are encoded as **null**
 ///
@@ -131,8 +140,9 @@ impl Serialize for NGValue {
             NGValue::UInt16(v) => serializer.serialize_u16(*v),
             NGValue::Int32(v) => serializer.serialize_i32(*v),
             NGValue::UInt32(v) => serializer.serialize_u32(*v),
-            NGValue::Int64(v) => serializer.serialize_i64(*v),
-            NGValue::UInt64(v) => serializer.serialize_u64(*v),
+            NGValue::Int64(v) => serializer.collect_str(v),
+            NGValue::Int128(v) => serializer.collect_str(v),
+            NGValue::UInt64(v) => serializer.collect_str(v),
             NGValue::Float32(v) => {
                 if v.is_finite() {
                     serializer.serialize_f32(*v)
@@ -148,12 +158,41 @@ impl Serialize for NGValue {
                 }
             }
             NGValue::String(v) => serializer.serialize_str(v.as_ref()),
-            NGValue::Binary(v) => {
-                let s = hex::encode(v.as_ref());
-                serializer.serialize_str(&s)
-            }
+            NGValue::Binary(v) => serializer.collect_str(&HexOctets(v)),
             NGValue::Timestamp(v) => serializer.serialize_i64(*v),
         }
+    }
+}
+
+/// Stream canonical lowercase hex so a JSON writer can reject its byte limit
+/// before a complete temporary string is allocated. Formatting errors originate
+/// only from the formatter, as required by `Display` and streaming serializers.
+struct HexOctets<'a>(&'a [u8]);
+
+impl Display for HexOctets<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut words = self.0.chunks_exact(8);
+        for bytes in &mut words {
+            let word = u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let zeroes = "0000000000000000";
+            if word == 0 {
+                f.write_str(zeroes)?;
+            } else {
+                // Numeric zero-padding otherwise calls the writer once per
+                // padding character, which penalizes common sparse payloads.
+                let padding = (word.leading_zeros() / 4) as usize;
+                if padding != 0 {
+                    f.write_str(&zeroes[..padding])?;
+                }
+                write!(f, "{word:x}")?;
+            }
+        }
+        for byte in words.remainder() {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
     }
 }
 
@@ -170,6 +209,7 @@ impl NGValue {
             NGValue::Int32(_) => DataType::Int32,
             NGValue::UInt32(_) => DataType::UInt32,
             NGValue::Int64(_) => DataType::Int64,
+            NGValue::Int128(_) => DataType::Int128,
             NGValue::UInt64(_) => DataType::UInt64,
             NGValue::Float32(_) => DataType::Float32,
             NGValue::Float64(_) => DataType::Float64,
@@ -200,8 +240,9 @@ impl NGValue {
             NGValue::UInt16(v) => serde_json::Value::Number((*v as u64).into()),
             NGValue::Int32(v) => serde_json::Value::Number((*v as i64).into()),
             NGValue::UInt32(v) => serde_json::Value::Number((*v as u64).into()),
-            NGValue::Int64(v) => serde_json::Value::Number((*v).into()),
-            NGValue::UInt64(v) => serde_json::Value::Number((*v).into()),
+            NGValue::Int64(v) => serde_json::Value::String(v.to_string()),
+            NGValue::Int128(v) => serde_json::Value::String(v.to_string()),
+            NGValue::UInt64(v) => serde_json::Value::String(v.to_string()),
             NGValue::Float32(v) => {
                 serde_json::Number::from_f64(*v as f64).map_or(serde_json::Value::Null, Into::into)
             }
@@ -233,15 +274,15 @@ impl NGValue {
 
     /// Try to convert a JSON scalar into a strongly-typed `NGValue` with an expected `DataType`.
     ///
-    /// # Purpose
-    /// This helper exists as a **transitional compatibility layer** while migrating
-    /// southbound drivers away from `serde_json::Value` hot paths.
+    /// JSON ingress uses this conversion only at its typed encoding boundary.
     ///
     /// # Rules
     /// - Strict: no implicit allocations for non-string inputs (e.g. a number will NOT be
     ///   converted into `NGValue::String`)
     /// - Strict: arrays/objects are rejected (return `None`)
     /// - Numeric conversions perform range checks for the target integer width
+    /// - Boolean requires a literal JSON Boolean; numeric truthiness is forbidden
+    /// - Numeric timestamps must fit signed Unix milliseconds without wrapping
     ///
     /// # Performance
     /// - Intended to be used on the encoding boundary only (not inside core snapshot/update hot loops)
@@ -249,18 +290,7 @@ impl NGValue {
     #[inline]
     pub fn try_from_json_scalar(expected: DataType, v: &serde_json::Value) -> Option<Self> {
         match expected {
-            DataType::Boolean => {
-                if let Some(b) = v.as_bool() {
-                    return Some(NGValue::Boolean(b));
-                }
-                if let Some(i) = v.as_i64() {
-                    return Some(NGValue::Boolean(i != 0));
-                }
-                if let Some(u) = v.as_u64() {
-                    return Some(NGValue::Boolean(u != 0));
-                }
-                None
-            }
+            DataType::Boolean => v.as_bool().map(NGValue::Boolean),
             DataType::Int8 => v
                 .as_i64()
                 .and_then(|n| i8::try_from(n).ok())
@@ -285,9 +315,13 @@ impl NGValue {
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .map(NGValue::UInt32),
-            DataType::Int64 => v.as_i64().map(NGValue::Int64),
-            DataType::UInt64 => v.as_u64().map(NGValue::UInt64),
-            DataType::Float32 => v.as_f64().map(|n| NGValue::Float32(n as f32)),
+            DataType::Int64 => canonical_decimal(v).map(NGValue::Int64),
+            DataType::Int128 => canonical_decimal(v).map(NGValue::Int128),
+            DataType::UInt64 => canonical_decimal(v).map(NGValue::UInt64),
+            DataType::Float32 => v.as_f64().and_then(|number| {
+                let value = number as f32;
+                value.is_finite().then_some(NGValue::Float32(value))
+            }),
             DataType::Float64 => v.as_f64().map(NGValue::Float64),
             DataType::String => v.as_str().map(|s| NGValue::String(Arc::<str>::from(s))),
             DataType::Binary => {
@@ -312,7 +346,7 @@ impl NGValue {
                     return Some(NGValue::Timestamp(i));
                 }
                 if let Some(u) = v.as_u64() {
-                    return Some(NGValue::Timestamp(u as i64));
+                    return i64::try_from(u).ok().map(NGValue::Timestamp);
                 }
                 if let Some(s) = v.as_str() {
                     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
@@ -323,6 +357,13 @@ impl NGValue {
             }
         }
     }
+}
+
+/// Decode only an explicitly typed canonical decimal representation, never guess a string's type.
+fn canonical_decimal<T: FromStr + Display>(value: &serde_json::Value) -> Option<T> {
+    let text = value.as_str()?;
+    let parsed = text.parse::<T>().ok()?;
+    (parsed.to_string() == text).then_some(parsed)
 }
 
 // === Best-practice cast APIs for protocol codecs ===
@@ -545,6 +586,7 @@ impl TryFrom<&NGValue> for bool {
             NGValue::Int32(x) => Ok(*x != 0),
             NGValue::UInt32(x) => Ok(*x != 0),
             NGValue::Int64(x) => Ok(*x != 0),
+            NGValue::Int128(x) => Ok(*x != 0),
             NGValue::UInt64(x) => Ok(*x != 0),
             NGValue::Float32(x) => {
                 let f = *x as f64;
@@ -580,6 +622,9 @@ impl TryFrom<&NGValue> for i8 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
+            }
             NGValue::Boolean(x) => Ok(if *x { 1 } else { 0 }),
             NGValue::Int8(x) => Ok(*x),
             NGValue::UInt8(x) => {
@@ -643,6 +688,9 @@ impl TryFrom<&NGValue> for u8 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
+            }
             NGValue::Boolean(x) => {
                 if *x {
                     Ok(1)
@@ -712,6 +760,9 @@ impl TryFrom<&NGValue> for u16 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
+            }
             NGValue::Boolean(x) => Ok(if *x { 1 } else { 0 }),
             NGValue::UInt16(x) => Ok(*x),
             NGValue::UInt8(x) => Ok(*x as u16),
@@ -773,6 +824,9 @@ impl TryFrom<&NGValue> for i16 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                i16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
+            }
             NGValue::Boolean(x) => {
                 if *x {
                     Ok(1)
@@ -838,6 +892,9 @@ impl TryFrom<&NGValue> for i32 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                i32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i32" })
+            }
             NGValue::Boolean(x) => {
                 if *x {
                     Ok(1)
@@ -899,6 +956,9 @@ impl TryFrom<&NGValue> for u32 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                u32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
+            }
             NGValue::Boolean(x) => Ok(if *x { 1 } else { 0 }),
             NGValue::UInt32(x) => Ok(*x),
             NGValue::UInt16(x) => Ok(*x as u32),
@@ -958,6 +1018,9 @@ impl TryFrom<&NGValue> for i64 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                i64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i64" })
+            }
             NGValue::Boolean(x) => {
                 if *x {
                     Ok(1)
@@ -1010,6 +1073,9 @@ impl TryFrom<&NGValue> for u64 {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
+            NGValue::Int128(x) => {
+                u64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u64" })
+            }
             NGValue::Boolean(x) => {
                 if *x {
                     Ok(1)
@@ -1084,6 +1150,12 @@ impl TryFrom<&NGValue> for f64 {
             NGValue::Int32(x) => *x as f64,
             NGValue::UInt32(x) => *x as f64,
             NGValue::Int64(x) => *x as f64,
+            NGValue::Int128(_) => {
+                return Err(NGValueCastError::TypeMismatch {
+                    expected: DataType::Float64,
+                    actual: DataType::Int128,
+                })
+            }
             NGValue::UInt64(x) => *x as f64,
             NGValue::Float32(x) => *x as f64,
             NGValue::Float64(x) => *x,
@@ -1142,6 +1214,7 @@ impl TryFrom<&NGValue> for String {
             NGValue::Int32(n) => Ok(n.to_string()),
             NGValue::UInt32(n) => Ok(n.to_string()),
             NGValue::Int64(n) => Ok(n.to_string()),
+            NGValue::Int128(n) => Ok(n.to_string()),
             NGValue::UInt64(n) => Ok(n.to_string()),
             NGValue::Float32(n) => Ok(n.to_string()),
             NGValue::Float64(n) => Ok(n.to_string()),
@@ -1177,6 +1250,7 @@ impl<'a> TryFrom<&'a NGValue> for Cow<'a, str> {
             NGValue::Int32(n) => Cow::Owned(n.to_string()),
             NGValue::UInt32(n) => Cow::Owned(n.to_string()),
             NGValue::Int64(n) => Cow::Owned(n.to_string()),
+            NGValue::Int128(n) => Cow::Owned(n.to_string()),
             NGValue::UInt64(n) => Cow::Owned(n.to_string()),
             NGValue::Float32(n) => Cow::Owned(n.to_string()),
             NGValue::Float64(n) => Cow::Owned(n.to_string()),
@@ -1204,6 +1278,7 @@ impl TryFrom<&NGValue> for Bytes {
             NGValue::Int32(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::UInt32(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::Int64(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
+            NGValue::Int128(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::UInt64(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::Float32(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::Float64(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
@@ -1231,6 +1306,7 @@ impl TryFrom<&NGValue> for Vec<u8> {
             NGValue::Int32(n) => n.to_be_bytes().to_vec(),
             NGValue::UInt32(n) => n.to_be_bytes().to_vec(),
             NGValue::Int64(n) => n.to_be_bytes().to_vec(),
+            NGValue::Int128(n) => n.to_be_bytes().to_vec(),
             NGValue::UInt64(n) => n.to_be_bytes().to_vec(),
             NGValue::Float32(n) => n.to_be_bytes().to_vec(),
             NGValue::Float64(n) => n.to_be_bytes().to_vec(),
@@ -1256,6 +1332,7 @@ impl TryFrom<NGValue> for Bytes {
             NGValue::Int32(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::UInt32(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::Int64(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
+            NGValue::Int128(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::UInt64(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::Float32(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
             NGValue::Float64(n) => Bytes::copy_from_slice(&n.to_be_bytes()),
@@ -1281,6 +1358,7 @@ impl TryFrom<NGValue> for Vec<u8> {
             NGValue::Int32(n) => n.to_be_bytes().to_vec(),
             NGValue::UInt32(n) => n.to_be_bytes().to_vec(),
             NGValue::Int64(n) => n.to_be_bytes().to_vec(),
+            NGValue::Int128(n) => n.to_be_bytes().to_vec(),
             NGValue::UInt64(n) => n.to_be_bytes().to_vec(),
             NGValue::Float32(n) => n.to_be_bytes().to_vec(),
             NGValue::Float64(n) => n.to_be_bytes().to_vec(),
@@ -1289,57 +1367,327 @@ impl TryFrom<NGValue> for Vec<u8> {
     }
 }
 
-impl<'de> Deserialize<'de> for NGValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        // This deserializer is only intended for non-hot-path usages (e.g. debugging).
-        // It cannot precisely infer integer widths, so it chooses Int64/Float64 where needed.
-        let v = serde_json::Value::deserialize(deserializer)?;
-        match v {
-            serde_json::Value::Bool(b) => Ok(NGValue::Boolean(b)),
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Ok(NGValue::Int64(i))
-                } else if let Some(u) = n.as_u64() {
-                    Ok(NGValue::UInt64(u))
-                } else if let Some(f) = n.as_f64() {
-                    Ok(NGValue::Float64(f))
-                } else {
-                    Err(de::Error::custom("invalid JSON number"))
-                }
+/// Convert an integer representation without passing through floating point.
+impl TryFrom<&NGValue> for i128 {
+    type Error = NGValueCastError;
+
+    fn try_from(value: &NGValue) -> Result<Self, Self::Error> {
+        match value {
+            NGValue::Int128(v) => Ok(*v),
+            NGValue::Int8(v) => Ok(i128::from(*v)),
+            NGValue::UInt8(v) => Ok(i128::from(*v)),
+            NGValue::Int16(v) => Ok(i128::from(*v)),
+            NGValue::UInt16(v) => Ok(i128::from(*v)),
+            NGValue::Int32(v) => Ok(i128::from(*v)),
+            NGValue::UInt32(v) => Ok(i128::from(*v)),
+            NGValue::Int64(v) => Ok(i128::from(*v)),
+            NGValue::UInt64(v) => Ok(i128::from(*v)),
+            NGValue::String(v) => v.parse().map_err(|_| NGValueCastError::ParseError {
+                target: "i128",
+                value: v.to_string(),
+            }),
+            NGValue::Binary(v) => {
+                let bytes: [u8; 16] =
+                    v.as_ref()
+                        .try_into()
+                        .map_err(|_| NGValueCastError::InvalidBinaryLength {
+                            target: "i128",
+                            expected: "16",
+                            len: v.len(),
+                        })?;
+                Ok(i128::from_be_bytes(bytes))
             }
-            serde_json::Value::String(s) => Ok(NGValue::String(Arc::<str>::from(s))),
-            serde_json::Value::Null => {
-                Err(de::Error::custom("null cannot be converted to NGValue"))
-            }
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => Err(de::Error::custom(
-                "array/object cannot be converted to NGValue without type information",
-            )),
+            _ => Err(NGValueCastError::TypeMismatch {
+                expected: DataType::Int128,
+                actual: value.data_type(),
+            }),
         }
     }
 }
 
-/// A single point update.
-///
-/// `point_id` is the primary key for all hot-path operations.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PointValue {
-    /// Point identifier (primary key).
-    pub point_id: i32,
-    /// Stable point key within a device (string identifier).
-    pub point_key: Arc<str>,
-    /// Strongly-typed value.
-    pub value: NGValue,
-    /// Source timestamp from the device/protocol layer.
-    ///
-    /// Represents the time the value was produced at the data source
-    /// (e.g. OPC UA `source_timestamp`, IEC 104 CP56Time2a, DNP3 event timestamp).
-    /// When present, northward plugins SHOULD prefer this over the enclosing
-    /// `TelemetryData.timestamp` for per-point time-series indexing.
-    ///
-    /// When `None`, consumers fall back to the enclosing message-level timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ts: Option<DateTime<Utc>>,
+#[cfg(test)]
+mod binary_json_tests {
+    use super::*;
+    use std::{
+        error::Error,
+        io::{self, Write},
+    };
+
+    struct LimitedWriter {
+        bytes: Vec<u8>,
+        maximum: usize,
+    }
+    impl Write for LimitedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.maximum.saturating_sub(self.bytes.len()) {
+                return Err(io::Error::other("canonical JSON byte limit"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn binary_json_preserves_empty_lowercase_octets_and_word_boundaries(
+    ) -> Result<(), Box<dyn Error>> {
+        for length in [0, 1, 7, 8, 9, 15, 16, 17, 255, 256, 257, 1023, 1024, 1025] {
+            for bytes in [
+                (0..=u8::MAX).cycle().take(length).collect::<Vec<_>>(),
+                vec![0; length],
+                vec![0xab; length],
+            ] {
+                let expected = bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let value = NGValue::Binary(bytes.into());
+                assert_eq!(serde_json::to_string(&value)?, format!("\"{expected}\""));
+                assert_eq!(
+                    serde_json::to_value(&value)?,
+                    serde_json::Value::String(expected)
+                );
+                assert_eq!(
+                    serde_json::to_value(&value)?,
+                    value.to_json_value(NGValueJsonOptions::default())
+                );
+            }
+        }
+        let sparse = NGValue::Binary(1u64.to_be_bytes().to_vec().into());
+        assert_eq!(serde_json::to_string(&sparse)?, "\"0000000000000001\"");
+        Ok(())
+    }
+
+    #[test]
+    fn binary_json_enforces_exact_canonical_limits_including_quotes() -> Result<(), Box<dyn Error>>
+    {
+        for length in [0, 1, 7, 8, 9, 512, 1025] {
+            let value = NGValue::Binary(vec![0xab; length].into());
+            let exact = length * 2 + 2;
+            let mut writer = LimitedWriter {
+                bytes: Vec::new(),
+                maximum: exact,
+            };
+            serde_json::to_writer(&mut writer, &value)?;
+            assert_eq!(writer.bytes.len(), exact);
+            for maximum in [0, 1, exact - 1] {
+                let mut writer = LimitedWriter {
+                    bytes: Vec::new(),
+                    maximum,
+                };
+                let error = serde_json::to_writer(&mut writer, &value)
+                    .expect_err("quota must reject the complete encoding");
+                assert!(error.is_io());
+                assert!(writer.bytes.len() <= maximum);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binary_json_preserves_formatter_io_failures_without_panicking() {
+        struct Broken {
+            writes: usize,
+        }
+        impl Write for Broken {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes >= 2 {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer closed"));
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let value = NGValue::Binary(vec![0xab; 1025].into());
+        let error =
+            serde_json::to_writer(Broken { writes: 0 }, &value).expect_err("writer is broken");
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+    }
+}
+
+#[cfg(test)]
+mod wide_integer_tests {
+    use super::{NGValue, NGValueJsonOptions};
+    use crate::{
+        southward::{codec::ValueCodec, types::DataType},
+        transform::Transform,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn int128_identity_is_exact_and_transforms_are_rejected(
+    ) -> Result<(), crate::error::DriverError> {
+        let value = NGValue::Int128(i128::MAX);
+        assert_eq!(
+            ValueCodec::wire_to_logical_value(
+                &value,
+                DataType::Int128,
+                DataType::Int128,
+                &Transform::default()
+            )?,
+            value
+        );
+        assert_eq!(
+            ValueCodec::coerce_u64_to_value(u64::MAX, DataType::Int128, &Transform::default()),
+            Some(NGValue::Int128(i128::from(u64::MAX)))
+        );
+        let transform = Transform {
+            transform_scale: Some(2.0),
+            ..Transform::default()
+        };
+        assert!(ValueCodec::wire_to_logical_value(
+            &value,
+            DataType::Int128,
+            DataType::Int128,
+            &transform
+        )
+        .is_err());
+        assert!(ValueCodec::logical_to_wire_value(
+            &value,
+            DataType::Int128,
+            DataType::Float64,
+            &Transform::default()
+        )
+        .is_err());
+        assert!(
+            ValueCodec::coerce_f64_to_value(1.0, DataType::Int128, &Transform::default()).is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn int128_extremes_use_exact_json_strings() -> Result<(), serde_json::Error> {
+        for number in [i128::MIN, i128::MAX, 0, 9_007_199_254_740_993] {
+            let value = NGValue::Int128(number);
+            let json = serde_json::Value::String(number.to_string());
+            assert_eq!(serde_json::to_value(&value)?, json);
+            assert_eq!(value.to_json_value(NGValueJsonOptions::default()), json);
+            assert_eq!(
+                NGValue::try_from_json_scalar(DataType::Int128, &json),
+                Some(value.clone())
+            );
+            assert!(f64::try_from(&value).is_err());
+            assert!(f32::try_from(&value).is_err());
+        }
+        assert!(NGValue::try_from_json_scalar(DataType::Int128, &serde_json::json!(1)).is_none());
+        assert!(i128::try_from(&NGValue::Float64(1.0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wide_integer_json_is_canonical_and_never_accepts_an_untyped_numeric_payload(
+    ) -> Result<(), serde_json::Error> {
+        for value in [
+            NGValue::Int64(i64::MIN),
+            NGValue::Int64(i64::MAX),
+            NGValue::Int64(9_007_199_254_740_993),
+            NGValue::UInt64(0),
+            NGValue::UInt64(u64::MAX),
+            NGValue::UInt64(9_007_199_254_740_993),
+            NGValue::Int128(i128::MIN),
+            NGValue::Int128(i128::MAX),
+        ] {
+            let encoded = serde_json::to_value(&value)?;
+            assert!(encoded.is_string());
+            assert_eq!(encoded, value.to_json_value(NGValueJsonOptions::default()));
+            assert_eq!(
+                NGValue::try_from_json_scalar(value.data_type(), &encoded),
+                Some(value)
+            );
+        }
+        for kind in [DataType::Int64, DataType::UInt64, DataType::Int128] {
+            for invalid in [
+                serde_json::json!(1),
+                serde_json::json!(1.0),
+                serde_json::json!("01"),
+                serde_json::json!("+1"),
+                serde_json::json!("-0"),
+                serde_json::json!(" 1"),
+                serde_json::json!("1.0"),
+                serde_json::json!("1e3"),
+            ] {
+                assert!(
+                    NGValue::try_from_json_scalar(kind, &invalid).is_none(),
+                    "accepted {invalid} as {kind:?}"
+                );
+            }
+        }
+        assert!(NGValue::try_from_json_scalar(
+            DataType::Int64,
+            &serde_json::json!("9223372036854775808")
+        )
+        .is_none());
+        assert!(NGValue::try_from_json_scalar(
+            DataType::UInt64,
+            &serde_json::json!("18446744073709551616")
+        )
+        .is_none());
+        assert!(
+            NGValue::try_from_json_scalar(DataType::UInt64, &serde_json::json!("-1")).is_none()
+        );
+        assert_eq!(
+            NGValue::try_from_json_scalar(
+                DataType::String,
+                &serde_json::json!("18446744073709551615")
+            ),
+            Some(NGValue::String(Arc::from("18446744073709551615")))
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scalar_json_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn boolean_json_requires_literal_execution_intent() {
+        for expected in [false, true] {
+            assert_eq!(
+                NGValue::try_from_json_scalar(DataType::Boolean, &json!(expected)),
+                Some(NGValue::Boolean(expected))
+            );
+        }
+        for value in [
+            json!(0),
+            json!(1),
+            json!(2),
+            json!(-1),
+            json!(1.0),
+            json!("true"),
+            json!(null),
+        ] {
+            assert!(
+                NGValue::try_from_json_scalar(DataType::Boolean, &value).is_none(),
+                "a non-boolean JSON token became Boolean execution intent"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_json_rejects_unsigned_overflow_without_wrapping_the_epoch() {
+        for value in [i64::MIN, -1, 0, 1, i64::MAX] {
+            assert_eq!(
+                NGValue::try_from_json_scalar(DataType::Timestamp, &json!(value)),
+                Some(NGValue::Timestamp(value))
+            );
+        }
+        let maximum = i64::MAX as u64;
+        assert_eq!(
+            NGValue::try_from_json_scalar(DataType::Timestamp, &json!(maximum)),
+            Some(NGValue::Timestamp(i64::MAX))
+        );
+        for value in [maximum + 1, u64::MAX] {
+            assert!(
+                NGValue::try_from_json_scalar(DataType::Timestamp, &json!(value)).is_none(),
+                "unsigned timestamp wrapped into a signed epoch"
+            );
+        }
+    }
 }

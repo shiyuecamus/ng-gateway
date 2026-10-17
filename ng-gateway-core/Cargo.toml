@@ -19,7 +19,27 @@ workspace = true
 [dependencies.ng-gateway-repository]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "0.1"
+version = "=0.0.0-boot"
+
+[dependencies.ng-engineering-iec61850]
+path = "../ng-gateway-engineering/iec61850"
+
+[dependencies.ng-proto-iec61850]
+path = "../ng-gateway-protocols/iec61850"
+
+[dependencies.quick-xml]
+workspace = true
+
+[dependencies.tempfile]
+workspace = true
+
+
+[dev-dependencies.socket2]
+version = "0.6"
+
+# Exercise the real IEC sample adapter against Core ingress; never a production dependency.
+[dev-dependencies.ng-driver-iec61850]
+path = "../ng-gateway-southward/iec61850"
 
 # External dependencies
 [dependencies.tokio]
@@ -48,6 +68,7 @@ workspace = true
 workspace = true
 [dependencies.serde_json]
 workspace = true
+features = ["raw_value"]
 [dependencies.serde_repr]
 workspace = true
 [dependencies.bytes]
@@ -55,6 +76,8 @@ workspace = true
 [dependencies.downcast-rs]
 workspace = true
 [dependencies.dashmap]
+workspace = true
+[dependencies.parking_lot]
 workspace = true
 [dependencies.moka]
 workspace = true
@@ -78,6 +101,12 @@ workspace = true
 workspace = true
 [dependencies.hex]
 workspace = true
+
+# Reuse the resolved safe Unix signal API for owned validator process groups.
+[target.'cfg(unix)'.dependencies.nix]
+version = "=0.29.0"
+default-features = false
+features = ["signal", "process"]
 
 # Backoff with async/tokio support for unified retry policies
 [dependencies.backoff]
@@ -141,3 +170,11 @@ objc2 = "0.6"
 # NOTE: system-configuration 0.7 re-exports core-foundation 0.9 types.
 # Do NOT add an explicit core-foundation dep — use the re-export to avoid version conflicts.
 system-configuration = "0.7"
+
+[dependencies.jsonwebtoken]
+workspace = true
+[dependencies.bcrypt]
+workspace = true
+
+[dependencies.fs2]
+workspace = true

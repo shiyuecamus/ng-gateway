@@ -1,25 +1,21 @@
-// Re-export types for historical imports:
-// `crate::southward::manager::*` remains valid after refactor.
-pub use super::{
-    ChannelInitEntry, ChannelInstance, ConnectedDeviceSnapshot, DeviceBasicSnapshot,
-    DeviceDataSnapshot, DeviceDriverSnapshot, DeviceInitTriple, DeviceInstance, NGSouthwardManager,
-    SubscriptionFilter,
-};
-
 use super::{
     super::southward::{index::RuntimeIndex, SouthwardRegistry},
-    SnapshotGcRuntime, SouthwardRuntime,
+    NGSouthwardManager, SnapshotGcRuntime, SouthwardRuntime,
 };
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{
     southward::SouthwardChannelMetricHandles, NGMetricsHub, SouthwardChannelSnapshotParams,
 };
+use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
     core::metrics::{ChannelStatsSnapshot, SouthwardManagerMetricsSnapshot},
     settings::Southward,
     SouthwardManager,
 };
-use ng_gateway_sdk::{ConnectionState, DeviceState, RuntimeAction, RuntimePoint};
+use ng_gateway_sdk::{
+    southward::{types::DeviceState, RuntimeAction, RuntimePoint},
+    supervision::state::ConnectionState,
+};
 use std::sync::{atomic::AtomicUsize, Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -30,7 +26,9 @@ impl NGSouthwardManager {
         southward_registry: SouthwardRegistry,
         metrics_hub: Arc<NGMetricsHub>,
         snapshot_gc_cfg: Arc<Southward>,
-    ) -> Self {
+        revocations: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        originals: Arc<dyn ng_gateway_sdk::engineering::Originals>,
+    ) -> NGResult<Self> {
         let index = Arc::new(RuntimeIndex::new());
         let snapshot_gc = Arc::new(SnapshotGcRuntime {
             started: AtomicUsize::new(0),
@@ -38,15 +36,35 @@ impl NGSouthwardManager {
             cfg: snapshot_gc_cfg,
         });
         let runtime = Arc::new(SouthwardRuntime {
+            originals,
+            material_compiling: Arc::new(tokio::sync::Semaphore::new(
+                snapshot_gc.cfg.material_max_compiling(),
+            )),
+            material_bytes: Arc::new(tokio::sync::Semaphore::new(
+                snapshot_gc.cfg.material_max_bytes(),
+            )),
+
+            revocations,
+            ethernet_captures:
+                ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
+                    snapshot_gc.cfg.ethernet_capture_max_interfaces(),
+                    snapshot_gc.cfg.ethernet_capture_max_bytes(),
+                )
+                .map_err(|error| NGError::ConfigurationError(error.to_string()))?,
+            candidates: Arc::new(DashMap::new()),
+            ingress_bytes: Arc::new(AtomicUsize::new(0)),
+            pending_ingress_budget: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+                snapshot_gc.cfg.ingress_max_pending_bytes(),
+            )),
             index,
             device_snapshots: Arc::new(DashMap::new()),
             snapshot_gc,
         });
-        Self {
+        Ok(Self {
             runtime,
             southward_registry,
             metrics_hub,
-        }
+        })
     }
 
     /// Get a clone of the internal runtime index.
@@ -214,6 +232,7 @@ impl NGSouthwardManager {
 }
 
 // Implement the trait for accessing connection states
+#[async_trait::async_trait]
 impl SouthwardManager for NGSouthwardManager {
     fn get_channel_connection_state(&self, channel_id: i32) -> Option<Arc<ConnectionState>> {
         self.runtime
@@ -221,5 +240,13 @@ impl SouthwardManager for NGSouthwardManager {
             .channels
             .get(&channel_id)
             .map(|entry| entry.state.clone())
+    }
+
+    fn get_channel_runtime_driver_type(&self, channel_id: i32) -> Option<String> {
+        self.runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .map(|channel| channel.driver_artifact.driver_type.clone())
     }
 }

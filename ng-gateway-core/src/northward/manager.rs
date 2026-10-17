@@ -8,14 +8,16 @@
 
 use super::{
     super::{
-        lifecycle::{start_with_policy, StartPolicy},
-        northward::{HostExtensionStoreHub, NorthwardEventsBus, NorthwardRegistry},
-        southward::manager::NGSouthwardManager,
+        lifecycle::StartPolicy,
+        northward::{NorthwardEventsBus, NorthwardRegistry},
+        southward::NGSouthwardManager,
     },
     actor::AppActor,
+    extension::HostExtensionStoreHub,
     router::SubscriptionRouter,
     subscription_sync::{compute_sync_plan, DeviceSyncStatus, SubscriptionSyncTracker, SyncPlan},
 };
+use crate::southward::snapshot_cache::SnapshotDispatch;
 use dashmap::DashMap;
 use futures::future::join_all;
 use ng_gateway_common::metrics::NGMetricsHub;
@@ -23,20 +25,31 @@ use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
     core::metrics::{AppActorState, NorthwardAppStatsSnapshot, NorthwardManagerMetricsSnapshot},
     entities::prelude::{AppModel, AppSubModel},
+    settings::ExtensionStoreSettings,
     NorthwardManager,
 };
 use ng_gateway_sdk::{
-    AttributeData, ConnectionState, DataPointType, DeviceConnectedData, DeviceDisconnectedData,
-    NorthwardData, PointMeta, PointValue, TelemetryData,
+    ingress::SampleIngress,
+    northward::{
+        model::{DeviceConnectedData, DeviceDisconnectedData, PointMeta},
+        NorthwardData,
+    },
+    sample::Freshness,
+    southward::types::DataPointType,
+    supervision::state::ConnectionState,
 };
 use sea_orm::DatabaseConnection;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, info_span, warn, Instrument};
+use tracing::{debug, error, info, warn};
 
 /// Northward manager for all apps and plugins
 #[derive(Clone)]
 pub struct NGNorthwardManager {
+    pub(super) host_runtime: tokio::runtime::Handle,
     /// Plugin registry: plugin_id -> Factory (passed from Gateway)
     pub(super) plugin_registry: NorthwardRegistry,
 
@@ -54,102 +67,249 @@ pub struct NGNorthwardManager {
 
     /// Tracker storing per-app subscription reconciliation state.
     pub(super) subscription_tracker: Arc<SubscriptionSyncTracker>,
+    /// Serialize lifecycle admission per app across API updates and wake scans.
+    subscription_sync_locks: Arc<DashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serialize create, stop and replace for the same application identity.
+    app_lifecycle_locks: Arc<DashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
 
     /// Host-owned extension store hub (actor-backed).
     pub(super) extension_store_hub: HostExtensionStoreHub,
 }
 
 impl NGNorthwardManager {
+    /// Validate a candidate before the host commits or stops the active app.
+    /// The plugin factory owns protocol-specific certificate identity rules.
+    pub(crate) fn validate_app_config_transition(
+        &self,
+        plugin_id: i32,
+        previous: Option<&serde_json::Value>,
+        candidate: &serde_json::Value,
+    ) -> NGResult<()> {
+        let factory = self
+            .plugin_registry
+            .get(&plugin_id)
+            .map(|entry| Arc::clone(entry.value().factory()))
+            .ok_or_else(|| {
+                NGError::ConfigurationError(format!(
+                    "northward plugin {plugin_id} is unavailable for configuration validation"
+                ))
+            })?;
+        let next = factory
+            .convert_plugin_config(candidate.clone())
+            .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+        if let Some(previous) = previous {
+            let current = factory
+                .convert_plugin_config(previous.clone())
+                .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+            factory
+                .validate_config_transition(current.as_ref(), next.as_ref())
+                .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// An inbound command is restricted to this live producer and its configured device scope.
+    pub(crate) fn permits_device_control(&self, source: &Arc<AppActor>, device_id: i32) -> bool {
+        source.state() == AppActorState::Running
+            && self
+                .get_app(source.app_id())
+                .is_some_and(|current| Arc::ptr_eq(&current, source))
+            && self
+                .router
+                .resolve_iter(device_id)
+                .any(|app_id| app_id == source.app_id())
+    }
+
     /// Create a new NorthwardManager
     pub fn new(
         plugin_registry: NorthwardRegistry,
         metrics_hub: Arc<NGMetricsHub>,
         southward_manager: Arc<NGSouthwardManager>,
         db: DatabaseConnection,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+        host_runtime: tokio::runtime::Handle,
+        extension_store: ExtensionStoreSettings,
+    ) -> NGResult<Arc<Self>> {
+        Ok(Arc::new(Self {
+            host_runtime: host_runtime.clone(),
             plugin_registry,
             app_actors: Arc::new(DashMap::new()),
             router: Arc::new(SubscriptionRouter::new()),
             metrics_hub,
             southward_manager,
             subscription_tracker: Arc::new(SubscriptionSyncTracker::new()),
-            extension_store_hub: HostExtensionStoreHub::new(db),
-        })
+            subscription_sync_locks: Arc::new(DashMap::new()),
+            app_lifecycle_locks: Arc::new(DashMap::new()),
+            extension_store_hub: HostExtensionStoreHub::new(db, host_runtime, extension_store)?,
+        }))
     }
 
     // === Data routing ===
 
-    /// Route data to subscribed apps (broadcast)
-    ///
-    /// Resolves which apps should receive the data based on device_id.
-    /// Applies change detection filtering for ReportType::Change channels before routing.
-    pub async fn route(&self, data: Arc<NorthwardData>) {
-        let device_id = data.device_id();
-
-        // Update device snapshot and filter changes based on ReportType
-        let filtered_data = match self
+    /// Admit an exact current-state dispatch to every subscribed actor.
+    /// True means local admission only; each actor independently retries until
+    /// its real delivery ticket confirms or an explicit terminal error blocks it.
+    pub(crate) async fn route_snapshot(&self, dispatch: SnapshotDispatch) -> bool {
+        let device_id = dispatch.data.device_id();
+        let ready_generation = self
             .southward_manager
-            .update_and_filter_device_snapshot(data)
-        {
-            Some(d) => d,
-            None => {
-                // No changes detected, drop the data
-                return;
-            }
+            .get_device_channel_id(device_id)
+            .and_then(|channel_id| {
+                self.southward_manager
+                    .get_channel(channel_id)
+                    .filter(|channel| channel.is_connected())
+                    .map(|channel| Arc::clone(&channel.ingress))
+            })
+            .and_then(|ingress| ingress.generation().ok());
+        let has_current = match dispatch.data.as_ref() {
+            NorthwardData::Telemetry(data) => data
+                .values
+                .iter()
+                .any(|sample| sample.freshness == Freshness::Current),
+            NorthwardData::Attributes(data) => data
+                .client_attributes
+                .iter()
+                .chain(&data.shared_attributes)
+                .chain(&data.server_attributes)
+                .any(|sample| sample.freshness == Freshness::Current),
+            _ => false,
         };
-
-        // Resolve which apps subscribe to this device (no allocations on hot path).
-        let mut app_ids = self.router.resolve_iter(device_id).peekable();
-
-        if app_ids.peek().is_none() {
-            tracing::trace!("No apps subscribed to device {}", device_id);
-            return;
+        if has_current && ready_generation.is_none() {
+            return false;
         }
-
-        // Collect (app_id, actor) pairs first so DashMap guards are released before
-        // any `.await`. Then fan out all send_data calls concurrently via `join_all`
-        // to prevent a slow Block-policy app from stalling other apps.
-        let targets: Vec<_> = app_ids
-            .filter_map(|app_id| {
-                let actor = self
-                    .app_actors
-                    .get(&app_id)
-                    .map(|entry| Arc::clone(entry.value()));
-                match actor {
-                    Some(a) => Some((app_id, a)),
-                    None => {
-                        warn!("App {} not found in actors (stale subscription?)", app_id);
-                        self.metrics_hub.inc_northward_routing_errors();
-                        None
-                    }
-                }
+        let targets: Vec<_> = self
+            .router
+            .resolve_iter(device_id)
+            .map(|app_id| {
+                let lifecycle_admitted = self
+                    .subscription_tracker
+                    .get_state(app_id, device_id)
+                    .is_some_and(|state| match ready_generation {
+                        Some(generation) => {
+                            state.status == DeviceSyncStatus::Connected
+                                && state.generation == generation
+                        }
+                        None => state.status == DeviceSyncStatus::Disconnected,
+                    });
+                (
+                    app_id,
+                    self.app_actors
+                        .get(&app_id)
+                        .map(|entry| Arc::clone(entry.value())),
+                    lifecycle_admitted,
+                )
             })
             .collect();
-
-        if targets.is_empty() {
-            return;
-        }
-
-        let results = join_all(targets.into_iter().map(|(app_id, actor)| {
-            let data = Arc::clone(&filtered_data);
-            async move { (app_id, actor.send_data(data).await) }
-        }))
+        let results = join_all(
+            targets
+                .into_iter()
+                .map(|(app_id, actor, lifecycle_admitted)| {
+                    let dispatch = dispatch.clone();
+                    async move {
+                        if !lifecycle_admitted {
+                            return false;
+                        }
+                        let Some(actor) = actor else {
+                            return false;
+                        };
+                        match actor.send_snapshot(dispatch).await {
+                            Ok(true) => true,
+                            Ok(false) => false,
+                            Err(error) => {
+                                warn!(app_id, %error, "Latest-state admission will be retried");
+                                false
+                            }
+                        }
+                    }
+                }),
+        )
         .await;
+        results.into_iter().all(|admitted| admitted)
+    }
 
-        for (app_id, result) in results {
-            match result {
-                Ok(true) => {
-                    self.metrics_hub.inc_northward_data_routed();
+    /// Derive lifecycle changes from authoritative topology on every wake and
+    /// retry tick. A quick disconnect/reconnect is detected by its generation,
+    /// even when multiple notifications coalesce into a single permit.
+    pub(crate) async fn reconcile_device_lifecycle(&self) {
+        let apps: Vec<_> = self
+            .app_actors
+            .iter()
+            .map(|entry| (*entry.key(), Arc::clone(entry.value())))
+            .collect();
+        for (app_id, actor) in apps {
+            let Some(subscription) = self.router.get_subscription_info(app_id) else {
+                continue;
+            };
+            let allowed: HashSet<i32> = if subscription.all_devices {
+                self.southward_manager
+                    .runtime
+                    .index
+                    .devices
+                    .iter()
+                    .map(|entry| *entry.key())
+                    .collect()
+            } else {
+                subscription
+                    .device_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.southward_manager
+                            .runtime
+                            .index
+                            .devices
+                            .contains_key(id)
+                    })
+                    .collect()
+            };
+            if let Err(error) = actor.retain_snapshot_devices(&allowed) {
+                warn!(app_id, %error, "Unable to prune latest delivery devices");
+                continue;
+            }
+            for device_id in &allowed {
+                let live = self.southward_manager.snapshot_keys(*device_id);
+                if let Err(error) = actor.retain_snapshot_points(*device_id, &live) {
+                    warn!(app_id, device_id, %error, "Unable to prune latest delivery points");
                 }
-                Ok(false) => {
-                    // Dropped due to backpressure (queue full or timeout)
-                    debug!("Data dropped by app {} (backpressure)", app_id);
+            }
+            let current = self.southward_manager.list_connected_devices(
+                crate::southward::SubscriptionFilter::DeviceIds(allowed.iter().copied().collect()),
+            );
+            let mut generations = HashMap::new();
+            for device in &current {
+                let ingress = self
+                    .southward_manager
+                    .get_channel(device.channel_id)
+                    .map(|channel| Arc::clone(&channel.ingress));
+                if let Some(generation) = ingress.and_then(|ingress| ingress.generation().ok()) {
+                    generations.insert(device.device_id, generation);
                 }
-                Err(e) => {
-                    error!("Failed to send data to app {}: {}", app_id, e);
-                    self.metrics_hub.inc_northward_routing_errors();
-                }
+            }
+            let disconnect_ids = self
+                .subscription_tracker
+                .connected_device_ids(app_id)
+                .into_iter()
+                .filter(|id| {
+                    self.subscription_tracker
+                        .get_state(app_id, *id)
+                        .is_some_and(|state| generations.get(id) != Some(&state.generation))
+                })
+                .collect::<Vec<_>>();
+            let disconnect = SyncPlan {
+                connect_filter: None,
+                disconnect_ids,
+            };
+            if let Err(error) = self.execute_subscription_sync(app_id, disconnect).await {
+                debug!(app_id, %error, "Lifecycle disconnection admission will be retried");
+                continue;
+            }
+            let connect = SyncPlan {
+                connect_filter: Some(crate::southward::SubscriptionFilter::DeviceIds(
+                    generations.into_keys().collect(),
+                )),
+                disconnect_ids: Vec::new(),
+            };
+            if let Err(error) = self.execute_subscription_sync(app_id, connect).await {
+                debug!(app_id, %error, "Lifecycle connection admission will be retried");
             }
         }
     }
@@ -201,7 +361,7 @@ impl NGNorthwardManager {
             actor_for_wait.wait_for_connected(timeout_ms).await
         };
 
-        start_with_policy(policy, start_fn, wait_fn).await
+        policy.start(start_fn, wait_fn).await
     }
 
     /// Restart an app with new configuration and subscriptions
@@ -229,9 +389,20 @@ impl NGNorthwardManager {
         shutdown_token: CancellationToken,
         timeout_ms: u64,
     ) -> NGResult<()> {
-        self.stop_and_remove_app(app.id).await;
-        self.create_and_start_app(app, sub, northward_events_bus, shutdown_token, timeout_ms)
-            .await
+        let lock = self.app_lifecycle_lock(app.id);
+        let lifecycle_guard = lock.lock().await;
+        self.stop_and_remove_app_locked(app.id).await?;
+        let result = self
+            .create_app_locked(
+                app,
+                sub,
+                northward_events_bus,
+                shutdown_token,
+                StartPolicy::SyncWaitConnected { timeout_ms },
+            )
+            .await;
+        drop(lifecycle_guard);
+        result
     }
 
     /// Create and start a new app at runtime
@@ -257,46 +428,87 @@ impl NGNorthwardManager {
         shutdown_token: CancellationToken,
         timeout_ms: u64,
     ) -> NGResult<()> {
-        // Check if app already exists
+        self.create_app_with_policy(
+            app,
+            sub,
+            northward_events_bus,
+            shutdown_token,
+            StartPolicy::SyncWaitConnected { timeout_ms },
+        )
+        .await
+    }
+
+    fn app_lifecycle_lock(&self, app_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+        // Retired IDs with no holder/waiter need not accumulate forever. A held
+        // or queued lock is never removed and therefore cannot split its epoch.
+        self.app_lifecycle_locks
+            .retain(|id, lock| Arc::strong_count(lock) > 1 || self.app_actors.contains_key(id));
+        Arc::clone(
+            self.app_lifecycle_locks
+                .entry(app_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .value(),
+        )
+    }
+
+    pub(super) async fn create_app_with_policy(
+        &self,
+        app: &AppModel,
+        sub: Option<AppSubModel>,
+        events: Arc<NorthwardEventsBus>,
+        shutdown: CancellationToken,
+        policy: StartPolicy,
+    ) -> NGResult<()> {
+        let lock = self.app_lifecycle_lock(app.id);
+        let lifecycle_guard = lock.lock().await;
+        let result = self
+            .create_app_locked(app, sub, events, shutdown, policy)
+            .await;
+        drop(lifecycle_guard);
+        result
+    }
+
+    async fn create_app_locked(
+        &self,
+        app: &AppModel,
+        sub: Option<AppSubModel>,
+        events: Arc<NorthwardEventsBus>,
+        shutdown: CancellationToken,
+        policy: StartPolicy,
+    ) -> NGResult<()> {
         if self.app_actors.contains_key(&app.id) {
-            return Err(NGError::Error(format!("App {} already exists", app.id)));
+            return Err(NGError::InvalidStateError(format!(
+                "App {} already exists, including any quarantined instance",
+                app.id
+            )));
         }
-
-        // Prepare runtime: create actor + update router + compute sync plan
-        let (actor, pending_plan) = self.prepare_app_runtime(app, sub, shutdown_token).await?;
-
-        // Start actor with SyncWaitConnected policy (wait for connection)
-        match self
-            .start_app_with_policy(&actor, StartPolicy::SyncWaitConnected { timeout_ms })
-            .await
-        {
-            Ok(_) => {
-                info!("App {} connected successfully", app.id);
-            }
-            Err(e) => {
-                error!("App {} failed to connect: {}", app.id, e);
-                actor.stop().await;
-                self.router.remove(app.id);
-                // Don't insert into registry on sync start failure
-                // Error is propagated to caller for user feedback
-                return Err(e);
-            }
-        }
-
-        // Start event bridge (forwards plugin events to global channel)
-        self.start_app_event_bridge(app.id, &actor, northward_events_bus);
-
-        // Insert into registry
+        let (actor, pending_plan) = self.prepare_app_runtime(app, sub, shutdown).await?;
+        // Publish ownership before any awaited startup. Cancellation of the API
+        // request must not discard supervision or permit a replacement instance.
         self.app_actors.insert(app.id, Arc::clone(&actor));
-
-        if let Some(plan) = pending_plan {
-            self.execute_subscription_sync(app.id, plan).await?;
+        let startup = async {
+            self.start_app_event_bridge(app.id, &actor, events).await?;
+            self.start_app_with_policy(&actor, policy).await?;
+            if let Some(plan) = pending_plan {
+                self.execute_subscription_sync(app.id, plan).await?;
+            }
+            Ok::<(), NGError>(())
         }
-
-        // Update metrics based on current registry
+        .await;
+        if let Err(start_error) = startup {
+            self.remove_subscription(app.id);
+            if let Err(stop_error) = actor.stop().await {
+                self.refresh_metrics_from_registry();
+                return Err(NGError::ShutdownError(format!("App {} startup failed: {start_error}; candidate remains quarantined because shutdown is incomplete: {stop_error}", app.id)));
+            }
+            self.app_actors
+                .remove_if(&app.id, |_, current| Arc::ptr_eq(current, &actor));
+            self.metrics_hub
+                .unregister_northward_app_metrics(app.id, actor.plugin_id());
+            self.refresh_metrics_from_registry();
+            return Err(start_error);
+        }
         self.refresh_metrics_from_registry();
-
-        info!("App {} created and started", app.id);
         Ok(())
     }
 
@@ -309,6 +521,13 @@ impl NGNorthwardManager {
         if plan.is_empty() {
             return Ok(());
         }
+        let sync_lock = Arc::clone(
+            self.subscription_sync_locks
+                .entry(app_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .value(),
+        );
+        let sync_guard = sync_lock.lock().await;
 
         let SyncPlan {
             connect_filter,
@@ -331,10 +550,20 @@ impl NGNorthwardManager {
         if let Some(filter) = connect_filter {
             let snapshots = self.southward_manager.list_connected_devices(filter);
             for snapshot in snapshots.into_iter() {
+                let ingress = self
+                    .southward_manager
+                    .get_channel(snapshot.channel_id)
+                    .map(|channel| Arc::clone(&channel.ingress));
+                let Some(generation) = ingress.and_then(|ingress| ingress.generation().ok()) else {
+                    continue;
+                };
                 let already_connected = self
                     .subscription_tracker
                     .get_state(app_id, snapshot.device_id)
-                    .map(|state| state.status == DeviceSyncStatus::Connected)
+                    .map(|state| {
+                        state.status == DeviceSyncStatus::Connected
+                            && state.generation == generation
+                    })
                     .unwrap_or(false);
                 if already_connected {
                     continue;
@@ -361,164 +590,32 @@ impl NGNorthwardManager {
                             app_id,
                             device_id = snapshot.device_id,
                             channel_id = snapshot.channel_id,
-                            "Subscription sync dropped DeviceConnected due to queue policy"
+                            "Subscription sync could not admit DeviceConnected"
                         );
+                        continue;
                     }
                     Err(e) => return Err(e),
                 }
 
-                // 2. Send device data snapshot if available
-                if let Some(data_snapshot) = self
+                // Snapshot evidence is captured together with its exact revisions.
+                for dispatch in self
                     .southward_manager
-                    .get_device_snapshot(snapshot.device_id)
+                    .snapshot_dispatches(snapshot.device_id)
                 {
-                    // Send telemetry snapshot if present
-                    if !data_snapshot.telemetry.is_empty() {
-                        let values = data_snapshot
-                            .telemetry
-                            .iter()
-                            .map(|(point_id, (_ts, value, src_ts))| {
-                                let point_key = data_snapshot
-                                    .point_key_by_id
-                                    .get(point_id)
-                                    .map(Arc::clone)
-                                    .unwrap_or(Arc::<str>::from(point_id.to_string()));
-                                PointValue {
-                                    point_id: *point_id,
-                                    point_key,
-                                    value: value.clone(),
-                                    ts: src_ts.and_then(chrono::DateTime::from_timestamp_millis),
-                                }
-                            })
-                            .collect::<Vec<PointValue>>();
-                        let telemetry = Arc::new(NorthwardData::Telemetry(TelemetryData {
-                            device_id: snapshot.device_id,
-                            device_name: snapshot.device_name.to_string(),
-                            timestamp: data_snapshot.last_update,
-                            values,
-                            metadata: HashMap::new(),
-                        }));
-
-                        match actor.send_data(telemetry).await {
-                            Ok(true) => {
-                                debug!(
-                                    app_id,
-                                    device_id = snapshot.device_id,
-                                    "Subscription sync sent telemetry snapshot"
-                                );
-                            }
-                            Ok(false) => {
-                                warn!(
-                                    app_id,
-                                    device_id = snapshot.device_id,
-                                    "Subscription sync dropped telemetry snapshot due to queue policy"
-                                );
-                            }
-                            Err(e) => {
-                                error!(
-                                    app_id,
-                                    device_id = snapshot.device_id,
-                                    error = %e,
-                                    "Failed to send telemetry snapshot"
-                                );
-                            }
-                        }
-                    }
-
-                    // Send attributes snapshot if present
-                    if !data_snapshot.client_attributes.is_empty()
-                        || !data_snapshot.shared_attributes.is_empty()
-                        || !data_snapshot.server_attributes.is_empty()
-                    {
-                        let client_attributes = data_snapshot
-                            .client_attributes
-                            .iter()
-                            .map(|(point_id, (_ts, value, src_ts))| {
-                                let point_key = data_snapshot
-                                    .point_key_by_id
-                                    .get(point_id)
-                                    .map(Arc::clone)
-                                    .unwrap_or(Arc::<str>::from(point_id.to_string()));
-                                PointValue {
-                                    point_id: *point_id,
-                                    point_key,
-                                    value: value.clone(),
-                                    ts: src_ts.and_then(chrono::DateTime::from_timestamp_millis),
-                                }
-                            })
-                            .collect::<Vec<PointValue>>();
-                        let shared_attributes = data_snapshot
-                            .shared_attributes
-                            .iter()
-                            .map(|(point_id, (_ts, value, src_ts))| {
-                                let point_key = data_snapshot
-                                    .point_key_by_id
-                                    .get(point_id)
-                                    .map(Arc::clone)
-                                    .unwrap_or(Arc::<str>::from(point_id.to_string()));
-                                PointValue {
-                                    point_id: *point_id,
-                                    point_key,
-                                    value: value.clone(),
-                                    ts: src_ts.and_then(chrono::DateTime::from_timestamp_millis),
-                                }
-                            })
-                            .collect::<Vec<PointValue>>();
-                        let server_attributes = data_snapshot
-                            .server_attributes
-                            .iter()
-                            .map(|(point_id, (_ts, value, src_ts))| {
-                                let point_key = data_snapshot
-                                    .point_key_by_id
-                                    .get(point_id)
-                                    .map(Arc::clone)
-                                    .unwrap_or(Arc::<str>::from(point_id.to_string()));
-                                PointValue {
-                                    point_id: *point_id,
-                                    point_key,
-                                    value: value.clone(),
-                                    ts: src_ts.and_then(chrono::DateTime::from_timestamp_millis),
-                                }
-                            })
-                            .collect::<Vec<PointValue>>();
-                        let attributes = Arc::new(NorthwardData::Attributes(AttributeData {
-                            device_id: snapshot.device_id,
-                            device_name: snapshot.device_name.to_string(),
-                            client_attributes,
-                            shared_attributes,
-                            server_attributes,
-                            timestamp: data_snapshot.last_update,
-                        }));
-
-                        match actor.send_data(attributes).await {
-                            Ok(true) => {
-                                debug!(
-                                    app_id,
-                                    device_id = snapshot.device_id,
-                                    "Subscription sync sent attributes snapshot"
-                                );
-                            }
-                            Ok(false) => {
-                                warn!(
-                                    app_id,
-                                    device_id = snapshot.device_id,
-                                    "Subscription sync dropped attributes snapshot due to queue policy"
-                                );
-                            }
-                            Err(e) => {
-                                error!(
-                                    app_id,
-                                    device_id = snapshot.device_id,
-                                    error = %e,
-                                    "Failed to send attributes snapshot"
-                                );
-                            }
+                    match actor.send_snapshot(dispatch).await {
+                        Ok(true) => {}
+                        Ok(false) => self
+                            .southward_manager
+                            .retry_snapshot_dispatch(snapshot.device_id),
+                        Err(error) => {
+                            self.southward_manager
+                                .retry_snapshot_dispatch(snapshot.device_id);
+                            warn!(app_id, device_id = snapshot.device_id, %error, "Initial latest-state admission will be retried");
                         }
                     }
                 }
-
-                // Mark as connected after sending all data
-                self.subscription_tracker.mark_connected(app_id, &snapshot);
+                self.subscription_tracker
+                    .mark_connected(app_id, &snapshot, generation);
             }
         }
 
@@ -560,27 +657,44 @@ impl NGNorthwardManager {
             }
         }
 
+        drop(sync_guard);
         Ok(())
     }
 
-    /// Stop and remove an app
-    pub async fn stop_and_remove_app(&self, app_id: i32) {
-        // Remove from router first
+    /// Stop one app; failed cleanup keeps its identity quarantined in the registry.
+    pub async fn stop_and_remove_app(&self, app_id: i32) -> NGResult<()> {
+        let lock = self.app_lifecycle_lock(app_id);
+        let lifecycle_guard = lock.lock().await;
+        let result = self.stop_and_remove_app_locked(app_id).await;
+        drop(lifecycle_guard);
+        result
+    }
+
+    async fn stop_and_remove_app_locked(&self, app_id: i32) -> NGResult<()> {
+        let actor = self
+            .app_actors
+            .get(&app_id)
+            .map(|entry| Arc::clone(entry.value()));
+        // Stop admitting output immediately. Registry ownership and diagnostics
+        // remain until every native/owned task has actually stopped.
         self.remove_subscription(app_id);
-
-        if let Some((_, actor)) = self.app_actors.remove(&app_id) {
-            let plugin_id = actor.plugin_id();
-            let _ = actor.stop().await;
-
-            // Remove per-app labeled metrics to avoid "zombie" series.
-            self.metrics_hub
-                .unregister_northward_app_metrics(app_id, plugin_id);
-
-            // Update metrics based on current registry
+        let Some(actor) = actor else {
+            return Ok(());
+        };
+        if let Err(error) = actor.stop().await {
             self.refresh_metrics_from_registry();
-
-            info!("App {} stopped and removed", app_id);
+            return Err(error);
         }
+        self.app_actors
+            .remove_if(&app_id, |_, current| Arc::ptr_eq(current, &actor));
+        self.metrics_hub
+            .unregister_northward_app_metrics(app_id, actor.plugin_id());
+        self.refresh_metrics_from_registry();
+        info!(
+            app_id,
+            "Northward app stopped and removed after confirmed cleanup"
+        );
+        Ok(())
     }
 
     /// Recalculate manager-level metrics based on the current app registry.
@@ -673,48 +787,25 @@ impl NGNorthwardManager {
     /// * `app_id` - Application ID for event tagging
     /// * `actor` - Application actor reference
     /// * `global_events_tx` - Global event channel for forwarding to Gateway
-    pub(super) fn start_app_event_bridge(
+    pub(super) async fn start_app_event_bridge(
         &self,
         app_id: i32,
         actor: &Arc<AppActor>,
-        northward_events_bus: Arc<NorthwardEventsBus>,
-    ) {
-        let Some(mut app_events_rx) = actor.take_events_rx() else {
-            warn!(
-                "Failed to take events_rx for app {} (already taken or unavailable)",
-                app_id
-            );
-            return;
-        };
-
-        let metrics_hub = Arc::clone(&self.metrics_hub);
-
-        // Spawn lightweight bridge task
-        let span = info_span!("northward-event-bridge", app_id = app_id);
-        tokio::spawn(
-            async move {
-                info!("Event bridge started for app {}", app_id);
-
-                // Simple forwarding loop
-                while let Some(event) = app_events_rx.recv().await {
-                    // Update metrics
-                    metrics_hub.inc_northward_events_received();
-
-                    // Forward to global channel (with app_id tag)
-                    let tx = northward_events_bus.sender();
-                    if let Err(e) = tx.send((app_id, event)).await {
-                        error!(
-                            "Failed to forward event from app {} to global channel: {}",
-                            app_id, e
-                        );
-                        break;
-                    }
-                }
-
-                info!("Event bridge stopped for app {} (channel closed)", app_id);
-            }
-            .instrument(span),
-        );
+        events: Arc<NorthwardEventsBus>,
+    ) -> NGResult<()> {
+        let registered = actor.app_id() == app_id
+            && self
+                .app_actors
+                .get(&app_id)
+                .is_some_and(|current| Arc::ptr_eq(current.value(), actor));
+        if !registered {
+            return Err(NGError::InvalidStateError(
+                "event bridge source is not the registered app instance".into(),
+            ));
+        }
+        actor
+            .attach_event_bridge(Arc::clone(&self.metrics_hub), events)
+            .await
     }
 
     /// Update subscription in the router
@@ -747,6 +838,12 @@ impl NGNorthwardManager {
     pub fn remove_subscription(&self, app_id: i32) {
         self.router.remove(app_id);
         self.subscription_tracker.clear_app(app_id);
+        self.subscription_sync_locks.remove(&app_id);
+        if let Some(actor) = self.app_actors.get(&app_id) {
+            if let Err(error) = actor.retain_snapshot_devices(&HashSet::new()) {
+                warn!(app_id, %error, "Unable to clear removed subscription's delivery slots");
+            }
+        }
         info!("Removed subscription for app {}", app_id);
     }
 
@@ -759,15 +856,25 @@ impl NGNorthwardManager {
 
         let app_ids: Vec<i32> = self.app_actors.iter().map(|e| *e.key()).collect();
 
+        let mut failures = Vec::new();
         for app_id in app_ids {
-            self.stop_and_remove_app(app_id).await;
+            if let Err(error) = self.stop_and_remove_app(app_id).await {
+                failures.push(format!("app {app_id}: {error}"));
+            }
         }
-
-        // Clear router
         self.router.clear();
-
-        info!("Northward manager shutdown complete");
-        Ok(())
+        if let Err(error) = self.extension_store_hub.shutdown().await {
+            failures.push(format!("extension storage: {error}"));
+        }
+        if failures.is_empty() {
+            info!("Northward manager shutdown complete");
+            Ok(())
+        } else {
+            Err(NGError::ShutdownError(format!(
+                "Quarantined northward instances remain: {}",
+                failures.join("; ")
+            )))
+        }
     }
 }
 
@@ -792,5 +899,218 @@ impl NorthwardManager for NGNorthwardManager {
             ))
         })?;
         actor.invoke_capability(capability_id, request).await
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::NGNorthwardManager;
+    use crate::{
+        northward::{bus::NorthwardEventsBus, loader::NorthwardRegistration},
+        southward::NGSouthwardManager,
+    };
+    use async_trait::async_trait;
+    use dashmap::DashMap;
+    use ng_gateway_common::metrics::{channel::bounded, NGMetricsHub};
+    use ng_gateway_error::{NGError, NGResult};
+    use ng_gateway_models::{
+        entities::prelude::AppModel,
+        enums::common::Status,
+        settings::{ExtensionStoreSettings, Northward, Southward},
+    };
+    use ng_gateway_sdk::{
+        bin_inspect::{BinaryArch, BinaryOsType},
+        delivery::{DeliveryRequest, DeliveryTicket},
+        error::{NorthwardError, NorthwardResult},
+        northward::{
+            model::QueuePolicy, probe::NorthwardProbeInfo, NorthwardInitContext, Plugin,
+            PluginConfig, PluginFactory,
+        },
+        retry::RetryPolicy,
+        supervision::state::{ConnectionState, Phase},
+    };
+    use sea_orm::Database;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Debug)]
+    struct TestConfig;
+    impl PluginConfig for TestConfig {}
+
+    struct StopFailurePlugin {
+        state: watch::Sender<Arc<ConnectionState>>,
+        stops: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl Plugin for StopFailurePlugin {
+        async fn start(&self) -> NorthwardResult<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> NorthwardResult<()> {
+            self.stops.fetch_add(1, Ordering::AcqRel);
+            Err(NorthwardError::ShutdownIncomplete {
+                reason: "test producer still owns native I/O".into(),
+            })
+        }
+        fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+            self.state.subscribe()
+        }
+        async fn submit_delivery(&self, _: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+            Err(NorthwardError::NotConnected)
+        }
+    }
+    struct CountingFactory {
+        creates: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl PluginFactory for CountingFactory {
+        async fn create_plugin(&self, _: NorthwardInitContext) -> NorthwardResult<Box<dyn Plugin>> {
+            self.creates.fetch_add(1, Ordering::AcqRel);
+            let (state, _) = watch::channel(ConnectionState::arc_now(Phase::Connected, 1));
+            Ok(Box::new(StopFailurePlugin {
+                state,
+                stops: Arc::clone(&self.stops),
+            }))
+        }
+        fn convert_plugin_config(
+            &self,
+            _: serde_json::Value,
+        ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+            Ok(Arc::new(TestConfig))
+        }
+        fn validate_config_transition(
+            &self,
+            previous: &dyn PluginConfig,
+            candidate: &dyn PluginConfig,
+        ) -> NorthwardResult<()> {
+            if previous.downcast_ref::<TestConfig>().is_none()
+                || candidate.downcast_ref::<TestConfig>().is_none()
+            {
+                return Err(NorthwardError::ConfigurationError {
+                    message: "test plugin config type changed".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_stop_and_restart_keep_exact_actor_and_never_create_a_replacement(
+    ) -> NGResult<()> {
+        let metrics = Arc::new(NGMetricsHub::new()?);
+        let southward = Arc::new(NGSouthwardManager::new(
+            Arc::new(DashMap::new()),
+            Arc::clone(&metrics),
+            Arc::new(Southward::default()),
+            Arc::new(ng_gateway_sdk::revocation::Unavailable),
+            Arc::new(ng_gateway_sdk::engineering::Unavailable),
+        )?);
+        let creates = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let plugins = Arc::new(DashMap::new());
+        let factory: Arc<dyn PluginFactory + Send + Sync> = Arc::new(CountingFactory {
+            creates: Arc::clone(&creates),
+            stops: Arc::clone(&stops),
+        });
+        plugins.insert(
+            3,
+            NorthwardRegistration::fixture(
+                factory,
+                NorthwardProbeInfo {
+                    plugin_type: "shutdown-test".into(),
+                    name: "shutdown-test".into(),
+                    description: None,
+                    version: "1.0.0".into(),
+                    boot_contract: "boot".into(),
+                    sdk_version: "fixture".into(),
+                    build_id: "fixture".into(),
+                    metadata: Vec::new(),
+                    size: 1,
+                    checksum: "a".repeat(64),
+                    os_type: BinaryOsType::current(),
+                    os_arch: BinaryArch::current(),
+                },
+            ),
+        );
+        let manager = NGNorthwardManager::new(
+            plugins,
+            Arc::clone(&metrics),
+            southward,
+            Database::connect("sqlite::memory:").await?,
+            tokio::runtime::Handle::current(),
+            ExtensionStoreSettings::default(),
+        )?;
+        let app = AppModel {
+            id: 9,
+            plugin_id: 3,
+            name: "shutdown-test".into(),
+            description: None,
+            config: serde_json::json!({}),
+            retry_policy: RetryPolicy::default(),
+            queue_policy: QueuePolicy::default(),
+            status: Status::Enabled,
+            created_at: None,
+            updated_at: None,
+            desired_revision: 1,
+            applied_revision: None,
+            configuration_state:
+                ng_gateway_models::domain::configuration::ConfigurationState::Pending,
+            activation_error: None,
+            configuration_updated_at: Some(chrono::Utc::now()),
+        };
+        let (sender, receiver) = bounded(&metrics, "shutdown-test-events", 4)?;
+        let events = Arc::new(NorthwardEventsBus::new(sender, &Northward::default())?);
+        manager
+            .create_and_start_app(
+                &app,
+                None,
+                Arc::clone(&events),
+                CancellationToken::new(),
+                1000,
+            )
+            .await?;
+        let old = manager
+            .get_app(app.id)
+            .ok_or_else(|| NGError::Error("test actor missing".into()))?;
+        assert!(matches!(manager.stop_and_remove_app(app.id).await,
+            Err(NGError::StdError(error)) if matches!(error.downcast_ref::<NorthwardError>(), Some(NorthwardError::ShutdownIncomplete { .. }))));
+        assert!(manager
+            .get_app(app.id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &old)));
+        assert!(matches!(manager
+            .restart_app(
+                &app,
+                None,
+                Arc::clone(&events),
+                CancellationToken::new(),
+                1000
+            )
+            .await,
+            Err(NGError::StdError(error)) if matches!(error.downcast_ref::<NorthwardError>(), Some(NorthwardError::ShutdownIncomplete { .. }))));
+        assert!(matches!(
+            manager
+                .create_and_start_app(&app, None, events, CancellationToken::new(), 1000)
+                .await,
+            Err(NGError::InvalidStateError(_))
+        ));
+        assert!(manager
+            .get_app(app.id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &old)));
+        assert_eq!(creates.load(Ordering::Acquire), 1);
+        assert_eq!(stops.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            manager.shutdown().await,
+            Err(NGError::ShutdownError(_))
+        ));
+        assert!(manager
+            .get_app(app.id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &old)));
+        drop(receiver);
+        Ok(())
     }
 }

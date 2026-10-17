@@ -1,7 +1,14 @@
 use ng_gateway_error::{rbac::RBACError, NGResult};
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::domain::prelude::Claims;
+use crate::authentication::{AuthenticatedPrincipal, AuthenticationAuthority};
+
+/// One verified principal and the shared current authority used by a request.
+#[derive(Clone)]
+pub struct AuthorizationContext {
+    pub principal: Arc<AuthenticatedPrincipal>,
+    pub authority: Arc<dyn AuthenticationAuthority>,
+}
 
 /// Trait defining permission rules that can be evaluated against requests
 ///
@@ -21,7 +28,7 @@ pub trait PermRule: Send + Sync {
         &self,
         method: &str,
         path: &str,
-        claims: Arc<Claims>,
+        claims: AuthorizationContext,
     ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>>;
 
     /// Combines this rule with another rule using AND logic
@@ -71,7 +78,7 @@ impl PermRule for Box<dyn PermRule> {
         &self,
         method: &str,
         path: &str,
-        claims: Arc<Claims>,
+        claims: AuthorizationContext,
     ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>> {
         (**self).check(method, path, claims)
     }
@@ -84,7 +91,7 @@ where
     F: Fn(
             &str,
             &str,
-            Arc<Claims>,
+            AuthorizationContext,
         ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>>
         + Send
         + Sync,
@@ -98,7 +105,7 @@ where
     F: Fn(
             &str,
             &str,
-            Arc<Claims>,
+            AuthorizationContext,
         ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>>
         + Send
         + Sync,
@@ -121,7 +128,7 @@ where
     F: Fn(
             &str,
             &str,
-            Arc<Claims>,
+            AuthorizationContext,
         ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>>
         + Send
         + Sync,
@@ -131,7 +138,7 @@ where
         &self,
         method: &str,
         path: &str,
-        claims: Arc<Claims>,
+        claims: AuthorizationContext,
     ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>> {
         (self.check_fn)(method, path, claims)
     }
@@ -153,7 +160,7 @@ impl PermRule for CombinedPermRule {
         &self,
         method: &str,
         path: &str,
-        claims: Arc<Claims>,
+        claims: AuthorizationContext,
     ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>> {
         let rules = self.rules.clone();
         let is_or = self.is_or;

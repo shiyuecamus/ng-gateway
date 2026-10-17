@@ -9,9 +9,8 @@
 //! they must go through the same console/file pipeline as host logs.
 
 use crate::log::control;
-use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use ng_gateway_sdk::log::{fields as log_fields, LogSinkV1, LOG_SINK_ABI_V1};
+use ng_gateway_sdk::log::{fields as log_fields, LogSink};
 use once_cell::sync::OnceCell;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -33,37 +32,22 @@ pub struct HostLogSinkHandle {
 }
 
 impl HostLogSinkHandle {
-    /// Build a `LogSinkV1` struct to register into a driver.
-    pub fn sink(&self) -> LogSinkV1 {
-        LogSinkV1 {
-            abi_version: LOG_SINK_ABI_V1,
+    /// Build a `LogSink` struct to register into a driver.
+    pub fn sink(&self) -> LogSink {
+        LogSink {
             user_data: (&*self.ctx) as *const HostSinkContext as *mut c_void,
             emit_json: host_emit_json,
             emit_batch_json: Some(host_emit_batch_json),
             flush: None,
         }
     }
-
-    /// Update the driver type label (best-effort).
-    ///
-    /// This enables the loader to register the log sink **before** probing metadata,
-    /// while still ending up with a correct `driver_type` label for re-emitted events.
-    pub fn set_driver_type(&self, driver_type: String) {
-        // Update label atomically and clear cached spans so the next event rebuilds spans
-        // with the updated `driver_type` field.
-        self.ctx.driver_type.store(Arc::new(driver_type));
-        self.ctx.span_cache.clear();
-    }
 }
 
 #[derive(Clone)]
 struct HostSinkContext {
     driver_id: i32,
-    /// Driver type label stored in an `ArcSwap<String>` for lock-free reads.
-    ///
-    /// We intentionally store `String` (Sized) rather than `str` to keep `arc-swap`
-    /// trait bounds simple and portable.
-    driver_type: Arc<ArcSwap<String>>,
+    /// Immutable type verified before this context is exposed to the native image.
+    driver_type: Arc<str>,
     /// Cached spans keyed by channel id (and a sentinel for no-channel events).
     span_cache: Arc<DashMap<i32, Span>>,
 }
@@ -125,7 +109,7 @@ pub fn create_sink(driver_id: i32, driver_type: String) -> HostLogSinkHandle {
     HostLogSinkHandle {
         ctx: Box::new(HostSinkContext {
             driver_id,
-            driver_type: Arc::new(ArcSwap::from(Arc::new(driver_type))),
+            driver_type: Arc::from(driver_type),
             span_cache: Arc::new(DashMap::new()),
         }),
     }
@@ -176,14 +160,11 @@ struct HostWireSpan {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HostWireEvent {
     #[allow(unused)]
     ts: i64,
-    #[serde(default)]
-    level: Option<String>,
-    #[serde(default)]
-    level_u8: Option<u8>,
+    level_u8: u8,
     target: String,
     message: String,
     #[serde(default)]
@@ -232,11 +213,9 @@ fn ingest_one_payload(ctx: &HostSinkContext, bytes: &[u8]) {
 }
 
 fn reemit_as_tracing(ctx: &HostSinkContext, ev: HostWireEvent) {
-    let level = ev
-        .level_u8
-        .and_then(parse_level_u8)
-        .or(ev.level.as_deref().and_then(parse_level))
-        .unwrap_or(tracing::Level::INFO);
+    let Some(level) = parse_level_u8(ev.level_u8) else {
+        return;
+    };
     // Resolve channel attribution (best-effort):
     // 1) explicit `span.channel_id` (preferred)
     // 2) `channel_id` recorded into span fields
@@ -261,8 +240,7 @@ fn reemit_as_tracing(ctx: &HostSinkContext, ev: HostWireEvent) {
         .get(&key)
         .map(|s| s.clone())
         .unwrap_or_else(|| {
-            let dt = ctx.driver_type.load();
-            let dt_str: &str = dt.as_str();
+            let dt_str: &str = &ctx.driver_type;
 
             let span = if key == NO_CHANNEL_KEY {
                 tracing::info_span!(
@@ -341,18 +319,6 @@ fn emit_driver_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostSinkCo
 }
 
 #[inline]
-fn parse_level(s: &str) -> Option<tracing::Level> {
-    match s {
-        "ERROR" => Some(tracing::Level::ERROR),
-        "WARN" => Some(tracing::Level::WARN),
-        "INFO" => Some(tracing::Level::INFO),
-        "DEBUG" => Some(tracing::Level::DEBUG),
-        "TRACE" => Some(tracing::Level::TRACE),
-        _ => None,
-    }
-}
-
-#[inline]
 fn parse_level_u8(v: u8) -> Option<tracing::Level> {
     match v {
         0 => Some(tracing::Level::ERROR),
@@ -361,5 +327,18 @@ fn parse_level_u8(v: u8) -> Option<tracing::Level> {
         3 => Some(tracing::Level::DEBUG),
         4 => Some(tracing::Level::TRACE),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostWireEvent;
+
+    #[test]
+    fn driver_log_rejects_legacy_string_level() {
+        let old = r#"{"ts":1,"level":"INFO","target":"driver","message":"old"}"#;
+        let mixed = r#"{"ts":1,"level": "INFO", "levelU8":2,"target":"driver","message":"old"}"#;
+        assert!(serde_json::from_str::<HostWireEvent>(old).is_err());
+        assert!(serde_json::from_str::<HostWireEvent>(mixed).is_err());
     }
 }

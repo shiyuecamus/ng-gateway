@@ -1,29 +1,36 @@
-pub use crate::protocol::frame::defs::{Cjt188Address, MeterType};
+//! Typed gateway configuration; all wire facts are owned by ng-proto-cjt188.
+
 use ng_gateway_sdk::{
-    AccessMode, CollectionType, ConnectionPolicy, DataPointType, DataType, DriverConfig,
-    DriverError, DriverResult, ReportType, RuntimeChannel, RuntimeDevice, RuntimePoint, Status,
-    Transform,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::ConnectionPolicy,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        DriverConfig, RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    transform::Transform,
 };
+use ng_proto_cjt188::identity::{Address, MeterType, Profile};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::fmt;
+use std::time::Duration;
 
-/// Protocol version of CJ/T 188.
-///
-/// Differentiates between the 2004 and 2018 standards which have different supported meter types
-/// and data identifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum Cjt188Version {
-    #[default]
-    V2004,
-    V2018,
+/// Explicitly qualified plaintext protocol profile; existing configurations must select one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Cjt188Profile {
+    /// Original 2004 record and identifier convention.
+    Standard2004,
+    /// Original 2018 record and low-first identifier convention.
+    Standard2018,
+    /// Manufacturer-qualified Yidu optical water meter V1.2.
+    YiduWaterV12,
 }
-
-impl fmt::Display for Cjt188Version {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::V2004 => write!(f, "2004"),
-            Self::V2018 => write!(f, "2018"),
+impl From<Cjt188Profile> for Profile {
+    fn from(profile: Cjt188Profile) -> Self {
+        match profile {
+            Cjt188Profile::Standard2004 => Self::Standard2004,
+            Cjt188Profile::Standard2018 => Self::Standard2018,
+            Cjt188Profile::YiduWaterV12 => Self::YiduWaterV12,
         }
     }
 }
@@ -70,9 +77,9 @@ impl From<SerialStopBits> for tokio_serial::StopBits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SerialParity {
-    #[default]
     None,
     Odd,
+    #[default]
     Even,
 }
 
@@ -87,14 +94,17 @@ impl From<SerialParity> for tokio_serial::Parity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Cjt188Connection {
     Serial {
         port: String,
+        #[serde(rename = "baudRate")]
         baud_rate: u32,
         #[serde(default)]
+        #[serde(rename = "dataBits")]
         data_bits: SerialDataBits,
         #[serde(default)]
+        #[serde(rename = "stopBits")]
         stop_bits: SerialStopBits,
         #[serde(default)]
         parity: SerialParity,
@@ -105,29 +115,85 @@ pub enum Cjt188Connection {
     },
 }
 
+/// Complete bounded channel configuration, validated before transport creation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Cjt188ChannelConfig {
-    #[serde(default)]
-    pub version: Cjt188Version,
-    /// Underlying connection configuration (serial or TCP).
+    /// Explicit standard or independently documented manufacturer profile.
+    pub profile: Cjt188Profile,
+    /// Connector-owned serial or TCP endpoint.
     pub connection: Cjt188Connection,
-    /// Maximum number of consecutive request timeouts before forcing a reconnect.
-    #[serde(default = "Cjt188ChannelConfig::default_max_timeouts")]
-    pub max_timeouts: u32,
-    /// Preamble bytes to wake up devices before a real CJ/T 188 frame.
-    ///
-    /// Some devices require a sequence of 0xFE bytes to wake up.
+    /// Wakeup is empty or two to four FEH octets.
     #[serde(default = "Cjt188ChannelConfig::default_wakeup_preamble")]
     pub wakeup_preamble: Vec<u8>,
+    /// Minimum line idle interval; does not renew an operation deadline.
+    #[serde(default = "Cjt188ChannelConfig::default_idle_ms")]
+    pub idle_ms: u64,
+    /// Maximum active plus waiting requests on the original bus.
+    #[serde(default = "Cjt188ChannelConfig::default_pending")]
+    pub max_pending_requests: usize,
+    /// Maximum discarded noise bytes per original communication.
+    #[serde(default = "Cjt188ChannelConfig::default_noise")]
+    pub max_noise_bytes: usize,
+    /// Explicit meter-local UTC offset; absence leaves source time unknown.
+    #[serde(default)]
+    pub source_utc_offset_minutes: Option<i16>,
 }
-
 impl Cjt188ChannelConfig {
-    fn default_max_timeouts() -> u32 {
-        3
-    }
-
     fn default_wakeup_preamble() -> Vec<u8> {
-        vec![0xFE, 0xFE, 0xFE, 0xFE]
+        vec![0xfe; 4]
+    }
+    fn default_idle_ms() -> u64 {
+        30
+    }
+    fn default_pending() -> usize {
+        32
+    }
+    fn default_noise() -> usize {
+        1024
+    }
+    /// Validate all transport/profile/time budgets without performing I/O.
+    pub fn validate(&self) -> DriverResult<()> {
+        crate::bus::Config::from(self)
+            .validate()
+            .map_err(DriverError::from)?;
+        if self
+            .source_utc_offset_minutes
+            .is_some_and(|value| !(-1439..=1439).contains(&value))
+        {
+            return Err(DriverError::ConfigurationError(
+                "CJ/T188 source UTC offset exceeds one day".into(),
+            ));
+        }
+        if let Cjt188Connection::Serial {
+            baud_rate,
+            data_bits,
+            stop_bits,
+            parity,
+            ..
+        } = &self.connection
+        {
+            if ![300, 600, 1200, 2400, 4800, 9600].contains(baud_rate)
+                || *data_bits != SerialDataBits::Eight
+                || *stop_bits != SerialStopBits::One
+                || *parity != SerialParity::Even
+            {
+                return Err(DriverError::ConfigurationError(
+                    "CJ/T188 serial requires a standard baud rate and 8E1".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+impl From<&Cjt188ChannelConfig> for crate::bus::Config {
+    fn from(config: &Cjt188ChannelConfig) -> Self {
+        Self {
+            wakeup_preamble: config.wakeup_preamble.clone(),
+            idle: Duration::from_millis(config.idle_ms),
+            noise_bytes: config.max_noise_bytes,
+            pending_requests: config.max_pending_requests,
+        }
     }
 }
 
@@ -198,22 +264,25 @@ pub struct Cjt188Device {
     ///
     /// This value is encoded into each request frame and can also be used
     /// to interpret certain payload units.
+    #[serde(with = "meter_type_serde")]
     pub meter_type: MeterType,
     /// CJ/T 188 address field (A0..A6).
     ///
-    /// Format: **14-hex** string representing `A6..A0` bytes (high address first, user-friendly).
+    /// Format: **14 decimal digits** string representing `A6..A0` bytes (high address first, user-friendly).
     /// The protocol wire format is still `A0..A6` (low byte first) as required by the standard.
     pub address: String,
 }
 
 impl Cjt188Device {
-    pub fn address_struct(&self) -> DriverResult<Cjt188Address> {
-        Cjt188Address::parse_str(&self.address).map_err(|e| {
-            DriverError::ConfigurationError(format!(
-                "Invalid CJ/T 188 address '{}': {}",
-                self.address, e
-            ))
-        })
+    /// Parse and validate a native unicast BCD address before any request is sent.
+    pub fn address_struct(&self) -> DriverResult<Address> {
+        let address: Address =
+            self.address
+                .parse()
+                .map_err(|error: ng_proto_cjt188::error::Error| {
+                    DriverError::ConfigurationError(error.to_string())
+                })?;
+        Ok(address)
     }
 }
 
@@ -273,8 +342,6 @@ pub struct Cjt188Point {
     ///   -> Extract only "current_flow" value from 901F response
     ///
     /// # Common field keys
-    /// - "di": Data Identifier (always present)
-    /// - "ser": Serial number (always present, 1 byte)
     /// - "current_flow": Current cumulative flow
     /// - "settlement_flow": Settlement date flow
     /// - "datetime": Real-time timestamp (7 bytes BCD)
@@ -282,8 +349,8 @@ pub struct Cjt188Point {
     ///
     /// # Error Handling
     /// If the specified field_key does not exist in the schema:
-    /// - A warning will be logged with available field keys
-    /// - The point will return NGValue::Null with Quality::Bad
+    /// - The complete topology is rejected before transport I/O.
+    /// - No value or source quality is fabricated.
     pub field_key: String,
 }
 
@@ -330,5 +397,17 @@ impl RuntimePoint for Cjt188Point {
 
     fn transform(&self) -> &Transform {
         &self.transform
+    }
+}
+
+/// Serde is a gateway adapter concern; it does not enter the native protocol crate.
+mod meter_type_serde {
+    use ng_proto_cjt188::identity::MeterType;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &MeterType, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(u8::from(*value))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MeterType, D::Error> {
+        MeterType::try_from(u8::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }

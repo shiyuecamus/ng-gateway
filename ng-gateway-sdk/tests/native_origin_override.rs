@@ -1,0 +1,85 @@
+#![cfg(target_os = "macos")]
+
+#[path = "support/identity_fixture.rs"]
+mod identity_fixture;
+
+use identity_fixture::IdentityFixture;
+use ng_gateway_sdk::{
+    plugin_identity::resident::{NativeImageError, NativeImageLimits, NativeImageRegistry},
+    sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+#[test]
+fn dyld_search_override_cannot_be_reported_as_the_verified_snapshot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let requested = IdentityFixture::compile(SDK_BOOT_CONTRACT, SDK_VERSION, Some(SDK_BUILD_ID))?;
+    let substitute = IdentityFixture::compile("pre-boot", SDK_VERSION, Some(SDK_BUILD_ID))?;
+    let override_directory = tempfile::tempdir()?;
+    let digest = hex::encode(Sha256::digest(fs::read(requested.path())?));
+    fs::copy(
+        substitute.path(),
+        override_directory.path().join(format!("{digest}.dylib")),
+    )?;
+    let result = Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "origin_override_child",
+            "--nocapture",
+        ])
+        .env("DYLD_LIBRARY_PATH", override_directory.path())
+        .env("NG_TEST_NATIVE_ORIGIN_SOURCE", requested.path())
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "only launched in an isolated process with controlled loader overrides"]
+async fn origin_override_child() -> Result<(), Box<dyn std::error::Error>> {
+    let source = std::env::var_os("NG_TEST_NATIVE_ORIGIN_SOURCE").ok_or("missing child source")?;
+    let images = NativeImageRegistry::process(NativeImageLimits {
+        max_images: 2,
+        max_total_bytes: 128 * 1024 * 1024,
+        max_image_bytes: 64 * 1024 * 1024,
+        max_concurrent_loads: 1,
+    })?;
+    let called = Arc::new(AtomicBool::new(false));
+    let witness = Arc::clone(&called);
+    let result = images
+        .with_image(std::path::Path::new(&source), None, move |_| {
+            witness.store(true, Ordering::Release);
+            Ok(())
+        })
+        .await;
+    assert!(
+        matches!(&result,Err(NativeImageError::Identity(message)) if message.contains("instead of the immutable snapshot")),
+        "{result:?}"
+    );
+    assert!(!called.load(Ordering::Acquire));
+    assert_eq!(
+        images.stats()?.images,
+        1,
+        "an unexpected mapped image must remain charged and pinned"
+    );
+    assert!(images
+        .with_image(std::path::Path::new(&source), None, |_| Ok(()))
+        .await
+        .is_err());
+    assert_eq!(images.stats()?.images, 1);
+    Ok(())
+}

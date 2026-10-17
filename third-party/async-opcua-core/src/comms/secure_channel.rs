@@ -295,8 +295,7 @@ impl SecureChannel {
             false
         } else {
             // Check if secure channel 75% close to expiration in which case send a renew
-            let renew_lifetime = (self.token_lifetime * 3) / 4;
-            let renew_lifetime = Duration::milliseconds(renew_lifetime as i64);
+            let renew_lifetime = Duration::milliseconds(i64::from(self.token_lifetime) * 3 / 4);
             // Renew the token?
             DateTime::now() - self.token_created_at > renew_lifetime
         }
@@ -466,15 +465,24 @@ impl SecureChannel {
     /// Get the deadline as an [`Instant`] for token renewal, used
     /// for timeouts on the server.
     pub fn token_renewal_deadline(&self) -> Instant {
-        let deadline =
-            self.token_created_at + Duration::seconds((self.token_lifetime as i64) * 4 / 3);
-        // Convert to instant by getting the time until expiration then adding that to now()
-        let until_expiration = (deadline - DateTime::now()).num_milliseconds();
-        if until_expiration < 0 {
-            Instant::now()
-        } else {
-            Instant::now() + std::time::Duration::from_millis(until_expiration as u64)
-        }
+        self.token_renewal_deadline_at(DateTime::now(), Instant::now())
+    }
+
+    fn token_renewal_deadline_at(&self, wall_now: DateTime, monotonic_now: Instant) -> Instant {
+        // Part 6 section 6.7.4 defines RevisedLifetime in milliseconds. Part 4
+        // section 5.6.2.1 permits a 25% overlap, not one third of the lifetime.
+        let deadline = self.token_created_at + self.token_acceptance_lifetime();
+        let remaining_ms = (deadline - wall_now).num_milliseconds();
+        let Ok(remaining_ms) = u64::try_from(remaining_ms) else {
+            return monotonic_now;
+        };
+        monotonic_now
+            .checked_add(std::time::Duration::from_millis(remaining_ms))
+            .unwrap_or(monotonic_now)
+    }
+
+    fn token_acceptance_lifetime(&self) -> Duration {
+        Duration::milliseconds((i64::from(self.token_lifetime) * 5 + 3) / 4)
     }
 
     /// Calculates the signature size for a message depending on the supplied security header
@@ -486,7 +494,9 @@ impl SecureChannel {
                     let x509 = X509::from_byte_string(&security_header.sender_certificate).unwrap();
                     x509.public_key().unwrap().size()
                 } else {
-                    trace!("No certificate / public key was supplied in the asymmetric security header");
+                    trace!(
+                        "No certificate / public key was supplied in the asymmetric security header"
+                    );
                     0
                 }
             }
@@ -515,7 +525,9 @@ impl SecureChannel {
         match security_header {
             SecurityHeader::Asymmetric(security_header) => {
                 if security_header.sender_certificate.is_null() {
-                    error!("Sender has not supplied a certificate so it is doubtful that this will work");
+                    error!(
+                        "Sender has not supplied a certificate so it is doubtful that this will work"
+                    );
                     Ok((self.security_policy.plain_block_size(), 1))
                 } else {
                     // Padding requires we look at the remote certificate and security policy
@@ -562,7 +574,15 @@ impl SecureChannel {
         } else {
             0
         };
-        trace!("sequence_header(8) + body({}) + signature ({}) = plain text size = {} / with padding {} = {}, plain_text_block_size = {}", body_size, signature_size, encrypt_size, padding_size, encrypt_size + padding_size, plain_text_block_size);
+        trace!(
+            "sequence_header(8) + body({}) + signature ({}) = plain text size = {} / with padding {} = {}, plain_text_block_size = {}",
+            body_size,
+            signature_size,
+            encrypt_size,
+            padding_size,
+            encrypt_size + padding_size,
+            plain_text_block_size
+        );
         Ok((minimum_padding + padding_size, minimum_padding))
     }
 
@@ -695,7 +715,11 @@ impl SecureChannel {
         } else {
             let size = message_chunk.data.len();
             if size > dst.len() {
-                error!("The size of the message chunk {} exceeds the size of the destination buffer {}", size, dst.len());
+                error!(
+                    "The size of the message chunk {} exceeds the size of the destination buffer {}",
+                    size,
+                    dst.len()
+                );
                 return Err(StatusCode::BadEncodingLimitsExceeded);
             }
             dst[..size].copy_from_slice(&message_chunk.data[..]);
@@ -759,9 +783,12 @@ impl SecureChannel {
         let security_policy = SecurityPolicy::from_uri(security_policy_uri);
         match security_policy {
             SecurityPolicy::Unknown => {
-                return Err(Error::new(StatusCode::BadSecurityPolicyRejected, format!(
+                return Err(Error::new(
+                    StatusCode::BadSecurityPolicyRejected,
+                    format!(
                         "Security policy \"{security_policy_uri}\" provided by client is unknown so it is has been rejected"
-                    )));
+                    ),
+                ));
             }
             SecurityPolicy::None => {
                 // Nothing to do
@@ -942,7 +969,10 @@ impl SecureChannel {
         let signed_range = 0..(encrypted_range.end - signing_key_size);
         let signature_range = signed_range.end..encrypted_range.end;
 
-        trace!("Header size = {}, Encrypted range = {:?}, Signed range = {:?}, Signature range = {:?}, signature size = {}", header_size, encrypted_range, signed_range, signature_range, signing_key_size);
+        trace!(
+            "Header size = {}, Encrypted range = {:?}, Signed range = {:?}, Signature range = {:?}, signature size = {}",
+            header_size, encrypted_range, signed_range, signature_range, signing_key_size
+        );
 
         let encryption_key = self.remote_cert.as_ref().unwrap().public_key()?;
 
@@ -1030,7 +1060,10 @@ impl SecureChannel {
             let padding_size = ((extra_padding_byte as usize) << 8) + (padding_byte as usize);
             let padding_range = (padding_end - padding_size - 2)..padding_end;
 
-            trace!("Extra padding - extra_padding_byte = {}, padding_byte = {}, padding_end = {}, padding_size = {}", extra_padding_byte, padding_byte, padding_end, padding_size);
+            trace!(
+                "Extra padding - extra_padding_byte = {}, padding_byte = {}, padding_end = {}, padding_size = {}",
+                extra_padding_byte, padding_byte, padding_end, padding_size
+            );
 
             // Check padding bytes and extra padding byte
             Self::check_padding_bytes(
@@ -1076,9 +1109,12 @@ impl SecureChannel {
     ) -> Result<usize, Error> {
         // Asymmetric encrypt requires the caller supply the security policy
         if !security_policy.is_supported() {
-            return Err(Error::new(StatusCode::BadSecurityPolicyRejected, format!(
-                "Security policy {security_policy} is not supported by asymmetric_decrypt_and_verify and has been rejected"
-            )));
+            return Err(Error::new(
+                StatusCode::BadSecurityPolicyRejected,
+                format!(
+                    "Security policy {security_policy} is not supported by asymmetric_decrypt_and_verify and has been rejected"
+                ),
+            ));
         }
 
         // Unlike the symmetric_decrypt_and_verify, this code will ALWAYS decrypt and verify regardless
@@ -1221,8 +1257,7 @@ impl SecureChannel {
         self.remote_keys
             .retain(|_, v| DateTime::now() < v.expires_at);
 
-        let expires_at = (self.token_lifetime as f32 * 1.25).ceil();
-        let expires_at = Duration::milliseconds(expires_at as i64);
+        let expires_at = self.token_acceptance_lifetime();
 
         // Then insert the new keys to ensure there is
         // always at least one set of keys available.
@@ -1273,7 +1308,10 @@ impl SecureChannel {
                 size
             }
             MessageSecurityMode::SignAndEncrypt => {
-                trace!("encrypt_and_sign security mode == SignAndEncrypt, signed_range = {:?}, encrypted_range = {:?}", signed_range, encrypted_range);
+                trace!(
+                    "encrypt_and_sign security mode == SignAndEncrypt, signed_range = {:?}, encrypted_range = {:?}",
+                    signed_range, encrypted_range
+                );
                 self.expect_supported_security_policy();
 
                 // Sign the block
@@ -1452,5 +1490,34 @@ impl SecureChannel {
     /// Set the token lifetime.
     pub fn set_token_lifetime(&mut self, token_lifetime: u32) {
         self.token_lifetime = token_lifetime;
+    }
+}
+
+#[cfg(test)]
+mod renewal_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn revised_lifetime_is_milliseconds_with_exact_bounded_overlap() {
+        let mut channel = SecureChannel::new_no_certificate_store();
+        let wall_now = DateTime::now();
+        let monotonic_now = Instant::now();
+        channel.token_created_at = wall_now;
+        channel.token_lifetime = 2000;
+        assert_eq!(
+            channel.token_renewal_deadline_at(wall_now, monotonic_now),
+            monotonic_now + std::time::Duration::from_millis(2500)
+        );
+        assert_eq!(
+            channel.token_renewal_deadline_at(wall_now + Duration::seconds(3), monotonic_now),
+            monotonic_now
+        );
+        channel.token_lifetime = u32::MAX;
+        assert_eq!(
+            channel.token_acceptance_lifetime().num_milliseconds(),
+            5_368_709_119
+        );
+        channel.token_id = 1;
+        assert!(!channel.should_renew_security_token());
     }
 }

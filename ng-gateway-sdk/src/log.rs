@@ -2,12 +2,12 @@
 //!
 //! # Goals
 //! - Provide a **single** stable module (`ng_gateway_sdk::log`) for all cross-boundary log contracts.
-//! - Keep schema + ABI types in one place (`fields`, `LogSinkV1`).
-//! - Keep southward driver macro contract stable (`ng_driver_factory!` expects `$crate::log::*`).
+//! - Keep schema + ABI types in one place (`fields`, `LogSink`).
+//! - Keep shared ABI types here; driver and plugin bridge functions live in their defining modules.
 //!
 //! # Notes
-//! - Do NOT re-export northward plugin bridge functions here (name collisions with driver bridge).
-//!   Plugin-side bridge remains under `ng_gateway_sdk::northward::log`.
+//! - Driver-side bridge functions live under `ng_gateway_sdk::southward::log`.
+//! - Plugin-side bridge functions live under `ng_gateway_sdk::northward::log`.
 
 use serde_json::{Map, Value};
 use std::ffi::c_void;
@@ -58,9 +58,6 @@ pub mod fields {
     }
 }
 
-/// ABI version for `LogSinkV1`.
-pub const LOG_SINK_ABI_V1: u32 = 1;
-
 /// Log sink emit function signature.
 pub type LogEmitFn = extern "C" fn(user_data: *mut c_void, ptr: *const u8, len: usize);
 
@@ -70,8 +67,7 @@ pub type LogFlushFn = extern "C" fn(user_data: *mut c_void);
 /// A stable log sink ABI for `cdylib` -> host log streaming.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct LogSinkV1 {
-    pub abi_version: u32,
+pub struct LogSink {
     pub user_data: *mut c_void,
     pub emit_json: LogEmitFn,
     pub emit_batch_json: Option<LogEmitFn>,
@@ -79,12 +75,7 @@ pub struct LogSinkV1 {
 }
 
 // SAFETY:
-// `LogSinkV1` is a plain C-ABI struct containing raw pointers and function pointers.
+// `LogSink` is a plain C-ABI struct containing raw pointers and function pointers.
 // The host/cdylib contract ensures `user_data` remains valid for the duration of usage.
-unsafe impl Send for LogSinkV1 {}
-unsafe impl Sync for LogSinkV1 {}
-
-// --- Southward driver bridge API (stable for `ng_driver_factory!`) ---
-pub use crate::southward::log::{
-    get_max_level, init_driver_tracing, set_log_sink, set_max_level, DriverLogBridgeConfig,
-};
+unsafe impl Send for LogSink {}
+unsafe impl Sync for LogSink {}

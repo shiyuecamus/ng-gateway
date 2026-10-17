@@ -1,7 +1,11 @@
 use ng_gateway_sdk::{
-    AccessMode, CollectionType, ConnectionPolicy, DataPointType, DataType, DriverConfig,
-    DriverError, ReportType, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter,
-    RuntimePoint, Status, Transform,
+    error::DriverError,
+    southward::{
+        model::ConnectionPolicy,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    transform::Transform,
 };
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
@@ -26,7 +30,7 @@ pub struct ModbusChannel {
 
 /// Modbus channel configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModbusChannelConfig {
     /// Connection settings based on processor type
     pub connection: ModbusConnection,
@@ -34,50 +38,128 @@ pub struct ModbusChannelConfig {
     pub byte_order: Endianness,
     /// Word order
     pub word_order: Endianness,
-    /// Maximum batch span for register reads (0x03/0x04), clamped by protocol hard-limit (<=125).
+    /// Maximum register PDU quantity (0x03/0x04), strictly within 1..=125.
     #[serde(default = "ModbusChannelConfig::default_max_batch_registers")]
     pub max_batch_registers: u16,
     /// Maximum address gap for coalescing register reads (0x03/0x04).
     #[serde(default = "ModbusChannelConfig::default_max_gap_registers")]
     pub max_gap_registers: u16,
-    /// Maximum batch span for bit reads (0x01/0x02), UI-recommended upper bound <=2000.
+    /// Maximum bit PDU quantity (0x01/0x02), strictly within 1..=2000.
     #[serde(default = "ModbusChannelConfig::default_max_batch_bits")]
     pub max_batch_bits: u16,
     /// Maximum address gap for coalescing bit reads (0x01/0x02).
     #[serde(default = "ModbusChannelConfig::default_max_gap_bits")]
     pub max_gap_bits: u16,
-    /// Number of consecutive operation timeouts before requesting a reconnect.
-    ///
-    /// Prevents reconnect churn from transient PLC slowness. Transport errors
-    /// (broken pipe, connection reset) always trigger immediate reconnect
-    /// regardless of this threshold.
-    #[serde(default = "ModbusChannelConfig::default_max_timeouts")]
-    pub max_timeouts: u32,
+    /// Bound all logical fields before native planning or I/O.
+    #[serde(default = "ModbusChannelConfig::default_planning_inputs")]
+    pub max_planning_inputs: usize,
+    /// Bound PDU-to-logical-field references for aliases and split records.
+    #[serde(default = "ModbusChannelConfig::default_planning_references")]
+    pub max_planning_references: usize,
+    /// Bound the complete decoded native result before SDK projection.
+    #[serde(default = "ModbusChannelConfig::default_collection_bytes")]
+    pub max_collection_bytes: usize,
+    /// Active plus waiting native operations per actual connection/bus owner.
+    #[serde(default = "ModbusChannelConfig::default_pending_operations")]
+    pub max_pending_operations: usize,
+    /// Bound queued plus active native plans and complete logical value reservations.
+    #[serde(default = "ModbusChannelConfig::default_pending_bytes")]
+    pub max_pending_bytes: usize,
 }
 
 impl ModbusChannelConfig {
+    /// Validate original PDU and explicit native planning budgets before any connection I/O.
+    pub fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
+        if self.max_pending_operations == 0
+            || self.max_pending_operations > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(DriverError::ConfigurationError(
+                "invalid Modbus pending operation capacity".into(),
+            ));
+        }
+        if self.max_pending_bytes < 260
+            || self.max_pending_bytes > u32::MAX as usize
+            || self.max_pending_bytes > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(DriverError::ConfigurationError(
+                "invalid Modbus pending native byte capacity".into(),
+            ));
+        }
+        match &self.connection {
+            ModbusConnection::Rtu {
+                parity, stop_bits, ..
+            } if (*parity == Parity::None && *stop_bits != StopBits::Two)
+                || (*parity != Parity::None && *stop_bits != StopBits::One) =>
+            {
+                return Err(DriverError::ConfigurationError(
+                    "standard Modbus RTU requires eight data bits, parity plus one stop bit or no parity plus two stop bits".into(),
+                ));
+            }
+            ModbusConnection::Tcp { host, port }
+                if *port == 0 || host.trim().is_empty() || host.trim() != host =>
+            {
+                return Err(DriverError::ConfigurationError(
+                    "Modbus TCP host and port must be nonempty and canonical".into(),
+                ))
+            }
+            ModbusConnection::Rtu {
+                baud_rate,
+                data_bits,
+                ..
+            } if *baud_rate == 0 || *data_bits != DataBits::Eight => {
+                return Err(DriverError::ConfigurationError(
+                    "Modbus RTU requires a nonzero baud rate and eight data bits".into(),
+                ))
+            }
+            _ => {}
+        }
+        crate::planner::Limits {
+            registers: self.max_batch_registers,
+            bits: self.max_batch_bits,
+            register_gap: self.max_gap_registers,
+            bit_gap: self.max_gap_bits,
+            inputs: self.max_planning_inputs,
+            references: self.max_planning_references,
+            value_bytes: self.max_collection_bytes,
+        }
+        .validate()
+        .map_err(|error| DriverError::ConfigurationError(error.to_string()))
+    }
+
     /// Default value for register batch size (best practice: 120, protocol limit: 125).
     fn default_max_batch_registers() -> u16 {
         120
     }
 
-    /// Default value for register merge gap (best practice: 1).
+    /// Default maximum unbound register gap: 8 addresses.
     fn default_max_gap_registers() -> u16 {
         8
     }
 
-    /// Default value for bit batch size (best practice: 512).
+    /// Default bit PDU quantity: 2000.
     fn default_max_batch_bits() -> u16 {
         2000
     }
 
-    /// Default value for bit merge gap (best practice: 16).
+    /// Default maximum unbound bit gap: 500 addresses.
     fn default_max_gap_bits() -> u16 {
         500
     }
 
-    fn default_max_timeouts() -> u32 {
-        3
+    fn default_planning_inputs() -> usize {
+        4096
+    }
+    fn default_planning_references() -> usize {
+        65536
+    }
+    fn default_collection_bytes() -> usize {
+        16 * 1024 * 1024
+    }
+    fn default_pending_operations() -> usize {
+        32
+    }
+    fn default_pending_bytes() -> usize {
+        32 * 1024 * 1024
     }
 }
 
@@ -227,6 +309,62 @@ impl RuntimePoint for ModbusPoint {
     }
 }
 
+impl ModbusPoint {
+    /// Admit the full configured field and access mode before native planning or I/O.
+    pub(crate) fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
+        let function = crate::planner::Function::try_from(self.function_code)?;
+        crate::planner::Input {
+            function,
+            address: self.address,
+            quantity: self.quantity,
+        }
+        .end()
+        .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+        match function {
+            crate::planner::Function::Coils | crate::planner::Function::DiscreteInputs => {
+                if self.quantity != 1 || self.data_type != DataType::Boolean {
+                    return Err(DriverError::ConfigurationError(
+                        "Modbus scalar bit point requires Boolean quantity=1".into(),
+                    ));
+                }
+            }
+            _ => crate::value_codec::validate(self.data_type, self.quantity)?,
+        }
+        if matches!(self.access_mode, AccessMode::Write | AccessMode::ReadWrite)
+            && matches!(
+                function,
+                crate::planner::Function::DiscreteInputs | crate::planner::Function::InputRegisters
+            )
+        {
+            return Err(DriverError::ConfigurationError(
+                "Modbus input memory cannot have write access".into(),
+            ));
+        }
+        if matches!(self.access_mode, AccessMode::Write | AccessMode::ReadWrite)
+            && function == crate::planner::Function::HoldingRegisters
+            && self.quantity > 123
+        {
+            return Err(DriverError::ConfigurationError(
+                "Modbus writable point exceeds one complete write PDU".into(),
+            ));
+        }
+        let logical = self.logical_data_type();
+        if !logical.is_numeric()
+            && (logical != self.data_type || !self.transform.is_identity_numeric())
+        {
+            return Err(DriverError::ConfigurationError(
+                "Modbus nonnumeric point requires identity wire/logical projection".into(),
+            ));
+        }
+        if logical == DataType::Int128 && !self.transform.is_identity_numeric() {
+            return Err(DriverError::ConfigurationError(
+                "Modbus Int128 logical projection requires an identity numeric transform".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Modbus-specific parameter
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -262,8 +400,8 @@ impl RuntimeParameter for ModbusParameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<serde_json::Value> {
-        self.default_value.clone()
+    fn default_value(&self) -> Option<&serde_json::Value> {
+        self.default_value.as_ref()
     }
 
     fn max_value(&self) -> Option<f64> {
@@ -279,15 +417,51 @@ impl RuntimeParameter for ModbusParameter {
     }
 }
 
+impl ModbusParameter {
+    /// Admit an entire action parameter without changing its declared quantity or function.
+    pub(crate) fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
+        let maximum = match self.function_code {
+            ModbusFunctionCode::WriteSingleCoil | ModbusFunctionCode::WriteSingleRegister => 1,
+            ModbusFunctionCode::WriteMultipleCoils => 1968,
+            ModbusFunctionCode::WriteMultipleRegisters => 123,
+            _ => {
+                return Err(DriverError::ConfigurationError(
+                    "Modbus action requires a write function".into(),
+                ))
+            }
+        };
+        if self.quantity == 0
+            || self.quantity > maximum
+            || u32::from(self.address) + u32::from(self.quantity) > 65536
+        {
+            return Err(DriverError::ConfigurationError(
+                "Modbus action span exceeds original PDU limits".into(),
+            ));
+        }
+        if matches!(
+            self.function_code,
+            ModbusFunctionCode::WriteSingleCoil | ModbusFunctionCode::WriteMultipleCoils
+        ) {
+            if self.data_type != DataType::Boolean {
+                return Err(DriverError::ConfigurationError(
+                    "Modbus coil parameter requires Boolean".into(),
+                ));
+            }
+        } else {
+            crate::value_codec::validate(self.data_type, self.quantity)?;
+        }
+        Ok(())
+    }
+}
+
 /// Modbus-specific action
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ModbusAction {
     pub id: i32,
     pub device_id: i32,
     pub name: String,
     pub command: String,
-    pub input_parameters: Vec<ModbusParameter>,
+    pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
 }
 
 impl RuntimeAction for ModbusAction {
@@ -307,37 +481,19 @@ impl RuntimeAction for ModbusAction {
         &self.command
     }
 
-    fn input_parameters(&self) -> Vec<Arc<dyn RuntimeParameter>> {
-        // Convert concrete parameters to trait objects using Arc and clone to own data
-        self.input_parameters
-            .iter()
-            .map(|p| Arc::new(p.clone()) as Arc<dyn RuntimeParameter>)
-            .collect()
+    fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
+        &self.input_parameters
     }
-}
-
-/// Internal batch request for merged reads
-#[derive(Debug, Clone)]
-pub struct ReadBatch<'a> {
-    pub function: ModbusFunctionCode,
-    pub start_addr: u16,
-    pub quantity: u16,
-    /// Points that are covered by this batch (already filtered by function)
-    pub points: Vec<&'a ModbusPoint>,
-}
-
-// Prepare a per-parameter execution plan: (function, address, words/coils)
-// For coils: Vec<bool>; for registers: Vec<u16>
-pub struct WritePlan {
-    pub function: ModbusFunctionCode,
-    pub address: u16,
-    pub coils: Option<Vec<bool>>,
-    pub registers: Option<Vec<u16>>,
 }
 
 /// Modbus connection configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind",
+    deny_unknown_fields
+)]
 pub enum ModbusConnection {
     Tcp {
         host: String,
@@ -501,48 +657,26 @@ impl TryFrom<u8> for ModbusFunctionCode {
     }
 }
 
-impl TryFrom<&u8> for ModbusFunctionCode {
+impl TryFrom<ModbusFunctionCode> for crate::planner::Function {
     type Error = DriverError;
-
-    fn try_from(value: &u8) -> Result<Self, Self::Error> {
+    fn try_from(value: ModbusFunctionCode) -> Result<Self, Self::Error> {
         match value {
-            1 => Ok(ModbusFunctionCode::ReadCoils),
-            2 => Ok(ModbusFunctionCode::ReadDiscreteInputs),
-            3 => Ok(ModbusFunctionCode::ReadHoldingRegisters),
-            4 => Ok(ModbusFunctionCode::ReadInputRegisters),
-            5 => Ok(ModbusFunctionCode::WriteSingleCoil),
-            6 => Ok(ModbusFunctionCode::WriteSingleRegister),
-            15 => Ok(ModbusFunctionCode::WriteMultipleCoils),
-            16 => Ok(ModbusFunctionCode::WriteMultipleRegisters),
-            _ => Err(DriverError::ConfigurationError(format!(
-                "Invalid function code: {value}"
-            ))),
+            ModbusFunctionCode::ReadCoils => Ok(Self::Coils),
+            ModbusFunctionCode::ReadDiscreteInputs => Ok(Self::DiscreteInputs),
+            ModbusFunctionCode::ReadHoldingRegisters => Ok(Self::HoldingRegisters),
+            ModbusFunctionCode::ReadInputRegisters => Ok(Self::InputRegisters),
+            _ => Err(DriverError::ConfigurationError(
+                "Modbus point requires an original read address space".into(),
+            )),
         }
     }
 }
 
-impl TryFrom<serde_json::Value> for ModbusFunctionCode {
-    type Error = DriverError;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        if !value.is_number() {
-            return Err(DriverError::ConfigurationError(format!(
-                "Invalid function code: {value}"
-            )));
+impl From<Endianness> for crate::layout::Order {
+    fn from(value: Endianness) -> Self {
+        match value {
+            Endianness::BigEndian => Self::Big,
+            Endianness::LittleEndian => Self::Little,
         }
-        ModbusFunctionCode::try_from(value.as_u64().unwrap() as u8)
-    }
-}
-
-impl TryFrom<&serde_json::Value> for ModbusFunctionCode {
-    type Error = DriverError;
-
-    fn try_from(value: &serde_json::Value) -> Result<Self, Self::Error> {
-        if !value.is_number() {
-            return Err(DriverError::ConfigurationError(format!(
-                "Invalid function code: {value}"
-            )));
-        }
-        ModbusFunctionCode::try_from(value.as_u64().unwrap() as u8)
     }
 }

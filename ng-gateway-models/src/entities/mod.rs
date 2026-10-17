@@ -10,9 +10,16 @@ pub mod app_sub;
 pub mod branding;
 pub mod casbin;
 pub mod channel;
+pub mod channel_configuration;
+pub mod control_authority;
+pub mod control_authority_event;
+pub mod control_authority_route_binding;
+pub mod control_operation_claim;
+
 pub mod credentials;
 pub mod device;
 pub mod driver;
+pub mod engineering_asset;
 pub mod menu;
 pub mod plugin;
 pub mod point;

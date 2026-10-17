@@ -9,9 +9,9 @@
 //! - We intentionally write framing bytes directly to `Vec<u8>` for minimal overhead.
 //! - All escaping is delegated to `serde_json` to ensure correctness.
 
-use ng_gateway_sdk::{NGValue, NorthwardError, NorthwardResult};
+use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
+use serde::Serialize;
 use std::{io::Write as _, mem};
-use tracing::warn;
 
 // === Telemetry framing constants ===
 //
@@ -53,7 +53,7 @@ pub fn write_json_str(buf: &mut Vec<u8>, s: &str) -> NorthwardResult<()> {
 ///
 /// Uses `NGValue`'s `Serialize` implementation (default semantics).
 #[inline]
-pub fn write_ng_value(buf: &mut Vec<u8>, v: &NGValue) -> NorthwardResult<()> {
+pub fn write_json_value<T: Serialize + ?Sized>(buf: &mut Vec<u8>, v: &T) -> NorthwardResult<()> {
     serde_json::to_writer(buf, v).map_err(|e| NorthwardError::SerializationError {
         reason: e.to_string(),
     })
@@ -166,10 +166,10 @@ impl TelemetryChunker {
     /// are grouped into the same `{"ts":..., "values":{...}}` entry.
     ///
     /// Returns `Some(chunk_bytes)` when the current chunk was flushed due to size limit.
-    pub fn push(
+    pub fn push<T: Serialize + ?Sized>(
         &mut self,
         key: &str,
-        value: &NGValue,
+        value: &T,
         ts_ms: i64,
     ) -> NorthwardResult<Option<Vec<u8>>> {
         // If ts changed from the current open entry, close the current entry first.
@@ -181,7 +181,7 @@ impl TelemetryChunker {
         self.scratch_key.clear();
         self.scratch_val.clear();
         write_json_str(&mut self.scratch_key, key)?;
-        write_ng_value(&mut self.scratch_val, value)?;
+        write_json_value(&mut self.scratch_val, value)?;
 
         // Calculate the space needed for this push.
         let needs_new_entry = self.current_ts != Some(ts_ms);
@@ -214,13 +214,9 @@ impl TelemetryChunker {
                 + TEL_SUFFIX.len();
 
             if self.payload.len() + fresh_total > self.max_payload_bytes {
-                warn!(
-                    key,
-                    entry_bytes = fresh_total,
-                    max_payload_bytes = self.max_payload_bytes,
-                    "ThingsBoard telemetry entry too large; dropping the point"
-                );
-                return Ok(flushed);
+                return Err(NorthwardError::SerializationError {
+                    reason: format!("ThingsBoard sample '{key}' requires {fresh_total} bytes, exceeding max_payload_bytes={}", self.max_payload_bytes),
+                });
             }
 
             self.open_entry(ts_ms);
@@ -306,7 +302,6 @@ impl TelemetryChunker {
 ///
 /// It guarantees that every returned chunk is `<= max_payload_bytes`.
 pub struct AttributesChunker {
-    device_name: String,
     max_payload_bytes: usize,
     prefix: Vec<u8>,
     payload: Vec<u8>,
@@ -339,7 +334,6 @@ impl AttributesChunker {
         let out = Vec::with_capacity(payload.capacity());
 
         Ok(Self {
-            device_name: device_name.to_string(),
             max_payload_bytes,
             prefix,
             payload,
@@ -351,11 +345,15 @@ impl AttributesChunker {
     }
 
     /// Push one key/value pair. Returns `Some(chunk_bytes)` when a flush happened.
-    pub fn push(&mut self, key: &str, value: &NGValue) -> NorthwardResult<Option<Vec<u8>>> {
+    pub fn push<T: Serialize + ?Sized>(
+        &mut self,
+        key: &str,
+        value: &T,
+    ) -> NorthwardResult<Option<Vec<u8>>> {
         self.scratch_key.clear();
         self.scratch_val.clear();
         write_json_str(&mut self.scratch_key, key)?;
-        write_ng_value(&mut self.scratch_val, value)?;
+        write_json_value(&mut self.scratch_val, value)?;
 
         let comma_len = if self.wrote_any { 1 } else { 0 };
         let entry_len = comma_len + self.scratch_key.len() + 1 + self.scratch_val.len();
@@ -374,14 +372,12 @@ impl AttributesChunker {
             };
 
             if self.payload.len() + entry_len + ATTRIBUTES_SUFFIX.len() > self.max_payload_bytes {
-                warn!(
-                    device = self.device_name.as_str(),
-                    key,
-                    entry_bytes = entry_len,
-                    max_payload_bytes = self.max_payload_bytes,
-                    "ThingsBoard attributes entry too large; dropping the point"
-                );
-                return Ok(flushed);
+                return Err(NorthwardError::SerializationError {
+                    reason: format!(
+                        "ThingsBoard attribute sample '{key}' exceeds max_payload_bytes={}",
+                        self.max_payload_bytes
+                    ),
+                });
             }
 
             if self.wrote_any {
@@ -417,6 +413,7 @@ impl AttributesChunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_sdk::value::NGValue;
     use std::sync::Arc;
 
     #[test]
@@ -434,8 +431,8 @@ mod tests {
         let entry = arr[0].as_object().unwrap();
         assert_eq!(entry.get("ts").unwrap().as_i64().unwrap(), 1483228800000);
         let values = entry.get("values").unwrap().as_object().unwrap();
-        assert_eq!(values.get("temperature").unwrap().as_i64().unwrap(), 42);
-        assert_eq!(values.get("humidity").unwrap().as_i64().unwrap(), 80);
+        assert_eq!(values.get("temperature").unwrap().as_str().unwrap(), "42");
+        assert_eq!(values.get("humidity").unwrap().as_str().unwrap(), "80");
     }
 
     #[test]
@@ -455,7 +452,7 @@ mod tests {
 
         assert_eq!(arr[1]["ts"].as_i64().unwrap(), 2000);
         assert!(arr[1]["values"]["pressure"].as_f64().is_some());
-        assert_eq!(arr[1]["values"]["humidity"].as_i64().unwrap(), 80);
+        assert_eq!(arr[1]["values"]["humidity"].as_str().unwrap(), "80");
     }
 
     #[test]
@@ -469,6 +466,31 @@ mod tests {
 
         let obj = parsed.get("Device A").unwrap().as_object().unwrap();
         assert_eq!(obj.get("attribute1").unwrap().as_str().unwrap(), "value1");
-        assert_eq!(obj.get("attribute2").unwrap().as_i64().unwrap(), 42);
+        assert_eq!(obj.get("attribute2").unwrap().as_str().unwrap(), "42");
+    }
+
+    #[test]
+    fn canonical_samples_keep_wide_type_and_decimal_value_in_thingsboard_json(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for value in [
+            NGValue::Int64(i64::MIN),
+            NGValue::UInt64(u64::MAX),
+            NGValue::Int128(i128::MAX),
+        ] {
+            let sample = ng_gateway_sdk::sample::PointSample::observed(
+                7,
+                Arc::from("wide"),
+                value,
+                chrono::Utc::now(),
+            );
+            let mut chunker = TelemetryChunker::new("meter", 4096)?;
+            assert!(chunker.push("wide", &sample, 0)?.is_none());
+            let bytes = chunker.finish().ok_or("sample chunk missing")?;
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let restored: ng_gateway_sdk::sample::PointSample =
+                serde_json::from_value(json["meter"][0]["values"]["wide"].clone())?;
+            assert_eq!(restored, sample);
+        }
+        Ok(())
     }
 }

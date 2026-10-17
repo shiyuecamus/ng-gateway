@@ -1,7 +1,7 @@
 use super::{
     config::ThingsBoardPluginConfig, normalize_client_id, provision::ProvisionCredentials,
 };
-use ng_gateway_sdk::{NorthwardError, NorthwardResult};
+use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
 use rumqttc::{AsyncClient, EventLoop, MqttOptions, TlsConfiguration, Transport};
 use std::time::Duration;
 use uuid::Uuid;

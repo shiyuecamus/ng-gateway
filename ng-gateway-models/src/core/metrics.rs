@@ -1,6 +1,6 @@
 use crate::enums::core::GatewayState;
 use chrono::{DateTime, Duration, Utc};
-use ng_gateway_sdk::{ConnectionState, DeviceState};
+use ng_gateway_sdk::{southward::types::DeviceState, supervision::state::ConnectionState};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
@@ -197,7 +197,7 @@ pub struct DeviceStatsSnapshot {
     pub channel_id: i32,
     pub device_name: String,
     pub device_type: String,
-    /// Device enablement status (0=enabled, 1=disabled). Matches `ng_gateway_sdk::Status` repr.
+    /// Device enablement status (0=enabled, 1=disabled). Matches `ng_gateway_sdk::southward::types::Status` repr.
     pub status: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_state: Option<DeviceState>,

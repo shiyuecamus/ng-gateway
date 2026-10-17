@@ -1,6 +1,6 @@
 [package]
 name = "ng-driver-dnp3"
-version = "0.1.0"
+version = "0.0.0-boot"
 edition = "2021"
 publish = false
 rust-version = { workspace = true }
@@ -9,7 +9,7 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ng-gateway-sdk = "0.1"
+ng-gateway-sdk = "=0.0.0-boot"
 anyhow = { version = "1.0" }
 dashmap = { version = "6.1" }
 arc-swap = { version = "1.7" }
@@ -29,3 +29,6 @@ chrono = { version = "0.4" }
 tokio-serial = { version = "5.4" }
 dnp3 = { version = "1.7.0-RC1" }
 backoff = { version = "0.4" }
+
+[dev-dependencies]
+uuid = { workspace = true }

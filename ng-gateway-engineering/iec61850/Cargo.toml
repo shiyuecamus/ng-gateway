@@ -1,0 +1,10 @@
+[package]
+name = "ng-engineering-iec61850"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ng-gateway-sdk = { workspace = true }
+ng-proto-iec61850 = { path = "../../ng-gateway-protocols/iec61850" }

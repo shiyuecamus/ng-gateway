@@ -1,147 +1,157 @@
-//! IEC104 supervised session implementation.
-//!
-//! This module contains the per-attempt session lifecycle that the SDK supervisor drives:
-//! - `init()`: define readiness (IEC104 link becomes Active) and perform optional startup actions.
-//! - `run()`: drain incoming ASDUs and publish northward data until disconnect/cancel.
+//! Supervised source ownership with independent, bounded read-service scheduling.
 
-use super::{
-    handle::{Iec104Handle, StartupAction},
-    protocol::{
-        session::{Session as ProtoSession, SessionEventLoop, SessionLifecycleState},
-        Cause, CauseOfTransmission, ObjectQCC, ObjectQOI,
+use crate::{
+    connection::{
+        interrogation::Completion, state::ConnectionLifecycle, Connection, ConnectionTask,
     },
+    handle::{Iec104Handle, SourceActivity},
+    query::Target,
     types::Iec104Channel,
 };
 use ng_gateway_sdk::{
-    supervision::{RunOutcome, Session, SessionContext},
-    DriverError, DriverResult,
+    error::{DriverError, DriverResult},
+    ingress::IngressGeneration,
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
-use std::{pin::Pin, sync::Arc};
+use ng_proto_iec104::asdu::Asdu;
+use ng_proto_iec104::interrogation::{Conclusion, Kind, Target as NativeTarget};
+use std::{
+    collections::{HashSet, VecDeque},
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
-    task::JoinHandle,
-    time::{timeout, Duration, Interval, Sleep},
+    task::{JoinHandle, JoinSet},
+    time::{Interval, Sleep},
 };
 use tokio_util::sync::CancellationToken;
 
-// ---------------------------------------------------------------------------
-// Interrogation target — lightweight, Copy, no enum overhead per tick
-// ---------------------------------------------------------------------------
-
-/// Pre-resolved target for a single interrogation command (GI or CI).
-#[derive(Debug, Clone, Copy)]
-enum InterrogationTarget {
-    General { ca: u16, qoi: u8 },
-    Counter { ca: u16, qcc: u8 },
+#[derive(Clone, Copy)]
+struct Scheduled {
+    target: Target,
+    deadline: Instant,
 }
 
-impl InterrogationTarget {
-    /// Best-effort send. Errors are logged, never propagated.
-    async fn fire(self, session: &Arc<ProtoSession>, timeout_ms: u64) {
-        let cot = CauseOfTransmission::new(false, false, Cause::Activation);
-        match self {
-            Self::General { ca, qoi } => {
-                let s = Arc::clone(session);
-                let qoi = ObjectQOI::new(qoi);
-                match Iec104Handle::spawn_session_with_timeout(timeout_ms, async move {
-                    s.interrogation_cmd(cot, ca, qoi).await
-                })
-                .await
-                {
-                    Ok(()) => tracing::debug!(ca, "periodic GI sent"),
-                    Err(e) => tracing::warn!(ca, error = %e, "periodic GI failed"),
-                }
+/// Each configured CA/service is either queued or active once; ticks coalesce.
+pub(crate) struct Schedule {
+    pending: VecDeque<Scheduled>,
+    retained: HashSet<NativeTarget>,
+}
+
+impl Schedule {
+    /// Conservative logical metadata allowance; this is not a resident-RSS claim.
+    pub(crate) const fn retained_bytes_per_target() -> usize {
+        std::mem::size_of::<Target>()
+            + 2 * std::mem::size_of::<Scheduled>()
+            + 4 * std::mem::size_of::<NativeTarget>()
+    }
+
+    fn new(target_count: usize) -> DriverResult<Self> {
+        let mut pending = VecDeque::new();
+        pending.try_reserve_exact(target_count).map_err(|cause| {
+            DriverError::ResourceExhausted {
+                resource: cause.to_string(),
             }
-            Self::Counter { ca, qcc } => {
-                let s = Arc::clone(session);
-                let qcc = ObjectQCC::new(qcc);
-                match Iec104Handle::spawn_session_with_timeout(timeout_ms, async move {
-                    s.counter_interrogation_cmd(cot, ca, qcc).await
-                })
-                .await
-                {
-                    Ok(()) => tracing::debug!(ca, "periodic CI sent"),
-                    Err(e) => tracing::warn!(ca, error = %e, "periodic CI failed"),
-                }
+        })?;
+        let mut retained = HashSet::new();
+        retained
+            .try_reserve(target_count)
+            .map_err(|cause| DriverError::ResourceExhausted {
+                resource: cause.to_string(),
+            })?;
+        Ok(Self { pending, retained })
+    }
+
+    fn enqueue(&mut self, targets: &[Target], kind: Kind, timeout: Duration) -> DriverResult<()> {
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            DriverError::ConfigurationError(
+                "Interrogation deadline exceeds the monotonic clock range".into(),
+            )
+        })?;
+        for &target in targets {
+            let key = NativeTarget::from(target);
+            if key.kind == kind && self.retained.insert(key) {
+                self.pending.push_back(Scheduled { target, deadline });
             }
         }
+        Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Deadline — resettable one-shot timer (zero-cost when disabled)
-// ---------------------------------------------------------------------------
-
-/// Resettable one-shot deadline backed by a pinned `tokio::time::Sleep`.
-///
-/// When `None`, `.wait()` pends forever with zero polling overhead.
-/// When `Some`, the inner `Sleep` is reset in-place on each `reset()` —
-/// no allocation, no future reconstruction per loop iteration.
 struct Deadline(Option<Pin<Box<Sleep>>>);
 
 impl Deadline {
-    fn new(dur: Option<Duration>) -> Self {
-        Self(dur.map(|d| Box::pin(tokio::time::sleep(d))))
+    fn new(duration: Option<Duration>) -> DriverResult<Self> {
+        let when = duration
+            .map(|duration| {
+                Instant::now().checked_add(duration).ok_or_else(|| {
+                    DriverError::ConfigurationError(
+                        "Source-silence deadline exceeds the monotonic clock range".into(),
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(Self(when.map(|when| {
+            Box::pin(tokio::time::sleep_until(when.into()))
+        })))
     }
 
-    /// Reset the inner timer from "now".  No-op when disabled.
-    fn reset(&mut self, dur: Duration) {
-        if let Some(ref mut s) = self.0 {
-            s.as_mut().reset(tokio::time::Instant::now() + dur);
+    fn received(&mut self, at: Instant, duration: Duration) -> DriverResult<()> {
+        if let Some(timer) = &mut self.0 {
+            let when = at.checked_add(duration).ok_or_else(|| {
+                DriverError::ConfigurationError(
+                    "Source reception deadline exceeds the monotonic clock range".into(),
+                )
+            })?;
+            timer.as_mut().reset(when.into());
         }
+        Ok(())
     }
 
-    /// Await the deadline.  Pends forever when disabled.
     async fn wait(&mut self) {
-        match self.0 {
-            Some(ref mut s) => s.as_mut().await,
+        match &mut self.0 {
+            Some(timer) => timer.as_mut().await,
             None => std::future::pending::<()>().await,
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// OptionalInterval — zero-cost wrapper for an optional periodic timer
-// ---------------------------------------------------------------------------
-
-/// Wrapper around an optional `tokio::time::Interval`.
-///
-/// `tick()` pends forever when disabled — the `select!` branch is compiled
-/// in but never fires, keeping the hot-path branch count constant.
 struct OptionalInterval(Option<Interval>);
 
 impl OptionalInterval {
-    fn new(secs: u64) -> Self {
-        if secs == 0 {
-            return Self(None);
-        }
-        let mut iv = tokio::time::interval(Duration::from_secs(secs));
-        iv.reset();
-        Self(Some(iv))
+    fn new(seconds: u32) -> Self {
+        Self(if seconds == 0 {
+            None
+        } else {
+            let mut timer = tokio::time::interval(Duration::from_secs(u64::from(seconds)));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            timer.reset();
+            Some(timer)
+        })
     }
 
     async fn tick(&mut self) {
-        match self.0 {
-            Some(ref mut iv) => {
-                iv.tick().await;
+        match &mut self.0 {
+            Some(timer) => {
+                timer.tick().await;
             }
             None => std::future::pending::<()>().await,
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Iec104Session
-// ---------------------------------------------------------------------------
-
-/// IEC104 supervised session for a single attempt.
+/// One SDK attempt owns the native actor, scheduled jobs and captured source fence.
 pub struct Iec104Session {
     pub(crate) handle: Arc<Iec104Handle>,
     pub(crate) channel: Arc<Iec104Channel>,
-    pub(crate) proto_session: Arc<ProtoSession>,
-    pub(crate) event_loop: Option<SessionEventLoop>,
+    pub(crate) proto_session: Arc<Connection>,
+    pub(crate) event_loop: Option<ConnectionTask>,
     pub(crate) event_loop_cancel: Option<CancellationToken>,
     pub(crate) event_loop_join: Option<JoinHandle<()>>,
-    pub(crate) startup_actions: Vec<StartupAction>,
+    pub(crate) targets: Arc<[Target]>,
+    pub(crate) shutdown_failure: Option<String>,
+    pub(crate) generation: Option<IngressGeneration>,
 }
 
 #[async_trait::async_trait]
@@ -153,203 +163,244 @@ impl Session for Iec104Session {
         &self.handle
     }
 
-    async fn init(&mut self, ctx: &SessionContext) -> Result<(), Self::Error> {
+    async fn init(&mut self, ctx: &SessionContext) -> DriverResult<()> {
         self.handle
             .set_reconnect_handle(Some(ctx.reconnect.clone()));
-
-        let Some(ev) = self.event_loop.take() else {
-            return Ok(());
-        };
-
-        let cancel = ev.cancel_token();
-        let join = ev.spawn();
+        let event_loop = self.event_loop.take().ok_or_else(|| {
+            DriverError::InvalidStateError("IEC104 attempt was already initialized".into())
+        })?;
+        let cancel = event_loop.cancel_token();
+        self.event_loop_join = Some(event_loop.spawn());
         self.event_loop_cancel = Some(cancel.clone());
-        self.event_loop_join = Some(join);
-
-        // Ready definition: link becomes Active.
-        let wait_active = self
-            .proto_session
-            .wait_for_state(SessionLifecycleState::Active);
-        let timeout_ms = self.channel.connection_policy.connect_timeout_ms.max(1);
+        let timeout_ms = u64::from(self.channel.config.t1_ms)
+            .min(self.channel.connection_policy.connect_timeout_ms)
+            .max(1);
         let ready = tokio::select! {
+            biased;
             _ = ctx.cancel.cancelled() => false,
-            res = timeout(Duration::from_millis(timeout_ms), wait_active) => res.unwrap_or(false),
+            result = tokio::time::timeout(Duration::from_millis(timeout_ms), self.proto_session.wait_for_state(ConnectionLifecycle::Active)) => result.unwrap_or(false),
         };
         if !ready {
             cancel.cancel();
             return Err(DriverError::Timeout(Duration::from_millis(timeout_ms)));
         }
-
-        // Publish protocol session for data-plane usage.
+        let generation = self
+            .handle
+            .ingress
+            .generation()
+            .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+        self.generation = Some(generation);
         self.handle
-            .attach_session(Some(Arc::clone(&self.proto_session)));
-
-        // Optional startup sequence (GI/CI).
-        let write_timeout_ms = self.channel.connection_policy.write_timeout_ms.max(1);
-        for action in &self.startup_actions {
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => break,
-                _ = fire_startup_action(&self.proto_session, write_timeout_ms, action) => {}
-            }
-        }
-
+            .bind_session(Arc::clone(&self.proto_session), generation)?;
+        // Link readiness is independent from source baseline and application-service completion.
         Ok(())
     }
 
-    async fn run(mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        let mut asdu_rx = match self.proto_session.take_asdu_receiver().await {
-            Some(rx) => rx,
-            None => {
-                self.handle.attach_session(None);
-                return Ok(RunOutcome::Disconnected);
-            }
-        };
-
-        let cfg = &self.channel.config;
-        let write_timeout_ms = self.channel.connection_policy.write_timeout_ms.max(1);
-
-        // Pre-resolve interrogation targets once — avoid per-tick enum traversal.
-        let gi_targets = resolve_targets(&self.startup_actions, true);
-        let ci_targets = resolve_targets(&self.startup_actions, false);
-
-        let mut gi_tick = OptionalInterval::new(
-            if cfg.auto_startup_general_interrogation && !gi_targets.is_empty() {
-                cfg.periodic_gi_interval_secs
-            } else {
-                0
-            },
-        );
-        let mut ci_tick = OptionalInterval::new(
-            if cfg.auto_startup_counter_interrogation && !ci_targets.is_empty() {
-                cfg.periodic_ci_interval_secs
-            } else {
-                0
-            },
-        );
-
-        let silence_dur = if cfg.data_silence_timeout_secs > 0 {
-            Some(Duration::from_secs(cfg.data_silence_timeout_secs))
-        } else {
-            None
-        };
-        let mut silence = Deadline::new(silence_dur);
-
-        let mut lifecycle_rx = self.proto_session.lifecycle();
-
+    async fn run(&mut self, ctx: SessionContext) -> DriverResult<RunOutcome> {
+        let generation = self.generation.ok_or(DriverError::ServiceUnavailable)?;
+        let mut incoming = self
+            .proto_session
+            .take_asdu_receiver()
+            .await
+            .ok_or_else(|| {
+                DriverError::InvalidStateError(
+                    "IEC104 application receiver was already taken".into(),
+                )
+            })?;
+        let config = &self.channel.config;
+        let timeout = Duration::from_millis(self.channel.connection_policy.read_timeout_ms);
+        if timeout.is_zero() {
+            return Err(DriverError::ConfigurationError(
+                "Interrogation read timeout must be positive".into(),
+            ));
+        }
+        let mut schedule = Schedule::new(self.targets.len())?;
+        if config.auto_startup_counter_interrogation {
+            schedule.enqueue(&self.targets, Kind::Counter, timeout)?;
+        }
+        if config.auto_startup_general_interrogation {
+            schedule.enqueue(&self.targets, Kind::General, timeout)?;
+        }
+        let mut general = OptionalInterval::new(config.periodic_gi_interval_secs);
+        let mut counter = OptionalInterval::new(config.periodic_ci_interval_secs);
+        let silence_duration = (config.data_silence_timeout_secs > 0)
+            .then(|| Duration::from_secs(u64::from(config.data_silence_timeout_secs)));
+        let mut silence = Deadline::new(silence_duration)?;
+        let mut lifecycle = self.proto_session.lifecycle();
+        let stop = ctx.cancel.child_token();
+        let _stop_guard = stop.clone().drop_guard();
+        let mut jobs: JoinSet<(Target, DriverResult<Completion>)> = JoinSet::new();
+        let mut failure = None;
         loop {
+            // Bound both spawned fixed-size futures and expired-queue work per iteration.
+            for _ in 0..config.interrogation_parallelism {
+                if jobs.len() >= usize::from(config.interrogation_parallelism) {
+                    break;
+                }
+                let Some(scheduled) = schedule.pending.pop_front() else {
+                    break;
+                };
+                if Instant::now() >= scheduled.deadline {
+                    schedule
+                        .retained
+                        .remove(&NativeTarget::from(scheduled.target));
+                    tracing::warn!(channel_id=self.channel.id,target=?scheduled.target,"interrogation expired before native admission; no request sent");
+                    continue;
+                }
+                let session = Arc::clone(&self.proto_session);
+                let cancel = stop.child_token();
+                jobs.spawn(async move {
+                    let result = match Asdu::try_from(scheduled.target) {
+                        Ok(asdu) => session
+                            .interrogate(asdu, scheduled.deadline, cancel)
+                            .await
+                            .map_err(DriverError::from),
+                        Err(error) => Err(error),
+                    };
+                    (scheduled.target, result)
+                });
+            }
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break,
-
-                changed = lifecycle_rx.changed() => {
-                    if changed.is_err() { break; }
-                    match lifecycle_rx.borrow().clone() {
-                        SessionLifecycleState::Closed | SessionLifecycleState::Failed(_) => break,
-                        _ => {}
-                    }
+                changed = lifecycle.changed() => {
+                    if changed.is_err() || matches!(*lifecycle.borrow(),ConnectionLifecycle::Closed|ConnectionLifecycle::Failed(_)) { break; }
                 }
-
-                msg = asdu_rx.recv() => {
-                    match msg {
-                        Some(mut asdu) => {
-                            if let Some(dur) = silence_dur {
-                                silence.reset(dur);
+                message = incoming.recv() => {
+                    let Some(received) = message else { break; };
+                    match self.handle.process_asdu(&received,generation,silence_duration) {
+                        SourceActivity::Ignored => {},
+                        SourceActivity::Expired => {
+                            self.handle.request_reconnect("queued process information exceeded source-silence age");
+                            break;
+                        },
+                        SourceActivity::Observed => {
+                            if let Some(duration) = silence_duration {
+                                if let Err(error) = silence.received(received.received_at,duration) { failure=Some(error);break; }
                             }
-                            self.handle.process_asdu(&mut asdu);
                         }
-                        None => break,
                     }
                 }
-
-                _ = gi_tick.tick() => {
-                    fire_targets(&self.proto_session, &gi_targets, write_timeout_ms).await;
+                completed = jobs.join_next(), if !jobs.is_empty() => {
+                    match completed {
+                        Some(Ok((target,result))) => {
+                            schedule.retained.remove(&NativeTarget::from(target));
+                            match result {
+                                Ok(completion) if completion.result==Conclusion::Completed => tracing::debug!(channel_id=self.channel.id,?target,?completion,"remote interrogation terminated; point coverage remains independent"),
+                                Ok(completion) => tracing::warn!(channel_id=self.channel.id,?target,?completion,"remote interrogation rejected"),
+                                Err(error) => tracing::warn!(channel_id=self.channel.id,?target,%error,"interrogation did not obtain application completion"),
+                            }
+                        }
+                        Some(Err(error)) => { failure=Some(DriverError::ExecutionError(error.to_string()));break; }
+                        None => {}
+                    }
                 }
-
-                _ = ci_tick.tick() => {
-                    fire_targets(&self.proto_session, &ci_targets, write_timeout_ms).await;
+                _ = general.tick() => {
+                    if let Err(error)=schedule.enqueue(&self.targets,Kind::General,timeout) { failure=Some(error);break; }
                 }
-
+                _ = counter.tick() => {
+                    if let Err(error)=schedule.enqueue(&self.targets,Kind::Counter,timeout) { failure=Some(error);break; }
+                }
+                _ = tokio::task::yield_now(), if !schedule.pending.is_empty() && jobs.len()<usize::from(config.interrogation_parallelism) => {}
                 _ = silence.wait() => {
-                    tracing::warn!(
-                        channel_id = self.channel.id,
-                        timeout_secs = cfg.data_silence_timeout_secs,
-                        "data silence timeout — no ASDU received; requesting reconnect"
-                    );
-                    self.handle.request_reconnect("data silence timeout");
+                    tracing::warn!(channel_id=self.channel.id,timeout_secs=config.data_silence_timeout_secs,"qualified process-data silence; requesting reconnect");
+                    self.handle.request_reconnect("qualified process-data silence");
                     break;
                 }
             }
         }
+        stop.cancel();
+        while let Some(completed) = jobs.join_next().await {
+            if let Err(error) = completed {
+                failure = Some(DriverError::ExecutionError(error.to_string()));
+            }
+        }
+        if let Some(error) = failure {
+            Err(error)
+        } else {
+            Ok(RunOutcome::Disconnected)
+        }
+    }
 
-        // Cleanup
-        self.handle.attach_session(None);
+    async fn shutdown(&mut self) -> DriverResult<()> {
+        if let Some(generation) = self.generation {
+            self.handle.unbind_session(generation);
+        }
         self.handle.set_reconnect_handle(None);
-        if let Some(cancel) = self.event_loop_cancel.take() {
+        if let Some(cancel) = &self.event_loop_cancel {
             cancel.cancel();
         }
-        if let Some(join) = self.event_loop_join.take() {
-            let _ = join.await;
+        self.event_loop = None;
+        if let Some(reason) = &self.shutdown_failure {
+            return Err(DriverError::ShutdownIncomplete {
+                reason: reason.clone(),
+            });
         }
-
-        Ok(RunOutcome::Disconnected)
+        if let Some(owner) = self.event_loop_join.as_mut() {
+            let result = owner.await;
+            self.event_loop_join = None;
+            if let Err(error) = result {
+                let reason = format!("IEC104 native event loop did not finish cleanly: {error}");
+                self.shutdown_failure = Some(reason.clone());
+                return Err(DriverError::ShutdownIncomplete { reason });
+            }
+        }
+        Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ng_proto_iec104::command::{CounterQualifier, InterrogationQualifier};
 
-/// Extract `InterrogationTarget`s from startup actions (once at run-start).
-///
-/// `gi == true` selects GI targets; `gi == false` selects CI targets.
-fn resolve_targets(actions: &[StartupAction], gi: bool) -> Vec<InterrogationTarget> {
-    actions
-        .iter()
-        .filter_map(|a| match a {
-            StartupAction::GeneralInterrogation { ca, qoi } if gi => {
-                Some(InterrogationTarget::General { ca: *ca, qoi: *qoi })
-            }
-            StartupAction::CounterInterrogation { ca, qcc } if !gi => {
-                Some(InterrogationTarget::Counter { ca: *ca, qcc: *qcc })
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Fire all targets in a slice.  Best-effort, errors logged.
-async fn fire_targets(
-    session: &Arc<ProtoSession>,
-    targets: &[InterrogationTarget],
-    timeout_ms: u64,
-) {
-    for &t in targets {
-        t.fire(session, timeout_ms).await;
+    /// Repeated timer ticks cannot renew queued deadlines or grow duplicate work.
+    #[test]
+    fn scheduled_reads_coalesce_without_renewing_the_original_deadline() -> DriverResult<()> {
+        let targets = [
+            Target::General {
+                ca: 1,
+                qoi: InterrogationQualifier::try_from(20)
+                    .map_err(|cause| DriverError::ConfigurationError(cause.to_string()))?,
+            },
+            Target::Counter {
+                ca: 1,
+                qcc: CounterQualifier::try_from(5)
+                    .map_err(|cause| DriverError::ConfigurationError(cause.to_string()))?,
+            },
+        ];
+        let mut schedule = Schedule::new(targets.len())?;
+        schedule.enqueue(&targets, Kind::General, Duration::from_secs(1))?;
+        let original = schedule
+            .pending
+            .front()
+            .ok_or_else(|| DriverError::ExecutionError("scheduled read absent".into()))?
+            .deadline;
+        schedule.enqueue(&targets, Kind::General, Duration::from_secs(100))?;
+        assert_eq!(schedule.pending.len(), 1);
+        assert_eq!(
+            schedule.pending.front().map(|entry| entry.deadline),
+            Some(original)
+        );
+        schedule.enqueue(&targets, Kind::Counter, Duration::from_secs(1))?;
+        assert_eq!(schedule.pending.len(), 2);
+        assert_eq!(schedule.retained.len(), 2);
+        Ok(())
     }
-}
 
-/// Fire a single startup action.  Used during `init()`.
-async fn fire_startup_action(
-    session: &Arc<ProtoSession>,
-    timeout_ms: u64,
-    action: &StartupAction,
-) -> DriverResult<()> {
-    let cot = CauseOfTransmission::new(false, false, Cause::Activation);
-    match *action {
-        StartupAction::CounterInterrogation { ca, qcc } => {
-            let qcc = ObjectQCC::new(qcc);
-            let s = Arc::clone(session);
-            Iec104Handle::spawn_session_with_timeout(timeout_ms, async move {
-                s.counter_interrogation_cmd(cot, ca, qcc).await
-            })
-            .await
-        }
-        StartupAction::GeneralInterrogation { ca, qoi } => {
-            let qoi = ObjectQOI::new(qoi);
-            let s = Arc::clone(session);
-            Iec104Handle::spawn_session_with_timeout(timeout_ms, async move {
-                s.interrogation_cmd(cot, ca, qoi).await
-            })
-            .await
-        }
+    /// An admission failure is atomic rather than creating already expired work.
+    #[test]
+    fn unrepresentable_deadlines_cannot_leave_an_owned_queue_entry() -> DriverResult<()> {
+        let targets = [Target::General {
+            ca: 1,
+            qoi: InterrogationQualifier::try_from(20)
+                .map_err(|cause| DriverError::ConfigurationError(cause.to_string()))?,
+        }];
+        let mut schedule = Schedule::new(1)?;
+        assert!(schedule
+            .enqueue(&targets, Kind::General, Duration::MAX)
+            .is_err());
+        assert!(schedule.pending.is_empty());
+        assert!(schedule.retained.is_empty());
+        Ok(())
     }
 }

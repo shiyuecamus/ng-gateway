@@ -9,12 +9,12 @@
 //! - MUST validate input models and return actionable errors.
 
 use crate::{
+    error::{DriverResult, NorthwardResult},
     northward::PluginConfig,
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel},
         RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
-    DriverResult, NorthwardResult,
 };
 use std::sync::Arc;
 
@@ -35,4 +35,12 @@ pub trait NorthwardModelConverter: Send + Sync + 'static {
         &self,
         config: serde_json::Value,
     ) -> NorthwardResult<Arc<dyn PluginConfig>>;
+
+    /// Check whether an already persisted identity can be replaced by the
+    /// candidate without an out-of-band operator ceremony.
+    fn validate_config_transition(
+        &self,
+        previous: &dyn PluginConfig,
+        candidate: &dyn PluginConfig,
+    ) -> NorthwardResult<()>;
 }

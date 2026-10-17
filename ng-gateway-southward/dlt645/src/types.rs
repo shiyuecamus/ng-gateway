@@ -1,9 +1,13 @@
-use crate::protocol::frame::{parse_di_str, Dl645Address};
 use ng_gateway_sdk::{
-    AccessMode, CollectionType, ConnectionPolicy, DataPointType, DataType, DriverConfig,
-    DriverError, DriverResult, ReportType, RuntimeAction, RuntimeChannel, RuntimeDevice,
-    RuntimeParameter, RuntimePoint, Status, Transform,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::ConnectionPolicy,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    transform::Transform,
 };
+use ng_proto_dlt645::{address::Address, control::Version, di::Di, request::Security};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::sync::Arc;
@@ -19,8 +23,15 @@ pub enum Dl645Version {
     V1997 = 1997,
     /// Widely deployed DL/T 645-2007.
     V2007 = 2007,
-    /// Latest DL/T 645-2021 (security extensions, not fully implemented yet).
-    V2021 = 2021,
+}
+
+impl From<Dl645Version> for Version {
+    fn from(value: Dl645Version) -> Self {
+        match value {
+            Dl645Version::V1997 => Self::V1997,
+            Dl645Version::V2007 => Self::V2007,
+        }
+    }
 }
 
 /// Serial data bits configuration for RS-485 links.
@@ -165,26 +176,24 @@ pub enum Dl645Connection {
 /// This struct holds physical link and protocol tuning parameters that are
 /// deserialized from the channel's `driver_config` JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Dl645ChannelConfig {
-    /// Protocol version (1997/2007/2021).
+    /// Protocol version (1997/2007).
     pub version: Dl645Version,
     /// Underlying connection configuration (serial or TCP).
     pub connection: Dl645Connection,
-    /// Maximum number of consecutive request timeouts before forcing a reconnect.
-    ///
-    /// A single timeout is often caused by a temporarily busy or slow meter and
-    /// should not immediately trigger a reconnect cycle. However, when a series
-    /// of timeouts is observed without any successful responses in between, it
-    /// is usually an indication that the underlying transport (TCP or serial)
-    /// is no longer healthy. This threshold allows the supervisor to treat such
-    /// patterns as a signal to tear down the session and re-establish it using
-    /// the configured backoff policy.
-    ///
-    /// A value of zero disables timeout-based reconnects and only fatal
-    /// transport errors (e.g. EOF, write failures) will trigger reconnect.
-    #[serde(default = "Dl645ChannelConfig::default_max_timeouts")]
-    pub max_timeouts: u32,
+    /// Maximum physical frames in one original logical response (1..=256).
+    #[serde(default = "Dl645ChannelConfig::default_response_frames")]
+    pub max_response_frames: usize,
+    /// Complete value-byte reservation for one original logical response.
+    #[serde(default = "Dl645ChannelConfig::default_response_bytes")]
+    pub max_response_bytes: usize,
+    /// Cumulative discarded noise bytes across a complete logical exchange.
+    #[serde(default = "Dl645ChannelConfig::default_noise_bytes")]
+    pub max_noise_bytes: usize,
+    /// Count admission includes both active and waiting bus operations.
+    #[serde(default = "Dl645ChannelConfig::default_pending_requests")]
+    pub max_pending_requests: usize,
     /// Preamble bytes to wake up devices before a real DL/T 645 frame.
     ///
     /// Many meters expect four leading 0xFE bytes; this sequence is safe for
@@ -196,13 +205,17 @@ pub struct Dl645ChannelConfig {
 }
 
 impl Dl645ChannelConfig {
-    /// Default maximum number of consecutive timeouts before reconnect.
-    ///
-    /// Three timeouts in a row is a good trade-off between resilience against
-    /// transient meter delays and fast recovery from persistent connectivity
-    /// issues on the bus.
-    fn default_max_timeouts() -> u32 {
-        3
+    fn default_response_frames() -> usize {
+        8
+    }
+    fn default_response_bytes() -> usize {
+        1600
+    }
+    fn default_noise_bytes() -> usize {
+        1024
+    }
+    fn default_pending_requests() -> usize {
+        32
     }
 
     /// Default preamble used to wake up DL/T 645 meters before sending frames.
@@ -271,7 +284,8 @@ pub struct Dl645Device {
     /// Device status flag.
     pub status: Status,
     /// 6-byte BCD address stored as string, for example "123456789012".
-    pub address: Dl645Address,
+    #[serde(with = "address_serde")]
+    pub address: Address,
     /// Password for protected operations (e.g. write, clear), usually 8 hex digits.
     pub password: String,
     /// Operator code for protected operations (e.g. write, clear), usually 8 hex digits.
@@ -301,32 +315,34 @@ impl RuntimeDevice for Dl645Device {
 }
 
 impl Dl645Device {
-    #[inline]
-    pub fn security_params(&self) -> Result<(u32, Option<u32>), DriverError> {
-        let password = Self::parse_security_param(&self.password, "password", &self.device_name)?;
-        let operator_code = self
-            .operator_code
-            .as_ref()
-            .map(|code| Self::parse_security_param(code, "operator code", &self.device_name))
-            .transpose()?;
-        Ok((password, operator_code))
-    }
-
-    #[inline]
-    fn parse_security_param(s: &str, field: &str, device_name: &str) -> DriverResult<u32> {
-        // If strictly 8 characters, prefer Hex interpretation (standard 4-byte width).
-        let val = if s.len() == 8 {
-            u32::from_str_radix(s, 16).or_else(|_| s.parse::<u32>())
-        } else {
-            s.parse::<u32>().or_else(|_| u32::from_str_radix(s, 16))
-        };
-
-        val.map_err(|_| {
-            DriverError::ConfigurationError(format!(
-                "Invalid {} format for device {}: {}",
-                field, device_name, s
-            ))
+    /// Parse the original four-octet credential fields in transmission order.
+    pub fn security_params(&self) -> DriverResult<Security> {
+        Ok(Security {
+            password: Self::parse_security_param(&self.password)?,
+            operator: self
+                .operator_code
+                .as_deref()
+                .map(Self::parse_security_param)
+                .transpose()?
+                .unwrap_or([0; 4]),
         })
+    }
+    fn parse_security_param(value: &str) -> DriverResult<[u8; 4]> {
+        if value.len() != 8 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(DriverError::ConfigurationError(
+                "DL/T645 credential requires eight hex digits in native transmission order".into(),
+            ));
+        }
+        let mut bytes = [0; 4];
+        for (i, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+            let text = std::str::from_utf8(pair).map_err(|_| {
+                DriverError::ConfigurationError("invalid DL/T645 credential".into())
+            })?;
+            bytes[i] = u8::from_str_radix(text, 16).map_err(|_| {
+                DriverError::ConfigurationError("invalid DL/T645 credential".into())
+            })?;
+        }
+        Ok(bytes)
     }
 }
 
@@ -354,6 +370,12 @@ pub struct Dl645Point {
     pub di: u32,
     /// Optional number of decimal places for BCD values.
     pub decimals: Option<u8>,
+    /// Exact native BCD width; required for numeric writes and optional read qualification.
+    #[serde(default)]
+    pub bcd_bytes: Option<u8>,
+    /// Native sign bit is independent of a floating gateway representation.
+    #[serde(default)]
+    pub bcd_signed: bool,
 }
 
 impl RuntimePoint for Dl645Point {
@@ -408,7 +430,7 @@ impl RuntimePoint for Dl645Point {
 /// control word, but is intentionally kept free of the `Unknown` variant so
 /// that it can be serialized and deserialized using `serde` in a stable way.
 /// For on-wire parsing and handling of unknown patterns the protocol layer
-/// continues to use the `Dl645Function` enum defined in `protocol::frame`.
+/// uses edition-qualified `ng_proto_dlt645::control::Function` identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
 #[repr(i16)]
 pub enum Dl645FunctionCode {
@@ -485,6 +507,12 @@ pub struct Dl645Parameter {
     /// If omitted, the codec falls back to a type-specific default.
     #[serde(default = "Dl645Parameter::default_decimals")]
     pub decimals: Option<u8>,
+    /// Exact native BCD width; required for numeric writes and optional read qualification.
+    #[serde(default)]
+    pub bcd_bytes: Option<u8>,
+    /// Native sign bit is independent of a floating gateway representation.
+    #[serde(default)]
+    pub bcd_signed: bool,
     /// DL/T 645 function code associated with this parameter.
     ///
     /// This value is deserialized directly from configuration using a
@@ -526,8 +554,8 @@ impl RuntimeParameter for Dl645Parameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<serde_json::Value> {
-        self.default_value.clone()
+    fn default_value(&self) -> Option<&serde_json::Value> {
+        self.default_value.as_ref()
     }
 
     fn max_value(&self) -> Option<f64> {
@@ -544,14 +572,13 @@ impl RuntimeParameter for Dl645Parameter {
 }
 
 /// DL/T 645 action runtime model.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Dl645Action {
     pub id: i32,
     pub device_id: i32,
     pub name: String,
     pub command: String,
-    pub input_parameters: Vec<Dl645Parameter>,
+    pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
 }
 
 impl RuntimeAction for Dl645Action {
@@ -571,11 +598,8 @@ impl RuntimeAction for Dl645Action {
         &self.command
     }
 
-    fn input_parameters(&self) -> Vec<Arc<dyn RuntimeParameter>> {
-        self.input_parameters
-            .iter()
-            .map(|p| Arc::new(p.clone()) as Arc<dyn RuntimeParameter>)
-            .collect()
+    fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
+        &self.input_parameters
     }
 }
 
@@ -589,8 +613,21 @@ pub fn parse_di_from_config(config: &serde_json::Value) -> DriverResult<u32> {
                 "DI is required for DL/T 645 point or parameter".to_string(),
             ))?;
 
-    parse_di_str(di_value).ok_or(DriverError::ConfigurationError(format!(
-        "Invalid DL/T 645 DI in configuration: {}",
-        di_value
-    )))
+    di_value.parse::<Di>().map(|di| di.0).map_err(|_| {
+        DriverError::ConfigurationError(format!(
+            "Invalid DL/T 645 DI in configuration: {}",
+            di_value
+        ))
+    })
+}
+
+mod address_serde {
+    use ng_proto_dlt645::address::Address;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(address: &Address, serializer: S) -> Result<S::Ok, S::Error> {
+        address.bytes().serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Address, D::Error> {
+        Address::try_from(<[u8; 6]>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
 }

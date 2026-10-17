@@ -34,9 +34,10 @@ use crate::{
     SubscriptionCache,
 };
 use opcua_core::sync::RwLock;
+use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
     argument::Argument, AttributeId, BrowseDescriptionResultMask, BrowseDirection, DataEncoding,
-    DataValue, DateTime, ExpandedNodeId, MonitoringMode, NodeClass, NodeId, NumericRange,
+    DataValue, DateTime, ExpandedNodeId, MonitoringMode, NodeClass, NodeId,
     ReadAnnotationDataDetails, ReadAtTimeDetails, ReadEventDetails, ReadProcessedDetails,
     ReadRawModifiedDetails, ReferenceDescription, ReferenceTypeId, StatusCode, TimestampsToReturn,
     Variant,
@@ -141,16 +142,16 @@ impl<TImpl: InMemoryNodeManagerImpl> InMemoryNodeManager<TImpl> {
             }
         }
 
-        subscriptions.maybe_notify(
+        subscriptions.maybe_notify_source(
             output.into_iter(),
-            |node_id, attribute_id, index_range, data_encoding| {
+            |node_id, attribute_id, data_encoding| {
                 let node = address_space.find(node_id)?;
                 let node_ref = node.as_node();
 
                 node_ref.get_attribute(
                     TimestampsToReturn::Both,
                     attribute_id,
-                    index_range,
+                    &NumericRange::default(),
                     data_encoding,
                 )
             },
@@ -211,16 +212,16 @@ impl<TImpl: InMemoryNodeManagerImpl> InMemoryNodeManager<TImpl> {
             output.push((id, AttributeId::Value));
         }
 
-        subscriptions.maybe_notify(
+        subscriptions.maybe_notify_source(
             output.into_iter(),
-            |node_id, attribute_id, index_range, data_encoding| {
+            |node_id, attribute_id, data_encoding| {
                 let node = address_space.find(node_id)?;
                 let node_ref = node.as_node();
 
                 node_ref.get_attribute(
                     TimestampsToReturn::Both,
                     attribute_id,
-                    index_range,
+                    &NumericRange::default(),
                     data_encoding,
                 )
             },
@@ -605,7 +606,7 @@ impl<TImpl: InMemoryNodeManagerImpl> InMemoryNodeManager<TImpl> {
             let Some(Variant::Array(input_arguments_value)) = arg_var
                 .value(
                     TimestampsToReturn::Neither,
-                    &NumericRange::None,
+                    &NumericRange::default(),
                     &DataEncoding::Binary,
                     0.0,
                 )
@@ -619,9 +620,9 @@ impl<TImpl: InMemoryNodeManagerImpl> InMemoryNodeManager<TImpl> {
                 continue;
             };
 
-            let num_args = input_arguments_value.values.len();
+            let num_args = input_arguments_value.len();
             let arguments: Vec<_> = input_arguments_value
-                .values
+                .into_values()
                 .into_iter()
                 .filter_map(|v| match v {
                     Variant::ExtensionObject(o) => o.into_inner_as::<Argument>(),
@@ -851,7 +852,7 @@ impl<TImpl: InMemoryNodeManagerImpl> NodeManager for InMemoryNodeManager<TImpl> 
                 let read_result = read_node_value(
                     n,
                     context,
-                    node.item_to_monitor(),
+                    &node.source_read(),
                     0.0,
                     node.timestamps_to_return(),
                 );
@@ -878,7 +879,7 @@ impl<TImpl: InMemoryNodeManagerImpl> NodeManager for InMemoryNodeManager<TImpl> 
                 // This specific status code here means that the value does not exist, so it is
                 // more appropriate to not set an initial value.
                 if read_result.status() != StatusCode::BadAttributeIdInvalid {
-                    node.set_initial_value(read_result);
+                    node.set_initial_source_value(read_result);
                 }
 
                 node.set_status(StatusCode::Good);

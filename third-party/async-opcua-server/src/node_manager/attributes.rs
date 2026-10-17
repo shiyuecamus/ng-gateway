@@ -1,6 +1,7 @@
+use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
     AttributeId, DataEncoding, DataValue, DateTime, DiagnosticBits, DiagnosticInfo, NodeId,
-    NumericRange, ReadValueId, StatusCode, WriteValue,
+    ReadValueId, StatusCode, WriteValue,
 };
 
 use super::IntoResult;
@@ -18,30 +19,27 @@ pub struct ParsedReadValueId {
     pub data_encoding: DataEncoding,
 }
 
-impl ParsedReadValueId {
+impl TryFrom<ReadValueId> for ParsedReadValueId {
+    type Error = StatusCode;
     /// Try to parse from a `ReadValueId`.
-    pub fn parse(val: ReadValueId) -> Result<Self, StatusCode> {
+    fn try_from(val: ReadValueId) -> Result<Self, Self::Error> {
         let attribute_id = AttributeId::from_u32(val.attribute_id)
             .map_err(|_| StatusCode::BadAttributeIdInvalid)?;
 
         Ok(Self {
             node_id: val.node_id,
             attribute_id,
-            index_range: val.index_range,
+            index_range: val
+                .index_range
+                .as_ref()
+                .parse::<NumericRange>()
+                .map_err(StatusCode::from)?,
             data_encoding: DataEncoding::from_browse_name(val.data_encoding)?,
         })
     }
+}
 
-    /// Create a "null" `ParsedReadValueId`, with no node ID.
-    pub fn null() -> Self {
-        Self {
-            node_id: NodeId::null(),
-            attribute_id: AttributeId::NodeId,
-            index_range: NumericRange::None,
-            data_encoding: DataEncoding::Binary,
-        }
-    }
-
+impl ParsedReadValueId {
     /// Check whether this `ParsedReadValueId` is null.
     pub fn is_null(&self) -> bool {
         self.node_id.is_null()
@@ -50,7 +48,12 @@ impl ParsedReadValueId {
 
 impl Default for ParsedReadValueId {
     fn default() -> Self {
-        Self::null()
+        Self {
+            node_id: NodeId::null(),
+            attribute_id: AttributeId::NodeId,
+            index_range: NumericRange::default(),
+            data_encoding: DataEncoding::Binary,
+        }
     }
 }
 
@@ -69,11 +72,11 @@ impl ReadNode {
     pub(crate) fn new(node: ReadValueId, diagnostic_bits: DiagnosticBits) -> Self {
         let mut status = StatusCode::BadNodeIdUnknown;
 
-        let node = match ParsedReadValueId::parse(node) {
+        let node = match ParsedReadValueId::try_from(node) {
             Ok(r) => r,
             Err(e) => {
                 status = e;
-                ParsedReadValueId::null()
+                ParsedReadValueId::default()
             }
         };
 
@@ -148,30 +151,27 @@ pub struct ParsedWriteValue {
     pub value: DataValue,
 }
 
-impl ParsedWriteValue {
+impl TryFrom<WriteValue> for ParsedWriteValue {
+    type Error = StatusCode;
     /// Try to parse from a `WriteValue`.
-    pub fn parse(val: WriteValue) -> Result<Self, StatusCode> {
+    fn try_from(val: WriteValue) -> Result<Self, Self::Error> {
         let attribute_id = AttributeId::from_u32(val.attribute_id)
             .map_err(|_| StatusCode::BadAttributeIdInvalid)?;
 
         Ok(Self {
             node_id: val.node_id,
             attribute_id,
-            index_range: val.index_range,
+            index_range: val
+                .index_range
+                .as_ref()
+                .parse::<NumericRange>()
+                .map_err(StatusCode::from)?,
             value: val.value,
         })
     }
+}
 
-    /// Create a "null" `ParsedWriteValue`.
-    pub fn null() -> Self {
-        Self {
-            node_id: NodeId::null(),
-            attribute_id: AttributeId::NodeId,
-            index_range: NumericRange::None,
-            value: DataValue::null(),
-        }
-    }
-
+impl ParsedWriteValue {
     /// Check if this `ParsedWriteValue` is null.
     pub fn is_null(&self) -> bool {
         self.node_id.is_null()
@@ -180,7 +180,12 @@ impl ParsedWriteValue {
 
 impl Default for ParsedWriteValue {
     fn default() -> Self {
-        Self::null()
+        Self {
+            node_id: NodeId::null(),
+            attribute_id: AttributeId::NodeId,
+            index_range: NumericRange::default(),
+            value: DataValue::null(),
+        }
     }
 }
 
@@ -199,11 +204,11 @@ impl WriteNode {
     pub(crate) fn new(value: WriteValue, diagnostic_bits: DiagnosticBits) -> Self {
         let mut status = StatusCode::BadNodeIdUnknown;
 
-        let value = match ParsedWriteValue::parse(value) {
+        let value = match ParsedWriteValue::try_from(value) {
             Ok(r) => r,
             Err(e) => {
                 status = e;
-                ParsedWriteValue::null()
+                ParsedWriteValue::default()
             }
         };
 
@@ -247,5 +252,42 @@ impl IntoResult for WriteNode {
 
     fn into_result(self) -> (Self::Result, Option<DiagnosticInfo>) {
         (self.status(), self.diagnostic_info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcua_types::Variant;
+
+    #[test]
+    fn invalid_ranges_remain_operation_errors_for_reads_and_writes() {
+        for input in ["3:2", "1:1", "+1", "0,,1"] {
+            let raw = ReadValueId {
+                node_id: NodeId::new(1, 42),
+                attribute_id: AttributeId::Value as u32,
+                index_range: input.into(),
+                ..Default::default()
+            };
+            let read = ReadNode::new(raw, DiagnosticBits::empty());
+            assert_eq!(read.status(), StatusCode::BadIndexRangeInvalid);
+            assert!(read.node().is_null());
+            let raw = WriteValue {
+                node_id: NodeId::new(1, 42),
+                attribute_id: AttributeId::Value as u32,
+                index_range: input.into(),
+                value: DataValue::value_only(Variant::Int32(7)),
+            };
+            let write = WriteNode::new(raw, DiagnosticBits::empty());
+            assert_eq!(write.status(), StatusCode::BadIndexRangeInvalid);
+        }
+        let parsed = ParsedReadValueId::try_from(ReadValueId {
+            node_id: NodeId::new(1, 42),
+            attribute_id: AttributeId::Value as u32,
+            index_range: "1:2,0:1".into(),
+            ..Default::default()
+        })
+        .expect("valid range parameter fixture");
+        assert_eq!(parsed.index_range.to_string(), "1:2,0:1");
     }
 }

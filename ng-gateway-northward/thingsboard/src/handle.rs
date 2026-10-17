@@ -1,318 +1,343 @@
-//! ThingsBoard data-plane handle implementation.
-//!
-//! `ThingsBoardHandle` is published by the SDK supervisor when the plugin is Connected/Ready.
-//! It implements `ng_gateway_sdk::NorthwardHandle` for high-throughput uplink publishing.
-//!
-//! # Design
-//!
-//! All MQTT publish calls use `try_publish()` (non-blocking) instead of `publish().await`
-//! (blocking). This keeps `process_data` CPU-only and consistent with the Kafka/Pulsar
-//! outbound-queue pattern:
-//!
-//! - rumqttc `AsyncClient` has an internal bounded channel (sized by `outbound_queue_capacity`).
-//! - `try_publish` enqueues a message without waiting; returns immediately if full.
-//! - The `EventLoop::poll()` in `Session::run()` drains the channel and performs actual I/O.
+//! ThingsBoard admission and encoding, separated from native MQTT confirmation.
 
 use super::{
     config::{MessageFormat, ThingsBoardPluginConfig},
     payload,
     topics::Topics,
 };
-use ng_gateway_sdk::{NorthwardData, NorthwardError, NorthwardHandle, NorthwardResult, TargetType};
-use rumqttc::{AsyncClient, ClientError, QoS};
+use bytes::Bytes;
+use ng_gateway_sdk::{
+    delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    error::{NorthwardError, NorthwardResult},
+    northward::{supervised::NorthwardHandle, types::TargetType, NorthwardData},
+    sample::PointSample,
+};
+use rumqttc::{AsyncClient, QoS};
 use serde_json::json;
-use std::sync::Arc;
-use tracing::{info, warn};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
-/// ThingsBoard data-plane handle.
-///
-/// This handle is only published when the MQTT session is Ready.
+/// Encoded MQTT packet waiting for the session's sole publishing owner.
+#[derive(Debug)]
+pub(crate) struct MqttPublish {
+    pub topic: String,
+    pub payload: Bytes,
+    pub retain: bool,
+}
+
+impl MqttPublish {
+    fn new(topic: String, payload: Vec<u8>, retain: bool) -> Self {
+        Self {
+            topic,
+            payload: Bytes::from(payload),
+            retain,
+        }
+    }
+}
+
+/// All MQTT packets whose acknowledgements complete one host attempt.
+#[derive(Debug)]
+pub(crate) struct OutboundDelivery {
+    pub delivery_id: Uuid,
+    pub messages: VecDeque<MqttPublish>,
+    pub deadline: Instant,
+    pub completion: DeliveryCompletion,
+}
+
+/// ThingsBoard encoder and bounded admission handle for one MQTT session.
 pub struct ThingsBoardHandle {
     pub(crate) config: Arc<ThingsBoardPluginConfig>,
     pub(crate) client: AsyncClient,
+    outbound: mpsc::Sender<OutboundDelivery>,
 }
 
 impl ThingsBoardHandle {
-    /// Create a new handle from config and an active MQTT client.
-    pub fn new(config: Arc<ThingsBoardPluginConfig>, client: AsyncClient) -> Self {
-        Self { config, client }
+    /// Create an attempt-scoped handle; only the session sends MQTT publishes.
+    pub(crate) fn new(
+        config: Arc<ThingsBoardPluginConfig>,
+        client: AsyncClient,
+        outbound: mpsc::Sender<OutboundDelivery>,
+    ) -> Self {
+        Self {
+            config,
+            client,
+            outbound,
+        }
     }
 
-    /// Borrow the underlying MQTT client.
-    #[inline]
+    /// Borrow the client for subscription setup, never direct data publishing.
     pub fn client(&self) -> &AsyncClient {
         &self.client
     }
 
-    #[inline]
-    fn qos(&self) -> QoS {
-        self.config.communication.qos()
-    }
-
-    #[inline]
-    fn retain(&self) -> bool {
-        self.config.communication.retain_messages
-    }
-
-    #[inline]
-    fn max_payload_bytes(&self) -> usize {
-        // Ensure non-zero to avoid infinite loops.
-        self.config.communication.max_payload_bytes.max(256)
-    }
-
-    /// Map a rumqttc `ClientError` to a `NorthwardError`.
-    ///
-    /// `TryRequest` indicates the internal channel rejected the message (typically full),
-    /// which maps to `PublishFailed` (backpressure). Other errors are transport-level.
-    #[inline]
-    fn map_publish_error(err: ClientError) -> NorthwardError {
-        match err {
-            ClientError::TryRequest(_) => NorthwardError::PublishFailed {
-                platform: "thingsboard".to_string(),
-                reason: "MQTT outbound queue full".to_string(),
-            },
-            other => NorthwardError::MqttError {
-                reason: other.to_string(),
-            },
-        }
-    }
-
-    /// Hot-path telemetry publisher (Gateway API) that enforces `max_payload_bytes`.
-    ///
-    /// Payload shape (per-point ts grouping):
-    /// `{ "<device>": [ {"ts":<ms>,"values":{k1:v1,...}}, {"ts":<ms2>,"values":{...}} ] }`
-    ///
-    /// Points with the same effective timestamp are grouped into a single
-    /// `{"ts":..., "values":{...}}` entry. Per-point source timestamps (`pv.ts`)
-    /// take precedence; `batch_ts_ms` is used as fallback when `pv.ts` is `None`.
-    fn publish_telemetry_chunked(
+    fn telemetry(
         &self,
-        topic: &str,
-        device_name: &str,
-        batch_ts_ms: i64,
-        point_values: &[ng_gateway_sdk::PointValue],
-    ) -> NorthwardResult<()> {
-        let qos = self.qos();
-        let retain = self.retain();
-        let max_bytes = self.max_payload_bytes();
-
-        let mut chunker = payload::TelemetryChunker::new(device_name, max_bytes)?;
-        for pv in point_values.iter() {
-            let ts_ms = pv.ts.map(|t| t.timestamp_millis()).unwrap_or(batch_ts_ms);
-            if let Some(out) = chunker.push(pv.point_key.as_ref(), &pv.value, ts_ms)? {
-                self.client
-                    .try_publish(topic, qos, retain, out)
-                    .map_err(Self::map_publish_error)?;
+        device: &str,
+        samples: &[PointSample],
+    ) -> NorthwardResult<VecDeque<MqttPublish>> {
+        let mut messages = VecDeque::new();
+        let mut chunker = payload::TelemetryChunker::new(
+            device,
+            self.config.communication.max_payload_bytes.max(256),
+        )?;
+        for sample in samples {
+            let Some(data_time) = sample.data_time() else {
+                continue;
+            };
+            if let Some(bytes) =
+                chunker.push(&sample.point_key, sample, data_time.time.timestamp_millis())?
+            {
+                messages.push_back(MqttPublish::new(
+                    Topics::gateway_telemetry(),
+                    bytes,
+                    self.config.communication.retain_messages,
+                ));
             }
         }
         if let Some(bytes) = chunker.finish() {
-            self.client
-                .try_publish(topic, qos, retain, bytes)
-                .map_err(Self::map_publish_error)?;
+            messages.push_back(MqttPublish::new(
+                Topics::gateway_telemetry(),
+                bytes,
+                self.config.communication.retain_messages,
+            ));
         }
-
-        Ok(())
+        Ok(messages)
     }
 
-    /// Hot-path attributes publisher (Gateway API) that enforces `max_payload_bytes`.
-    ///
-    /// Payload shape:
-    /// `{ "<device>": { k1:v1, k2:v2, ... } }`
-    fn publish_attributes_chunked(
+    fn attributes(
         &self,
-        topic: &str,
-        device_name: &str,
-        point_values: &[ng_gateway_sdk::PointValue],
-    ) -> NorthwardResult<()> {
-        let qos = self.qos();
-        let retain = self.retain();
-        let max_bytes = self.max_payload_bytes();
-
-        let mut chunker = payload::AttributesChunker::new(device_name, max_bytes)?;
-        for pv in point_values.iter() {
-            if let Some(out) = chunker.push(pv.point_key.as_ref(), &pv.value)? {
-                self.client
-                    .try_publish(topic, qos, retain, out)
-                    .map_err(Self::map_publish_error)?;
+        device: &str,
+        samples: &[PointSample],
+    ) -> NorthwardResult<VecDeque<MqttPublish>> {
+        let mut messages = VecDeque::new();
+        let mut chunker = payload::AttributesChunker::new(
+            device,
+            self.config.communication.max_payload_bytes.max(256),
+        )?;
+        for sample in samples {
+            if let Some(bytes) = chunker.push(&sample.point_key, sample)? {
+                messages.push_back(MqttPublish::new(
+                    Topics::gateway_attributes(),
+                    bytes,
+                    self.config.communication.retain_messages,
+                ));
             }
         }
         if let Some(bytes) = chunker.finish() {
-            self.client
-                .try_publish(topic, qos, retain, bytes)
-                .map_err(Self::map_publish_error)?;
+            messages.push_back(MqttPublish::new(
+                Topics::gateway_attributes(),
+                bytes,
+                self.config.communication.retain_messages,
+            ));
         }
-
-        Ok(())
+        Ok(messages)
     }
 }
 
 #[async_trait::async_trait]
 impl NorthwardHandle for ThingsBoardHandle {
-    async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()> {
-        match self.config.communication.message_format {
-            MessageFormat::Json => match data.as_ref() {
-                NorthwardData::Telemetry(telemetry) => {
-                    let topic = Topics::gateway_telemetry();
-                    let ts = telemetry.timestamp.timestamp_millis();
-                    self.publish_telemetry_chunked(
-                        &topic,
-                        &telemetry.device_name,
-                        ts,
-                        &telemetry.values,
-                    )?;
-                }
-                NorthwardData::Attributes(attributes) => {
-                    let topic = Topics::gateway_attributes();
-                    self.publish_attributes_chunked(
-                        &topic,
-                        &attributes.device_name,
-                        &attributes.client_attributes,
-                    )?;
-                }
-                NorthwardData::DeviceConnected(device_connected) => {
-                    let bytes = serde_json::to_vec(&json!({
-                        "device": device_connected.device_name,
-                        "type": device_connected.device_type
-                    }))
-                    .map_err(|e| NorthwardError::SerializationError {
-                        reason: e.to_string(),
-                    })?;
-
-                    self.client
-                        .try_publish(Topics::gateway_connect(), self.qos(), self.retain(), bytes)
-                        .map_err(Self::map_publish_error)?;
-                }
-                NorthwardData::DeviceDisconnected(device_disconnected) => {
-                    let bytes = serde_json::to_vec(&json!({
-                        "device": device_disconnected.device_name
-                    }))
-                    .map_err(|e| NorthwardError::SerializationError {
-                        reason: e.to_string(),
-                    })?;
-
-                    self.client
-                        .try_publish(
-                            Topics::gateway_disconnect(),
-                            self.qos(),
-                            self.retain(),
-                            bytes,
-                        )
-                        .map_err(Self::map_publish_error)?;
-                }
-                NorthwardData::WritePointResponse(resp) => {
-                    // ThingsBoard northward currently does not require a write-point reply.
-                    // Best practice: keep the control-plane closed-loop inside gateway, and log results here.
-                    info!(
-                        request_id = resp.request_id,
-                        point_id = resp.point_id,
-                        device_id = resp.device_id,
-                        device_name = resp.device_name.as_ref(),
-                        point_key = resp.point_key.as_ref(),
-                        status = ?resp.status,
-                        error = resp.error.as_ref().map(|e| e.message.as_str()),
-                        "WritePointResponse received"
-                    );
-                }
-                NorthwardData::RpcResponse(resp) => {
-                    // ThingsBoard Server-side RPC for devices behind the gateway:
-                    // - Topic: `v1/gateway/rpc`
-                    // - Payload: {"device":"Device A","id":$request_id,"data":{...}}
-                    //
-                    // Also support gateway-level RPC response:
-                    // - Topic: `v1/devices/me/rpc/response/<request_id>`
-                    // - Payload: arbitrary JSON (best-effort).
-                    info!(
-                        request_id = resp.request_id,
-                        target_type = ?resp.target_type,
-                        "RpcResponse received"
-                    );
-                    match resp.target_type {
-                        TargetType::SubDevice => {
-                            let Some(device_name) = resp.device_name.as_deref() else {
-                                warn!(
-                                    request_id = resp.request_id,
-                                    "RpcResponse missing device_name for SubDevice target; dropped"
-                                );
-                                return Ok(());
-                            };
-
-                            // ThingsBoard expects an integer request id. Our pipeline uses a String for portability.
-                            let request_id: i64 = match resp.request_id.parse::<i64>() {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    warn!(
-                                        request_id = resp.request_id,
-                                        error = %e,
-                                        "RpcResponse request_id is not numeric; dropped"
-                                    );
-                                    return Ok(());
-                                }
-                            };
-
-                            let data = if resp.is_success() {
-                                // Keep `success: true` aligned with ThingsBoard docs; include result when present.
-                                match resp.result.as_ref() {
-                                    Some(result) => json!({ "success": true, "result": result }),
-                                    None => json!({ "success": true }),
-                                }
-                            } else {
-                                json!({
-                                    "success": false,
-                                    "error": resp.error.as_deref().unwrap_or("unknown error")
-                                })
-                            };
-
-                            let bytes = serde_json::to_vec(&json!({
-                                "device": device_name,
-                                "id": request_id,
-                                "data": data
-                            }))
-                            .map_err(|e| {
-                                NorthwardError::SerializationError {
-                                    reason: e.to_string(),
-                                }
-                            })?;
-
-                            self.client
-                                .try_publish(Topics::gateway_rpc(), self.qos(), false, bytes)
-                                .map_err(Self::map_publish_error)?;
-                        }
-                        TargetType::Gateway => {
-                            let topic = Topics::device_rpc_response_topic(&resp.request_id);
-                            let body = if resp.is_success() {
-                                resp.result.clone().unwrap_or(json!({ "success": true }))
-                            } else {
-                                json!({
-                                    "success": false,
-                                    "error": resp.error.as_deref().unwrap_or("unknown error")
-                                })
-                            };
-
-                            let bytes = serde_json::to_vec(&body).map_err(|e| {
-                                NorthwardError::SerializationError {
-                                    reason: e.to_string(),
-                                }
-                            })?;
-
-                            self.client
-                                .try_publish(topic, self.qos(), false, bytes)
-                                .map_err(Self::map_publish_error)?;
-                        }
-                    }
-                }
-                _ => {
-                    return Err(NorthwardError::RuntimeError {
-                        reason: "Unsupported NorthwardData type for ThingsBoard".to_string(),
-                    })
-                }
-            },
-            MessageFormat::Protobuf => {
-                return Err(NorthwardError::RuntimeError {
-                    reason: "ThingsBoard proto format is not implemented".to_string(),
-                })
-            }
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        request.validate_json_budget()?;
+        if Instant::now() >= request.deadline {
+            return Err(NorthwardError::Timeout {
+                timeout_ms: 0,
+                operation: "ThingsBoard delivery admission".into(),
+            });
         }
+        if self.config.communication.qos() == QoS::AtMostOnce {
+            return Err(NorthwardError::ConfigurationError {
+                message: "MQTT QoS 0 cannot confirm delivery".into(),
+            });
+        }
+        if !matches!(
+            self.config.communication.message_format,
+            MessageFormat::Json
+        ) {
+            return Err(NorthwardError::ConfigurationError {
+                message: "ThingsBoard delivery requires implemented JSON encoding".into(),
+            });
+        }
+        let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
+        let encode = |value: &serde_json::Value| {
+            serde_json::to_vec(value).map_err(|error| NorthwardError::SerializationError {
+                reason: error.to_string(),
+            })
+        };
+        let retain = self.config.communication.retain_messages;
+        let messages = match request.data.as_ref() {
+            NorthwardData::Telemetry(data) => self.telemetry(&data.device_name, &data.values)?,
+            NorthwardData::Attributes(data) => {
+                if !data.shared_attributes.is_empty() || !data.server_attributes.is_empty() {
+                    return Err(NorthwardError::ConfigurationError {
+                        message: "ThingsBoard Gateway attributes support client scope only".into(),
+                    });
+                }
+                self.attributes(&data.device_name, &data.client_attributes)?
+            }
+            NorthwardData::DeviceConnected(data) => VecDeque::from([MqttPublish::new(
+                Topics::gateway_connect(),
+                encode(&json!({"device":data.device_name,"type":data.device_type}))?,
+                retain,
+            )]),
+            NorthwardData::DeviceDisconnected(data) => VecDeque::from([MqttPublish::new(
+                Topics::gateway_disconnect(),
+                encode(&json!({"device":data.device_name}))?,
+                retain,
+            )]),
+            NorthwardData::RpcResponse(response) => {
+                let (topic, body) = match response.target_type {
+                    TargetType::SubDevice => {
+                        let name = response.device_name.as_deref().ok_or_else(|| {
+                            NorthwardError::SerializationError {
+                                reason: "sub-device RPC response requires device_name".into(),
+                            }
+                        })?;
+                        let id = response.request_id.parse::<i64>().map_err(|error| {
+                            NorthwardError::SerializationError {
+                                reason: error.to_string(),
+                            }
+                        })?;
+                        let result = if response.is_success() {
+                            json!({"accepted":true,"operation":response.result})
+                        } else {
+                            json!({"accepted":false,"error":response.error})
+                        };
+                        (
+                            Topics::gateway_rpc(),
+                            json!({"device":name,"id":id,"data":result}),
+                        )
+                    }
+                    TargetType::Gateway => {
+                        let body = if response.is_success() {
+                            response.result.clone().unwrap_or(json!({"success":true}))
+                        } else {
+                            json!({"success":false,"error":response.error})
+                        };
+                        (
+                            Topics::device_rpc_response_topic(&response.request_id),
+                            body,
+                        )
+                    }
+                };
+                VecDeque::from([MqttPublish::new(topic, encode(&body)?, false)])
+            }
+            NorthwardData::WritePointResponse(_) | NorthwardData::Alarm(_) => {
+                completion.complete(Ok(DeliveryConfirmation::NotApplicable));
+                return Ok(ticket);
+            }
+        };
+        if messages.is_empty() {
+            return Err(NorthwardError::SerializationError {
+                reason: "empty ThingsBoard state delivery".into(),
+            });
+        }
+        if messages.iter().any(|message| {
+            message.topic.is_empty()
+                || message.topic.len() > usize::from(u16::MAX)
+                || message.topic.contains('\0')
+                || !rumqttc::mqttbytes::valid_topic(&message.topic)
+        }) {
+            return Err(NorthwardError::SerializationError {
+                reason: "invalid MQTT publish topic".into(),
+            });
+        }
+        let bytes = messages.iter().try_fold(0usize, |total, message| {
+            total
+                .checked_add(message.payload.len())
+                .and_then(|n| n.checked_add(message.topic.len()))
+        });
+        if bytes.is_none_or(|bytes| bytes > request.max_payload_bytes) {
+            return Err(NorthwardError::SerializationError {
+                reason: "encoded ThingsBoard delivery exceeds reserved payload budget".into(),
+            });
+        }
+        self.outbound
+            .try_send(OutboundDelivery {
+                delivery_id: request.delivery_id,
+                messages,
+                deadline: request.deadline,
+                completion,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+            })?;
+        Ok(ticket)
+    }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CommunicationConfig, ConnectionConfig};
+    use chrono::{DateTime, Duration};
+    use ng_gateway_sdk::{sample::Freshness, value::NGValue};
+    use rumqttc::MqttOptions;
+
+    /// Real ThingsBoard framing derives every group timestamp from its retained sample evidence.
+    #[tokio::test]
+    async fn telemetry_selects_source_receipt_and_freshness_clocks_without_retimestamping(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let config = Arc::new(ThingsBoardPluginConfig {
+            connection: ConnectionConfig::None {
+                host: "127.0.0.1".into(),
+                port: 1883,
+                client_id: None,
+            },
+            communication: CommunicationConfig::default(),
+        });
+        let (client, _events) =
+            AsyncClient::new(MqttOptions::new("time-contract", "127.0.0.1", 1883), 1);
+        let (outbound, _receiver) = mpsc::channel(1);
+        let handle = ThingsBoardHandle::new(config, client, outbound);
+        let received = DateTime::UNIX_EPOCH + Duration::days(20_000);
+        let source = received - Duration::seconds(10);
+        let supplied =
+            PointSample::observed(1, Arc::from("supplied"), NGValue::Int32(51), received)
+                .with_source_time(Some(source));
+        let polled = PointSample::observed(2, Arc::from("polled"), NGValue::Int32(51), received);
+        let mut stale = polled.with_freshness(Freshness::Stale, received + Duration::seconds(30));
+        stale.point_id = 3;
+        stale.point_key = Arc::from("stale");
+        let initial = PointSample::uninitialized(4, Arc::from("initial"), received);
+        let messages = handle.telemetry("device", &[supplied, polled, stale, initial])?;
+        let bytes = &messages.front().ok_or("missing telemetry")?.payload;
+        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        let entries = json["device"]
+            .as_array()
+            .ok_or("missing telemetry groups")?;
+        assert_eq!(entries.len(), 3);
+        for (entry, expected, key, role) in [
+            (&entries[0], source, "supplied", "source"),
+            (&entries[1], received, "polled", "gatewayReceived"),
+            (
+                &entries[2],
+                received + Duration::seconds(30),
+                "stale",
+                "gatewayStateChanged",
+            ),
+        ] {
+            assert_eq!(entry["ts"], expected.timestamp_millis());
+            assert_eq!(entry["values"][key]["dataTime"]["origin"], role);
+            assert_eq!(
+                entry["values"][key]["receivedTime"],
+                serde_json::to_value(received)?
+            );
+        }
+        assert_eq!(
+            handle
+                .telemetry(
+                    "device",
+                    &[PointSample::uninitialized(
+                        4,
+                        Arc::from("initial"),
+                        received
+                    )]
+                )?
+                .len(),
+            0
+        );
         Ok(())
     }
 }

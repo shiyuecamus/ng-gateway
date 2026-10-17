@@ -1,0 +1,98 @@
+use std::io;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    /// Native owned ASDU conversion retains its original request/application cause.
+    #[error(transparent)]
+    OwnedAsdu(#[from] ng_proto_iec104::asdu::OwnedError),
+    #[error(transparent)]
+    Asdu(#[from] ng_proto_iec104::asdu::Error),
+    #[error(transparent)]
+    Command(#[from] ng_proto_iec104::command::Error),
+    #[error(transparent)]
+    Interrogation(#[from] ng_proto_iec104::interrogation::Error),
+    #[error(transparent)]
+    Time(#[from] ng_proto_iec104::time::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("connect timeout")]
+    ErrConnectTimeout,
+
+    #[error("Invalid frame")]
+    ErrInvalidFrame,
+
+    #[error("send request timed out")]
+    ErrSendRequestTimeout,
+
+    #[error("send request cancelled")]
+    ErrSendRequestCancelled,
+
+    /// Queue admission or the unsent backlog exceeded its configured bound.
+    #[error("outbound control queue or byte budget is full")]
+    ErrControlQueueFull,
+    /// An earlier physical command or read service still owns this application key.
+    #[error("IEC104 application target has an unresolved request on this association")]
+    ErrApplicationTargetBusy,
+    /// Read-service retention has a distinct count/byte allowance from physical commands.
+    #[error("IEC104 retained interrogation count or byte budget is full")]
+    ErrInterrogationCapacity,
+    /// A request may already have been written; only its original owner can clear the fence.
+    #[error("IEC104 interrogation deadline expired without application completion")]
+    ErrInterrogationTimeout,
+    /// Caller cancellation is distinct from peer rejection and positive completion.
+    #[error("IEC104 interrogation wait cancelled without application completion")]
+    ErrInterrogationCancelled,
+    /// Association teardown proved that this queued item never crossed its writer gate.
+    #[error("IEC104 association closed before this command's writer was claimed")]
+    ErrControlNotSent,
+    /// The complete APDU cannot be represented by IEC104 framing.
+    #[error("ASDU exceeds the maximum APDU size")]
+    ErrFrameTooLarge,
+    /// The writer claimed this operation; a complete local write is unconfirmed.
+    /// If still writing, the association is discarded rather than flushed later.
+    #[error("control deadline reached after writer admission")]
+    ErrControlWriteTimeout,
+    /// The writer claimed this operation before cancellation; completion is uncertain.
+    /// If still writing, the association is discarded rather than flushed later.
+    #[error("control cancelled after writer admission")]
+    ErrControlWriteCancelled,
+
+    #[error("IEC104 association is closed")]
+    ErrUseClosedConnection,
+    #[error("IEC104 data transfer is inactive")]
+    ErrNotActive,
+
+    #[error(transparent)]
+    ErrAnyHow(#[from] anyhow::Error),
+}
+
+/// Preserve operational read-service failures at the SDK observation boundary.
+impl From<Error> for ng_gateway_sdk::error::DriverError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::ErrInterrogationCapacity
+            | Error::ErrControlQueueFull
+            | Error::ErrApplicationTargetBusy => Self::ResourceExhausted {
+                resource: error.to_string(),
+            },
+            Error::ErrInterrogationTimeout
+            | Error::ErrSendRequestTimeout
+            | Error::ErrControlWriteTimeout
+            | Error::ErrConnectTimeout => Self::Timeout(std::time::Duration::ZERO),
+            Error::ErrUseClosedConnection
+            | Error::ErrNotActive
+            | Error::ErrInterrogationCancelled
+            | Error::ErrSendRequestCancelled
+            | Error::ErrControlWriteCancelled
+            | Error::ErrControlNotSent
+            | Error::Io(_) => Self::ServiceUnavailable,
+            Error::Interrogation(_)
+            | Error::Command(_)
+            | Error::Asdu(_)
+            | Error::Time(_)
+            | Error::ErrFrameTooLarge => Self::ConfigurationError(error.to_string()),
+            other => Self::ExecutionError(other.to_string()),
+        }
+    }
+}

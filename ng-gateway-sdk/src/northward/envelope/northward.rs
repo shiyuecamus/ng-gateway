@@ -1,6 +1,10 @@
-use crate::{
-    envelope::{EnvelopeEvent, EnvelopeKind, EnvelopeMeta, WireEnvelope},
-    northward::{NorthwardData, NorthwardEvent},
+use crate::northward::{
+    envelope::wire::{EnvelopeEvent, EnvelopeKind, EnvelopeMeta, WireEnvelope},
+    model::{
+        AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
+        DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint, WritePointResponse,
+    },
+    NorthwardData, NorthwardEvent,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -16,11 +20,11 @@ use thiserror::Error;
 /// This type provides an ergonomic, strongly-typed representation for gateway/plugin code:
 /// - Serialization automatically writes `event.kind` from the payload's authoritative mapping.
 /// - Deserialization uses `event.kind` to select the correct payload type and validates it.
-/// - Unknown kinds are preserved as raw JSON for forward compatibility.
+/// - Non-boot contracts and unknown kinds are rejected.
 #[derive(Debug, Clone)]
 pub struct NorthwardEnvelope {
-    /// Schema version for evolution.
-    pub schema_version: u32,
+    /// Exact boot contract.
+    pub boot_contract: String,
     /// Optional metadata envelope (uplink typically includes it; downlink may omit it).
     pub envelope: Option<EnvelopeMeta>,
     /// Strongly-typed payload.
@@ -28,11 +32,11 @@ pub struct NorthwardEnvelope {
 }
 
 impl NorthwardEnvelope {
-    /// Create a v1 envelope.
+    /// Create the boot envelope.
     #[inline]
-    pub fn v1(payload: NorthwardEnvelopePayload) -> Self {
+    pub fn boot(payload: NorthwardEnvelopePayload) -> Self {
         Self {
-            schema_version: 1,
+            boot_contract: crate::sdk::SDK_BOOT_CONTRACT.into(),
             envelope: None,
             payload,
         }
@@ -62,12 +66,12 @@ impl NorthwardEnvelope {
 ///
 /// # Performance rationale
 /// Uplink encoding frequently serializes large telemetry payloads. Cloning `NorthwardData`
-/// (especially `Vec<PointValue>`) would be wasteful. This type borrows the payload while keeping
+/// (especially `Vec<PointSample>`) would be wasteful. This type borrows the payload while keeping
 /// the exact same wire format as `NorthwardEnvelope`.
 #[derive(Debug, Clone)]
 pub struct NorthwardEnvelopeRef<'a> {
-    /// Schema version for evolution.
-    pub schema_version: u32,
+    /// Exact boot contract.
+    pub boot_contract: &'static str,
     /// Optional metadata envelope (owned, small).
     pub envelope: Option<EnvelopeMeta>,
     /// Borrowed payload.
@@ -75,11 +79,11 @@ pub struct NorthwardEnvelopeRef<'a> {
 }
 
 impl<'a> NorthwardEnvelopeRef<'a> {
-    /// Create a v1 envelope.
+    /// Create the boot envelope.
     #[inline]
-    pub fn v1(payload: NorthwardEnvelopePayloadRef<'a>) -> Self {
+    pub fn boot(payload: NorthwardEnvelopePayloadRef<'a>) -> Self {
         Self {
-            schema_version: 1,
+            boot_contract: crate::sdk::SDK_BOOT_CONTRACT,
             envelope: None,
             payload,
         }
@@ -112,13 +116,6 @@ pub enum NorthwardEnvelopePayload {
     Data(NorthwardData),
     /// Downlink/control-plane event payload (platform -> Gateway via plugin).
     Event(NorthwardEvent),
-    /// Unknown payload for forward compatibility.
-    ///
-    /// We preserve both the declared kind and the raw JSON payload to allow:
-    /// - debugging / observability
-    /// - pass-through routing
-    /// - rolling upgrades (new producers with old consumers)
-    Unknown { kind: EnvelopeKind, raw: Value },
 }
 
 /// Borrowed payload variants for `NorthwardEnvelopeRef`.
@@ -128,8 +125,6 @@ pub enum NorthwardEnvelopePayloadRef<'a> {
     Data(&'a NorthwardData),
     /// Downlink/control-plane event payload (platform -> Gateway via plugin).
     Event(&'a NorthwardEvent),
-    /// Unknown payload for forward compatibility.
-    Unknown { kind: EnvelopeKind, raw: &'a Value },
 }
 
 impl NorthwardEnvelopePayloadRef<'_> {
@@ -139,7 +134,6 @@ impl NorthwardEnvelopePayloadRef<'_> {
         match self {
             NorthwardEnvelopePayloadRef::Data(d) => d.envelope_kind(),
             NorthwardEnvelopePayloadRef::Event(e) => e.envelope_kind(),
-            NorthwardEnvelopePayloadRef::Unknown { kind, .. } => *kind,
         }
     }
 }
@@ -151,7 +145,6 @@ impl NorthwardEnvelopePayload {
         match self {
             NorthwardEnvelopePayload::Data(d) => d.envelope_kind(),
             NorthwardEnvelopePayload::Event(e) => e.envelope_kind(),
-            NorthwardEnvelopePayload::Unknown { kind, .. } => *kind,
         }
     }
 }
@@ -173,6 +166,9 @@ impl From<NorthwardEvent> for NorthwardEnvelopePayload {
 /// Errors produced when decoding a `NorthwardEnvelope` from a `WireEnvelope<Value>`.
 #[derive(Debug, Error)]
 pub enum NorthwardEnvelopeDecodeError {
+    /// No fallback accepts another wire contract.
+    #[error("unsupported northward boot contract {0}; expected boot")]
+    BootContract(String),
     /// Failed to decode payload data for the declared kind.
     #[error("payload decode failed (kind={kind:?}): {source}")]
     PayloadDecode {
@@ -234,7 +230,6 @@ impl Serialize for NorthwardPayloadNoTag<'_> {
         match self.0 {
             NorthwardEnvelopePayload::Data(d) => NorthwardDataNoTag(d).serialize(serializer),
             NorthwardEnvelopePayload::Event(e) => NorthwardEventNoTag(e).serialize(serializer),
-            NorthwardEnvelopePayload::Unknown { raw, .. } => raw.serialize(serializer),
         }
     }
 }
@@ -246,7 +241,7 @@ struct WirePayloadView<'a> {
 
 #[derive(Serialize)]
 struct WireEnvelopeView<'a> {
-    schema_version: u32,
+    boot_contract: &'a str,
     event: EnvelopeEvent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     envelope: &'a Option<EnvelopeMeta>,
@@ -258,8 +253,13 @@ impl Serialize for NorthwardEnvelope {
     where
         S: serde::Serializer,
     {
+        if self.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
+            return Err(serde::ser::Error::custom(
+                "only the northward boot contract can be encoded",
+            ));
+        }
         let wire = WireEnvelopeView {
-            schema_version: self.schema_version,
+            boot_contract: &self.boot_contract,
             event: self.event(),
             envelope: &self.envelope,
             payload: WirePayloadView {
@@ -280,7 +280,6 @@ impl Serialize for NorthwardPayloadRefNoTag<'_> {
         match self.0 {
             NorthwardEnvelopePayloadRef::Data(d) => NorthwardDataNoTag(d).serialize(serializer),
             NorthwardEnvelopePayloadRef::Event(e) => NorthwardEventNoTag(e).serialize(serializer),
-            NorthwardEnvelopePayloadRef::Unknown { raw, .. } => raw.serialize(serializer),
         }
     }
 }
@@ -292,7 +291,7 @@ struct WirePayloadRefView<'a> {
 
 #[derive(Serialize)]
 struct WireEnvelopeRefView<'a> {
-    schema_version: u32,
+    boot_contract: &'a str,
     event: EnvelopeEvent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     envelope: &'a Option<EnvelopeMeta>,
@@ -304,8 +303,13 @@ impl Serialize for NorthwardEnvelopeRef<'_> {
     where
         S: serde::Serializer,
     {
+        if self.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
+            return Err(serde::ser::Error::custom(
+                "only the northward boot contract can be encoded",
+            ));
+        }
         let wire = WireEnvelopeRefView {
-            schema_version: self.schema_version,
+            boot_contract: self.boot_contract,
             event: self.event(),
             envelope: &self.envelope,
             payload: WirePayloadRefView {
@@ -320,13 +324,6 @@ fn decode_payload_by_kind(
     kind: EnvelopeKind,
     raw: Value,
 ) -> Result<NorthwardEnvelopePayload, NorthwardEnvelopeDecodeError> {
-    // NOTE: Types are re-exported at crate root, but referencing them through northward::model
-    // keeps the mapping centralized and explicit.
-    use crate::northward::model::{
-        AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
-        DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint, WritePointResponse,
-    };
-
     match kind {
         // ===== uplink kinds =====
         EnvelopeKind::DeviceConnected => {
@@ -402,9 +399,14 @@ impl TryFrom<WireEnvelope<Value>> for NorthwardEnvelope {
     type Error = NorthwardEnvelopeDecodeError;
 
     fn try_from(value: WireEnvelope<Value>) -> Result<Self, Self::Error> {
+        if value.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
+            return Err(NorthwardEnvelopeDecodeError::BootContract(
+                value.boot_contract,
+            ));
+        }
         let payload = decode_payload_by_kind(value.event.kind, value.payload.data)?;
         Ok(Self {
-            schema_version: value.schema_version,
+            boot_contract: value.boot_contract,
             envelope: value.envelope,
             payload,
         })

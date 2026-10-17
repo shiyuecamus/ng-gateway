@@ -8,21 +8,26 @@
 
 use super::{
     capacity::probe_capacity, connector::MeteredTcpConnector, handle::OpcUaHandle,
-    subscribe::SubscriptionCommand,
+    node_ref::namespace_map, task::OwnedTask,
 };
 use futures::{pin_mut, StreamExt};
 use ng_gateway_sdk::{
-    supervision::{RunOutcome, Session, SessionContext},
-    DriverError,
+    error::DriverError,
+    supervision::protocol::{RunOutcome, Session, SessionContext},
 };
-use opcua::client::{Session as UaSession, SessionActivity, SessionEventLoop, SessionPollResult};
-use std::sync::Arc;
-use tokio::sync::mpsc;
+use opcua::{
+    client::{Session as UaSession, SessionActivity, SessionEventLoop, SessionPollResult},
+    types::{NamespaceMap, ReadValueId, StatusCode, TimestampsToReturn, VariableId, Variant},
+};
+use opcua_client::{services::Read, UARequest};
+use std::{sync::Arc, time::Instant};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 #[derive(Debug, Clone)]
 enum LoopEvent {
+    Initializing,
     Active,
     ConnectionLost,
     Error,
@@ -33,7 +38,10 @@ pub struct OpcUaSession {
     handle: Arc<OpcUaHandle>,
     session: Arc<UaSession>,
     ev: Option<SessionEventLoop<MeteredTcpConnector>>,
-    rx: Option<mpsc::Receiver<LoopEvent>>,
+    rx: Option<watch::Receiver<LoopEvent>>,
+    io: Option<OwnedTask>,
+    /// One unchanged budget from discovery through complete subscription setup.
+    initialization_deadline: Instant,
 }
 
 impl OpcUaSession {
@@ -41,31 +49,29 @@ impl OpcUaSession {
         handle: Arc<OpcUaHandle>,
         session: Arc<UaSession>,
         ev: SessionEventLoop<MeteredTcpConnector>,
+        initialization_deadline: Instant,
     ) -> Self {
         Self {
             handle,
             session,
             ev: Some(ev),
             rx: None,
+            io: None,
+            initialization_deadline,
         }
     }
 
     async fn wait_first_active(
-        rx: &mut mpsc::Receiver<LoopEvent>,
+        rx: &mut watch::Receiver<LoopEvent>,
         cancel: &CancellationToken,
     ) -> Result<(), DriverError> {
-        // Wait for the first "Active" signal from the event loop driver task.
-        // If the loop ends or reports failure before becoming active, treat the attempt as failed.
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-            maybe = rx.recv() => {
-                match maybe {
-                    Some(LoopEvent::Active) => Ok(()),
-                    Some(LoopEvent::ConnectionLost) | Some(LoopEvent::Error) | None => {
-                        Err(DriverError::SessionError("OPC UA session did not become active".to_string()))
-                    }
-                }
-            }
+            state = rx.wait_for(|state| !matches!(state, LoopEvent::Initializing)) => match state {
+                Ok(state) if matches!(*state, LoopEvent::Active) => Ok(()),
+                _ => Err(DriverError::SessionError("OPC UA session did not become active".into())),
+            },
         }
     }
 }
@@ -86,8 +92,9 @@ impl Session for OpcUaSession {
             "OPC UA event loop already taken".to_string(),
         ))?;
 
-        let (tx, mut rx) = mpsc::channel::<LoopEvent>(64);
-        let cancel = ctx.cancel.clone();
+        let (tx, mut rx) = watch::channel(LoopEvent::Initializing);
+        let io_cancel = ctx.cancel.child_token();
+        let cancel = io_cancel.clone();
         let session = Arc::clone(&self.session);
         let handle = Arc::clone(&self.handle);
 
@@ -96,32 +103,33 @@ impl Session for OpcUaSession {
         // IMPORTANT:
         // Preserve the current tracing span (contains `channel_id`) for the spawned task,
         // so per-channel dynamic log level overrides can work reliably.
-        tokio::spawn(
+        let task = tokio::spawn(
             async move {
                 let stream = ev.enter();
                 pin_mut!(stream);
                 while let Some(item) = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => None,
                     v = stream.next() => v,
                 } {
                     match item {
                         Ok(poll) => match poll {
-                            SessionPollResult::Reconnected(_) | SessionPollResult::Transport(_) => {
-                                let _ = tx.send(LoopEvent::Active).await;
+                            SessionPollResult::Reconnected(_) => {
+                                tx.send_replace(LoopEvent::Active);
                             }
                             SessionPollResult::SessionActivity(act) => {
                                 if matches!(act, SessionActivity::KeepAliveSucceeded) {
-                                    let _ = tx.send(LoopEvent::Active).await;
+                                    tx.send_replace(LoopEvent::Active);
                                 }
                             }
                             SessionPollResult::ConnectionLost(_) => {
-                                let _ = tx.send(LoopEvent::ConnectionLost).await;
+                                tx.send_replace(LoopEvent::ConnectionLost);
                                 break;
                             }
                             _ => {}
                         },
                         Err(_) => {
-                            let _ = tx.send(LoopEvent::Error).await;
+                            tx.send_replace(LoopEvent::Error);
                             break;
                         }
                     }
@@ -130,76 +138,129 @@ impl Session for OpcUaSession {
                 // On cancellation or termination: detach session from handle.
                 handle.detach_session();
 
-                // Best-effort close.
+                // Dropping the owned event stream drops its exact native transport.
+                // Never enqueue a graceful close after cancellation: it may flush
+                // an interrupted command and there is no remaining poll owner.
                 session.disable_reconnects();
-                let _ =
-                    tokio::time::timeout(tokio::time::Duration::from_secs(2), session.disconnect())
-                        .await;
             }
             .in_current_span(),
         );
 
-        // Wait until active (Initializing phase).
-        Self::wait_first_active(&mut rx, &ctx.cancel).await?;
+        self.io = Some(OwnedTask::new(task, io_cancel, "OPC UA native event loop"));
 
-        // Publish session for data-plane.
-        self.handle.attach_session(Arc::clone(&self.session));
-
-        // Capacity probe (best-effort, but done before returning init for stable batching).
-        let cap = probe_capacity(&self.session).await;
-        let mut effective = opcua::types::constants::MAX_ARRAY_LENGTH.max(1);
-        if let Some(n) = cap.read.max_nodes_per_read {
-            effective = effective.min(n as usize);
+        let deadline = self.initialization_deadline;
+        let initialized = async {
+            Self::wait_first_active(&mut rx, &ctx.cancel).await?;
+            let namespaces = load_namespace_map(&self.session, deadline).await?;
+            self.session.set_namespaces(namespaces);
+            let snapshot = self.handle.resolve_session_nodes(&self.session)?;
+            let capacity = probe_capacity(&self.session, deadline).await;
+            let mut effective = opcua::types::constants::MAX_ARRAY_LENGTH.max(1);
+            if let Some(limit) = capacity.read.max_nodes_per_read {
+                effective = effective.min(limit as usize);
+            }
+            if let Some(limit) = capacity.read.max_array_length {
+                effective = effective.min(limit as usize);
+            }
+            self.handle.set_read_chunk_size(effective.max(1));
+            self.handle
+                .initialize_subscriptions(
+                    &self.session,
+                    snapshot,
+                    &capacity.subscription,
+                    deadline,
+                    ctx.reconnect.clone(),
+                )
+                .await?;
+            if Instant::now() >= deadline {
+                return Err(DriverError::SessionError(
+                    "OPC UA initialization deadline expired".into(),
+                ));
+            }
+            self.handle.attach_session(Arc::clone(&self.session));
+            self.rx = Some(rx);
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
+            _ = tokio::time::sleep_until(deadline.into()) => Err(DriverError::SessionError(
+                "OPC UA initialization deadline expired".into(),
+            )),
+            result = initialized => result,
         }
-        if let Some(n) = cap.read.max_array_length {
-            effective = effective.min(n as usize);
-        }
-        self.handle.set_read_chunk_size(effective.max(1));
-
-        // Start subscription manager (attempt-scoped) and notify it with the new session.
-        if let Some(mgr) = self
-            .handle
-            .replace_subscription_manager(ctx.cancel.child_token())
-            .await
-        {
-            mgr.send_command(SubscriptionCommand::NewSession {
-                session: Arc::clone(&self.session),
-                capacity: cap.subscription,
-            })
-            .await;
-        }
-
-        self.rx = Some(rx);
-        Ok(())
     }
 
-    async fn run(self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        let mut rx = self.rx.unwrap_or_else(|| {
-            // Should not happen: init always sets rx.
-            let (_tx, rx) = mpsc::channel(1);
-            rx
-        });
-
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
+        let rx = self.rx.as_mut().ok_or_else(|| {
+            DriverError::SessionError(
+                "OPC UA initialization did not create its lifecycle receiver".into(),
+            )
+        })?;
         loop {
+            if matches!(*rx.borrow(), LoopEvent::ConnectionLost | LoopEvent::Error) {
+                return Ok(RunOutcome::ReconnectRequested(Arc::from(
+                    "opcua event loop ended",
+                )));
+            }
             tokio::select! {
-                _ = ctx.cancel.cancelled() => {
-                    self.handle.detach_session();
-                    return Ok(RunOutcome::Disconnected);
-                }
-                ev = rx.recv() => {
-                    match ev {
-                        Some(LoopEvent::Active) => {
-                            // keep running
-                        }
-                        Some(LoopEvent::ConnectionLost) | Some(LoopEvent::Error) | None => {
-                            self.handle.detach_session();
-                            return Ok(RunOutcome::ReconnectRequested(Arc::<str>::from(
-                                "opcua event loop ended",
-                            )));
-                        }
-                    }
-                }
+                biased;
+                _ = ctx.cancel.cancelled() => return Ok(RunOutcome::Disconnected),
+                event = rx.changed() => if event.is_err() { return Ok(RunOutcome::Disconnected); },
             }
         }
     }
+
+    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        self.handle.detach_session();
+        self.session.disable_reconnects();
+        let io_result = match self.io.as_mut() {
+            Some(task) => task.shutdown().await,
+            None => Ok(()),
+        };
+        // Callbacks and subscription state belong to this native event loop;
+        // there is no second actor that can outlive the observed native join.
+        self.ev = None;
+        io_result
+    }
+}
+
+/// Do not use the native convenience function: it indexes result[0] and lets
+/// NamespaceMap collapse duplicate URIs before the caller can validate them.
+async fn load_namespace_map(
+    session: &UaSession,
+    deadline: Instant,
+) -> Result<NamespaceMap, DriverError> {
+    let response = Read::new(session)
+        .nodes_to_read(vec![ReadValueId::new_value(
+            VariableId::Server_NamespaceArray.into(),
+        )])
+        .timestamps_to_return(TimestampsToReturn::Neither)
+        .max_age(0.0)
+        .deadline(deadline)
+        .send(session.channel())
+        .await
+        .map_err(|status| {
+            DriverError::SessionError(format!("OPC UA NamespaceArray read failed: {status}"))
+        })?;
+    let results = response.results.ok_or_else(|| {
+        DriverError::SessionError("OPC UA NamespaceArray response omitted its result".into())
+    })?;
+    if results.len() != 1 {
+        return Err(DriverError::SessionError(
+            "OPC UA NamespaceArray response count is not one".into(),
+        ));
+    }
+    let result = &results[0];
+    if !result.status.unwrap_or(StatusCode::Good).is_good() {
+        return Err(DriverError::SessionError(
+            "OPC UA NamespaceArray is not good quality".into(),
+        ));
+    }
+    let Some(Variant::Array(array)) = &result.value else {
+        return Err(DriverError::SessionError(
+            "OPC UA NamespaceArray is not an array".into(),
+        ));
+    };
+    namespace_map(array)
 }

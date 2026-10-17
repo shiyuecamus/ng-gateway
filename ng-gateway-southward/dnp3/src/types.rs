@@ -1,7 +1,10 @@
 use ng_gateway_sdk::{
-    AccessMode, CollectionType, ConnectionPolicy, DataPointType, DataType, DriverConfig,
-    ReportType, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
-    Status, Transform,
+    southward::{
+        model::ConnectionPolicy,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    transform::Transform,
 };
 
 use dnp3::app::control::{
@@ -24,18 +27,17 @@ pub enum TripCloseCode {
     Trip,
 }
 
-impl TripCloseCode {
-    /// Convert to the corresponding `dnp3-rs` TCC representation.
-    #[inline]
-    pub const fn to_dnp3(self) -> Dnp3TripCloseCode {
-        match self {
+impl From<TripCloseCode> for Dnp3TripCloseCode {
+    fn from(value: TripCloseCode) -> Self {
+        match value {
             TripCloseCode::Nul => Dnp3TripCloseCode::Nul,
             TripCloseCode::Close => Dnp3TripCloseCode::Close,
             TripCloseCode::Trip => Dnp3TripCloseCode::Trip,
         }
     }
+}
 
-    #[inline]
+impl TripCloseCode {
     const fn from_tcc_bits(bits: u8) -> Result<Self, ControlCodeParseError> {
         match bits {
             0 => Ok(TripCloseCode::Nul),
@@ -62,19 +64,18 @@ pub enum CrobOpType {
     LatchOff,
 }
 
-impl CrobOpType {
-    /// Convert to the corresponding `dnp3-rs` operation type representation.
-    #[inline]
-    pub const fn to_dnp3(self) -> Dnp3OpType {
-        match self {
+impl From<CrobOpType> for Dnp3OpType {
+    fn from(value: CrobOpType) -> Self {
+        match value {
             CrobOpType::PulseOn => Dnp3OpType::PulseOn,
             CrobOpType::PulseOff => Dnp3OpType::PulseOff,
             CrobOpType::LatchOn => Dnp3OpType::LatchOn,
             CrobOpType::LatchOff => Dnp3OpType::LatchOff,
         }
     }
+}
 
-    #[inline]
+impl CrobOpType {
     const fn from_op_bits(bits: u8) -> Result<Self, ControlCodeParseError> {
         match bits {
             1 => Ok(CrobOpType::PulseOn),
@@ -161,7 +162,6 @@ impl ControlCode {
     const OP_MASK: u8 = 0b0000_1111;
 
     /// Return the semantic constituents of this control code.
-    #[inline]
     pub const fn components(self) -> (TripCloseCode, CrobOpType, bool, bool) {
         match self {
             ControlCode::PulseOnNul => (TripCloseCode::Nul, CrobOpType::PulseOn, false, false),
@@ -286,50 +286,6 @@ impl ControlCode {
         }
     }
 
-    /// Convert this strongly-typed code to the upstream `dnp3-rs` representation.
-    #[inline]
-    pub const fn to_dnp3(self) -> Dnp3ControlCode {
-        let (tcc, op_type, queue, clear) = self.components();
-        Dnp3ControlCode {
-            tcc: tcc.to_dnp3(),
-            clear,
-            queue,
-            op_type: op_type.to_dnp3(),
-        }
-    }
-
-    /// Convert this code to its on-the-wire `u8` representation.
-    #[inline]
-    pub const fn as_u8(self) -> u8 {
-        let (tcc, op_type, queue, clear) = self.components();
-        let mut x = 0u8;
-
-        // TCC is encoded in the top two bits (7..6).
-        x |= match tcc {
-            TripCloseCode::Nul => 0,
-            TripCloseCode::Close => 1,
-            TripCloseCode::Trip => 2,
-        } << 6;
-
-        if clear {
-            x |= Self::CLEAR_MASK;
-        }
-        if queue {
-            x |= Self::QUEUE_MASK;
-        }
-
-        // OpType is encoded in the low nibble (3..0).
-        x |= match op_type {
-            CrobOpType::PulseOn => 1,
-            CrobOpType::PulseOff => 2,
-            CrobOpType::LatchOn => 3,
-            CrobOpType::LatchOff => 4,
-        };
-
-        x
-    }
-
-    #[inline]
     const fn from_components(
         tcc: TripCloseCode,
         op_type: CrobOpType,
@@ -460,10 +416,52 @@ impl ControlCode {
     }
 }
 
+impl From<ControlCode> for Dnp3ControlCode {
+    fn from(value: ControlCode) -> Self {
+        let (tcc, op_type, queue, clear) = value.components();
+        Self {
+            tcc: tcc.into(),
+            clear,
+            queue,
+            op_type: op_type.into(),
+        }
+    }
+}
+
+impl From<ControlCode> for u8 {
+    fn from(value: ControlCode) -> Self {
+        let (tcc, op_type, queue, clear) = value.components();
+        let mut x = 0u8;
+
+        // TCC is encoded in the top two bits (7..6).
+        x |= match tcc {
+            TripCloseCode::Nul => 0,
+            TripCloseCode::Close => 1,
+            TripCloseCode::Trip => 2,
+        } << 6;
+
+        if clear {
+            x |= ControlCode::CLEAR_MASK;
+        }
+        if queue {
+            x |= ControlCode::QUEUE_MASK;
+        }
+
+        // OpType is encoded in the low nibble (3..0).
+        x |= match op_type {
+            CrobOpType::PulseOn => 1,
+            CrobOpType::PulseOff => 2,
+            CrobOpType::LatchOn => 3,
+            CrobOpType::LatchOff => 4,
+        };
+
+        x
+    }
+}
+
 impl TryFrom<u8> for ControlCode {
     type Error = ControlCodeParseError;
 
-    #[inline]
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         let tcc_bits = (value & Self::TCC_MASK) >> 6;
         let clear = (value & Self::CLEAR_MASK) != 0;
@@ -495,7 +493,7 @@ pub enum ControlCodeParseError {
 
 /// DNP3 Channel Configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Dnp3ChannelConfig {
     /// Transport layer connection settings
     pub connection: Dnp3Connection,
@@ -516,9 +514,81 @@ pub struct Dnp3ChannelConfig {
     /// Event (Class 1/2/3) scan interval (ms).
     #[serde(default = "Dnp3ChannelConfig::default_event_scan_interval_ms")]
     pub event_scan_interval_ms: u64,
+    /// Maximum configured point projections in one immutable topology.
+    #[serde(default = "Dnp3ChannelConfig::default_points")]
+    pub max_points: usize,
+    /// Maximum native solicited response fragments under one original request budget.
+    #[serde(default = "Dnp3ChannelConfig::default_read_fragments")]
+    pub max_read_fragments: usize,
+    /// Maximum complete native solicited application response bytes.
+    #[serde(default = "Dnp3ChannelConfig::default_read_bytes")]
+    pub max_read_bytes: usize,
+    /// Maximum native measurements processed in one callback fragment.
+    #[serde(default = "Dnp3ChannelConfig::default_fragment_objects")]
+    pub max_fragment_objects: usize,
+    /// Complete projected sample memory reserved from the host before fragment processing.
+    #[serde(default = "Dnp3ChannelConfig::default_fragment_bytes")]
+    pub max_fragment_bytes: usize,
 }
 
 impl Dnp3ChannelConfig {
+    /// Admit all original response/timer/point/fragment budgets before native allocation or I/O.
+    pub fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
+        let invalid = |reason: &str| {
+            ng_gateway_sdk::error::DriverError::ConfigurationError(format!(
+                "DNP3 channel: {reason}"
+            ))
+        };
+        dnp3::link::EndpointAddress::try_new(self.local_addr)
+            .map_err(|error| invalid(&error.to_string()))?;
+        dnp3::link::EndpointAddress::try_new(self.remote_addr)
+            .map_err(|error| invalid(&error.to_string()))?;
+        dnp3::app::Timeout::from_millis(self.response_timeout_ms)
+            .map_err(|error| invalid(&error.to_string()))?;
+        if self.local_addr == self.remote_addr
+            || self.integrity_scan_interval_ms == 0
+            || self.event_scan_interval_ms == 0
+            || self.max_points == 0
+            || self.max_read_fragments == 0
+            || self.max_read_bytes == 0
+            || self.max_fragment_objects == 0
+            || self.max_fragment_bytes == 0
+        {
+            return Err(invalid(
+                "addresses must differ and every timer/count/byte capacity must be positive",
+            ));
+        }
+        for timeout in [
+            self.response_timeout_ms,
+            self.integrity_scan_interval_ms,
+            self.event_scan_interval_ms,
+        ] {
+            if std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(timeout))
+                .is_none()
+            {
+                return Err(invalid("monotonic deadline overflow"));
+            }
+        }
+        Ok(())
+    }
+
+    fn default_points() -> usize {
+        4096
+    }
+    fn default_read_fragments() -> usize {
+        64
+    }
+    fn default_read_bytes() -> usize {
+        1024 * 1024
+    }
+    fn default_fragment_objects() -> usize {
+        16384
+    }
+    fn default_fragment_bytes() -> usize {
+        4 * 1024 * 1024
+    }
+
     fn default_response_timeout_ms() -> u64 {
         5000
     }
@@ -534,7 +604,12 @@ impl DriverConfig for Dnp3ChannelConfig {}
 
 /// DNP3 Connection Configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "type")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "type",
+    deny_unknown_fields
+)]
 pub enum Dnp3Connection {
     /// DNP3 over TCP/IP
     Tcp { host: String, port: u16 },
@@ -648,6 +723,23 @@ pub enum Dnp3CommandType {
     ColdRestart = 201,
 }
 
+/// Explicit wire procedure for one native output command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Dnp3ControlMode {
+    DirectOperate,
+    SelectBeforeOperate,
+}
+
+impl From<Dnp3ControlMode> for dnp3::master::CommandMode {
+    fn from(mode: Dnp3ControlMode) -> Self {
+        match mode {
+            Dnp3ControlMode::DirectOperate => Self::DirectOperate,
+            Dnp3ControlMode::SelectBeforeOperate => Self::SelectBeforeOperate,
+        }
+    }
+}
+
 /// DNP3 Channel Runtime Object
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -742,6 +834,8 @@ pub struct Dnp3Point {
     // DNP3 specific
     pub group: Dnp3PointGroup,
     pub index: u16,
+    /// Required for a writable output point; absent on observations.
+    pub control_mode: Option<Dnp3ControlMode>,
 }
 
 impl RuntimePoint for Dnp3Point {
@@ -781,14 +875,13 @@ impl RuntimePoint for Dnp3Point {
 }
 
 /// DNP3 Action Runtime Object
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Dnp3Action {
     pub id: i32,
     pub device_id: i32,
     pub name: String,
     pub command: String,
-    pub input_parameters: Vec<Dnp3Parameter>,
+    pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
 }
 
 impl RuntimeAction for Dnp3Action {
@@ -804,11 +897,8 @@ impl RuntimeAction for Dnp3Action {
     fn command(&self) -> &str {
         &self.command
     }
-    fn input_parameters(&self) -> Vec<Arc<dyn RuntimeParameter>> {
-        self.input_parameters
-            .iter()
-            .map(|p| Arc::new(p.clone()) as Arc<dyn RuntimeParameter>)
-            .collect()
+    fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
+        &self.input_parameters
     }
 }
 
@@ -829,6 +919,8 @@ pub struct Dnp3Parameter {
     // DNP3 specific for control
     pub group: Dnp3CommandType,
     pub index: u16,
+    /// Required for an output command; absent for restart confirmation.
+    pub control_mode: Option<Dnp3ControlMode>,
 
     /// CROB (Group 12 Var 1) repetition count.
     ///
@@ -867,8 +959,8 @@ impl RuntimeParameter for Dnp3Parameter {
     fn required(&self) -> bool {
         self.required
     }
-    fn default_value(&self) -> Option<serde_json::Value> {
-        self.default_value.clone()
+    fn default_value(&self) -> Option<&serde_json::Value> {
+        self.default_value.as_ref()
     }
     fn max_value(&self) -> Option<f64> {
         self.max_value
@@ -901,7 +993,6 @@ pub struct PointMeta {
 
 impl PointMeta {
     /// Get the wire data type (protocol-level, memory-layout semantics).
-    #[inline]
     pub fn wire_data_type(&self) -> DataType {
         self.data_type
     }
@@ -910,7 +1001,6 @@ impl PointMeta {
     ///
     /// This is derived from `transform.transform_data_type` and falls back to the
     /// wire data type when not configured.
-    #[inline]
     pub fn logical_data_type(&self) -> DataType {
         self.transform.resolve_logical_datatype(self.data_type)
     }

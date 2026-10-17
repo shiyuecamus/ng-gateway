@@ -30,8 +30,11 @@ use crate::{
     info::ServerInfo,
     node_manager::NodeManagers,
     subscriptions::SubscriptionCache,
-    transport::tcp::{Request, TcpTransport, TransportPollResult},
-    transport::Connector,
+    transport::{
+        receive::Request,
+        tcp::{TcpTransport, TransportPollResult},
+        Connector,
+    },
 };
 
 use super::{

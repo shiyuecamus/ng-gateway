@@ -11,6 +11,44 @@ use std::{
     sync::RwLock,
 };
 
+/// Stream routing accepts literals and stable identity substitutions only.
+/// Time-dependent helpers/fields would move successive states to different logs.
+pub fn validate_stream_routing_template(template: &str) -> Result<(), String> {
+    let invalid = || {
+        "Stream topic/key must be nonempty and use only stable identity substitutions: app_id, app_name, plugin_type, event_kind, device_id, device_name, device_type, channel_name".to_string()
+    };
+    if template.trim().is_empty() {
+        return Err(invalid());
+    }
+    let mut remaining = template;
+    while let Some(start) = remaining.find("{{") {
+        if remaining[..start].contains(['{', '}']) {
+            return Err(invalid());
+        }
+        let Some((field, tail)) = remaining[start + 2..].split_once("}}") else {
+            return Err(invalid());
+        };
+        if !matches!(
+            field.trim(),
+            "app_id"
+                | "app_name"
+                | "plugin_type"
+                | "event_kind"
+                | "device_id"
+                | "device_name"
+                | "device_type"
+                | "channel_name"
+        ) {
+            return Err(invalid());
+        }
+        remaining = tail;
+    }
+    if remaining.contains(['{', '}']) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Render a topic/key template using **Handlebars** syntax.
 ///
 /// Implementation notes:

@@ -1,6 +1,6 @@
 [package]
 name = "ng-plugin-kafka"
-version = "0.1.0"
+version = "0.0.0-boot"
 edition = "2021"
 publish = false
 rust-version = { workspace = true }
@@ -9,7 +9,7 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ng-gateway-sdk = "0.1"
+ng-gateway-sdk = "=0.0.0-boot"
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-util = { workspace = true, features = ["rt", "io"] }
 serde = { workspace = true, features = ["derive"] }

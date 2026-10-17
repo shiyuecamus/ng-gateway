@@ -1,0 +1,650 @@
+#[path = "native_peer.rs"]
+mod native_peer;
+
+use super::*;
+use crate::{
+    node_ref::namespace_map,
+    types::{OpcUaAuth, OpcUaChannelConfig, SecurityMode, SecurityPolicy},
+};
+use ng_gateway_sdk::{
+    control::{ControlIdentity, ControlOutcome, ControlProgress, ControlTarget},
+    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch},
+    northward::NorthwardData,
+    southward::{
+        model::ConnectionPolicy,
+        types::{DataPointType, DataType, ReportType, Status},
+    },
+    transform::Transform,
+};
+use opcua::{
+    client::{ClientBuilder, IdentityToken},
+    types::{array::Array, EndpointDescription, MessageSecurityMode, UserTokenPolicy, Variant},
+};
+use opcua_client::{services::Read, UARequest};
+use std::{
+    sync::atomic::AtomicUsize,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug)]
+struct InactiveIngress;
+impl SampleIngress for InactiveIngress {
+    fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+        // This observation-only fixture has no authoritative withdrawal owner.
+        Err(IngressError::RetirementUnconfirmed)
+    }
+
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
+        Err(IngressError::Inactive)
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::Inactive)
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+        _: std::time::Instant,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+        Err(IngressError::Inactive)
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::Inactive)
+    }
+}
+
+fn handle() -> OpcUaHandle {
+    let channel = OpcUaChannel {
+        id: 1,
+        name: "test".into(),
+        driver_id: 1,
+        collection_type: CollectionType::Collection,
+        report_type: ReportType::Change,
+        period: None,
+        status: Status::Enabled,
+        connection_policy: ConnectionPolicy::default(),
+        config: OpcUaChannelConfig {
+            application_name: "test".into(),
+            application_uri: "urn:test".into(),
+            url: "opc.tcp://127.0.0.1:1".into(),
+            auth: OpcUaAuth::Anonymous,
+            security_policy: SecurityPolicy::None,
+            security_mode: SecurityMode::None,
+            trusted_server_certs: Vec::new(),
+            session_timeout: 30000,
+            keep_alive_interval: 30000,
+            max_failed_keep_alive_count: 3,
+            subscribe_batch_size: 10,
+            max_concurrent_reads: 4,
+            max_pending_service_requests:
+                opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT,
+            max_pending_publish_requests:
+                opcua::client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
+            max_timeouts: 3,
+        },
+    };
+    OpcUaHandle {
+        inner: Arc::new(channel),
+        session: ArcSwapOption::from(None),
+        reconnect: OnceLock::new(),
+        read_chunk_size: AtomicU64::new(0),
+        consecutive_timeouts: AtomicU64::new(0),
+        point_catalog: Vec::new(),
+        device_catalog: HashMap::new(),
+        subscribe_enabled: false,
+        subscribe_batch_size: 10,
+        ingress: Arc::new(InactiveIngress),
+    }
+}
+
+#[test]
+fn retired_driver_read_mode_is_rejected_before_activation() -> anyhow::Result<()> {
+    let mut configuration = serde_json::to_value(&handle().inner.config)?;
+    configuration["readMode"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<OpcUaChannelConfig>(configuration).is_err());
+    Ok(())
+}
+
+#[test]
+fn collection_read_window_is_finite_in_typed_and_serialized_configuration() -> anyhow::Result<()> {
+    let mut configuration = serde_json::to_value(&handle().inner.config)?;
+    configuration
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("configuration is not an object"))?
+        .remove("maxConcurrentReads");
+    let default: OpcUaChannelConfig = serde_json::from_value(configuration.clone())?;
+    assert_eq!(default.max_concurrent_reads, 4);
+    for window in [0, 65, usize::MAX] {
+        let mut typed = default.clone();
+        typed.max_concurrent_reads = window;
+        assert!(matches!(
+            typed.validate(),
+            Err(DriverError::ConfigurationError(_))
+        ));
+    }
+    for window in [1, 4, 64] {
+        configuration["maxConcurrentReads"] = serde_json::json!(window);
+        configuration["maxPendingServiceRequests"] = serde_json::json!(64_usize.max(window + 1));
+        let valid: OpcUaChannelConfig = serde_json::from_value(configuration.clone())?;
+        valid.validate()?;
+    }
+    Ok(())
+}
+#[test]
+fn native_request_lanes_reject_zero_and_out_of_range_configurations() -> anyhow::Result<()> {
+    for (field, expected) in [
+        ("maxPendingPublishRequests", 16),
+        ("maxPendingServiceRequests", 64),
+    ] {
+        let mut configuration = serde_json::to_value(&handle().inner.config)?;
+        configuration
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("configuration is not an object"))?
+            .remove(field);
+        let defaults: OpcUaChannelConfig = serde_json::from_value(configuration.clone())?;
+        assert_eq!(serde_json::to_value(defaults)?[field], expected);
+        configuration[field] = serde_json::json!(0);
+        assert!(serde_json::from_value::<OpcUaChannelConfig>(configuration.clone()).is_err());
+        let service_lane = field == "maxPendingServiceRequests";
+        let maximum = if service_lane {
+            OpcUaChannelConfig::MAX_PENDING_SERVICE_REQUESTS
+        } else {
+            64
+        };
+        for limit in [maximum + 1, usize::MAX] {
+            configuration[field] = serde_json::json!(limit);
+            let invalid: OpcUaChannelConfig = serde_json::from_value(configuration.clone())?;
+            assert!(matches!(
+                invalid.validate(),
+                Err(DriverError::ConfigurationError(_))
+            ));
+        }
+        let valid_limits = if service_lane {
+            [
+                5_usize,
+                16,
+                64,
+                OpcUaChannelConfig::MAX_PENDING_SERVICE_REQUESTS,
+            ]
+        } else {
+            [1_usize, 2, 16, 64]
+        };
+        for limit in valid_limits {
+            configuration[field] = serde_json::json!(limit);
+            let valid: OpcUaChannelConfig = serde_json::from_value(configuration.clone())?;
+            valid.validate()?;
+        }
+    }
+    Ok(())
+}
+
+fn device() -> OpcUaDevice {
+    OpcUaDevice {
+        id: 2,
+        channel_id: 1,
+        device_name: "device".into(),
+        device_type: "test".into(),
+        status: Status::Enabled,
+    }
+}
+fn point(reference: &str) -> DriverResult<OpcUaPoint> {
+    Ok(OpcUaPoint {
+        id: 3,
+        device_id: 2,
+        name: "point".into(),
+        key: "first-alias".into(),
+        r#type: DataPointType::Telemetry,
+        data_type: DataType::Int32,
+        access_mode: AccessMode::ReadWrite,
+        unit: None,
+        min_value: None,
+        max_value: None,
+        transform: Transform::default(),
+        node_id: reference.parse()?,
+    })
+}
+fn namespaces(session: &Session, reordered: bool) -> DriverResult<()> {
+    let mut uris = vec![
+        "http://opcfoundation.org/UA/",
+        "urn:server",
+        "urn:physical-A",
+        "urn:physical-B",
+    ];
+    if reordered {
+        uris.swap(2, 3);
+    }
+    session.set_namespaces(namespace_map(&Array::from(uris))?);
+    Ok(())
+}
+fn session(path: &std::path::Path) -> anyhow::Result<Arc<Session>> {
+    let mut client = ClientBuilder::new()
+        .application_name("resolver fixture")
+        .application_uri("urn:resolver-fixture")
+        .pki_dir(path)
+        .create_sample_keypair(false)
+        .client()
+        .map_err(|e| anyhow::anyhow!("client config: {e:?}"))?;
+    let endpoint: EndpointDescription = (
+        "opc.tcp://127.0.0.1:1/",
+        "None",
+        MessageSecurityMode::None,
+        UserTokenPolicy::anonymous(),
+    )
+        .into();
+    // This native session is intentionally never connected: a test that reaches
+    // native dispatch would return Indeterminate, not the pre-dispatch typed error.
+    let (session, event_loop) =
+        client.connect_to_endpoint_directly(endpoint, IdentityToken::Anonymous)?;
+    drop(event_loop);
+    namespaces(&session, false)?;
+    Ok(session)
+}
+
+#[test]
+fn aliases_and_reindexed_namespaces_share_the_same_physical_binding() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = session(dir.path())?;
+    let handle = handle();
+    handle.attach_session(Arc::clone(&session));
+    let device = device();
+    let first = point("nsu=urn:physical-A;s=output")?;
+    let mut alias = first.clone();
+    alias.id = 30;
+    alias.key = "other-key".into();
+    let authority = "11111111-2222-4333-8444-555555555555".parse()?;
+    let value = NGValue::Int32(12);
+    let binding = handle.resolve_control_binding(
+        authority,
+        ControlBindingRequest::Point {
+            device: &device,
+            point: &first,
+            value: &value,
+        },
+    )?;
+    assert_eq!(
+        binding,
+        handle.resolve_control_binding(
+            authority,
+            ControlBindingRequest::Point {
+                device: &device,
+                point: &alias,
+                value: &value
+            }
+        )?
+    );
+    namespaces(&session, true)?;
+    assert_eq!(
+        binding,
+        handle.resolve_control_binding(
+            authority,
+            ControlBindingRequest::Point {
+                device: &device,
+                point: &first,
+                value: &value
+            }
+        )?
+    );
+    let writes = handle.prepare_writes(
+        &session,
+        ControlBindingRequest::Point {
+            device: &device,
+            point: &first,
+            value: &value,
+        },
+    )?;
+    assert_eq!(writes[0].request.node_id.namespace, 3);
+    let different = point("nsu=urn:physical-B;s=output")?;
+    assert_ne!(
+        binding,
+        handle.resolve_control_binding(
+            authority,
+            ControlBindingRequest::Point {
+                device: &device,
+                point: &different,
+                value: &value
+            }
+        )?
+    );
+    let missing = point("nsu=urn:unavailable;s=output")?;
+    assert!(matches!(
+        handle.resolve_control_binding(
+            authority,
+            ControlBindingRequest::Point {
+                device: &device,
+                point: &missing,
+                value: &value
+            }
+        ),
+        Err(DriverError::ConfigurationError(_))
+    ));
+    Ok(())
+}
+
+enum GrantEffect {
+    Allow,
+    Reindex,
+    Reject,
+    Cancel(CancellationToken),
+}
+
+struct DispatchProbe {
+    effect: GrantEffect,
+    session: Arc<Session>,
+    dispatch_calls: AtomicUsize,
+}
+#[async_trait]
+impl ControlProgress for DispatchProbe {
+    async fn validate_completion_evidence(&self, _: serde_json::Value) -> DriverResult<()> {
+        Err(DriverError::ValidationError(
+            "unexpected audit-budget preflight".into(),
+        ))
+    }
+    async fn record_dispatch(&self, _: ControlSendPhase) -> DriverResult<()> {
+        self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+        match &self.effect {
+            GrantEffect::Allow => Ok(()),
+            GrantEffect::Reindex => namespaces(&self.session, true),
+            GrantEffect::Reject => Err(DriverError::ValidationError(
+                "host denied the dispatch grant".into(),
+            )),
+            GrantEffect::Cancel(cancel) => {
+                cancel.cancel();
+                Ok(())
+            }
+        }
+    }
+    async fn record_selected(&self, _: serde_json::Value) -> DriverResult<()> {
+        Err(DriverError::InvalidStateError("unexpected select".into()))
+    }
+    async fn record_awaiting_termination(&self, _: serde_json::Value) -> DriverResult<()> {
+        Err(DriverError::InvalidStateError(
+            "unexpected enhanced acceptance".into(),
+        ))
+    }
+    async fn record_termination(
+        &self,
+        _: ng_gateway_sdk::control::ProtocolCompletion,
+        _: serde_json::Value,
+    ) -> DriverResult<()> {
+        Err(DriverError::InvalidStateError(
+            "unexpected termination".into(),
+        ))
+    }
+    async fn record_release_pending(&self, _: ControlOutcome) -> DriverResult<()> {
+        Err(DriverError::InvalidStateError(
+            "unexpected retained selection".into(),
+        ))
+    }
+    async fn record_selection_released(&self, _: serde_json::Value) -> DriverResult<()> {
+        Err(DriverError::InvalidStateError(
+            "unexpected selection release".into(),
+        ))
+    }
+
+    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+        drop(evidence);
+        Err(DriverError::InvalidStateError(
+            "unexpected selection cancellation".into(),
+        ))
+    }
+}
+
+fn control_context(
+    writes: &[ResolvedWrite],
+    progress: Arc<dyn ControlProgress>,
+    cancellation: CancellationToken,
+) -> anyhow::Result<ControlContext> {
+    Ok(ControlContext::new(
+        ControlIdentity {
+            operation_id: "11111111-2222-4333-8444-555555555555".parse()?,
+            principal: "test".into(),
+            scope: "test".into(),
+            idempotency_key: "one".into(),
+        },
+        ControlTarget {
+            channel_id: 1,
+            device_id: 2,
+            binding: OpcUaHandle::binding_for_writes(
+                "11111111-2222-4333-8444-555555555555".parse()?,
+                writes,
+            )?,
+            authority_binding_revision: 1,
+            configuration_revision: 1,
+            generation: IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            },
+        },
+        Instant::now() + Duration::from_secs(2),
+        cancellation,
+        progress,
+    ))
+}
+
+#[tokio::test]
+async fn namespace_change_during_host_grant_is_rejected_before_native_dispatch(
+) -> anyhow::Result<()> {
+    let peer = native_peer::ControlPeer::connect().await?;
+    let session = Arc::clone(&peer.session);
+    let handle = handle();
+    handle.attach_session(Arc::clone(&session));
+    let device = device();
+    let point = point("nsu=urn:physical-A;s=output")?;
+    let value = NGValue::Int32(12);
+    let writes = handle.prepare_writes(
+        &session,
+        ControlBindingRequest::Point {
+            device: &device,
+            point: &point,
+            value: &value,
+        },
+    )?;
+    let progress = Arc::new(DispatchProbe {
+        effect: GrantEffect::Reindex,
+        session: Arc::clone(&session),
+        dispatch_calls: AtomicUsize::new(0),
+    });
+    let context = control_context(
+        &writes,
+        Arc::clone(&progress) as Arc<dyn ControlProgress>,
+        CancellationToken::new(),
+    )?;
+    assert!(
+        matches!(handle.dispatch_writes(session, writes, context, ControlSendPhase::ParameterWrite).await,
+        Ok(ControlOutcome::NotSent { reason, evidence }) if reason.contains("namespace mapping changed") && evidence["nativeSubmission"] == "preparedNotEnqueued")
+    );
+    assert_eq!(progress.dispatch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.writes.load(Ordering::SeqCst), 0);
+    peer.stop().await
+}
+
+#[tokio::test]
+async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_writes(
+) -> anyhow::Result<()> {
+    let peer = native_peer::ControlPeer::connect().await?;
+    let session = Arc::clone(&peer.session);
+    let handle = handle();
+    handle.attach_session(Arc::clone(&session));
+    let device = device();
+    let point = point("nsu=urn:physical-A;s=output")?;
+    let value = NGValue::Int32(12);
+    let progress = Arc::new(DispatchProbe {
+        effect: GrantEffect::Allow,
+        session: Arc::clone(&session),
+        dispatch_calls: AtomicUsize::new(0),
+    });
+    let mut owners = Vec::new();
+    for _ in 0..opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT.get() {
+        owners.push(
+            Write::new(&session)
+                .node(WriteValue::value_attr(
+                    NodeId::new(2, "output"),
+                    Variant::Int32(99),
+                ))
+                .deadline(Instant::now() + Duration::from_secs(5))
+                .prepare(session.channel())
+                .await?,
+        );
+    }
+    let writes = handle.prepare_writes(
+        &session,
+        ControlBindingRequest::Point {
+            device: &device,
+            point: &point,
+            value: &value,
+        },
+    )?;
+    let context = control_context(
+        &writes,
+        Arc::clone(&progress) as Arc<dyn ControlProgress>,
+        CancellationToken::new(),
+    )?;
+    assert!(matches!(
+        handle
+            .dispatch_writes(
+                Arc::clone(&session),
+                writes,
+                context,
+                ControlSendPhase::ParameterWrite
+            )
+            .await,
+        Err(DriverError::ResourceExhausted { .. })
+    ));
+    assert_eq!(
+        progress.dispatch_calls.load(Ordering::SeqCst),
+        0,
+        "local admission entered the SDK dispatch gate"
+    );
+    assert_eq!(
+        peer.writes.load(Ordering::SeqCst),
+        0,
+        "unsent owners reached the native peer"
+    );
+    drop(owners);
+    let writes = handle.prepare_writes(
+        &session,
+        ControlBindingRequest::Point {
+            device: &device,
+            point: &point,
+            value: &value,
+        },
+    )?;
+    let context = control_context(
+        &writes,
+        Arc::clone(&progress) as Arc<dyn ControlProgress>,
+        CancellationToken::new(),
+    )?;
+    assert!(matches!(
+        handle
+            .dispatch_writes(
+                Arc::clone(&session),
+                writes,
+                context,
+                ControlSendPhase::ParameterWrite
+            )
+            .await?,
+        ControlOutcome::ServiceAccepted { .. }
+    ));
+    assert_eq!(progress.dispatch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.writes.load(Ordering::SeqCst), 1);
+    let response = Read::new(&session)
+        .node(NodeId::new(2, "output").into())
+        .deadline(Instant::now() + Duration::from_secs(2))
+        .send(session.channel())
+        .await?;
+    assert_eq!(
+        response
+            .results
+            .and_then(|values| values.into_iter().next())
+            .and_then(|value| value.value),
+        Some(Variant::Int32(12))
+    );
+    peer.stop().await
+}
+
+#[tokio::test]
+async fn denied_or_cancelled_host_permission_never_submits_the_prepared_native_write(
+) -> anyhow::Result<()> {
+    for cancelled in [false, true] {
+        let peer = native_peer::ControlPeer::connect().await?;
+        let session = Arc::clone(&peer.session);
+        let handle = handle();
+        handle.attach_session(Arc::clone(&session));
+        let device = device();
+        let point = point("nsu=urn:physical-A;s=output")?;
+        let value = NGValue::Int32(12);
+        let token = CancellationToken::new();
+        let progress = Arc::new(DispatchProbe {
+            session: Arc::clone(&session),
+            dispatch_calls: AtomicUsize::new(0),
+            effect: if cancelled {
+                GrantEffect::Cancel(token.clone())
+            } else {
+                GrantEffect::Reject
+            },
+        });
+        let writes = handle.prepare_writes(
+            &session,
+            ControlBindingRequest::Point {
+                device: &device,
+                point: &point,
+                value: &value,
+            },
+        )?;
+        let context = control_context(
+            &writes,
+            Arc::clone(&progress) as Arc<dyn ControlProgress>,
+            token,
+        )?;
+        let outcome = handle
+            .dispatch_writes(
+                Arc::clone(&session),
+                writes,
+                context,
+                ControlSendPhase::ParameterWrite,
+            )
+            .await?;
+        assert!(
+            matches!(outcome, ControlOutcome::NotSent { evidence, .. } if evidence["nativeSubmission"] == "preparedNotEnqueued")
+        );
+        assert_eq!(progress.dispatch_calls.load(Ordering::SeqCst), 1);
+        Read::new(&session)
+            .node(NodeId::new(2, "output").into())
+            .deadline(Instant::now() + Duration::from_secs(2))
+            .send(session.channel())
+            .await?;
+        assert_eq!(peer.writes.load(Ordering::SeqCst), 0);
+        peer.stop().await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_service_budget_covers_the_declared_read_window_and_keepalive() -> anyhow::Result<()> {
+    for reads in [1_usize, 4, 64] {
+        let mut configuration = handle().inner.config.clone();
+        configuration.max_concurrent_reads = reads;
+        configuration.max_pending_service_requests = std::num::NonZeroUsize::new(reads)
+            .ok_or_else(|| anyhow::anyhow!("nonzero read window"))?;
+        assert!(
+            matches!(
+                configuration.validate(),
+                Err(DriverError::ConfigurationError(_))
+            ),
+            "declared Read concurrency leaves no Session KeepAlive capacity"
+        );
+        configuration.max_pending_service_requests = std::num::NonZeroUsize::new(reads + 1)
+            .ok_or_else(|| anyhow::anyhow!("nonzero service limit"))?;
+        configuration.validate()?;
+    }
+    Ok(())
+}

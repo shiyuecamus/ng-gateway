@@ -6,29 +6,7 @@
 /// that the application will attempt to load at startup.
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "gateway.toml";
 
-/// The default casbin model.
-/// This constant is used to specify the default casbin model
-/// that the application will attempt to load at startup.
-pub const CASBIN_MODEL: &str = r#"
-[request_definition]
-r = sub, obj, act, typ
-
-[policy_definition]
-p = sub, obj, act, typ
-
-[role_definition]
-g = _, _
-
-[policy_effect]
-e = some(where (p.eft == allow))
-
-[matchers]
-m = (p.typ == "resource" && g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act) || \
-    (p.typ == "api" && g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act) || \
-    (p.typ == "scope" && g(r.sub, p.sub) && r.obj == p.obj && r.act == "access") || \
-    r.sub == "system_admin"
-"#;
-
+/// HTTP bearer authentication scheme.
 pub const BEARER_TOKEN: &str = "Bearer";
 
 pub const SYSTEM_ADMIN_ROLE_CODE: &str = "SYSTEM_ADMIN";

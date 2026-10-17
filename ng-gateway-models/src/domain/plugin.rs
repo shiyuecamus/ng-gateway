@@ -41,7 +41,7 @@ pub struct PluginInfo {
     pub plugin_type: String,
     pub source: SourceType,
     pub version: String,
-    pub api_version: u32,
+    pub boot_contract: String,
     pub sdk_version: String,
     pub os_type: OsType,
     pub os_arch: OsArch,
@@ -67,8 +67,8 @@ pub struct NewPlugin {
     pub source: SourceType,
     /// Version string
     pub version: String,
-    /// API compatibility version
-    pub api_version: u32,
+    /// Exact boot contract.
+    pub boot_contract: String,
     /// SDK version string
     pub sdk_version: String,
     /// Operating system type
@@ -103,7 +103,7 @@ pub struct UpdatePlugin {
     pub plugin_type: String,
     pub source: SourceType,
     pub version: String,
-    pub api_version: u32,
+    pub boot_contract: String,
     pub sdk_version: String,
     pub os_type: OsType,
     pub os_arch: OsArch,

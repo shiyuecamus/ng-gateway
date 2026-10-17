@@ -5,16 +5,24 @@
 //! - `connect()`: establishes transport and returns an attempt-scoped `Cjt188Session`.
 
 use super::{
+    bus::{Bus, Config, MeterBus},
     handle::Cjt188Handle,
-    protocol::session::{Cjt188Session as ProtoSession, Cjt188SessionImpl, SessionConfig},
     session::Cjt188Session,
     types::{Cjt188Channel, Cjt188Connection},
 };
 use ng_gateway_sdk::{
-    connect_serial_metered, connect_tcp_metered_with_timeout,
-    supervision::{Connector, Session, SessionContext},
-    DriverError, DriverResult, FailureKind, FailurePhase, SerialConnectConfig,
-    SouthwardInitContext, SouthwardTransportMeter,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::SouthwardInitContext,
+        transport::{
+            connect_serial_metered, connect_tcp_metered_with_timeout, SerialConnectConfig,
+            SouthwardTransportMeter,
+        },
+    },
+    supervision::{
+        protocol::{Connector, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -27,13 +35,8 @@ pub struct Cjt188Connector {
 }
 
 impl Cjt188Connector {
-    #[inline]
-    fn build_session_cfg(&self) -> SessionConfig {
-        SessionConfig::new(self.channel.config.wakeup_preamble.clone())
-    }
-
-    async fn connect_once(&self, ctx: &SessionContext) -> DriverResult<Arc<dyn ProtoSession>> {
-        let version = self.channel.config.version;
+    async fn connect_once(&self, ctx: &SessionContext) -> DriverResult<Arc<dyn Bus>> {
+        self.channel.config.validate()?;
         match &self.channel.config.connection {
             Cjt188Connection::Serial {
                 port,
@@ -53,11 +56,14 @@ impl Cjt188Connector {
                     Arc::clone(&self.transport_meter),
                 )
                 .map_err(|e| DriverError::SessionError(e.to_string()))?;
-                Ok(Arc::new(Cjt188SessionImpl::new(
-                    io,
-                    self.build_session_cfg(),
-                    version,
-                )))
+                Ok(Arc::new(
+                    MeterBus::with_stream(
+                        io,
+                        Config::from(&self.channel.config),
+                        ctx.cancel.clone(),
+                    )
+                    .map_err(DriverError::from)?,
+                ))
             }
             Cjt188Connection::Tcp { host, port } => {
                 let addr = format!("{host}:{port}")
@@ -78,11 +84,14 @@ impl Cjt188Connector {
                     }
                     res = fut => res.map_err(|e| DriverError::SessionError(format!("TCP connect failed: {e}")))?,
                 };
-                Ok(Arc::new(Cjt188SessionImpl::new(
-                    io,
-                    self.build_session_cfg(),
-                    version,
-                )))
+                Ok(Arc::new(
+                    MeterBus::with_stream(
+                        io,
+                        Config::from(&self.channel.config),
+                        ctx.cancel.clone(),
+                    )
+                    .map_err(DriverError::from)?,
+                ))
             }
         }
     }
@@ -94,7 +103,6 @@ impl Connector for Cjt188Connector {
     type Handle = Cjt188Handle;
     type Session = Cjt188Session;
 
-    #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,
@@ -106,6 +114,8 @@ impl Connector for Cjt188Connector {
                 DriverError::ConfigurationError("Invalid Cjt188Channel runtime type".to_string())
             })?;
         let handle = Arc::new(Cjt188Handle::new(Arc::clone(&channel)));
+        channel.config.validate()?;
+        Cjt188Handle::validate_topology(&channel, &ctx.devices, &ctx.points_by_device)?;
         Ok(Self {
             channel,
             transport_meter: ctx.transport_meter,
@@ -124,8 +134,15 @@ impl Connector for Cjt188Connector {
     fn classify_error(
         &self,
         _phase: FailurePhase,
-        _err: &<Self::Session as Session>::Error,
+        err: &<Self::Session as Session>::Error,
     ) -> FailureKind {
-        FailureKind::Retryable
+        if matches!(
+            err,
+            DriverError::ConfigurationError(_) | DriverError::ValidationError(_)
+        ) {
+            FailureKind::Fatal
+        } else {
+            FailureKind::Retryable
+        }
     }
 }

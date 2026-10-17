@@ -1,5 +1,8 @@
 use super::config::{ConnectionConfig, ProvisionMethod};
-use ng_gateway_sdk::{ExtensionStore, ExtensionStoreExt, NorthwardError, NorthwardResult};
+use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
+    northward::extension::{ExtensionStore, ExtensionStoreExt},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;

@@ -1,0 +1,92 @@
+{
+  "license": "IEC-Code-Components-EULA",
+  "license_source": "https://spdx.org/licenses/IEC-Code-Components-EULA.html",
+  "upstream": "https://github.com/otfabric/go-iec61850",
+  "commit": "83dbee28481d07b2796948b9570ff30a4881ccb9",
+  "independent_mirror": {
+    "upstream": "https://github.com/com-pas/compas-scl-xsd",
+    "commit": "f41cc23ed058e4a89c752488c705ac5a8d8918af",
+    "byte_identical_scl_xsd_profiles": [
+      "2003",
+      "2007B",
+      "2007B4"
+    ]
+  },
+  "official_repository": "https://www.iec.ch/tc57/supportdocuments",
+  "official_download_verified": false,
+  "profiles": {
+    "2003": {
+      "package_name": "IEC_61850-6.2003.SCL.1.7.full",
+      "files": {
+        "IECCopyright.xsd": "fcce17347bc949b1bda0a218c03628d1ffcde50716d643815be22adde60af31a",
+        "IECManifest.xml": "8f8ebb8a00b872336914994b69e6f6951934f127c0352d24b43a12c8253ceca9",
+        "IECManifest.xsd": "fc8429186d8c9b2cf800277e3706f7448680f58a8ded56c1b287dcbc785fdbd7",
+        "SCL.xsd": "a539658c1c9f61d1735c10212e9c56ae2e867547b9c837fa1b91ba0207db858b",
+        "SCL_BaseSimpleTypes.xsd": "7cd97ee5e0ba6e4263317b6f35977eddf5748a2c8243e290731c6efb5825b53a",
+        "SCL_BaseTypes.xsd": "e5fa305b208f337af8c99705e33a0fe46e44e8e08d17127a4360f6abec8ab518",
+        "SCL_Communication.xsd": "efa26869a1d9bf6d6bb732ff12a72bd07f251664c830bc28ebcffaa27f913317",
+        "SCL_DataTypeTemplates.xsd": "711bf2d484d9c9cc6203804716bdf3754a01df19ac0516e58950a4f92e2835fe",
+        "SCL_Enums.xsd": "6c9fe0cc392386ebd651e22aa93499fea3f25683761ff9bf6dd4c46a94cfd408",
+        "SCL_IED.xsd": "99459c59d9f95bc83699eecb561bbd0cf6e4a4e5a98046a60b8a5b193fb0c621",
+        "SCL_Substation.xsd": "5f2d26ac78f197715ffee5d7969ea393ca1859653d46155a2ac02fea36d2c635",
+        "history1.7.txt": "2a72c728676354f3dd0a9d09539ad9647365b6d3358e0a38b7a9d504697e77a6"
+      }
+    },
+    "2007B": {
+      "package_name": "IEC_61850-6.2009.SCL.2007B.full",
+      "files": {
+        "IECCopyright.xsd": "fcce17347bc949b1bda0a218c03628d1ffcde50716d643815be22adde60af31a",
+        "IECManifest.xml": "a5a566b0ca3a351e4338f2c74245cd964aec758a143527e7333745d6334b6b26",
+        "IECManifest.xsd": "fc8429186d8c9b2cf800277e3706f7448680f58a8ded56c1b287dcbc785fdbd7",
+        "SCL.xsd": "2bbadaf6995a23966a3f3bdc6176eaef4a104406a71f35ccf44b10ba0019cc52",
+        "SCL_BaseSimpleTypes.xsd": "eca2da685aab0d128bc86faebdb0f06cf08296eb158d0ed456ca5b07c9b2af59",
+        "SCL_BaseTypes.xsd": "e2ef4d9167b0c28375282464dd20e41fe1bbe5f4dcc91f9f0ecb67a7e5d8954d",
+        "SCL_Communication.xsd": "835280b881ebf3dc0186358346b4c5c2e1b023140619e7c6db1ab2a810b0b549",
+        "SCL_DataTypeTemplates.xsd": "74d4b2487972bb81b076c98717290010def0421fe226abdd6a52bea2f8ac7e5a",
+        "SCL_Enums.xsd": "43ae5feb85b427a1676dd0e4d100f0691d79e52e7e9af61a750edc07b3556f5e",
+        "SCL_IED.xsd": "13aca8c08e255691951c6ba8dd1e73ffbd2784e94a046a6f44acc13d089b489e",
+        "SCL_Substation.xsd": "52119d3662ce45eadb6748f03d3db0e28d56a3f1038cb978b2a70208351a87bc",
+        "history.2007B.txt": "2374692695268d33ff1a95552822b9c2d0c36c411185a2a9e868453bcba5b3c9",
+        "history3.0.txt": "ea0640a1a3244096a2244d301c4b0565d62489f2dc9319bef13b1588318f8115"
+      }
+    },
+    "2007B4": {
+      "package_name": "IEC_61850-6.2018.SCL.2007B4.full",
+      "files": {
+        "IECCopyright.xsd": "fcce17347bc949b1bda0a218c03628d1ffcde50716d643815be22adde60af31a",
+        "IECManifest.xml": "1b5cf2ca5ca70aa2c604657a82425c9d7ca3381fc8ccddcfbb9244ea9d77c49f",
+        "IECManifest.xsd": "fc8429186d8c9b2cf800277e3706f7448680f58a8ded56c1b287dcbc785fdbd7",
+        "SCL.xsd": "66d662f97aba46248f78a273af280c7764796abfefafb65f0ad15544d55c2b00",
+        "SCL_BaseSimpleTypes.xsd": "484816519bea4b00a46ee4fc59311323ea7f439f89fa877dca90cfbf650ab1a5",
+        "SCL_BaseTypes.xsd": "814720a0ac2b1a83e5ea9da62b0a64dfa3bab6f3a72e0b944cb483dbc5bcc38d",
+        "SCL_Communication.xsd": "73a1b999a84deb4adf0a9b76c67d47a6c867a68e88fcc5afc63bc038b96285ca",
+        "SCL_DataTypeTemplates.xsd": "08d7e08f0e53c65f13ba568dae9887a3c62686a5101af776d5702a3386ff409b",
+        "SCL_Enums.xsd": "3b8ac13ad0698f232d62414d275173c0777b862215920eec56094dce257b1773",
+        "SCL_IED.xsd": "97f741b022cedcb6ec9ca3f301db9a4430c9d89032358d2cd874408183c85a66",
+        "SCL_Substation.xsd": "ba2c06c11f1a2b0eb53dac8b7a38cd782600b2c8cf721150689f0f0a93618a18",
+        "history.2007B4.txt": "c18103021a20a7ef5fb2c758dae56df5a919156b3b17527a7c5b3cdb8326a1d9"
+      }
+    },
+    "2007C5": {
+      "package_name": "IEC_61850-6.2025.SCL.2007C5.full",
+      "files": {
+        "IECCopyright.xsd": "fcce17347bc949b1bda0a218c03628d1ffcde50716d643815be22adde60af31a",
+        "IECManifest.xml": "74c14a481e0e3843ec844c8e32014827f4d7b9d641102fecbb36804b53631fc5",
+        "IECManifest.xsd": "fc8429186d8c9b2cf800277e3706f7448680f58a8ded56c1b287dcbc785fdbd7",
+        "SCL.xsd": "4ac3988e89efa2898ed874ee8ca0495c285518905a63804a8c8e4556e5839473",
+        "SCL_BaseSimpleTypes.xsd": "ca155ae69294c0a329f23401c8a2d8ffca675a912618b042ac29c31fdf3e0f8f",
+        "SCL_BaseTypes.xsd": "e73fb57a2f39ba0ed45131bb8b581c6af946899d91a2aa2d7a03dae0231c1f60",
+        "SCL_Communication.xsd": "9bdf6667f43561851084f07ea07d722163b8ad8457dcbaf5599a723d113c5566",
+        "SCL_DataTypeTemplates.xsd": "e86cc2947d0bd7affe973c3523fe29833ee6a40d5e1dea1a5b00f96f2ddead4a",
+        "SCL_Enums.xsd": "763065361274ee559f0bfa8fb0e837380995f72a7ef55664e87d8ac2852ab845",
+        "SCL_IED.xsd": "9cdb924bded2e9cded24ca33f23f0d7d9da709b11ac400c145b80c0ae2b28eef",
+        "SCL_Substation.xsd": "261094e63f11e059a11c115168441dd68fe893790bd823c85ad014a7960bab3b",
+        "history.2007C1.txt": "e11727bf15370e912a8a5ee132d0014b2a18749bad368415cf5b9a927f8bfb62",
+        "history.2007C2.txt": "dad59a07d8e45e329f304eeede2bb2e5ba1da21d3e701eb4e749dd31f5c44f74",
+        "history.2007C3.txt": "1c37f182ee535df89bf5ca1720108ac4a086f802892d35af8c52eb966f8b3345",
+        "history.2007C4.txt": "2759abe6f45bc8cd35c5731b6e724e4458744e228c5bb26a863c078b7757e9e3",
+        "history.2007C5.txt": "9e4aad5a6d09890e9dbc51112da3db378dc3f57767fa9d8116b979fd24725673"
+      }
+    }
+  }
+}

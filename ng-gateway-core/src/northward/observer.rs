@@ -19,8 +19,11 @@ use ng_gateway_common::metrics::{
     northward::NorthwardAppMetricHandles,
 };
 use ng_gateway_sdk::{
-    supervision::{NorthwardObserverLabels, Observer, ObserverFactory, RetryBudgetSnapshot},
-    ConnectionState, FailureReport, NorthwardData, Phase, QueuePolicy,
+    northward::{model::QueuePolicy, NorthwardData},
+    supervision::{
+        observer::{NorthwardObserverLabels, Observer, ObserverFactory},
+        state::{ConnectionState, FailureReport, Phase, RetryBudgetSnapshot},
+    },
 };
 use std::{
     sync::{

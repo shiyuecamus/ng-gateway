@@ -1,6 +1,6 @@
 //! Cross-FFI contract for the OPC UA Server northward plugin.
 //!
-//! This module defines the **stable, versioned, ABI-safe payload schema** used
+//! This module defines the boot payload schema used
 //! by the gateway host and the dynamically loaded `opcua-server` plugin to
 //! exchange control-plane data via `Plugin::invoke_capability`.
 //!
@@ -19,37 +19,32 @@
 //! logic. This boundary keeps the plugin solely responsible for any OPC UA
 //! spec evolution.
 //!
-//! # Versioning
-//! Capability identifiers are URI-shaped and versioned (`...:v1`). Adding new
-//! variants to the `op` enums is a backward-compatible change as long as the
-//! plugin advertises an exact match for the requested capability id; breaking
-//! changes MUST bump to a new capability id (`...:v2`).
+//! Capability identifiers use the `:boot` contract. The host and plugin
+//! must share one exact build identity; there is no older payload decoder.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Stable capability identifier for the OPC UA Server runtime inspector v1.
+/// Boot capability identifier for the OPC UA Server runtime inspector.
+/// The request is JSON null; the response is `OpcuaServerRuntimeSnapshot` directly.
 ///
-/// Format: `ng:<plane>:<plugin-type>:<capability>:<version>`.
-pub const CAPABILITY_INSPECTOR_V1: &str = "ng:northward:opcua-server:inspector:v1";
+/// Format: `ng:<plane>:<plugin-type>:<capability>:boot`.
+pub const CAPABILITY_INSPECTOR_BOOT: &str = "ng:northward:opcua-server:inspector:boot";
 
-/// OPC UA Server inspector request payload (schema v1).
-///
-/// The `op` discriminant keeps the door open for additional inspector
-/// operations (e.g. partial diagnostics) without bumping the schema version.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum InspectorRequestV1 {
-    /// Snapshot the materialized AddressSpace plus current server metadata.
-    Snapshot,
-}
+/// Read-only export of the server's public application certificate.
+pub const CAPABILITY_PUBLIC_CERTIFICATE_BOOT: &str =
+    "ng:northward:opcua-server:public-certificate:boot";
 
-/// OPC UA Server inspector response payload (schema v1).
+/// Public certificate bytes and identity metadata. No private key is present.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum InspectorResponseV1 {
-    /// Snapshot reply, paired with the request `Snapshot` op.
-    Snapshot(OpcuaServerRuntimeSnapshot),
+#[serde(deny_unknown_fields)]
+pub struct PublicCertificate {
+    /// Base64 encoded DER; decoded length is bounded by the plugin and host.
+    pub der_base64: String,
+    /// SHA-256 of the exact DER bytes, for out-of-band operator comparison.
+    pub sha256_hex: String,
+    /// Identity and validity of the exported certificate.
+    pub summary: OpcuaServerCertSummary,
 }
 
 /// Server-level metadata + materialized node bindings reported to the host.
@@ -58,6 +53,7 @@ pub enum InspectorResponseV1 {
 /// `materialized` is sorted by `(channel_name, device_name, point_key)` so
 /// successive snapshots produce stable export bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpcuaServerRuntimeSnapshot {
     /// Effective namespace index registered into the OPC UA address space.
     pub namespace_index: u16,
@@ -89,6 +85,7 @@ pub struct OpcuaServerRuntimeSnapshot {
 /// All fields are pre-rendered strings / typed timestamps so consumers don't
 /// need to depend on any X.509 / OPC UA crate to render them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpcuaServerCertSummary {
     /// SHA-1 hex thumbprint (matches what KEPServerEX / UaExpert display).
     pub thumbprint_hex: String,
@@ -124,6 +121,7 @@ pub struct OpcuaServerCertSummary {
 /// strings so consumers stay decoupled from gateway internal `serde_repr`
 /// numeric encodings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaterializedNode {
     /// Gateway point identifier (primary key in the southward runtime index).
     pub point_id: i32,
@@ -199,21 +197,14 @@ mod tests {
     }
 
     #[test]
-    fn capability_id_is_versioned() {
-        assert!(CAPABILITY_INSPECTOR_V1.starts_with("ng:northward:opcua-server:inspector:"));
-        assert!(CAPABILITY_INSPECTOR_V1.ends_with(":v1"));
+    fn capability_id_uses_boot_contract() {
+        assert!(CAPABILITY_INSPECTOR_BOOT.starts_with("ng:northward:opcua-server:inspector:"));
+        assert!(CAPABILITY_INSPECTOR_BOOT.ends_with(":boot"));
     }
 
     #[test]
-    fn inspector_request_roundtrips() {
-        let value = serde_json::to_value(InspectorRequestV1::Snapshot).unwrap();
-        let decoded: InspectorRequestV1 = serde_json::from_value(value).unwrap();
-        assert!(matches!(decoded, InspectorRequestV1::Snapshot));
-    }
-
-    #[test]
-    fn inspector_response_roundtrips() {
-        let response = InspectorResponseV1::Snapshot(OpcuaServerRuntimeSnapshot {
+    fn inspector_snapshot_roundtrips_and_rejects_extra_fields() {
+        let response = OpcuaServerRuntimeSnapshot {
             namespace_index: 1,
             namespace_uri: "urn:test".into(),
             application_uri: "urn:test:app".into(),
@@ -243,18 +234,17 @@ mod tests {
                 transform_offset: Some(0.0),
                 transform_negate: false,
             }],
-        });
+        };
         let value = serde_json::to_value(&response).unwrap();
-        let decoded: InspectorResponseV1 = serde_json::from_value(value).unwrap();
-        match decoded {
-            InspectorResponseV1::Snapshot(s) => {
-                assert_eq!(s.namespace_index, 1);
-                assert_eq!(s.advertised_endpoints.len(), 1);
-                assert_eq!(s.materialized.len(), 1);
-                assert_eq!(s.materialized[0].node_id, "ns=1;s=ch/dev/key");
-                assert!(s.cert_summary.is_some());
-            }
-        }
+        let decoded: OpcuaServerRuntimeSnapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.namespace_index, 1);
+        assert_eq!(decoded.advertised_endpoints.len(), 1);
+        assert_eq!(decoded.materialized.len(), 1);
+        assert_eq!(decoded.materialized[0].node_id, "ns=1;s=ch/dev/key");
+        assert!(decoded.cert_summary.is_some());
+        let mut extra = value;
+        extra["schema_version"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<OpcuaServerRuntimeSnapshot>(extra).is_err());
     }
 
     #[test]

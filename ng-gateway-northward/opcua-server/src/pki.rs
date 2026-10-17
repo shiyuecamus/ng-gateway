@@ -11,35 +11,33 @@
 //! hostname + the host's local NIC IPs. This breaks two important production
 //! deployment shapes:
 //!
-//! - **Docker bridge** (`-p 4840:4840`): the container only knows its own
-//!   internal IP (e.g. `172.17.0.2`); the host IP that clients actually dial
-//!   (e.g. `192.168.1.10`) is never in the cert SAN. Strict OPC UA clients
-//!   (KEPServerEX, UaExpert) then reject the connection with
-//!   `Bad_CertificateHostNameInvalid`.
-//! - **Operator-supplied alternative names** (LAN alias DNS, K8s Service VIP,
-//!   reverse-proxy hostname): there is no API surface to inject these.
+//! - **Multi-interface appliance**: the address clients use on a 10GE or
+//!   onboard network may differ from the machine's default hostname or
+//!   address. Strict OPC UA clients then reject a certificate missing that
+//!   address with `Bad_CertificateHostNameInvalid`.
+//! - **Operator-supplied endpoint names** (LAN DNS aliases and routed
+//!   addresses): the server builder does not pass these to certificate generation.
 //!
 //! By managing the certificate ourselves we get a deterministic SAN list
-//! `[uri = application_uri] + [advertised hosts] + [extra alt hostnames] +
-//! [localhost, 127.0.0.1, ::1]` and can react to configuration drift.
+//! `[uri = application_uri] + [advertised hosts] + [localhost, 127.0.0.1,
+//! ::1]` and can react to configuration drift. Exported SAN values are parsed
+//! from the actual certificate, including any extra names inserted by the stack.
 //!
-//! # Self-healing model
+//! # Stable operator identity
 //!
 //! Each successful generation persists a `cert.intent` file containing the
 //! sha256 hash of the inputs that shaped the certificate's identity:
 //! `application_uri`, sorted advertised hosts, sorted extra alt hostnames.
 //! On startup we compare the on-disk hash with the hash of the current
-//! configuration and choose between four reconciliation decisions:
+//! configuration and choose between two reconciliation decisions:
 //!
 //! - `GenerateFirst`        — no cert on disk yet; generate one.
-//! - `RegenerateForDrift`   — cert exists but inputs changed; archive + regen.
-//! - `RegenerateForExpiry`  — cert exists but `not_after - now <= 30 days`;
-//!   archive + regen.
-//! - `KeepExisting`         — happy path; the cert already matches and is healthy.
+//! - `KeepExisting`         — the certificate still matches, including when
+//!   it is approaching expiry. The monitor reports its health.
 //!
-//! Old certificates are **never deleted**: they are moved into
-//! `archive/<utc-iso8601>/` along with their private key and a small
-//! `reason.txt` so post-incident forensics can trace why a regen happened.
+//! An identity mismatch fails before changing any certificate file. A restart
+//! must not silently mint a new public key that existing customers have not
+//! placed in their TrustLists. Renewal requires a staged operator workflow.
 //!
 //! # Daily expiry monitor
 //!
@@ -48,21 +46,33 @@
 //! at `WARN` (≤ `warn_days`) or `ERROR` (≤ 3 days, or already expired).
 
 use crate::protocol::EndpointAddr;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use ng_gateway_sdk::{log::fields as log_fields, NorthwardError, NorthwardResult};
-use opcua::crypto::{CertificateStore, X509Data, X509};
-use opcua::types::{ApplicationDescription, ApplicationType, LocalizedText, UAString};
+use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
+    log::fields as log_fields,
+    northward::opcua_server::PublicCertificate,
+};
+use opcua::{
+    crypto::{CertificateStore, X509Data, X509},
+    types::{ApplicationDescription, ApplicationType, LocalizedText, UAString},
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
 };
-use tokio::time::{interval, MissedTickBehavior};
+use tokio::{
+    io::AsyncReadExt,
+    time::{interval, MissedTickBehavior},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 /// Relative path of the application instance certificate (DER) inside `pki_dir`.
 const CERT_REL_PATH: &str = "own/cert.der";
@@ -70,15 +80,76 @@ const CERT_REL_PATH: &str = "own/cert.der";
 const PKEY_REL_PATH: &str = "private/private.pem";
 /// Relative path of the cert intent hash sidecar file inside `pki_dir`.
 const INTENT_REL_PATH: &str = "own/cert.intent";
-/// Relative directory where superseded certificates are archived.
-const ARCHIVE_REL_DIR: &str = "archive";
 /// Critical-level expiry threshold (in days). Certificates within this window
-/// are surfaced as `tracing::error!` and trigger auto-regeneration.
+/// are surfaced as `tracing::error!` without changing the live identity.
 const CERT_CRITICAL_EXPIRY_DAYS: i64 = 3;
 /// Polling interval of `run_expiry_monitor`.
 const EXPIRY_MONITOR_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default validity period of newly minted certificates (matches async-opcua's default).
 const DEFAULT_CERT_DURATION_DAYS: u32 = 365;
+const MAX_DER_BYTES: usize = 64 * 1024;
+
+fn days_until_expiry(not_after: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
+    (not_after - now).num_seconds().div_euclid(86_400)
+}
+
+fn health_at(
+    not_before: DateTime<Utc>,
+    not_after: DateTime<Utc>,
+    now: DateTime<Utc>,
+    warn_days: u32,
+) -> (i64, &'static str) {
+    let days = days_until_expiry(not_after, now);
+    let health = if now < not_before {
+        "not_yet_valid"
+    } else if now >= not_after {
+        "expired"
+    } else if days <= i64::from(warn_days) {
+        "expiring"
+    } else {
+        "healthy"
+    };
+    (days, health)
+}
+
+/// Read only the certificate currently bound to this connector instance.
+/// A changed file cannot be exported as if it were the running identity.
+pub async fn read_public_certificate(
+    pki_dir: &Path,
+    active: &CertSummary,
+    intent: &CertIntent,
+    warn_days: u32,
+) -> NorthwardResult<PublicCertificate> {
+    let file = tokio::fs::File::open(pki_dir.join(CERT_REL_PATH))
+        .await
+        .map_err(|error| NorthwardError::ConfigurationError {
+            message: format!("server certificate is unavailable: {error}"),
+        })?;
+    let mut der = Vec::new();
+    file.take(MAX_DER_BYTES as u64 + 1)
+        .read_to_end(&mut der)
+        .await
+        .map_err(|error| NorthwardError::ConfigurationError {
+            message: format!("server certificate cannot be read: {error}"),
+        })?;
+    if der.is_empty() || der.len() > MAX_DER_BYTES {
+        return Err(NorthwardError::ConfigurationError {
+            message: "server certificate size is invalid".into(),
+        });
+    }
+    let cert = parse_complete_der(&der)?;
+    if cert.thumbprint().as_hex_string() != active.thumbprint_hex {
+        return Err(NorthwardError::ConfigurationError {
+            message: "server certificate changed outside the active instance".into(),
+        });
+    }
+    let summary = CertSummary::build(&cert, intent, warn_days)?;
+    Ok(PublicCertificate {
+        der_base64: base64::engine::general_purpose::STANDARD.encode(&der),
+        sha256_hex: hex::encode(Sha256::digest(&der)),
+        summary: summary.into(),
+    })
+}
 
 #[cfg(test)]
 const TEST_PRODUCT_URI: &str = "urn:ng:opcua-server:test";
@@ -122,7 +193,7 @@ impl CertIntent {
     /// new sidecar filename if a future revision needs a different format.
     pub fn hash(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"opcua-server-cert-intent:v1\n");
+        hasher.update(b"opcua-server-cert-intent:boot\n");
         hasher.update(b"application_uri=");
         hasher.update(self.application_uri.as_bytes());
         hasher.update(b"\n");
@@ -176,11 +247,19 @@ pub struct CertSummary {
     pub not_after: DateTime<Utc>,
     /// Days until expiry (negative if already expired).
     pub days_to_expiry: i64,
-    /// One of `"healthy"`, `"expiring"`, `"expired"`.
+    /// One of `"healthy"`, `"expiring"`, `"expired"`, `"not_yet_valid"`.
     pub health: &'static str,
 }
 
 impl CertSummary {
+    /// Re-evaluate wall-clock validity without changing the active identity.
+    pub fn refreshed(&self, warn_days: u32) -> Self {
+        let mut summary = self.clone();
+        (summary.days_to_expiry, summary.health) =
+            health_at(self.not_before, self.not_after, Utc::now(), warn_days);
+        summary
+    }
+
     /// Build a summary from a parsed cert + the intent that shaped its SAN.
     pub fn build(cert: &X509, intent: &CertIntent, warn_days: u32) -> Result<Self, NorthwardError> {
         let common_name = cert
@@ -198,22 +277,82 @@ impl CertSummary {
             .map_err(|e| NorthwardError::ConfigurationError {
                 message: format!("certificate not_after not readable: {e}"),
             })?;
-        let now = Utc::now();
-        let days_to_expiry = (not_after - now).num_days();
-        let health = if days_to_expiry < 0 {
-            "expired"
-        } else if days_to_expiry <= warn_days as i64 {
-            "expiring"
-        } else {
-            "healthy"
-        };
+        let (days_to_expiry, health) = health_at(not_before, not_after, Utc::now(), warn_days);
 
-        let (san_hostnames, san_ips) = split_hosts_and_ips(&intent.san_addresses());
+        let der = cert
+            .to_der()
+            .map_err(|error| NorthwardError::ConfigurationError {
+                message: format!("certificate DER cannot be encoded: {error}"),
+            })?;
+        let (remainder, parsed) =
+            parse_x509_certificate(&der).map_err(|error| NorthwardError::ConfigurationError {
+                message: format!("certificate DER cannot be parsed: {error}"),
+            })?;
+        if !remainder.is_empty() {
+            return Err(NorthwardError::ConfigurationError {
+                message: "certificate DER has trailing data".into(),
+            });
+        }
+        let san = parsed
+            .subject_alternative_name()
+            .map_err(|error| NorthwardError::ConfigurationError {
+                message: format!("certificate SAN cannot be parsed: {error}"),
+            })?
+            .ok_or_else(|| NorthwardError::ConfigurationError {
+                message: "certificate has no subjectAltName".into(),
+            })?;
+        let mut san_uris = Vec::new();
+        let mut san_hostnames = Vec::new();
+        let mut san_ips = Vec::new();
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::URI(uri) => san_uris.push((*uri).to_owned()),
+                GeneralName::DNSName(host) => san_hostnames.push((*host).to_owned()),
+                GeneralName::IPAddress(bytes) => {
+                    let address = match bytes.len() {
+                        4 => Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string(),
+                        16 => {
+                            let octets: [u8; 16] = (*bytes).try_into().map_err(|_| {
+                                NorthwardError::ConfigurationError {
+                                    message: "certificate has an invalid IPv6 SAN".into(),
+                                }
+                            })?;
+                            Ipv6Addr::from(octets).to_string()
+                        }
+                        _ => {
+                            return Err(NorthwardError::ConfigurationError {
+                                message: "certificate has an invalid IP SAN".into(),
+                            });
+                        }
+                    };
+                    san_ips.push(address);
+                }
+                _ => {}
+            }
+        }
+        if san_uris.len() != 1 || san_uris[0] != intent.application_uri {
+            return Err(NorthwardError::ConfigurationError {
+                message: "certificate ApplicationUri SAN does not match configured identity".into(),
+            });
+        }
+        let (required_hostnames, required_ips) = split_hosts_and_ips(&intent.san_addresses());
+        if required_hostnames.iter().any(|required| {
+            !san_hostnames
+                .iter()
+                .any(|actual| actual.eq_ignore_ascii_case(required))
+        }) || required_ips
+            .iter()
+            .any(|required| !san_ips.contains(required))
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message: "certificate SAN does not cover configured endpoint addresses".into(),
+            });
+        }
 
         Ok(Self {
             thumbprint_hex: cert.thumbprint().as_hex_string(),
             common_name,
-            san_uri: intent.application_uri.clone(),
+            san_uri: san_uris[0].clone(),
             san_hostnames,
             san_ips,
             not_before,
@@ -242,32 +381,29 @@ fn split_hosts_and_ips(addresses: &[String]) -> (Vec<String>, Vec<String>) {
 pub enum ReconcileDecision {
     /// No certificate file present; generate a fresh one.
     GenerateFirst,
-    /// Cert exists but the recorded intent hash no longer matches.
-    RegenerateForDrift {
-        /// Human-readable explanation, included in the archive's `reason.txt`.
-        reason: String,
+    /// Cert exists and its identity matches; expiry is reported separately.
+    KeepExisting {
+        days_to_expiry: i64,
+        not_yet_valid: bool,
     },
-    /// Cert exists, intent matches, but it expires within `warn_days`.
-    RegenerateForExpiry { days_to_expiry: i64 },
-    /// Cert exists, intent matches, and validity is comfortably in range.
-    KeepExisting { days_to_expiry: i64 },
 }
 
 /// Compare on-disk PKI state with the desired `intent`, returning the action
 /// the caller should take **before** `ServerBuilder.build()` is invoked.
 ///
 /// This function performs file-system reads only; it never writes.
-pub fn reconcile(
-    pki_dir: &Path,
-    intent: &CertIntent,
-    warn_days: u32,
-) -> NorthwardResult<ReconcileDecision> {
+pub fn reconcile(pki_dir: &Path, intent: &CertIntent) -> NorthwardResult<ReconcileDecision> {
     let cert_path = pki_dir.join(CERT_REL_PATH);
     let pkey_path = pki_dir.join(PKEY_REL_PATH);
     let intent_path = pki_dir.join(INTENT_REL_PATH);
 
-    if !cert_path.exists() || !pkey_path.exists() {
+    if !cert_path.exists() && !pkey_path.exists() {
         return Ok(ReconcileDecision::GenerateFirst);
+    }
+    if !cert_path.exists() || !pkey_path.exists() {
+        return Err(NorthwardError::ConfigurationError {
+            message: "OPC UA server certificate and private key are incomplete".into(),
+        });
     }
 
     let recorded_intent = read_intent_file(&intent_path)?;
@@ -286,20 +422,15 @@ pub fn reconcile(
                 want_hash
             ),
         };
-        return Ok(ReconcileDecision::RegenerateForDrift { reason });
+        return Err(NorthwardError::ConfigurationError {
+            message: format!(
+                "OPC UA server identity changed; staged certificate rotation is required: {reason}"
+            ),
+        });
     }
 
-    let der = fs::read(&cert_path).map_err(|e| NorthwardError::ConfigurationError {
-        message: format!(
-            "failed to read existing certificate {}: {e}",
-            cert_path.display()
-        ),
-    })?;
-    let cert = X509::from_der(&der).map_err(|e| NorthwardError::ConfigurationError {
-        message: format!(
-            "existing certificate at {} is invalid: {e}",
-            cert_path.display()
-        ),
+    let cert = load_cert(pki_dir)?.ok_or_else(|| NorthwardError::ConfigurationError {
+        message: "OPC UA server certificate disappeared during reconciliation".into(),
     })?;
     let not_after = cert
         .not_after()
@@ -309,12 +440,16 @@ pub fn reconcile(
                 cert_path.display()
             ),
         })?;
-    let days_to_expiry = (not_after - Utc::now()).num_days();
-    if days_to_expiry <= warn_days as i64 {
-        return Ok(ReconcileDecision::RegenerateForExpiry { days_to_expiry });
-    }
-
-    Ok(ReconcileDecision::KeepExisting { days_to_expiry })
+    let not_before = cert
+        .not_before()
+        .map_err(|error| NorthwardError::ConfigurationError {
+            message: format!("existing certificate has unreadable not_before: {error}"),
+        })?;
+    let now = Utc::now();
+    Ok(ReconcileDecision::KeepExisting {
+        days_to_expiry: days_until_expiry(not_after, now),
+        not_yet_valid: now < not_before,
+    })
 }
 
 /// Read the `cert.intent` sidecar.
@@ -348,82 +483,10 @@ fn write_intent_file(pki_dir: &Path, hash: &str) -> NorthwardResult<()> {
     })
 }
 
-/// Move the existing cert + private key into `archive/<utc-iso8601>/` and
-/// drop a `reason.txt` describing why the regen happened.
-///
-/// Idempotent: if the cert/pkey are not present, returns `Ok(())` silently so
-/// `RegenerateForDrift` after a partial first run still succeeds.
-pub fn archive_existing(pki_dir: &Path, reason: &str) -> NorthwardResult<()> {
-    let cert_path = pki_dir.join(CERT_REL_PATH);
-    let pkey_path = pki_dir.join(PKEY_REL_PATH);
-    let intent_path = pki_dir.join(INTENT_REL_PATH);
-
-    if !cert_path.exists() && !pkey_path.exists() {
-        return Ok(());
-    }
-
-    let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let archive_subdir = pki_dir.join(ARCHIVE_REL_DIR).join(&timestamp);
-    fs::create_dir_all(&archive_subdir).map_err(|e| NorthwardError::ConfigurationError {
-        message: format!(
-            "failed to create archive directory {}: {e}",
-            archive_subdir.display()
-        ),
-    })?;
-
-    if cert_path.exists() {
-        let dest = archive_subdir.join("cert.der");
-        fs::rename(&cert_path, &dest).map_err(|e| NorthwardError::ConfigurationError {
-            message: format!(
-                "failed to archive certificate {} -> {}: {e}",
-                cert_path.display(),
-                dest.display()
-            ),
-        })?;
-    }
-    if pkey_path.exists() {
-        let dest = archive_subdir.join("private.pem");
-        fs::rename(&pkey_path, &dest).map_err(|e| NorthwardError::ConfigurationError {
-            message: format!(
-                "failed to archive private key {} -> {}: {e}",
-                pkey_path.display(),
-                dest.display()
-            ),
-        })?;
-    }
-    if intent_path.exists() {
-        let dest = archive_subdir.join("cert.intent");
-        let _ = fs::rename(&intent_path, &dest);
-    }
-    let reason_path = archive_subdir.join("reason.txt");
-    if let Err(e) = fs::write(&reason_path, reason.as_bytes()) {
-        warn!(
-            target: log_fields::TARGET_PLUGIN,
-            source = log_fields::SOURCE_PLUGIN,
-            plugin_type = "opcua-server",
-            archive = %archive_subdir.display(),
-            error = %e,
-            "Failed to write archive reason.txt; continuing"
-        );
-    }
-
-    info!(
-        target: log_fields::TARGET_PLUGIN,
-        source = log_fields::SOURCE_PLUGIN,
-        plugin_type = "opcua-server",
-        archive = %archive_subdir.display(),
-        "OPC UA Server: archived superseded PKI artifacts"
-    );
-    Ok(())
-}
-
 /// Generate a new application instance certificate with a fully-customised
 /// SAN list, persist it to `pki_dir/own/cert.der` + `pki_dir/private/private.pem`,
 /// and record the intent hash.
-///
-/// Caller is expected to have already invoked `archive_existing` if a
-/// pre-existing cert needed to be preserved.
-pub fn generate_and_persist(
+fn generate_and_persist(
     pki_dir: &Path,
     application_name: &str,
     product_uri: &str,
@@ -438,10 +501,9 @@ pub fn generate_and_persist(
     //   - `addresses` we supply are added (parsed as IP or DNS automatically),
     //   - `localhost`, the local computer name and host NIC IPs are added too.
     //
-    // The auto-added entries are strictly additive (only ever expand the
-    // accepted hostname/IP set), so they are harmless even in Docker bridge
-    // mode. The crucial fix versus the upstream default is that we NOW pass
-    // the operator-controlled list via `addresses`, instead of `None`.
+    // The stack may add hosts from the local machine. The operator-controlled
+    // list is passed via `addresses`, and the resulting DER is checked before
+    // its SAN is shown to the operator.
     let app_desc = ApplicationDescription {
         application_uri: UAString::from(intent.application_uri.as_str()),
         product_uri: UAString::from(product_uri),
@@ -461,26 +523,36 @@ pub fn generate_and_persist(
 
     let cert_path = pki_dir.join(CERT_REL_PATH);
     let pkey_path = pki_dir.join(PKEY_REL_PATH);
-    let (cert, _pkey) = CertificateStore::create_certificate_and_key(
-        &x509_data, true, // overwrite — caller already archived the prior pair if any
+    let (cert, _) = CertificateStore::create_certificate_and_key(
+        &x509_data, false, // first installation cannot overwrite an existing identity
         &cert_path, &pkey_path,
     )
     .map_err(|e| NorthwardError::ConfigurationError {
         message: format!("failed to generate self-signed certificate: {e}"),
     })?;
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pkey_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            NorthwardError::ConfigurationError {
+                message: format!("cannot restrict OPC UA private key: {error}"),
+            }
+        })?;
+    }
+
     write_intent_file(pki_dir, &intent.hash())?;
     Ok(cert)
 }
 
-/// One-shot PKI bootstrap that owns the full reconcile / archive / generate /
+/// One-shot PKI bootstrap that owns the full reconcile / initial generate /
 /// load / summary pipeline.
 ///
 /// This is the **single entry point** the connector uses to materialise an
 /// on-disk application instance certificate. It guarantees that, on success:
 ///
 /// 1. `pki_dir/own/cert.der` and `pki_dir/private/private.pem` exist and match
-///    the supplied `intent` (i.e. drift / expiry have already been resolved).
+///    the supplied `intent`; an identity change cannot silently rotate them.
 /// 2. A fresh `CertSummary` describing that on-disk pair has been computed
 ///    and an INFO-level `OPC UA Server PKI summary` log line has been emitted
 ///    so first-line operator triage works without poking the file system.
@@ -508,11 +580,9 @@ pub fn generate_and_persist(
 ///   and may block for up to a few seconds on the very first call per
 ///   `app_id` while a fresh RSA keypair is generated. Subsequent calls
 ///   for the same `app_id` go through the `KeepExisting` fast path.
-/// - **Callers MUST off-load this onto a blocking pool**, e.g. via
-///   [`tokio::task::spawn_blocking`], when invoking from an async context
-///   (the connector does this inside `OpcuaServerConnector::from_init`).
-///   Calling it directly from an async fn would block a tokio worker for
-///   the duration of keygen.
+/// - Callers must keep this blocking work off an async worker. The connector
+///   uses bounded `block_in_place` so factory cancellation cannot detach a
+///   still-mutating PKI task.
 pub fn prepare_for_runtime(
     pki_dir: &Path,
     application_name: &str,
@@ -523,7 +593,7 @@ pub fn prepare_for_runtime(
 ) -> NorthwardResult<CertSummary> {
     ensure_pki_dirs(pki_dir)?;
 
-    let decision = reconcile(pki_dir, intent, warn_days)?;
+    let decision = reconcile(pki_dir, intent)?;
     match &decision {
         ReconcileDecision::GenerateFirst => {
             info!(
@@ -534,45 +604,50 @@ pub fn prepare_for_runtime(
                 "opcua-server PKI: no certificate on disk; generating fresh self-signed pair"
             );
         }
-        ReconcileDecision::RegenerateForDrift { reason } => {
-            warn!(
-                target: log_fields::TARGET_PLUGIN,
-                source = log_fields::SOURCE_PLUGIN,
-                plugin_type = "opcua-server",
-                app_id = app_id,
-                reason = %reason,
-                "opcua-server PKI: configuration drift; archiving old cert and regenerating"
-            );
-            archive_existing(pki_dir, reason)?;
-        }
-        ReconcileDecision::RegenerateForExpiry { days_to_expiry } => {
-            warn!(
-                target: log_fields::TARGET_PLUGIN,
-                source = log_fields::SOURCE_PLUGIN,
-                plugin_type = "opcua-server",
-                app_id = app_id,
-                days_to_expiry,
-                "opcua-server PKI: certificate close to expiry; archiving and regenerating"
-            );
-            archive_existing(
-                pki_dir,
-                &format!("renewed before expiry: {days_to_expiry} days remaining"),
-            )?;
-        }
-        ReconcileDecision::KeepExisting { days_to_expiry } => {
-            info!(
-                target: log_fields::TARGET_PLUGIN,
-                source = log_fields::SOURCE_PLUGIN,
-                plugin_type = "opcua-server",
-                app_id = app_id,
-                days_to_expiry,
-                "opcua-server PKI: certificate intent matches and is healthy; reusing"
-            );
+        ReconcileDecision::KeepExisting {
+            days_to_expiry,
+            not_yet_valid,
+        } => {
+            if *not_yet_valid {
+                error!(
+                    target: log_fields::TARGET_PLUGIN,
+                    source = log_fields::SOURCE_PLUGIN,
+                    plugin_type = "opcua-server",
+                    app_id,
+                    "opcua-server PKI: certificate is not yet valid; operator attention required"
+                );
+            } else if *days_to_expiry < 0 {
+                error!(
+                    target: log_fields::TARGET_PLUGIN,
+                    source = log_fields::SOURCE_PLUGIN,
+                    plugin_type = "opcua-server",
+                    app_id,
+                    days_to_expiry,
+                    "opcua-server PKI: expired certificate identity retained; operator renewal required"
+                );
+            } else if *days_to_expiry <= i64::from(warn_days) {
+                warn!(
+                    target: log_fields::TARGET_PLUGIN,
+                    source = log_fields::SOURCE_PLUGIN,
+                    plugin_type = "opcua-server",
+                    app_id,
+                    days_to_expiry,
+                    "opcua-server PKI: certificate approaching expiry; operator renewal required"
+                );
+            } else {
+                info!(
+                    target: log_fields::TARGET_PLUGIN,
+                    source = log_fields::SOURCE_PLUGIN,
+                    plugin_type = "opcua-server",
+                    app_id,
+                    days_to_expiry,
+                    "opcua-server PKI: certificate identity matches; reusing"
+                );
+            }
         }
     }
 
-    let need_generate = !matches!(decision, ReconcileDecision::KeepExisting { .. });
-    if need_generate {
+    if matches!(decision, ReconcileDecision::GenerateFirst) {
         // RSA-2048 keypair generation + X509 self-sign happens here. This
         // is the one-time cost we pulled out of the connect-timeout path.
         generate_and_persist(pki_dir, application_name, product_uri, intent)?;
@@ -591,17 +666,37 @@ pub fn prepare_for_runtime(
 
 /// Make sure all directories under `pki_dir` that the lifecycle touches exist.
 pub fn ensure_pki_dirs(pki_dir: &Path) -> NorthwardResult<()> {
-    for sub in &[
-        "own",
-        "private",
-        "trusted",
-        "rejected",
-        "issuers",
-        ARCHIVE_REL_DIR,
-    ] {
+    fs::create_dir_all(pki_dir).map_err(|error| NorthwardError::ConfigurationError {
+        message: format!("failed to create PKI owner directory: {error}"),
+    })?;
+    protect_private_directory(pki_dir)?;
+    for sub in &["own", "private", "trusted", "rejected", "issuers"] {
         let dir = pki_dir.join(sub);
         fs::create_dir_all(&dir).map_err(|e| NorthwardError::ConfigurationError {
             message: format!("failed to create PKI subdir {}: {e}", dir.display()),
+        })?;
+        protect_private_directory(&dir)?;
+    }
+    Ok(())
+}
+
+fn protect_private_directory(path: &Path) -> NorthwardResult<()> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| NorthwardError::ConfigurationError {
+            message: format!("cannot inspect PKI directory {}: {error}", path.display()),
+        })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(NorthwardError::ConfigurationError {
+            message: format!("PKI directory {} is not a real directory", path.display()),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            NorthwardError::ConfigurationError {
+                message: format!("cannot restrict PKI directory {}: {error}", path.display()),
+            }
         })?;
     }
     Ok(())
@@ -613,13 +708,39 @@ pub fn load_cert(pki_dir: &Path) -> NorthwardResult<Option<X509>> {
     if !cert_path.exists() {
         return Ok(None);
     }
-    let der = fs::read(&cert_path).map_err(|e| NorthwardError::ConfigurationError {
+    let file = fs::File::open(&cert_path).map_err(|e| NorthwardError::ConfigurationError {
         message: format!("failed to read certificate {}: {e}", cert_path.display()),
     })?;
-    let cert = X509::from_der(&der).map_err(|e| NorthwardError::ConfigurationError {
-        message: format!("certificate at {} is invalid: {e}", cert_path.display()),
-    })?;
-    Ok(Some(cert))
+    let mut der = Vec::new();
+    file.take(MAX_DER_BYTES as u64 + 1)
+        .read_to_end(&mut der)
+        .map_err(|error| NorthwardError::ConfigurationError {
+            message: format!(
+                "failed to read certificate {}: {error}",
+                cert_path.display()
+            ),
+        })?;
+    Ok(Some(parse_complete_der(&der)?))
+}
+
+fn parse_complete_der(der: &[u8]) -> NorthwardResult<X509> {
+    if der.is_empty() || der.len() > MAX_DER_BYTES {
+        return Err(NorthwardError::ConfigurationError {
+            message: "OPC UA certificate DER size is invalid".into(),
+        });
+    }
+    let (remainder, _) =
+        parse_x509_certificate(der).map_err(|error| NorthwardError::ConfigurationError {
+            message: format!("OPC UA certificate DER is invalid: {error}"),
+        })?;
+    if !remainder.is_empty() {
+        return Err(NorthwardError::ConfigurationError {
+            message: "OPC UA certificate DER has trailing data".into(),
+        });
+    }
+    X509::from_der(der).map_err(|error| NorthwardError::ConfigurationError {
+        message: format!("OPC UA certificate DER is invalid: {error}"),
+    })
 }
 
 /// Emit a single `INFO`-level log line summarising the live certificate, so
@@ -718,10 +839,36 @@ fn inspect_and_emit(pki_dir: &Path, application_uri: &str, warn_days: u32, app_i
             return;
         }
     };
-    let days_to_expiry = (not_after - Utc::now()).num_days();
+    let not_before = match cert.not_before() {
+        Ok(time) => time,
+        Err(error) => {
+            error!(
+                target: log_fields::TARGET_PLUGIN,
+                source = log_fields::SOURCE_PLUGIN,
+                plugin_type = "opcua-server",
+                app_id,
+                %error,
+                "OPC UA Server expiry monitor: not_before unreadable"
+            );
+            return;
+        }
+    };
+    let now = Utc::now();
+    let days_to_expiry = days_until_expiry(not_after, now);
     let thumbprint = cert.thumbprint().as_hex_string();
 
-    if days_to_expiry < 0 {
+    if now < not_before {
+        error!(
+            target: log_fields::TARGET_PLUGIN,
+            source = log_fields::SOURCE_PLUGIN,
+            plugin_type = "opcua-server",
+            app_id,
+            application_uri = %application_uri,
+            thumbprint = %thumbprint,
+            %not_before,
+            "OPC UA Server certificate is not yet valid; operator attention required"
+        );
+    } else if now >= not_after {
         error!(
             target: log_fields::TARGET_PLUGIN,
             source = log_fields::SOURCE_PLUGIN,
@@ -732,7 +879,7 @@ fn inspect_and_emit(pki_dir: &Path, application_uri: &str, warn_days: u32, app_i
             not_after = %not_after,
             days_to_expiry,
             "OPC UA Server certificate has EXPIRED; \
-             auto-regeneration will fire on next plugin restart"
+             operator renewal is required"
         );
     } else if days_to_expiry <= CERT_CRITICAL_EXPIRY_DAYS {
         error!(
@@ -745,7 +892,7 @@ fn inspect_and_emit(pki_dir: &Path, application_uri: &str, warn_days: u32, app_i
             not_after = %not_after,
             days_to_expiry,
             "OPC UA Server certificate critically close to expiry; \
-             restart the plugin to trigger auto-regeneration"
+             operator renewal is required before it expires"
         );
     } else if days_to_expiry <= warn_days as i64 {
         warn!(
@@ -766,8 +913,10 @@ fn inspect_and_emit(pki_dir: &Path, application_uri: &str, warn_days: u32, app_i
 mod tests {
     use super::*;
     use crate::protocol::parse_advertised_endpoint;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -876,7 +1025,7 @@ mod tests {
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        let decision = reconcile(&dir, &intent, 30).unwrap();
+        let decision = reconcile(&dir, &intent).unwrap();
         assert!(matches!(decision, ReconcileDecision::GenerateFirst));
     }
 
@@ -888,8 +1037,28 @@ mod tests {
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
         let _ = generate_and_persist(&dir, "ng-gateway-test", TEST_PRODUCT_URI, &intent).unwrap();
-        let decision = reconcile(&dir, &intent, 30).unwrap();
+        let decision = reconcile(&dir, &intent).unwrap();
         assert!(matches!(decision, ReconcileDecision::KeepExisting { .. }));
+    }
+
+    #[test]
+    fn on_disk_certificate_rejects_trailing_data_and_oversized_files(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("invalid-der");
+        let intent = CertIntent::new(
+            "urn:ng:opcua-server",
+            &[endpoint("opc.tcp://gateway.local:4840/")],
+        );
+        generate_and_persist(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent)?;
+        let cert_path = dir.join(CERT_REL_PATH);
+        let mut bytes = fs::read(&cert_path)?;
+        bytes.extend_from_slice(b"trailing-data");
+        fs::write(&cert_path, bytes)?;
+        assert!(load_cert(&dir).is_err());
+
+        fs::write(&cert_path, vec![0; MAX_DER_BYTES + 1])?;
+        assert!(load_cert(&dir).is_err());
+        Ok(())
     }
 
     #[test]
@@ -904,38 +1073,51 @@ mod tests {
             "urn:ng:opcua-server:v2", // application_uri changed -> drift
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        let decision = reconcile(&dir, &intent_b, 30).unwrap();
-        assert!(matches!(
-            decision,
-            ReconcileDecision::RegenerateForDrift { .. }
-        ));
+        assert!(reconcile(&dir, &intent_b).is_err());
+        assert!(dir.join(CERT_REL_PATH).exists());
     }
 
     #[test]
-    fn archive_existing_is_idempotent_when_no_files() {
-        let dir = temp_dir("archive-empty");
-        archive_existing(&dir, "no-op").unwrap();
-    }
-
-    #[test]
-    fn archive_existing_moves_cert_and_pkey() {
-        let dir = temp_dir("archive-move");
+    fn restart_never_rotates_a_customer_trusted_identity_on_warning_or_partial_disk_state(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("stable-identity");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        generate_and_persist(&dir, "ng-gateway-test", TEST_PRODUCT_URI, &intent).unwrap();
-        archive_existing(&dir, "test reason").unwrap();
-        assert!(!dir.join(CERT_REL_PATH).exists());
-        assert!(!dir.join(PKEY_REL_PATH).exists());
-        // archive subdir should exist with cert.der inside
-        let archive_root = dir.join(ARCHIVE_REL_DIR);
-        let entries: Vec<_> = fs::read_dir(&archive_root).unwrap().collect();
-        assert_eq!(entries.len(), 1);
-        let archive_sub = entries.into_iter().next().unwrap().unwrap().path();
-        assert!(archive_sub.join("cert.der").exists());
-        assert!(archive_sub.join("private.pem").exists());
-        assert!(archive_sub.join("reason.txt").exists());
+        let first = prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 366, 1)?;
+        let original = fs::read(dir.join(CERT_REL_PATH))?;
+        let restarted = prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 366, 1)?;
+        assert_eq!(first.thumbprint_hex, restarted.thumbprint_hex);
+        assert_eq!(original, fs::read(dir.join(CERT_REL_PATH))?);
+
+        fs::remove_file(dir.join(PKEY_REL_PATH))?;
+        assert!(prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 30, 1).is_err());
+        assert_eq!(original, fs::read(dir.join(CERT_REL_PATH))?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_private_key_and_store_are_owner_only() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("private-permissions");
+        let intent = CertIntent::new(
+            "urn:ng:opcua-server",
+            &[endpoint("opc.tcp://gateway.local:4840/")],
+        );
+        prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 30, 1)?;
+        assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(dir.join("private"))?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(dir.join(PKEY_REL_PATH))?.permissions().mode() & 0o777,
+            0o600
+        );
+        Ok(())
     }
 
     #[test]
@@ -958,5 +1140,64 @@ mod tests {
         assert!(summary.san_ips.contains(&"127.0.0.1".to_string()));
         assert!(summary.san_ips.contains(&"::1".to_string()));
         assert!(!summary.thumbprint_hex.is_empty());
+
+        let wrong_intent = CertIntent::new(
+            "urn:ng:opcua-server",
+            &[endpoint("opc.tcp://unlisted.example:4840/")],
+        );
+        assert!(CertSummary::build(&cert, &wrong_intent, 30).is_err());
+    }
+
+    #[test]
+    fn expiry_under_one_day_ago_is_already_expired() {
+        let now = Utc::now();
+        assert_eq!(
+            days_until_expiry(now - chrono::Duration::seconds(1), now),
+            -1
+        );
+        assert_eq!(days_until_expiry(now + chrono::Duration::hours(1), now), 0);
+        assert_eq!(
+            health_at(
+                now + chrono::Duration::hours(1),
+                now + chrono::Duration::days(2),
+                now,
+                30
+            )
+            .1,
+            "not_yet_valid"
+        );
+        assert_eq!(
+            health_at(
+                now - chrono::Duration::days(2),
+                now - chrono::Duration::seconds(1),
+                now,
+                30
+            )
+            .1,
+            "expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_export_matches_active_certificate_and_rejects_disk_replacement(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("public-export");
+        let intent = CertIntent::new(
+            "urn:ng:opcua-server",
+            &[endpoint("opc.tcp://gateway.local:4840/")],
+        );
+        let summary = prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 30, 1)?;
+        let exported = read_public_certificate(&dir, &summary, &intent, 30).await?;
+        let der = base64::engine::general_purpose::STANDARD.decode(exported.der_base64)?;
+        assert_eq!(der, fs::read(dir.join(CERT_REL_PATH))?);
+        assert_eq!(exported.sha256_hex, hex::encode(Sha256::digest(&der)));
+        assert_eq!(exported.summary.thumbprint_hex, summary.thumbprint_hex);
+        assert!(!String::from_utf8_lossy(&der).contains("PRIVATE KEY"));
+
+        fs::write(dir.join(CERT_REL_PATH), b"replaced outside the owner")?;
+        assert!(read_public_certificate(&dir, &summary, &intent, 30)
+            .await
+            .is_err());
+        Ok(())
     }
 }

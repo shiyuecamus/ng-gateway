@@ -1,7 +1,10 @@
 use crate::types::{Dnp3CommandType, Dnp3PointGroup};
 use ng_gateway_sdk::{
-    ui_text, DriverSchemas, EnumItem, Field, Group, Node, Operator, RuleValue, Rules, UiDataType,
-    UiProps, Union, UnionCase, When, WhenEffect,
+    ui_schema::{
+        DriverSchemas, EnumItem, Field, Group, Node, Operator, RuleValue, Rules, UiDataType,
+        UiProps, Union, UnionCase, When, WhenEffect,
+    },
+    ui_text,
 };
 use serde_json::json;
 
@@ -407,9 +410,10 @@ fn build_channel_nodes() -> Vec<Node> {
                     }),
                     rules: Some(Rules {
                         min: Some(RuleValue::WithMessage {
-                            value: 100.0,
-                            message: Some(ui_text!(en = "Min 100", zh = "最小为 100")),
+                            value: 1.0,
+                            message: Some(ui_text!(en = "Min 1 ms", zh = "最小为 1 毫秒")),
                         }),
+                        max: Some(RuleValue::Value(3_600_000.0)),
                         ..Default::default()
                     }),
                     when: None,
@@ -433,8 +437,8 @@ fn build_channel_nodes() -> Vec<Node> {
                             )),
                         }),
                         min: Some(RuleValue::WithMessage {
-                            value: 100.0,
-                            message: Some(ui_text!(en = "Min 100 ms", zh = "最小值 100 毫秒")),
+                            value: 1.0,
+                            message: Some(ui_text!(en = "Min 1 ms", zh = "最小值 1 毫秒")),
                         }),
                         ..Default::default()
                     }),
@@ -459,14 +463,36 @@ fn build_channel_nodes() -> Vec<Node> {
                             )),
                         }),
                         min: Some(RuleValue::WithMessage {
-                            value: 0.0,
-                            message: Some(ui_text!(en = "Must be >= 0", zh = "必须大于等于 0")),
+                            value: 1.0,
+                            message: Some(ui_text!(en = "Must be positive", zh = "必须大于 0")),
                         }),
                         ..Default::default()
                     }),
                     when: None,
                 })),
             ],
+        }),
+        Node::Group(Group {
+            id: "dnp3-capacity".into(),
+            label: ui_text!(en = "Response capacity", zh = "响应容量"),
+            description: Some(ui_text!(
+                en = "Whole fragments are admitted before confirmation. Projected bytes reserve the shared host ingress budget.",
+                zh = "完整片段接收后才确认；投影字节从宿主共享入站预算预留。"
+            )),
+            collapsible: true,
+            order: Some(20),
+            children: [
+                ("maxPoints", 4096, ui_text!(en = "Configured point projections", zh = "配置点投影上限")),
+                ("maxReadFragments", 64, ui_text!(en = "Fragments per read", zh = "单次读取片段上限")),
+                ("maxReadBytes", 1_048_576, ui_text!(en = "Application bytes per read", zh = "单次读取应用字节上限")),
+                ("maxFragmentObjects", 16384, ui_text!(en = "Native objects per fragment", zh = "单片段原生对象上限")),
+                ("maxFragmentBytes", 4_194_304, ui_text!(en = "Projected bytes per fragment", zh = "单片段投影字节上限")),
+            ].into_iter().map(|(path, default, label)| Node::Field(Box::new(Field {
+                path: path.into(), label, data_type: UiDataType::Integer,
+                default_value: Some(json!(default)), order: None, ui: None,
+                rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }),
+                when: None,
+            }))).collect(),
         }),
     ]
 }
@@ -545,6 +571,41 @@ fn build_point_nodes() -> Vec<Node> {
                 ..Default::default()
             }),
             when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "controlMode".into(),
+            label: ui_text!(en = "Output Control Mode", zh = "输出控制模式"),
+            data_type: UiDataType::Enum {
+                items: vec![
+                    EnumItem {
+                        key: json!("selectBeforeOperate"),
+                        label: ui_text!(en = "Select Before Operate", zh = "选择后执行"),
+                    },
+                    EnumItem {
+                        key: json!("directOperate"),
+                        label: ui_text!(en = "Direct Operate", zh = "直接执行"),
+                    },
+                ],
+            },
+            default_value: None,
+            order: Some(3),
+            ui: Some(UiProps {
+                help: Some(ui_text!(
+                    en = "Required when this output point is writable; leave empty for a read-only status point",
+                    zh = "可写输出点必须选择；只读状态点留空"
+                )),
+                ..Default::default()
+            }),
+            rules: None,
+            when: Some(vec![When {
+                target: "group".into(),
+                operator: Operator::In,
+                value: json!([
+                    Dnp3PointGroup::BinaryOutput as u8,
+                    Dnp3PointGroup::AnalogOutput as u8
+                ]),
+                effect: WhenEffect::If,
+            }]),
         })),
         // CROB modeling knobs for BinaryOutput points
         Node::Field(Box::new(Field {
@@ -695,13 +756,51 @@ fn build_action_nodes() -> Vec<Node> {
             }),
             when: None,
         })),
+        Node::Field(Box::new(Field {
+            path: "controlMode".into(),
+            label: ui_text!(en = "Output Control Mode", zh = "输出控制模式"),
+            data_type: UiDataType::Enum {
+                items: vec![
+                    EnumItem {
+                        key: json!("selectBeforeOperate"),
+                        label: ui_text!(en = "Select Before Operate", zh = "选择后执行"),
+                    },
+                    EnumItem {
+                        key: json!("directOperate"),
+                        label: ui_text!(en = "Direct Operate", zh = "直接执行"),
+                    },
+                ],
+            },
+            default_value: None,
+            order: Some(3),
+            ui: None,
+            rules: Some(Rules {
+                required: Some(RuleValue::WithMessage {
+                    value: true,
+                    message: Some(ui_text!(
+                        en = "Select the native control procedure",
+                        zh = "请选择原生控制流程"
+                    )),
+                }),
+                ..Default::default()
+            }),
+            when: Some(vec![When {
+                target: "group".into(),
+                operator: Operator::In,
+                value: json!([
+                    Dnp3CommandType::CROB as u8,
+                    Dnp3CommandType::AnalogOutputCommand as u8
+                ]),
+                effect: WhenEffect::If,
+            }]),
+        })),
         // CROB tuning knobs (per input parameter)
         Node::Field(Box::new(Field {
             path: "crobCount".into(),
             label: ui_text!(en = "CROB Count", zh = "CROB 次数(count)"),
             data_type: UiDataType::Integer,
             default_value: Some(json!(1)),
-            order: Some(3),
+            order: Some(4),
             ui: Some(UiProps {
                 placeholder: Some(ui_text!(en = "Default 1", zh = "默认 1")),
                 ..Default::default()
@@ -729,7 +828,7 @@ fn build_action_nodes() -> Vec<Node> {
             label: ui_text!(en = "CROB On Time (ms)", zh = "CROB OnTime(ms)"),
             data_type: UiDataType::Integer,
             default_value: Some(json!(0)),
-            order: Some(4),
+            order: Some(5),
             ui: Some(UiProps {
                 placeholder: Some(ui_text!(en = "Default 0", zh = "默认 0")),
                 ..Default::default()
@@ -757,7 +856,7 @@ fn build_action_nodes() -> Vec<Node> {
             label: ui_text!(en = "CROB Off Time (ms)", zh = "CROB OffTime(ms)"),
             data_type: UiDataType::Integer,
             default_value: Some(json!(0)),
-            order: Some(5),
+            order: Some(6),
             ui: Some(UiProps {
                 placeholder: Some(ui_text!(en = "Default 0", zh = "默认 0")),
                 ..Default::default()

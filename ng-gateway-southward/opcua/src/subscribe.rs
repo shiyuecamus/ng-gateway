@@ -1,775 +1,349 @@
+//! Attempt-scoped subscription admission over one immutable namespace snapshot.
+
 use super::capacity::SubscriptionCapacity;
 use crate::types::{MonitoredItemFailureKind, PointSnapshot};
-use arc_swap::ArcSwap;
-use chrono::{DateTime, Utc};
+use crate::value_codec::{NativeValue, OpcUaCodec};
+use chrono::Utc;
 use ng_gateway_sdk::{
-    AttributeData, DataPointType, NorthwardData, NorthwardPublisher, PointValue, Status,
-    TelemetryData,
+    error::{DriverError, DriverResult},
+    ingress::{IngressGeneration, SampleIngress},
+    northward::{
+        model::{AttributeData, TelemetryData},
+        NorthwardData,
+    },
+    southward::{
+        types::{DataPointType, Status},
+        RuntimePoint,
+    },
+    supervision::protocol::ReconnectHandle,
 };
 use opcua::{
-    client::{MonitoredItem, Session, SubscriptionCallbacks},
+    client::{
+        services::{CreateMonitoredItems, CreateSubscription},
+        MonitoredItem, Session, SubscriptionCallbacks,
+    },
     types::{
         enums::MonitoringMode, DataValue, MonitoredItemCreateRequest, MonitoringParameters, NodeId,
         ReadValueId, TimestampsToReturn,
     },
 };
-use std::{collections::HashMap, sync::Arc, time::Duration as StdDuration};
-use tokio::sync::mpsc::{self};
-use tokio_util::sync::CancellationToken;
+use std::{sync::Arc, time::Instant};
 
-/// Server-side monitored item info
-#[allow(unused)]
-#[derive(Debug, Clone)]
-struct MonitoredItemInfo {
-    /// Identifier of the monitored item on the server side
-    monitored_item_id: u32,
-    /// Client handle used when creating the monitored item
-    client_handle: u32,
-    /// Revised sampling interval in milliseconds
-    revised_sampling_ms: u64,
-    /// Revised queue size negotiated with the server
-    revised_queue_size: u32,
-    /// Node id this monitored item is bound to
-    node_id: NodeId,
+/// A complete set of unique physical nodes; limits never truncate engineering intent.
+pub(super) struct SubscriptionPlan<'a> {
+    /// One address for every physical node; logical aliases remain in the snapshot.
+    nodes: Vec<&'a NodeId>,
+    /// Maximum physical nodes assigned to each native subscription.
+    per_subscription: usize,
+    /// Maximum operations in each native CreateMonitoredItems request.
+    per_call: usize,
 }
 
-/// Subscription manager commands
-pub(super) enum SubscriptionCommand {
-    /// A new connected session arrived
-    NewSession {
-        /// Connected OPC UA session
-        session: Arc<Session>,
-        /// Server subscription capacity probed by the driver
-        capacity: SubscriptionCapacity,
-    },
-    /// Create monitored items for nodes
-    CreateNodes(Vec<NodeId>),
-    /// Delete monitored items for nodes
-    DeleteNodes(Vec<NodeId>),
+/// One immutable native publication source, shared by every subscription in an
+/// attempt. Failure fences the captured generation before requesting a rebuild.
+struct CallbackSource {
+    /// Host admission owner; callbacks cannot substitute a newer generation.
+    ingress: Arc<dyn SampleIngress>,
+    /// Generation captured before the first native item request.
+    generation: IngressGeneration,
+    /// Exact association-local identities and all logical projections.
+    snapshot: Arc<PointSnapshot>,
+    /// Bounded, nonblocking signal to the attempt's SDK supervisor.
+    reconnect: ReconnectHandle,
 }
 
-/// State for a single OPC UA subscription on the server.
-///
-/// A session may host multiple subscriptions. Each subscription owns a
-/// distinct set of monitored items identified by `node_id`.
-#[derive(Debug, Clone, Default)]
-struct SubscriptionState {
-    /// Server-side subscription id
-    id: u32,
-    /// Mapping from node id to monitored item metadata for this subscription
-    items: HashMap<NodeId, MonitoredItemInfo>,
+impl CallbackSource {
+    /// Withdraw known lost state immediately, then rebuild a full latest-value
+    /// baseline. Failed withdrawal retains the original SDK shutdown obligation.
+    fn recover(&self, reason: &'static str) {
+        if self.ingress.generation().ok() != Some(self.generation) {
+            return;
+        }
+        if let Err(error) = self.ingress.retire_generation(self.generation) {
+            tracing::error!(%error, "OPC UA source withdrawal is unconfirmed");
+        }
+        self.reconnect.try_request_reconnect(reason);
+    }
 }
 
-/// Actor that owns all subscription-related state and reacts to `SubscriptionCommand`s.
-///
-/// A single actor instance is created per OPC UA session manager and lives until
-/// the cancellation token is triggered or the command channel is closed.
-pub(super) struct SubscriptionActor {
-    /// Command receiver
-    rx: mpsc::Receiver<SubscriptionCommand>,
-    /// Cancellation token shared with the driver / supervisor
-    cancel: CancellationToken,
-    /// Northward publisher used by subscription callbacks
-    publisher: Arc<dyn NorthwardPublisher>,
-    /// Shared point snapshot used by callbacks and planning logic
-    snapshot: Arc<ArcSwap<PointSnapshot>>,
-    /// Batch size for monitored item creation
-    batch_size: usize,
-
-    /// Current active OPC UA session, if any
-    session: Option<Arc<Session>>,
-    /// Current subscriptions created on the server
-    subscriptions: Vec<SubscriptionState>,
-    /// Monotonically increasing client handle used for monitored items
-    next_handle: u32,
-    /// Cached server capacity limits
-    capacity: SubscriptionCapacity,
-}
-
-impl SubscriptionActor {
-    /// Main event loop that processes subscription commands until cancellation or channel close.
-    pub(super) async fn run(mut self) {
-        loop {
-            tokio::select! {
-                _ = self.cancel.cancelled() => {
-                    return;
-                }
-                maybe_cmd = self.rx.recv() => {
-                    let Some(cmd) = maybe_cmd else { return; };
-                    match cmd {
-                        SubscriptionCommand::NewSession { session, capacity } => {
-                            self.handle_new_session(session, capacity).await;
-                        }
-                        SubscriptionCommand::CreateNodes(nodes) => {
-                            self.handle_create_nodes(nodes).await;
-                        }
-                        SubscriptionCommand::DeleteNodes(nodes) => {
-                            self.handle_delete_nodes(nodes).await;
-                        }
-                    }
+impl<'a> SubscriptionPlan<'a> {
+    /// Check the entire topology before creating any remote subscription.
+    pub(super) fn new(
+        snapshot: &'a PointSnapshot,
+        capacity: &SubscriptionCapacity,
+        configured_batch: usize,
+    ) -> DriverResult<Self> {
+        let count = snapshot.node_to_meta.len();
+        if let Some(limit) = capacity.max_monitored_items {
+            if count > limit as usize {
+                return Err(DriverError::ConfigurationError(format!(
+                    "OPC UA requires {count} monitored items, exceeding MaxMonitoredItems {limit}",
+                )));
+            }
+        }
+        let per_subscription = capacity
+            .max_monitored_items_per_subscription
+            .filter(|value| *value > 0)
+            .map(|value| value as usize)
+            .unwrap_or(count.max(1));
+        let subscriptions = count.div_ceil(per_subscription);
+        for (name, limit) in [
+            (
+                "MaxSubscriptionsPerSession",
+                capacity.max_subscriptions_per_session,
+            ),
+            ("MaxSubscriptions", capacity.max_subscriptions),
+        ] {
+            if let Some(limit) = limit {
+                if subscriptions > limit as usize {
+                    return Err(DriverError::ConfigurationError(format!(
+                        "OPC UA requires {subscriptions} subscriptions, exceeding {name} {limit}",
+                    )));
                 }
             }
         }
+        let per_call = capacity
+            .max_monitored_items_per_call
+            .filter(|limit| *limit > 0)
+            .map_or(configured_batch.max(1), |limit| {
+                configured_batch.max(1).min(limit as usize)
+            });
+        let nodes = snapshot.node_to_meta.keys().collect();
+        Ok(Self {
+            nodes,
+            per_subscription,
+            per_call,
+        })
     }
 
-    /// Handle a new connected session: read capacity and rebuild subscriptions.
-    async fn handle_new_session(&mut self, session: Arc<Session>, capacity: SubscriptionCapacity) {
-        self.session = Some(Arc::clone(&session));
-        // Use server-side capacity probed by the driver (best-effort).
-        self.capacity = capacity;
-
-        if let Err(e) = self.rebuild_subscriptions_for_session(&session).await {
-            tracing::error!(
-                error = %e,
-                "Failed to rebuild OPC UA subscriptions for session"
-            );
-        }
-    }
-
-    /// Handle runtime node creation requests from deltas.
-    async fn handle_create_nodes(&mut self, nodes: Vec<NodeId>) {
-        let Some(session_arc) = &self.session else {
-            tracing::debug!(
-                node_count = nodes.len(),
-                "CreateNodes command deferred: session not available"
-            );
-            return;
-        };
-        // Clone the session Arc so we can use &mut self freely below without
-        // holding an immutable borrow of `self.session`.
-        let session = Arc::clone(session_arc);
-
-        // If there are no active subscriptions yet but we already have a session,
-        // rebuild subscriptions from the latest snapshot, which now includes the
-        // newly added points. This ensures that newly imported points are picked
-        // up immediately without waiting for a reconnect.
-        if self.subscriptions.is_empty() {
-            if let Err(e) = self.rebuild_subscriptions_for_session(&session).await {
-                tracing::error!(
-                    error = %e,
-                    "Failed to rebuild OPC UA subscriptions for CreateNodes"
-                );
-            }
-            return;
-        }
-
-        if let Err(e) = self.add_nodes_to_subscriptions(&session, nodes).await {
-            tracing::error!(
-                error = %e,
-                "Failed to add nodes to OPC UA subscriptions"
-            );
-        }
-    }
-
-    /// Handle runtime node deletion requests from deltas.
-    async fn handle_delete_nodes(&mut self, nodes: Vec<NodeId>) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        if self.subscriptions.is_empty() {
-            return;
-        }
-
-        // Group monitored item ids to delete by subscription id.
-        let mut per_sub_ids: HashMap<u32, Vec<u32>> = HashMap::new();
-        for node in nodes.into_iter() {
-            for sub in self.subscriptions.iter_mut() {
-                if let Some(mi) = sub.items.remove(&node) {
-                    per_sub_ids
-                        .entry(sub.id)
-                        .or_default()
-                        .push(mi.monitored_item_id);
-                    break;
-                }
-            }
-        }
-
-        // Delete monitored items from server
-        for (sid, ids) in per_sub_ids.iter() {
-            if ids.is_empty() {
-                continue;
-            }
-            if let Err(e) = session.delete_monitored_items(*sid, ids).await {
-                tracing::warn!(
-                    subscription_id = sid,
-                    error = %e,
-                    "Failed to delete OPC UA monitored items"
-                );
-            }
-        }
-
-        // Clean up empty subscriptions to avoid resource leaks and capacity waste
-        let empty_sub_ids: Vec<u32> = self
-            .subscriptions
-            .iter()
-            .filter(|sub| sub.items.is_empty())
-            .map(|sub| sub.id)
-            .collect();
-
-        if !empty_sub_ids.is_empty() {
-            for sid in empty_sub_ids.iter() {
-                if let Err(e) = session.delete_subscription(*sid).await {
-                    tracing::warn!(
-                        subscription_id = sid,
-                        error = %e,
-                        "Failed to delete empty OPC UA subscription"
-                    );
-                } else {
-                    tracing::info!(subscription_id = sid, "Empty OPC UA subscription deleted");
-                }
-            }
-
-            // Remove deleted subscriptions from local state
-            self.subscriptions
-                .retain(|sub| !empty_sub_ids.contains(&sub.id));
-        }
-    }
-
-    /// Rebuild all subscriptions for a session based on the current snapshot and capacity.
-    ///
-    /// This function:
-    /// - Computes the full set of enabled nodes from the snapshot.
-    /// - Applies total monitored items limit from capacity if available.
-    /// - Shards nodes across multiple subscriptions based on
-    ///   `max_monitored_items_per_subscription` and `max_subscriptions_per_session`.
-    /// - For each subscription, creates it on the server and registers its nodes using
-    ///   `register_nodes_chunked`.
-    async fn rebuild_subscriptions_for_session(
-        &mut self,
-        session: &Arc<Session>,
-    ) -> Result<(), String> {
-        self.subscriptions.clear();
-
-        let snap = self.snapshot.load();
-        let mut all_nodes = Vec::new();
-        for (dev_id, list) in snap.device_to_nodes.iter() {
-            let enabled = snap
-                .devices
-                .get(dev_id)
-                .map(|m| m.status == Status::Enabled)
-                .unwrap_or(false);
-            if enabled {
-                all_nodes.extend(list.iter().cloned());
-            }
-        }
-
-        if all_nodes.is_empty() {
-            tracing::info!("No enabled OPC UA nodes found in snapshot; no subscriptions created");
-            return Ok(());
-        }
-
-        // Apply total monitored items limit, if the server reports one.
-        if let Some(total_limit) = self.capacity.max_monitored_items {
-            if all_nodes.len() > total_limit as usize {
-                tracing::warn!(
-                    requested = all_nodes.len(),
-                    max_monitored_items_total = total_limit,
-                    "Total monitored items truncated to respect MaxMonitoredItems"
-                );
-                all_nodes.truncate(total_limit as usize);
-            }
-        }
-
-        // Determine per-subscription capacity. If the server does not report a
-        // per-subscription limit, we fall back to placing all nodes into a single
-        // subscription (which matches the previous behavior).
-        let per_sub_limit = match self.capacity.max_monitored_items_per_subscription {
-            Some(v) if v > 0 => v as usize,
-            _ => all_nodes.len().max(1),
-        };
-
-        let max_subs_per_session = self
-            .capacity
-            .max_subscriptions_per_session
-            .unwrap_or(u32::MAX) as usize;
-
-        let mut cursor = 0usize;
-        let total_nodes = all_nodes.len();
-        let mut created_sub_count = 0usize;
-
-        while cursor < total_nodes && self.subscriptions.len() < max_subs_per_session {
-            let end = (cursor + per_sub_limit).min(total_nodes);
-            let nodes_slice = &all_nodes[cursor..end];
-            if nodes_slice.is_empty() {
-                break;
-            }
-
-            let callbacks = make_callbacks(Arc::clone(&self.publisher), Arc::clone(&self.snapshot));
-            let res = session
-                .create_subscription(StdDuration::from_millis(500), 60, 20, 0, 0, true, callbacks)
-                .await;
-
-            let sid = match res {
-                Ok(sid) => sid,
-                Err(e) => {
-                    return Err(format!("Failed to create OPC UA subscription: {e}"));
-                }
-            };
-
-            tracing::info!(
-                subscription_id = sid,
-                node_count = nodes_slice.len(),
-                "OPC UA subscription created for sharded nodes"
-            );
-
-            let mut state = SubscriptionState {
-                id: sid,
-                items: HashMap::new(),
-            };
-
-            register_nodes_chunked(
-                session,
-                sid,
-                nodes_slice,
-                self.batch_size,
-                &mut state.items,
-                &mut self.next_handle,
-            )
-            .await;
-
-            tracing::info!(
-                subscription_id = sid,
-                registered_count = state.items.len(),
-                "OPC UA subscription nodes registered"
-            );
-
-            self.subscriptions.push(state);
-            created_sub_count += 1;
-            cursor = end;
-        }
-
-        if cursor < total_nodes {
-            tracing::warn!(
-                total_nodes,
-                assigned = cursor,
-                max_subscriptions_per_session = max_subs_per_session,
-                per_subscription_limit = per_sub_limit,
-                "Not all OPC UA nodes could be assigned to subscriptions due to server limits"
-            );
-        }
-
-        tracing::info!(
-            total_nodes,
-            created_subscriptions = created_sub_count,
-            "OPC UA subscriptions rebuilt for session"
-        );
-
-        Ok(())
-    }
-
-    /// Add nodes to existing subscriptions, creating additional subscriptions on demand
-    /// as long as capacity limits allow.
-    #[allow(clippy::too_many_arguments)]
-    async fn add_nodes_to_subscriptions(
-        &mut self,
-        session: &Arc<Session>,
-        nodes: Vec<NodeId>,
-    ) -> Result<(), String> {
-        if nodes.is_empty() {
-            return Ok(());
-        }
-
-        // Filter out nodes that are already subscribed in any subscription.
-        let mut pending = Vec::new();
-        'outer: for n in nodes.into_iter() {
-            for sub in self.subscriptions.iter() {
-                if sub.items.contains_key(&n) {
-                    continue 'outer;
-                }
-            }
-            pending.push(n);
-        }
-
-        if pending.is_empty() {
-            tracing::debug!("CreateNodes command ignored: all nodes already registered");
-            return Ok(());
-        }
-
-        let per_sub_limit_opt = self.capacity.max_monitored_items_per_subscription;
-        let max_subs_per_session = self
-            .capacity
-            .max_subscriptions_per_session
-            .unwrap_or(u32::MAX) as usize;
-
-        // Respect total monitored items limit if the server reports one.
-        if let Some(total_limit) = self.capacity.max_monitored_items {
-            let current_total: usize = self.subscriptions.iter().map(|s| s.items.len()).sum();
-            if current_total >= total_limit as usize {
-                tracing::warn!(
-                  current_total,
-                  max_monitored_items_total = total_limit,
-                  "CreateNodes ignored: total monitored items already at or above MaxMonitoredItems"
-              );
-                return Ok(());
-            }
-
-            let allowed_new = (total_limit as usize).saturating_sub(current_total);
-            if pending.len() > allowed_new {
-                tracing::warn!(
-                    requested = pending.len(),
-                    allowed_new,
-                    max_monitored_items_total = total_limit,
-                    "CreateNodes truncated to respect MaxMonitoredItems"
-                );
-                pending.truncate(allowed_new);
-            }
-        }
-
-        let mut cursor = 0usize;
-
-        // First, try to fill existing subscriptions up to their per-subscription limit.
-        if let Some(per_sub_limit) = per_sub_limit_opt {
-            let per_sub_limit = per_sub_limit as usize;
-            for sub in self.subscriptions.iter_mut() {
-                if cursor >= pending.len() {
-                    break;
-                }
-                let current = sub.items.len();
-                if current >= per_sub_limit {
-                    continue;
-                }
-                let remaining = per_sub_limit.saturating_sub(current);
-                let end = (cursor + remaining).min(pending.len());
-                let slice = &pending[cursor..end];
-                if slice.is_empty() {
-                    continue;
-                }
-
-                tracing::debug!(
-                    subscription_id = sub.id,
-                    node_count = slice.len(),
-                    "Registering additional OPC UA monitored items in existing subscription"
-                );
-                register_nodes_chunked(
-                    session,
-                    sub.id,
-                    slice,
-                    self.batch_size,
-                    &mut sub.items,
-                    &mut self.next_handle,
+    /// Retain native callbacks before item creation, because a legal first Publish
+    /// may precede its CreateMonitoredItems response. Any incomplete registration
+    /// fails this attempt; its exact native event-loop owner is subsequently joined.
+    pub(super) async fn install(
+        self,
+        session: &Session,
+        ingress: Arc<dyn SampleIngress>,
+        generation: IngressGeneration,
+        snapshot: Arc<PointSnapshot>,
+        deadline: Instant,
+        reconnect: ReconnectHandle,
+    ) -> DriverResult<()> {
+        let source = Arc::new(CallbackSource {
+            ingress,
+            generation,
+            snapshot,
+            reconnect,
+        });
+        for nodes in self.nodes.chunks(self.per_subscription) {
+            let callbacks = make_callbacks(Arc::clone(&source));
+            let sid = session
+                .create_subscription(
+                    CreateSubscription::new(session).deadline(deadline),
+                    Box::new(callbacks),
                 )
-                .await;
-                cursor = end;
-            }
-        } else if let Some(first) = self.subscriptions.first_mut() {
-            // No per-subscription limit reported; append everything to the first
-            // subscription, which matches the previous behavior.
-            let slice = &pending[cursor..];
-            tracing::debug!(
-              subscription_id = first.id,
-              node_count = slice.len(),
-              "Registering OPC UA monitored items in single subscription (no per-sub limit reported)"
-          );
-            register_nodes_chunked(
-                session,
-                first.id,
-                slice,
-                self.batch_size,
-                &mut first.items,
-                &mut self.next_handle,
-            )
-            .await;
-            cursor = pending.len();
-        }
-
-        // If there are still nodes left and the server reports a per-subscription limit,
-        // create new subscriptions as long as the per-session subscription limit allows.
-        if let Some(per_sub_limit) = per_sub_limit_opt {
-            let per_sub_limit = per_sub_limit as usize;
-            while cursor < pending.len() && self.subscriptions.len() < max_subs_per_session {
-                let end = (cursor + per_sub_limit).min(pending.len());
-                let slice = &pending[cursor..end];
-                if slice.is_empty() {
-                    break;
-                }
-
-                let callbacks =
-                    make_callbacks(Arc::clone(&self.publisher), Arc::clone(&self.snapshot));
-                let res = session
-                    .create_subscription(
-                        StdDuration::from_millis(500),
-                        60,
-                        20,
-                        0,
-                        0,
-                        true,
-                        callbacks,
+                .await
+                .map_err(|status| {
+                    DriverError::SessionError(
+                        format!("OPC UA CreateSubscription failed: {status}",),
                     )
-                    .await;
-
-                let sid = match res {
-                    Ok(sid) => sid,
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed to create OPC UA subscription for CreateNodes: {e}"
-                        ));
+                })?;
+            for chunk in nodes.chunks(self.per_call) {
+                let requests = chunk
+                    .iter()
+                    .map(|node| MonitoredItemCreateRequest {
+                        item_to_monitor: ReadValueId::new_value((*node).clone()),
+                        monitoring_mode: MonitoringMode::Reporting,
+                        requested_parameters: MonitoringParameters {
+                            // The native session assigns unique nonzero handles and
+                            // pre-registers them before polling the request writer.
+                            client_handle: 0,
+                            sampling_interval: 500.0,
+                            queue_size: 1,
+                            discard_oldest: true,
+                            ..Default::default()
+                        },
+                    })
+                    .collect();
+                let results = session
+                    .create_monitored_items(
+                        CreateMonitoredItems::new(sid, session)
+                            .items_to_create(requests)
+                            .timestamps_to_return(TimestampsToReturn::Both)
+                            .deadline(deadline),
+                    )
+                    .await
+                    .map_err(|status| {
+                        DriverError::SessionError(format!(
+                            "OPC UA CreateMonitoredItems failed for subscription {sid}: {status}",
+                        ))
+                    })?;
+                if results.len() != chunk.len() {
+                    return Err(DriverError::SessionError(
+                        "OPC UA CreateMonitoredItems returned an incomplete result set".into(),
+                    ));
+                }
+                for (node, created) in chunk.iter().zip(results) {
+                    let status = created.result.status_code;
+                    if !status.is_good() {
+                        let kind = MonitoredItemFailureKind::from(status);
+                        return Err(DriverError::SessionError(format!(
+                            "OPC UA monitored item {node} rejected: {status} ({:#010x}; {})",
+                            status.bits(),
+                            kind.as_str(),
+                        )));
                     }
-                };
-
-                tracing::info!(
-                    subscription_id = sid,
-                    node_count = slice.len(),
-                    "OPC UA subscription created for CreateNodes sharding"
-                );
-
-                let mut state = SubscriptionState {
-                    id: sid,
-                    items: HashMap::new(),
-                };
-
-                register_nodes_chunked(
-                    session,
-                    sid,
-                    slice,
-                    self.batch_size,
-                    &mut state.items,
-                    &mut self.next_handle,
-                )
-                .await;
-
-                tracing::info!(
-                    subscription_id = sid,
-                    registered_count = state.items.len(),
-                    "OPC UA subscription nodes registered for CreateNodes"
-                );
-
-                self.subscriptions.push(state);
-                cursor = end;
+                }
             }
         }
-
-        if cursor < pending.len() {
-            tracing::warn!(
-              remaining = pending.len() - cursor,
-              "Some OPC UA nodes from CreateNodes could not be assigned to subscriptions due to capacity or implementation limits"
-          );
-        }
-
         Ok(())
     }
 }
 
-/// Extract source timestamp from an OPC UA `DataValue`.
-///
-/// Fallback chain: `source_timestamp` -> `server_timestamp` -> `Utc::now()`.
-/// OPC UA `DateTime` wraps `chrono::DateTime<Utc>` so `as_chrono()` is zero-cost.
-#[inline]
-fn extract_timestamp(dv: &DataValue) -> DateTime<Utc> {
-    dv.source_timestamp
-        .as_ref()
-        .or(dv.server_timestamp.as_ref())
-        .map(|dt| dt.as_chrono())
-        .unwrap_or_else(Utc::now)
-}
-
-#[inline]
-fn make_callbacks(
-    publisher: Arc<dyn NorthwardPublisher>,
-    snapshot: Arc<ArcSwap<PointSnapshot>>,
-) -> SubscriptionCallbacks {
+fn make_callbacks(source: Arc<CallbackSource>) -> SubscriptionCallbacks {
+    let status_source = Arc::clone(&source);
     SubscriptionCallbacks::new(
-        |_status| {},
-        move |dv: DataValue, item: &MonitoredItem| {
-            if dv.status.as_ref().map(|s| s.is_bad()).unwrap_or(false) {
-                return;
+        move |notification| {
+            if !notification.status.is_good() {
+                tracing::warn!(
+                    status = notification.status.bits(),
+                    "OPC UA subscription lost its baseline"
+                );
+                status_source.recover("opcua subscription status failure");
             }
-            let Some(variant) = dv.value.as_ref() else {
+        },
+        move |dv: DataValue, item: &MonitoredItem| {
+            let ts = Utc::now();
+            let snap = &source.snapshot;
+            let node_id_ref = &item.item_to_monitor().node_id;
+            let Some(metas) = snap.node_to_meta.get(node_id_ref) else {
                 return;
             };
-            let ts = extract_timestamp(&dv);
-            let node_id_ref = &item.item_to_monitor().node_id;
-            let snap = snapshot.load();
-            if let Some(meta) = snap.node_to_meta.get(node_id_ref) {
-                if let Some(typed) = meta.coerce(variant) {
-                    if let Some(dev_meta) = snap.devices.get(&meta.device_id) {
-                        if dev_meta.status == Status::Enabled {
-                            let device_name = dev_meta.name.clone();
-                            let pv = PointValue {
-                                point_id: meta.point.id,
-                                point_key: Arc::<str>::from(meta.point.key.as_str()),
-                                value: typed,
-                                ts: Some(ts),
-                            };
-                            match meta.kind() {
-                                DataPointType::Telemetry => {
-                                    let data =
-                                        NorthwardData::Telemetry(TelemetryData::new_with_ts(
-                                            meta.device_id,
-                                            device_name,
-                                            ts,
-                                            vec![pv],
-                                        ));
-                                    let _ = publisher.try_publish(Arc::new(data));
-                                }
-                                DataPointType::Attribute => {
-                                    let data = NorthwardData::Attributes(
-                                        AttributeData::new_client_attributes_with_ts(
-                                            meta.device_id,
-                                            device_name,
-                                            ts,
-                                            vec![pv],
-                                        ),
-                                    );
-                                    let _ = publisher.try_publish(Arc::new(data));
-                                }
-                            }
-                        }
-                    } else {
-                        tracing::warn!(
-                            device_id = meta.device_id,
-                            node_id = ?node_id_ref,
-                            "Device metadata not found; dropping data"
-                        );
+            let native = dv.value.as_ref().map(NativeValue::try_from).transpose();
+            for meta in metas {
+                let Some(dev_meta) = snap.devices.get(&meta.device_id) else {
+                    continue;
+                };
+                if dev_meta.status != Status::Enabled {
+                    continue;
+                }
+                let value = match &native {
+                    Ok(Some(native)) => native
+                        .project(
+                            meta.point.wire_data_type(),
+                            meta.point.logical_data_type(),
+                            meta.point.transform(),
+                        )
+                        .map(Some),
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(DriverError::ValidationError(
+                        "OPC UA native value cannot be represented".into(),
+                    )),
+                };
+                let sample = OpcUaCodec::point_sample(
+                    meta.point.id,
+                    Arc::<str>::from(meta.point.key.as_str()),
+                    value,
+                    &dv,
+                    ts,
+                );
+                let data = match meta.point.r#type {
+                    DataPointType::Telemetry => {
+                        NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                            meta.device_id,
+                            dev_meta.name.clone(),
+                            ts,
+                            vec![sample],
+                        ))
                     }
+                    DataPointType::Attribute => {
+                        NorthwardData::Attributes(AttributeData::new_client_attributes_with_ts(
+                            meta.device_id,
+                            dev_meta.name.clone(),
+                            ts,
+                            vec![sample],
+                        ))
+                    }
+                };
+                if let Err(error) = source
+                    .ingress
+                    .accept(source.generation, std::slice::from_ref(&data))
+                {
+                    tracing::warn!(device_id = meta.device_id, error = %error, "OPC UA sample publication rejected");
+                    source.recover("opcua latest-state admission rejected");
+                    return;
                 }
             }
         },
-        |_e, _i| {},
+        |_, _| {},
     )
 }
 
-#[inline]
-fn build_reqs(nodes: &[NodeId], next_handle: &mut u32) -> Vec<MonitoredItemCreateRequest> {
-    nodes
-        .iter()
-        .cloned()
-        .map(|n| {
-            let item_to_monitor = ReadValueId::new_value(n);
-            let requested_parameters = MonitoringParameters {
-                client_handle: {
-                    let h = *next_handle;
-                    *next_handle = next_handle.saturating_add(1);
-                    h
-                },
-                sampling_interval: 500.0,
-                filter: Default::default(),
-                queue_size: 20,
-                discard_oldest: true,
-            };
-            MonitoredItemCreateRequest {
-                item_to_monitor,
-                monitoring_mode: MonitoringMode::Reporting,
-                requested_parameters,
-            }
-        })
-        .collect()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[inline]
-async fn register_nodes_chunked(
-    session: &Arc<Session>,
-    sid: u32,
-    nodes: &[NodeId],
-    batch_size: usize,
-    item_map: &mut HashMap<NodeId, MonitoredItemInfo>,
-    next_handle: &mut u32,
-) {
-    let chunk = batch_size.max(1);
-    let mut start = 0usize;
-    while start < nodes.len() {
-        let end = (start + chunk).min(nodes.len());
-        let reqs = build_reqs(&nodes[start..end], next_handle);
-        match session
-            .create_monitored_items(sid, TimestampsToReturn::Both, reqs)
-            .await
-        {
-            Ok(results) => {
-                // Defensive check: result length should match requested nodes length for this chunk.
-                if results.len() != (end - start) {
-                    tracing::error!(
-                        subscription_id = sid,
-                        expected = end - start,
-                        actual = results.len(),
-                        "OPC UA create_monitored_items returned mismatched result length"
-                    );
-                }
-
-                for (i, res) in results.into_iter().enumerate() {
-                    // Guard against out-of-bounds if server returned fewer results.
-                    let Some(node) = nodes.get(start + i).cloned() else {
-                        tracing::error!(
-                            subscription_id = sid,
-                            result_index = i,
-                            "OPC UA create_monitored_items result index out of range for nodes slice"
-                        );
-                        break;
-                    };
-
-                    let status = res.result.status_code;
-                    if !status.is_good() {
-                        let failure_kind: MonitoredItemFailureKind = status.into();
-
-                        // Per-item failure is logged with full context but will not be inserted
-                        // into the local item_map to keep it consistent with server state.
-                        tracing::warn!(
-                            subscription_id = sid,
-                            ?node,
-                            ?status,
-                            failure_kind = failure_kind.as_str(),
-                            "OPC UA monitored item creation failed for node"
-                        );
-                        continue;
-                    }
-
-                    item_map.insert(
-                        node.clone(),
-                        MonitoredItemInfo {
-                            monitored_item_id: res.result.monitored_item_id,
-                            client_handle: res.requested_parameters.client_handle,
-                            revised_sampling_ms: res
-                                .result
-                                .revised_sampling_interval
-                                .max(0.0)
-                                .floor() as u64,
-                            revised_queue_size: res.result.revised_queue_size,
-                            node_id: node,
-                        },
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::error!(
-                    subscription_id = sid,
-                    error = %e,
-                    "OPC UA create_monitored_items RPC failed for chunk"
-                );
-            }
+    /// Only unique native identities participate in this topology-only admission test.
+    fn snapshot() -> PointSnapshot {
+        PointSnapshot {
+            node_to_meta: [
+                (NodeId::new(2, "First"), Vec::new()),
+                (NodeId::new(2, "Second"), Vec::new()),
+                (NodeId::new(2, "Third"), Vec::new()),
+            ]
+            .into(),
+            ..PointSnapshot::default()
         }
-        start = end;
     }
-}
 
-/// SubscriptionManager owns the command channel and background task that manages
-/// the OPC UA subscription and its MonitoredItems according to runtime deltas.
-pub(super) struct SubscriptionManager {
-    tx: mpsc::Sender<SubscriptionCommand>,
-}
+    #[test]
+    fn insufficient_total_or_shard_capacity_never_truncates_the_topology() {
+        let snapshot = snapshot();
+        for capacity in [
+            SubscriptionCapacity {
+                max_monitored_items: Some(2),
+                ..Default::default()
+            },
+            SubscriptionCapacity {
+                max_monitored_items_per_subscription: Some(1),
+                max_subscriptions_per_session: Some(2),
+                ..Default::default()
+            },
+            SubscriptionCapacity {
+                max_monitored_items_per_subscription: Some(1),
+                max_subscriptions: Some(2),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                SubscriptionPlan::new(&snapshot, &capacity, 256),
+                Err(DriverError::ConfigurationError(_))
+            ));
+        }
+    }
 
-impl SubscriptionManager {
-    /// Create a new manager and spawn its background loop.
-    pub fn new_with_actor(
-        cancel: CancellationToken,
-        publisher: Arc<dyn NorthwardPublisher>,
-        snapshot: Arc<ArcSwap<PointSnapshot>>,
-        batch_size: usize,
-    ) -> (Self, SubscriptionActor) {
-        let (tx, rx) = mpsc::channel::<SubscriptionCommand>(1024);
-        let actor = SubscriptionActor {
-            rx,
-            cancel,
-            publisher,
-            snapshot,
-            batch_size,
-            session: None,
-            subscriptions: Vec::new(),
-            next_handle: 1,
-            capacity: SubscriptionCapacity::default(),
+    #[test]
+    fn all_unique_nodes_survive_sharding_and_the_native_operation_limit() -> DriverResult<()> {
+        let snapshot = snapshot();
+        let capacity = SubscriptionCapacity {
+            max_monitored_items: Some(3),
+            max_monitored_items_per_subscription: Some(2),
+            max_subscriptions_per_session: Some(2),
+            max_monitored_items_per_call: Some(1),
+            ..Default::default()
         };
-        (Self { tx }, actor)
-    }
-
-    /// Get a clone of the internal sender to send commands to the manager.
-    pub async fn send_command(&self, command: SubscriptionCommand) {
-        let _ = self.tx.send(command).await;
+        let plan = SubscriptionPlan::new(&snapshot, &capacity, 256)?;
+        assert_eq!(plan.nodes.len(), 3);
+        assert_eq!(
+            plan.nodes
+                .chunks(plan.per_subscription)
+                .map(<[_]>::len)
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert!(plan
+            .nodes
+            .chunks(plan.per_call)
+            .all(|chunk| chunk.len() == 1));
+        Ok(())
     }
 }

@@ -1,0 +1,573 @@
+use crate::{
+    handle::Dnp3Handle,
+    handler::Dnp3SoeHandler,
+    types::{Dnp3Channel, Dnp3Device, Dnp3Point, Dnp3PointGroup},
+};
+use dnp3::{
+    app::{
+        measurement::{AnalogInput, BinaryInput, Flags, Time},
+        ResponseHeader,
+    },
+    master::{HeaderInfo, ReadHandler, ReadType, TaskError},
+};
+use ng_gateway_sdk::{
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, PendingIngressBudget, PointPatch,
+        SampleIngress, TimedIngressReceipt,
+    },
+    northward::NorthwardData,
+    sample::{PointSample, QualityValidity},
+    southward::{
+        model::{ConnectionPolicy, SouthwardInitContext},
+        transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::observer::NoopObserverFactory,
+    transform::Transform,
+    value::NGValue,
+};
+use std::{
+    collections::HashMap,
+    error::Error,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+
+#[derive(Debug, Default)]
+struct Ingress {
+    data: Mutex<Vec<NorthwardData>>,
+    reject: AtomicBool,
+}
+impl SampleIngress for Ingress {
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
+        Ok(IngressGeneration {
+            config_epoch: 1,
+            session_epoch: 1,
+        })
+    }
+    fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+        Err(IngressError::RetirementUnconfirmed)
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        data: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
+        if self.reject.load(Ordering::Acquire) {
+            return Err(IngressError::ObsoleteGeneration);
+        }
+        self.data
+            .lock()
+            .expect("report test ingress")
+            .extend_from_slice(data);
+        Ok(IngressReceipt {
+            accepted_samples: data
+                .iter()
+                .map(|item| match item {
+                    NorthwardData::Telemetry(data) => data.values.len(),
+                    _ => 0,
+                })
+                .sum(),
+            changed_samples: 0,
+        })
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Instant,
+    ) -> Result<TimedIngressReceipt, IngressError> {
+        if self.reject.load(Ordering::Acquire) {
+            return Err(IngressError::ObsoleteGeneration);
+        }
+        let mut recorded = self.data.lock().map_err(|_| IngressError::Unavailable)?;
+        let admitted_at = Instant::now();
+        if admitted_at >= deadline {
+            return Err(IngressError::AdmissionExpired);
+        }
+        recorded.extend_from_slice(data);
+        Ok(TimedIngressReceipt {
+            receipt: IngressReceipt {
+                accepted_samples: data
+                    .iter()
+                    .map(|item| match item {
+                        NorthwardData::Telemetry(data) => data.values.len(),
+                        _ => 0,
+                    })
+                    .sum(),
+                changed_samples: 0,
+            },
+            admitted_at,
+        })
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
+    }
+}
+
+struct Fixture {
+    handler: Dnp3SoeHandler,
+    ingress: Arc<Ingress>,
+    staging: Arc<PendingIngressBudget>,
+}
+impl Fixture {
+    fn new(
+        group: Dnp3PointGroup,
+        data_type: DataType,
+        aliases: i32,
+        object_limit: usize,
+        byte_limit: usize,
+        host_bytes: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let channel = Arc::new(Dnp3Channel {
+            id: 1,
+            name: "report aliases".into(),
+            driver_id: 1,
+            collection_type: CollectionType::Report,
+            report_type: ReportType::Change,
+            period: None,
+            status: Status::Enabled,
+            connection_policy: ConnectionPolicy::default(),
+            config: serde_json::from_value(
+                serde_json::json!({"connection":{"type":"tcp","host":"127.0.0.1","port":1},"localAddr":2,"remoteAddr":1}),
+            )?,
+        });
+        let device: Arc<dyn RuntimeDevice> = Arc::new(Dnp3Device {
+            id: 1,
+            channel_id: 1,
+            device_name: "native outstation".into(),
+            device_type: "test".into(),
+            status: Status::Enabled,
+        });
+        let points = (1..=aliases)
+            .map(|id| {
+                Arc::new(Dnp3Point {
+                    id,
+                    device_id: 1,
+                    name: format!("p{id}"),
+                    key: format!("p{id}"),
+                    r#type: DataPointType::Telemetry,
+                    data_type,
+                    access_mode: AccessMode::Read,
+                    unit: None,
+                    min_value: None,
+                    max_value: None,
+                    transform: Transform::default(),
+                    group,
+                    index: 0,
+                    control_mode: None,
+                }) as Arc<dyn RuntimePoint>
+            })
+            .collect::<Vec<_>>();
+        let ingress = Arc::new(Ingress::default());
+        let ctx = SouthwardInitContext {
+            pending_ingress: Arc::new(PendingIngressBudget::new(host_bytes)),
+            prepared: None,
+            revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+            ethernet_captures: EthernetCaptureRegistry::new(1, 1024 * 1024)?,
+            devices: vec![device],
+            points_by_device: HashMap::from([(1, points)]),
+            runtime_channel: Arc::clone(&channel) as Arc<dyn RuntimeChannel>,
+            ingress: Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+            channel_id: 1,
+            transport_meter: Arc::new(NoopSouthwardTransportMeter),
+            observer_factory: Arc::new(NoopObserverFactory),
+        };
+        let points = Arc::new(crate::points::Points::from_context(&ctx, 4096)?);
+        let handle = Dnp3Handle::new(
+            channel,
+            Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+            points,
+        );
+        let handler = Dnp3SoeHandler::new(
+            Arc::clone(&handle.points),
+            Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+            ingress.generation()?,
+            Arc::clone(&ctx.pending_ingress),
+            object_limit,
+            byte_limit,
+        );
+        Ok(Self {
+            handler,
+            ingress,
+            staging: ctx.pending_ingress,
+        })
+    }
+    fn samples(&self) -> Result<Vec<PointSample>, Box<dyn Error>> {
+        let data = self
+            .ingress
+            .data
+            .lock()
+            .map_err(|_| "test ingress poisoned")?;
+        Ok(data
+            .iter()
+            .flat_map(|item| match item {
+                NorthwardData::Telemetry(data) => data.values.clone(),
+                _ => Vec::new(),
+            })
+            .collect())
+    }
+}
+fn response_header() -> ResponseHeader {
+    ResponseHeader {
+        control: dnp3::app::ControlField {
+            fir: true,
+            fin: true,
+            con: false,
+            uns: false,
+            seq: dnp3::app::Sequence::default(),
+        },
+        function: dnp3::app::ResponseFunction::Response,
+        iin: dnp3::app::Iin::default(),
+    }
+}
+fn binary_info(has_flags: bool) -> HeaderInfo {
+    HeaderInfo {
+        variation: dnp3::app::Variation::Group2Var1,
+        qualifier: dnp3::app::QualifierCode::CountAndPrefix16,
+        is_event: true,
+        has_flags,
+    }
+}
+
+#[tokio::test]
+async fn same_native_group_index_fans_out_to_all_aliases_with_one_original_reception_time(
+) -> Result<(), Box<dyn Error>> {
+    let Fixture {
+        mut handler,
+        ingress,
+        staging: _,
+    } = Fixture::new(
+        Dnp3PointGroup::BinaryInput,
+        DataType::Boolean,
+        2,
+        16384,
+        4 * 1024 * 1024,
+        8 * 1024 * 1024,
+    )?;
+    let header = ResponseHeader {
+        control: dnp3::app::ControlField {
+            fir: true,
+            fin: true,
+            con: false,
+            uns: false,
+            seq: dnp3::app::Sequence::default(),
+        },
+        function: dnp3::app::ResponseFunction::Response,
+        iin: dnp3::app::Iin::default(),
+    };
+    let _ = handler.begin_fragment(ReadType::SinglePoll, header);
+    let info = HeaderInfo {
+        variation: dnp3::app::Variation::Group2Var1,
+        qualifier: dnp3::app::QualifierCode::CountAndPrefix16,
+        is_event: true,
+        has_flags: true,
+    };
+    handler.handle_binary_input(
+        info,
+        &mut [(
+            BinaryInput::new(true, Flags::ONLINE, Time::synchronized(1234)),
+            0,
+        )]
+        .into_iter(),
+    );
+    let completed = handler.end_fragment(ReadType::SinglePoll, header, None);
+    completed.get().await?;
+    let data = ingress.data.lock().map_err(|_| "test ingress poisoned")?;
+    let values = match data.as_slice() {
+        [NorthwardData::Telemetry(data)] => &data.values,
+        _ => return Err("missing complete native fragment".into()),
+    };
+    assert_eq!(
+        values.len(),
+        2,
+        "one original wire address must retain every configured alias"
+    );
+    assert_eq!(values[0].received_time, values[1].received_time);
+    assert_eq!(values[0].source_time, values[1].source_time);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_events_in_one_fragment_keep_the_latest_complete_alias_state(
+) -> Result<(), Box<dyn Error>> {
+    let mut fixture = Fixture::new(
+        Dnp3PointGroup::BinaryInput,
+        DataType::Boolean,
+        2,
+        8,
+        4096,
+        8192,
+    )?;
+    let header = response_header();
+    fixture
+        .handler
+        .begin_fragment(ReadType::SinglePoll, header)
+        .get()
+        .await;
+    assert_eq!(fixture.staging.used_bytes(), 4096);
+    fixture.handler.handle_binary_input(
+        binary_info(true),
+        &mut [
+            (
+                BinaryInput::new(true, Flags::ONLINE, Time::synchronized(1234)),
+                0,
+            ),
+            (
+                BinaryInput::new(false, Flags::COMM_LOST, Time::unsynchronized(2345)),
+                0,
+            ),
+        ]
+        .into_iter(),
+    );
+    fixture
+        .handler
+        .end_fragment(ReadType::SinglePoll, header, None)
+        .get()
+        .await?;
+    assert_eq!(fixture.staging.used_bytes(), 0);
+    let samples = fixture.samples()?;
+    assert_eq!(samples.len(), 2);
+    for sample in &samples {
+        assert_eq!(sample.value, Some(NGValue::Boolean(false)));
+        assert_eq!(
+            sample.source_time.map(|time| time.timestamp_millis()),
+            Some(2345)
+        );
+        assert_eq!(sample.source_quality.validity, QualityValidity::Invalid);
+        let quality = sample
+            .time_quality
+            .as_ref()
+            .ok_or("missing native time quality")?;
+        assert_eq!(quality.validity, QualityValidity::Questionable);
+        assert_eq!(
+            quality.raw.as_ref().map(|raw| raw.bytes.as_ref()),
+            Some(&[0x29, 0x09, 0, 0, 0, 0][..])
+        );
+    }
+    assert_eq!(samples[0].received_time, samples[1].received_time);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fragment_cannot_commit_after_its_original_read_expires_or_is_cancelled(
+) -> Result<(), Box<dyn Error>> {
+    for cancel in [false, true] {
+        let mut fixture = Fixture::new(
+            Dnp3PointGroup::BinaryInput,
+            DataType::Boolean,
+            2,
+            8,
+            4096,
+            8192,
+        )?;
+        let token = tokio_util::sync::CancellationToken::new();
+        let context = dnp3::master::ReadContext::new(
+            Instant::now() + std::time::Duration::from_millis(if cancel { 1000 } else { 10 }),
+            token.clone(),
+        );
+        let header = response_header();
+        fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, header)
+            .get()
+            .await;
+        fixture.handler.handle_binary_input(
+            binary_info(true),
+            &mut [(
+                BinaryInput::new(true, Flags::ONLINE, Time::synchronized(1234)),
+                0,
+            )]
+            .into_iter(),
+        );
+        if cancel {
+            token.cancel();
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(matches!(
+            fixture
+                .handler
+                .end_fragment(ReadType::SinglePoll, header, Some(&context))
+                .get()
+                .await,
+            Err(TaskError::ReadInterrupted)
+        ));
+        assert!(fixture.samples()?.is_empty());
+        assert_eq!(fixture.staging.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn capacity_or_host_rejection_publishes_none_and_releases_the_exact_staging_lease(
+) -> Result<(), Box<dyn Error>> {
+    for (objects, bytes, host, reject) in [
+        (1, 4096, 8192, false),
+        (8, 1, 8192, false),
+        (8, 4096, 1, false),
+        (8, 4096, 8192, true),
+    ] {
+        let mut fixture = Fixture::new(
+            Dnp3PointGroup::BinaryInput,
+            DataType::Boolean,
+            2,
+            objects,
+            bytes,
+            host,
+        )?;
+        fixture.ingress.reject.store(reject, Ordering::Release);
+        let header = response_header();
+        fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, header)
+            .get()
+            .await;
+        fixture.handler.handle_binary_input(
+            binary_info(true),
+            &mut [
+                (
+                    BinaryInput::new(true, Flags::ONLINE, Time::synchronized(1234)),
+                    0,
+                ),
+                (
+                    BinaryInput::new(false, Flags::ONLINE, Time::synchronized(2345)),
+                    0,
+                ),
+            ]
+            .into_iter(),
+        );
+        assert!(matches!(
+            fixture
+                .handler
+                .end_fragment(ReadType::SinglePoll, header, None)
+                .get()
+                .await,
+            Err(TaskError::ReadAdmissionRejected)
+        ));
+        assert!(fixture.samples()?.is_empty());
+        assert_eq!(fixture.staging.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nonfinite_or_inexact_native_analog_rejects_the_whole_fragment_and_next_fragment_recovers(
+) -> Result<(), Box<dyn Error>> {
+    for (data_type, invalid) in [
+        (DataType::Float64, f64::NAN),
+        (DataType::Float64, f64::INFINITY),
+        (DataType::Int16, 1.5),
+        (DataType::Int16, 32768.0),
+        (DataType::Float32, 1.0e100),
+    ] {
+        let mut fixture = Fixture::new(Dnp3PointGroup::AnalogInput, data_type, 2, 8, 4096, 8192)?;
+        let header = response_header();
+        let info = HeaderInfo {
+            variation: dnp3::app::Variation::Group32Var8,
+            ..binary_info(true)
+        };
+        fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, header)
+            .get()
+            .await;
+        fixture.handler.handle_analog_input(
+            info,
+            &mut [
+                (
+                    AnalogInput::new(1.0, Flags::ONLINE, Time::synchronized(1234)),
+                    0,
+                ),
+                (
+                    AnalogInput::new(invalid, Flags::ONLINE, Time::synchronized(2345)),
+                    0,
+                ),
+            ]
+            .into_iter(),
+        );
+        assert!(matches!(
+            fixture
+                .handler
+                .end_fragment(ReadType::SinglePoll, header, None)
+                .get()
+                .await,
+            Err(TaskError::ReadAdmissionRejected)
+        ));
+        assert!(fixture.samples()?.is_empty());
+        assert_eq!(fixture.staging.used_bytes(), 0);
+        fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, header)
+            .get()
+            .await;
+        fixture.handler.handle_analog_input(
+            info,
+            &mut [(
+                AnalogInput::new(2.0, Flags::ONLINE, Time::synchronized(3456)),
+                0,
+            )]
+            .into_iter(),
+        );
+        fixture
+            .handler
+            .end_fragment(ReadType::SinglePoll, header, None)
+            .get()
+            .await?;
+        assert_eq!(fixture.samples()?.len(), 2);
+        assert_eq!(fixture.staging.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn octets_are_exact_binary_or_explicit_valid_utf8_and_have_no_synthetic_source_fields(
+) -> Result<(), Box<dyn Error>> {
+    for data_type in [DataType::Binary, DataType::String] {
+        let mut fixture = Fixture::new(Dnp3PointGroup::OctetString, data_type, 2, 8, 4096, 8192)?;
+        let header = response_header();
+        fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, header)
+            .get()
+            .await;
+        let values = [(&[0xff, 0x00][..], 0)];
+        let mut octets = values.iter().copied();
+        fixture
+            .handler
+            .handle_octet_string(binary_info(false), &mut octets);
+        let result = fixture
+            .handler
+            .end_fragment(ReadType::SinglePoll, header, None)
+            .get()
+            .await;
+        if data_type == DataType::String {
+            assert!(matches!(result, Err(TaskError::ReadAdmissionRejected)));
+            assert!(fixture.samples()?.is_empty());
+        } else {
+            result?;
+            let samples = fixture.samples()?;
+            assert_eq!(samples.len(), 2);
+            for sample in &samples {
+                assert_eq!(
+                    sample.value,
+                    Some(NGValue::Binary(bytes::Bytes::from_static(&[0xff, 0x00])))
+                );
+                assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
+                assert!(sample.source_quality.raw.is_none());
+                assert!(sample.source_time.is_none());
+                assert!(sample.time_quality.is_none());
+            }
+        }
+        assert_eq!(fixture.staging.used_bytes(), 0);
+    }
+    Ok(())
+}

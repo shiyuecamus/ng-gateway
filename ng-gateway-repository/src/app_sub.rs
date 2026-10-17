@@ -117,12 +117,14 @@ impl AppSubRepository {
     }
 
     /// Find northward subs by northward app ID
-    pub async fn find_by_app_id(app_id: i32) -> StorageResult<Option<AppSubModel>> {
-        let db = get_db_connection().await?;
+    pub async fn find_by_app_id<C: ConnectionTrait>(
+        db: &C,
+        app_id: i32,
+    ) -> StorageResult<Option<AppSubModel>> {
         Ok(AppSub::find()
             .filter(AppSubColumn::AppId.eq(app_id))
             .order_by_asc(AppSubColumn::Id)
-            .one(&db)
+            .one(db)
             .await?)
     }
 

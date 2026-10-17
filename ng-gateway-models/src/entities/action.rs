@@ -6,7 +6,7 @@ use crate::{
     enums::common::{DataType, EntityType},
 };
 use ng_gateway_macros::IntoActiveValue;
-use ng_gateway_sdk::{ActionModel, Transform};
+use ng_gateway_sdk::{southward::model::ActionModel, transform::Transform};
 use sea_orm::{entity::prelude::*, FromJsonQueryResult};
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +40,7 @@ impl From<Model> for ActionModel {
 #[derive(Clone, Debug, PartialEq, Serialize, IntoActiveValue, Deserialize, FromJsonQueryResult)]
 pub struct Parameters(pub Vec<Parameter>);
 
-impl From<Parameters> for Vec<ng_gateway_sdk::Parameter> {
+impl From<Parameters> for Vec<ng_gateway_sdk::southward::model::Parameter> {
     fn from(value: Parameters) -> Self {
         value.0.into_iter().map(|p| p.into()).collect()
     }
@@ -76,7 +76,7 @@ pub struct Parameter {
     pub driver_config: serde_json::Value,
 }
 
-impl From<Parameter> for ng_gateway_sdk::Parameter {
+impl From<Parameter> for ng_gateway_sdk::southward::model::Parameter {
     fn from(value: Parameter) -> Self {
         Self {
             name: value.name,

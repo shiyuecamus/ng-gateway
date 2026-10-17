@@ -1,18 +1,21 @@
 use crate::log::control::{self as log_control, LogControlSettings};
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::constants::{DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR};
-use ng_gateway_models::domain::prelude::{
-    ApplySystemSettingsResult, CollectorSettingsView, LoggingCleanupSettingsView,
-    LoggingControlSettingsView, LoggingFileOutputSettingsView, LoggingFileRetentionSettingsView,
-    LoggingFileRotationSettingsView, LoggingOutputFormat, LoggingOutputSettingsView,
-    LoggingRotationMode, LoggingTimeRotation, NorthwardSettingsView, PatchCollectorSettingsRequest,
-    PatchLoggingCleanupSettingsRequest, PatchLoggingControlSettingsRequest,
-    PatchLoggingOutputSettingsRequest, PatchNorthwardSettingsRequest, PatchRetryPolicyRequest,
-    PatchSouthwardSettingsRequest, RetryPolicySettingsView, RuntimeSettingKey, SettingField,
-    SettingValueSource, SouthwardSettingsView, SystemSettingsDomain, SystemSettingsImpact,
+use ng_gateway_models::{
+    constants::{DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR},
+    domain::prelude::{
+        ApplySystemSettingsResult, CollectorSettingsView, LoggingCleanupSettingsView,
+        LoggingControlSettingsView, LoggingFileOutputSettingsView,
+        LoggingFileRetentionSettingsView, LoggingFileRotationSettingsView, LoggingOutputFormat,
+        LoggingOutputSettingsView, LoggingRotationMode, LoggingTimeRotation, NorthwardSettingsView,
+        PatchCollectorSettingsRequest, PatchLoggingCleanupSettingsRequest,
+        PatchLoggingControlSettingsRequest, PatchLoggingOutputSettingsRequest,
+        PatchNorthwardSettingsRequest, PatchRetryPolicyRequest, PatchSouthwardSettingsRequest,
+        RetryPolicySettingsView, RuntimeSettingKey, SettingField, SettingValueSource,
+        SouthwardSettingsView, SystemSettingsDomain, SystemSettingsImpact,
+    },
+    settings::Settings,
 };
-use ng_gateway_models::settings::Settings;
-use ng_gateway_sdk::RetryPolicy;
+use ng_gateway_sdk::retry::RetryPolicy;
 use std::{env, fs, io, path::Path};
 use toml_edit::{value as toml_value, DocumentMut, Item};
 
@@ -52,9 +55,6 @@ fn key_path_segments(key: RuntimeSettingKey) -> &'static [&'static str] {
             "retry_policy",
             "max_elapsed_time_ms",
         ],
-        RuntimeSettingKey::GeneralCollectorOutboundQueueCapacity => {
-            &["general", "collector", "outbound_queue_capacity"]
-        }
         RuntimeSettingKey::GeneralNorthwardQueueCapacity => {
             &["general", "northward", "queue_capacity"]
         }
@@ -108,9 +108,6 @@ fn key_path_segments(key: RuntimeSettingKey) -> &'static [&'static str] {
         }
         RuntimeSettingKey::GeneralNorthwardStartTimeoutMs => {
             &["general", "northward", "start_timeout_ms"]
-        }
-        RuntimeSettingKey::GeneralSouthwardDeviceChangeCacheTtlMs => {
-            &["general", "southward", "device_change_cache_ttl_ms"]
         }
         RuntimeSettingKey::GeneralSouthwardSnapshotGcIntervalMs => {
             &["general", "southward", "snapshot_gc_interval_ms"]
@@ -597,11 +594,6 @@ pub fn build_collector_view(settings: &Settings) -> NGResult<CollectorSettingsVi
                 retry_policy.max_elapsed_time_ms,
             ),
         },
-        outbound_queue_capacity: setting_field_u64(
-            &doc,
-            RuntimeSettingKey::GeneralCollectorOutboundQueueCapacity,
-            settings.general.collector.outbound_queue_capacity() as u64,
-        ),
     })
 }
 
@@ -609,6 +601,14 @@ pub fn build_collector_view(settings: &Settings) -> NGResult<CollectorSettingsVi
 pub fn build_northward_view(settings: &Settings) -> NGResult<NorthwardSettingsView> {
     let doc = read_gateway_toml_doc(settings.config_path())?;
     Ok(NorthwardSettingsView {
+        event_limits: ng_gateway_models::domain::system_settings::EventLimitsView {
+            max_depth: settings.general.northward.event_max_depth(),
+            max_pending: settings.general.northward.events_max_pending(),
+            max_bytes: settings.general.northward.events_max_bytes(),
+            max_event_bytes: settings.general.northward.event_max_bytes(),
+            max_in_flight: settings.general.northward.events_max_in_flight(),
+            restart_required: true,
+        },
         queue_capacity: setting_field_u64(
             &doc,
             RuntimeSettingKey::GeneralNorthwardQueueCapacity,
@@ -626,15 +626,16 @@ pub fn build_northward_view(settings: &Settings) -> NGResult<NorthwardSettingsVi
 pub fn build_southward_view(settings: &Settings) -> NGResult<SouthwardSettingsView> {
     let doc = read_gateway_toml_doc(settings.config_path())?;
     Ok(SouthwardSettingsView {
+        ingress_limits: ng_gateway_models::domain::system_settings::IngressLimitsView {
+            max_sample_bytes: settings.general.southward.ingress_max_sample_bytes(),
+            max_channel_bytes: settings.general.southward.ingress_max_channel_bytes(),
+            max_state_bytes: settings.general.southward.ingress_max_state_bytes(),
+            restart_required: true,
+        },
         start_timeout_ms: setting_field_u64(
             &doc,
             RuntimeSettingKey::GeneralSouthwardStartTimeoutMs,
             settings.general.southward.start_timeout_ms(),
-        ),
-        device_change_cache_ttl_ms: setting_field_u64(
-            &doc,
-            RuntimeSettingKey::GeneralSouthwardDeviceChangeCacheTtlMs,
-            settings.general.southward.device_change_cache_ttl_ms(),
         ),
         snapshot_gc_interval_ms: setting_field_u64(
             &doc,
@@ -1317,12 +1318,6 @@ pub fn apply_southward_settings(
         blocked_by_env.push(RuntimeSettingKey::GeneralSouthwardStartTimeoutMs);
         req.start_timeout_ms = None;
     }
-    if req.device_change_cache_ttl_ms.is_some()
-        && env_overridden(RuntimeSettingKey::GeneralSouthwardDeviceChangeCacheTtlMs)
-    {
-        blocked_by_env.push(RuntimeSettingKey::GeneralSouthwardDeviceChangeCacheTtlMs);
-        req.device_change_cache_ttl_ms = None;
-    }
     if req.snapshot_gc_interval_ms.is_some()
         && env_overridden(RuntimeSettingKey::GeneralSouthwardSnapshotGcIntervalMs)
     {
@@ -1358,14 +1353,6 @@ pub fn apply_southward_settings(
                         &mut doc,
                         key_path_segments(*key),
                         (settings.general.southward.start_timeout_ms()).min(i64::MAX as u64) as i64,
-                    );
-                }
-                RuntimeSettingKey::GeneralSouthwardDeviceChangeCacheTtlMs => {
-                    toml_set_int(
-                        &mut doc,
-                        key_path_segments(*key),
-                        (settings.general.southward.device_change_cache_ttl_ms())
-                            .min(i64::MAX as u64) as i64,
                     );
                 }
                 RuntimeSettingKey::GeneralSouthwardSnapshotGcIntervalMs => {
@@ -1485,12 +1472,6 @@ pub fn apply_collector_settings(
         blocked_by_env.push(RuntimeSettingKey::GeneralCollectorMaxConcurrentCollections);
         req.max_concurrent_collections = None;
     }
-    if req.outbound_queue_capacity.is_some()
-        && env_overridden(RuntimeSettingKey::GeneralCollectorOutboundQueueCapacity)
-    {
-        blocked_by_env.push(RuntimeSettingKey::GeneralCollectorOutboundQueueCapacity);
-        req.outbound_queue_capacity = None;
-    }
 
     // Apply to runtime (atomic).
     let changed_keys = settings.general.collector.apply_runtime_patch(&req);
@@ -1524,17 +1505,6 @@ pub fn apply_collector_settings(
                             .general
                             .collector
                             .max_concurrent_collections()
-                            .min(i64::MAX as usize) as i64,
-                    );
-                }
-                RuntimeSettingKey::GeneralCollectorOutboundQueueCapacity => {
-                    toml_set_int(
-                        &mut doc,
-                        key_path_segments(*key),
-                        settings
-                            .general
-                            .collector
-                            .outbound_queue_capacity()
                             .min(i64::MAX as usize) as i64,
                     );
                 }
@@ -1601,14 +1571,8 @@ pub fn apply_collector_settings(
         }
     }
 
-    let mut impact = SystemSettingsImpact::HotApply;
-    let mut restart_targets: Vec<String> = Vec::new();
-    if changed_keys.contains(&RuntimeSettingKey::GeneralCollectorOutboundQueueCapacity) {
-        impact = SystemSettingsImpact::RestartComponent {
-            components: vec!["collector_outbound".to_string()],
-        };
-        restart_targets.push("collector_outbound".to_string());
-    }
+    let impact = SystemSettingsImpact::HotApply;
+    let restart_targets: Vec<String> = Vec::new();
 
     Ok(ApplySystemSettingsResult {
         applied,

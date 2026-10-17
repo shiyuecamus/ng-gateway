@@ -363,14 +363,21 @@ impl Server {
                     match rs {
                         Ok((socket, addr)) => {
                             info!("Accept new connection from {addr} ({connection_counter})");
-                            let conn = SessionStarter::new(
-                                TcpConnector::new(socket, TransportConfig {
+                            let connector = match TcpConnector::new(socket, TransportConfig {
                                     send_buffer_size: self.info.config.limits.send_buffer_size,
                                     max_message_size: self.info.config.limits.max_message_size,
                                     max_chunk_count: self.info.config.limits.max_chunk_count,
                                     receive_buffer_size: self.info.config.limits.receive_buffer_size,
                                     hello_timeout: Duration::from_secs(self.info.config.tcp_config.hello_timeout as u64),
-                                }, self.info.decoding_options()),
+                                }, self.info.decoding_options()) {
+                                Ok(connector) => connector,
+                                Err(status) => {
+                                    error!("Invalid OPC UA receive-frame configuration: {status}");
+                                    continue;
+                                }
+                            };
+                            let conn = SessionStarter::new(
+                                connector,
                                 self.info.clone(),
                                 self.session_manager.clone(),
                                 self.certificate_store.clone(),

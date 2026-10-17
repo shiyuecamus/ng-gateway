@@ -1,0 +1,10 @@
+[package]
+name = "ng-proto-mc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true

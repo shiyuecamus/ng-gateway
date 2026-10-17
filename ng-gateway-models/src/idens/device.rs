@@ -1,10 +1,11 @@
+use super::pk_auto;
 use crate::{
     enums::common::Status,
     initializer::{InitContext, NGInitializer},
 };
 use ng_gateway_macros::UnseedableInitializer;
+use sea_orm::sea_query::*;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, UnseedableInitializer)]
 #[allow(clippy::enum_variant_names)]
@@ -27,7 +28,6 @@ pub enum Device {
 fn create_device_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Device::Table)
-        .if_not_exists()
         .col(pk_auto(Device::Id))
         .col(
             ColumnDef::new(Device::ChannelId)

@@ -2,9 +2,7 @@
 
 mod env_expansion;
 
-use std::cmp::PartialEq;
-use std::fmt::Debug;
-use std::io::Cursor;
+use std::{cmp::PartialEq, fmt::Debug, io::Cursor};
 
 use opcua_crypto::{PrivateKey, SecurityPolicy, X509Data, X509};
 use opcua_types::{

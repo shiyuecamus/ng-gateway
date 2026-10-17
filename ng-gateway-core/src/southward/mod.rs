@@ -1,31 +1,35 @@
 pub mod bus;
+pub(crate) mod capability;
 pub mod index;
+pub(crate) mod ingress;
 pub(crate) mod internal;
 mod lifecycle;
 pub mod loader;
-pub mod manager;
+mod manager;
 pub mod observer;
-mod publisher;
 mod queries;
-mod runtime_mutation;
-mod snapshot_cache;
+pub(crate) mod snapshot_cache;
 mod snapshot_gc;
-mod topology;
+pub(crate) mod topology;
 
 pub use bus::SouthwardDataBus;
 pub use index::RuntimeIndex;
-pub use loader::{SouthwardLoader, SouthwardProbeInfo, SouthwardRegistry};
+pub use loader::{SouthwardLoader, SouthwardRegistry};
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
 use ng_gateway_models::{
-    entities::prelude::{ActionModel, ChannelModel, DeviceModel, PointModel},
+    entities::prelude::{ActionModel, DeviceModel, PointModel},
     settings::Southward,
 };
 use ng_gateway_sdk::{
-    ConnectionState, DeviceState, Driver, DriverFactory, NGValue, RuntimeChannel, RuntimeDevice,
-    Status,
+    sample::PointSample,
+    southward::{
+        types::{DeviceState, Status},
+        Driver, DriverFactory, RuntimeChannel, RuntimeDevice,
+    },
+    supervision::state::ConnectionState,
 };
 use std::{
     collections::HashMap,
@@ -39,11 +43,6 @@ use tokio_util::sync::CancellationToken;
 ///
 /// Represents one device with its associated data points and actions.
 pub type DeviceInitTriple = (DeviceModel, Vec<PointModel>, Vec<ActionModel>);
-
-/// Channel initialization entry alias used during topology assembly.
-///
-/// Represents one channel with a list of device entries.
-pub type ChannelInitEntry = (ChannelModel, Vec<DeviceInitTriple>);
 
 /// Device snapshot tuple containing device, driver, and channel id.
 ///
@@ -91,9 +90,20 @@ pub struct DeviceBasicSnapshot {
 
 /// Per-point snapshot entry stored in `DeviceDataSnapshot`.
 ///
-/// Stores the monotonic-clock timestamp for TTL/change detection, the typed value,
-/// and an optional source timestamp from the device/protocol layer (epoch milliseconds).
-pub type PointSnapshotEntry = (u64, NGValue, Option<i64>);
+/// Receipt timing is independent of state changes and source timestamps.
+#[derive(Debug)]
+pub struct PointSnapshotEntry {
+    /// Monotonic time of the most recent source observation.
+    pub last_observed_ms: u64,
+    /// Monotonic state revision within this point's snapshot lifetime.
+    pub revision: u64,
+    /// Source-observation cadence, separate from semantic change detection.
+    pub observation_revision: u64,
+    /// Accounting owned only by the authoritative entry, never snapshot clones.
+    pub(crate) allocation: Option<ingress::SampleAllocation>,
+    /// Complete source evidence and gateway freshness.
+    pub sample: PointSample,
+}
 
 /// Device data snapshot containing the latest telemetry and attribute values.
 ///
@@ -101,6 +111,8 @@ pub type PointSnapshotEntry = (u64, NGValue, Option<i64>);
 /// It is used to provide full data snapshots to northward apps when they subscribe to devices.
 #[derive(Debug, Clone)]
 pub struct DeviceDataSnapshot {
+    /// A coalesced forwarder wake, never a destination delivery receipt.
+    pub(crate) wake_pending: bool,
     /// Device identifier.
     pub device_id: i32,
     /// Device name.
@@ -124,10 +136,16 @@ pub struct DeviceDataSnapshot {
 /// Active channel instance with driver and metadata.
 #[derive(Clone)]
 pub struct ChannelInstance {
+    /// Persisted desired revision represented by this runtime instance.
+    pub configuration_revision: u64,
+    /// Current host admission binding; replaced together with this instance.
+    pub(crate) ingress: Arc<ingress::ChannelSampleIngress>,
     /// Driver instance (direct, aligned with AppActor::plugin).
     pub driver: Arc<dyn Driver>,
     /// Driver factory for this channel.
     pub driver_factory: Arc<dyn DriverFactory>,
+    /// Immutable identity witnessed from the exact image that created this runtime.
+    pub driver_artifact: ng_gateway_models::domain::driver::DriverArtifactIdentity,
     /// Runtime channel (parsed and cached for driver init and updates).
     pub config: Arc<dyn RuntimeChannel>,
     /// Connection state (snapshot stream value).
@@ -260,6 +278,24 @@ pub(crate) struct SnapshotGcRuntime {
 /// - The runtime is designed for high concurrency: hot tables are backed by `DashMap`.
 #[derive(Clone)]
 pub(crate) struct SouthwardRuntime {
+    /// Immutable-source reads share the gateway engineering owner and its actual job/byte limits.
+    pub(crate) originals: Arc<dyn ng_gateway_sdk::engineering::Originals>,
+    /// Count admission belongs to the full compilation future, including abandoned requests.
+    pub(crate) material_compiling: Arc<tokio::sync::Semaphore>,
+    /// Byte admission follows immutable compiled resources through channel retirement.
+    pub(crate) material_bytes: Arc<tokio::sync::Semaphore>,
+
+    /// The host's durable revocation authority is independent of channel replacement.
+    pub(crate) revocations: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+    /// Host-shared exclusive physical interface leases for native Ethernet captures.
+    pub(crate) ethernet_captures:
+        Arc<ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry>,
+    /// One owned candidate per channel, retained through cancellation or failed cleanup.
+    pub(crate) candidates: Arc<DashMap<i32, topology::ChannelCandidateState>>,
+    /// Retained sample bytes reserved across every channel's authoritative state.
+    pub(crate) ingress_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Poll results and report patch staging share this budget until disposition.
+    pub(crate) pending_ingress_budget: Arc<ng_gateway_sdk::ingress::PendingIngressBudget>,
     /// Aggregated runtime index (channels, devices, points, actions, mappings).
     pub(crate) index: Arc<RuntimeIndex>,
     /// Device data snapshots: device_id -> DeviceDataSnapshot.
@@ -269,21 +305,11 @@ pub(crate) struct SouthwardRuntime {
 }
 
 impl SouthwardRuntime {
-    /// Clear all runtime tables and caches (best-effort).
-    ///
-    /// # Notes
-    /// - This is a **control-plane** operation intended for shutdown paths.
-    /// - This does not cancel GC tasks; lifecycle code must handle cancellation separately if needed.
-    #[inline]
-    pub(crate) fn clear(&self) {
-        self.index.clear();
-        self.device_snapshots.clear();
-    }
-
     /// Start background snapshot GC tasks (idempotent).
     #[inline]
     pub(crate) fn start_snapshot_gc(&self) {
-        self.snapshot_gc.start(Arc::clone(&self.device_snapshots));
+        self.snapshot_gc
+            .start(Arc::clone(&self.device_snapshots), Arc::clone(&self.index));
     }
 }
 

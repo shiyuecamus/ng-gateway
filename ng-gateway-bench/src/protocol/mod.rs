@@ -1,7 +1,7 @@
 //! Protocol adapters for benchmark harness.
 //!
 //! This module provides a unified way to create driver instances, build runtime
-//! device/point topologies, and run collect/write operations across different
+//! device/point topologies, and run collection operations across different
 //! southward protocols (e.g. Modbus, OPC UA).
 
 #[cfg(feature = "modbus")]
@@ -10,12 +10,12 @@ pub mod modbus;
 pub mod opcua;
 
 use ng_gateway_sdk::{
-    Driver, DriverResult, NGValue, NorthwardData, RuntimeDevice, RuntimePoint, WriteResult,
+    error::DriverResult,
+    southward::{Driver, RuntimeDevice, RuntimePoint},
 };
 use std::{
     fmt::{self, Debug, Formatter},
     sync::Arc,
-    time::Duration,
 };
 
 /// A pre-built grouping item for `collect_data`: (device, points_of_device).
@@ -38,8 +38,6 @@ pub struct ChannelRuntime {
     pub devices: Vec<Arc<dyn RuntimeDevice>>,
     /// Points grouped by device id, pre-built as Arc slices for collect calls.
     pub points_by_device: PointsByDevice,
-    /// Points for downlink tests (subset, typically first N points of the first device).
-    pub downlink_points: Vec<Arc<dyn RuntimePoint>>,
 }
 
 impl Debug for ChannelRuntime {
@@ -48,7 +46,6 @@ impl Debug for ChannelRuntime {
             .field("channel_idx", &self.channel_idx)
             .field("devices", &self.devices.len())
             .field("points_by_device", &self.points_by_device.len())
-            .field("downlink_points", &self.downlink_points.len())
             .finish()
     }
 }
@@ -65,21 +62,26 @@ impl ChannelRuntime {
     }
 
     /// Perform one collection cycle for this channel.
-    pub async fn collect_once(&self) -> DriverResult<Vec<NorthwardData>> {
-        self.driver.collect_data(&self.points_by_device).await
-    }
-
-    /// Write one point (control-plane).
-    pub async fn write_point_once(
+    pub async fn collect_once(
         &self,
-        device: Arc<dyn RuntimeDevice>,
-        point: Arc<dyn RuntimePoint>,
-        value: NGValue,
-        timeout: Option<Duration>,
-    ) -> DriverResult<WriteResult> {
-        let timeout_ms = timeout.map(|d| d.as_millis() as u64);
+    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        let context = ng_gateway_sdk::collection::CollectionContext::new(
+            ng_gateway_sdk::collection::CollectionIdentity {
+                generation: ng_gateway_sdk::ingress::IngressGeneration {
+                    config_epoch: 1,
+                    session_epoch: 1,
+                },
+                attempt: 1,
+            },
+            ng_gateway_sdk::collection::CollectionPoint::from_items(&self.points_by_device)?,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            tokio_util::sync::CancellationToken::new(),
+            Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+                16 * 1024 * 1024,
+            )),
+        )?;
         self.driver
-            .write_point(device, point, &value, timeout_ms)
+            .collect_data(&self.points_by_device, context)
             .await
     }
 }

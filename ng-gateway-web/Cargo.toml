@@ -21,7 +21,7 @@ workspace = true
 [dependencies.ng-gateway-repository]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "0.1"
+version = "=0.0.0-boot"
 
 # Actix
 [dependencies.actix-web]
@@ -53,8 +53,6 @@ workspace = true
 workspace = true
 
 # Casbin
-[dependencies.casbin]
-workspace = true
 
 # ORM
 [dependencies.sea-orm]
@@ -118,5 +116,19 @@ version = "0.94"
 # - Offline single-file deployments
 ui-embedded = []
 
+[[test]]
+name = "embedded_ui_build"
+path = "build.rs"
+
 [dev-dependencies]
 calamine = "0.34"
+rcgen = "=0.14.5"
+
+[dependencies.rand]
+workspace = true
+
+[dependencies.base64]
+workspace = true
+
+[dependencies.x509-parser]
+version = "0.18"

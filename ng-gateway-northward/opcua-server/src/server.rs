@@ -15,13 +15,19 @@
 //! - dispatch OPC UA Write requests to gateway southward actions
 
 use crate::{
-    config::OpcuaServerPluginConfig, node_cache::NodeCache, pki::CertSummary,
-    protocol::validate_advertised_endpoints, write_dispatch::WriteDispatcher,
+    config::OpcuaServerPluginConfig,
+    pki::CertSummary,
+    protocol::validate_advertised_endpoints,
+    sample_metadata::{apply_sample, ensure_metadata_node, metadata_node_id},
+    write_dispatch::WriteDispatcher,
 };
 use base64::Engine;
 use ng_gateway_sdk::{
-    log::fields as log_fields, AccessMode, DataType, NorthwardError, NorthwardResult,
-    NorthwardRuntimeApi, PointMeta,
+    error::{NorthwardError, NorthwardResult},
+    log::fields as log_fields,
+    northward::model::PointMeta,
+    sample::PointSample,
+    southward::types::{AccessMode, DataType},
 };
 use opcua::{
     crypto::SecurityPolicy,
@@ -42,9 +48,10 @@ use opcua::{
     },
 };
 use std::{
+    collections::BTreeMap,
     fs,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -54,10 +61,51 @@ use tracing::{info, warn, Instrument};
 
 type NgGatewayNodeManager = InMemoryNodeManager<NgGatewayNodeManagerImpl>;
 
+fn configure_security_endpoints(
+    builder: ServerBuilder,
+    endpoint_path: &str,
+    allow_no_security: bool,
+    app_id: i32,
+) -> ServerBuilder {
+    let user_token_ids: &[&str] = &[ANONYMOUS_USER_TOKEN_ID];
+    let mut builder = builder
+        .add_endpoint(
+            "basic256sha256_sign_encrypt",
+            (
+                endpoint_path,
+                SecurityPolicy::Basic256Sha256,
+                MessageSecurityMode::SignAndEncrypt,
+                user_token_ids,
+            ),
+        )
+        .default_endpoint("basic256sha256_sign_encrypt");
+    if allow_no_security {
+        warn!(
+            target: log_fields::TARGET_PLUGIN,
+            source = log_fields::SOURCE_PLUGIN,
+            plugin_type = "opcua-server",
+            app_id,
+            "OPC UA no-security endpoint is explicitly enabled"
+        );
+        builder = builder.add_endpoint(
+            "no_security",
+            (
+                endpoint_path,
+                SecurityPolicy::None,
+                MessageSecurityMode::None,
+                user_token_ids,
+            ),
+        );
+    }
+    builder
+}
+
 struct NgGatewayNodeManagerImpl {
     name: String,
     namespaces: Vec<NamespaceMetadata>,
     write_dispatch: Arc<WriteDispatcher>,
+    cancellation: CancellationToken,
+    allow_no_security_endpoint: bool,
 }
 
 #[async_trait::async_trait]
@@ -78,6 +126,15 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
         address_space: &RwLock<AddressSpace>,
         nodes_to_write: &mut [&mut WriteNode],
     ) -> Result<(), StatusCode> {
+        if context.session().read().message_security_mode() == MessageSecurityMode::None
+            && !self.allow_no_security_endpoint
+        {
+            for write in nodes_to_write.iter_mut() {
+                write.set_status(StatusCode::BadSecurityModeInsufficient);
+            }
+            return Ok(());
+        }
+        let received_at = Instant::now();
         for write in nodes_to_write.iter_mut() {
             let w = write.value();
             // Only allow writing Value attribute
@@ -85,8 +142,27 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
                 write.set_status(StatusCode::BadNotWritable);
                 continue;
             }
+            if !w.index_range.is_none()
+                || w.value.status.is_some()
+                || w.value.source_timestamp.is_some()
+                || w.value.server_timestamp.is_some()
+                || w.value.source_picoseconds.is_some()
+                || w.value.server_picoseconds.is_some()
+            {
+                write.set_status(StatusCode::BadWriteNotSupported);
+                continue;
+            }
             let node_id = w.node_id.clone();
-            let Some(variant) = w.value.value.clone() else {
+            let writable = {
+                let space = address_space.read();
+                matches!(space.find(&node_id), Some(NodeType::Variable(variable)) if variable.access_level().contains(AccessLevel::CURRENT_WRITE))
+            };
+            if !writable {
+                write.set_status(StatusCode::BadNotWritable);
+                continue;
+            }
+
+            let Some(variant) = w.value.value.as_ref() else {
                 write.set_status(StatusCode::BadNothingToDo);
                 continue;
             };
@@ -94,8 +170,12 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
             // Dispatch to gateway directly with the typed `NodeId` — no
             // `to_string()` hot-path allocation; reverse-lookup uses the
             // NodeId's native `Hash + Eq`.
-            let status = match self.write_dispatch.dispatch_write(&node_id, &variant).await {
-                Ok(()) => StatusCode::Good,
+            let status = match self
+                .write_dispatch
+                .dispatch_write(&node_id, variant, received_at, &self.cancellation)
+                .await
+            {
+                Ok(status) => status,
                 Err(e) => {
                     warn!(node_id = %node_id, error = ?e, "Gateway write failed");
                     map_write_error(&e)
@@ -103,17 +183,8 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
             };
             write.set_status(status);
 
-            // If accepted, update the stored value so reads/subscriptions reflect the write.
-            if status.is_good() {
-                let mut as_write = address_space.write();
-                if let Some(NodeType::Variable(v)) = as_write.find_mut(&node_id) {
-                    let dv = DataValue::new_now(variant);
-                    v.set_data_value(dv.clone());
-                    context
-                        .subscriptions
-                        .notify_data_change([(dv, &node_id, AttributeId::Value)].into_iter());
-                }
-            }
+            // The command response is independent of field observations.
+            // Only sample ingress may update the observed AddressSpace value.
         }
 
         Ok(())
@@ -136,9 +207,10 @@ fn map_write_error(err: &NorthwardError) -> StatusCode {
         }
         NorthwardError::NotConnected => StatusCode::BadNotConnected,
         NorthwardError::Timeout { .. } => StatusCode::BadTimeout,
+        NorthwardError::ResourceExhausted { .. } => StatusCode::BadResourceUnavailable,
         NorthwardError::ValidationFailed { reason } => {
             // We currently surface a few stable reason strings from WriteDispatcher.
-            // Keep this mapping conservative and backward-compatible.
+            // These validation failures occur before any host admission.
             let r = reason.as_str();
             if r.contains("not writeable") {
                 StatusCode::BadUserAccessDenied
@@ -186,6 +258,13 @@ pub struct OpcuaServerRuntime {
     namespace_index: u16,
     root_id: NodeId,
     metadata: ServerRuntimeMetadata,
+    shutdown: CancellationToken,
+    completion: Arc<tokio::sync::Mutex<ServerCompletion>>,
+}
+
+enum ServerCompletion {
+    Running(tokio::task::JoinHandle<Result<(), String>>),
+    Finished(Result<(), String>),
 }
 
 /// Inputs required by [`OpcuaServerRuntime::start`] to bind and bootstrap the OPC UA listener.
@@ -197,10 +276,6 @@ pub(crate) struct OpcuaServerRuntimeStartParams {
     pub(crate) app_id: i32,
     /// Canonical plugin configuration snapshot (immutable for the lifetime of the runtime).
     pub(crate) config: Arc<OpcuaServerPluginConfig>,
-    /// Gateway northward runtime API (currently unused here; reserved for future hooks).
-    pub(crate) runtime: Arc<dyn NorthwardRuntimeApi>,
-    /// Live node-id cache backing address-space materialisation.
-    pub(crate) node_cache: Arc<NodeCache>,
     /// Dispatcher that bridges OPC UA writes into gateway southward actions.
     pub(crate) write_dispatch: Arc<WriteDispatcher>,
     /// Fingerprint/metadata for the reconciled server certificate on disk.
@@ -236,8 +311,6 @@ impl OpcuaServerRuntime {
         let OpcuaServerRuntimeStartParams {
             app_id,
             config,
-            runtime: _runtime,
-            node_cache: _node_cache,
             write_dispatch,
             cert_summary,
             pki_dir,
@@ -277,7 +350,7 @@ impl OpcuaServerRuntime {
             plugin_type = "opcua-server",
             app_id = i64::from(app_id)
         );
-        let _enter = runtime_span.enter();
+        let build_span_guard = runtime_span.enter();
 
         info!(
             target: log_fields::TARGET_PLUGIN,
@@ -293,71 +366,36 @@ impl OpcuaServerRuntime {
             "opcua-server runtime: building server"
         );
 
-        // ---- Trusted client cert provisioning -----------------------------
-        // Cheap, deterministic disk I/O (decode + write). The heavy PKI work
-        // (RSA keypair generation, X509 self-sign) has already been done at
-        // connector construction time — see `OpcuaServerConnector::from_init`.
-        let t_pki = Instant::now();
-        materialize_trusted_client_certs(&pki_dir, &config.trusted_client_certs)?;
-        info!(
-            target: log_fields::TARGET_PLUGIN,
-            source = log_fields::SOURCE_PLUGIN,
-            plugin_type = "opcua-server",
-            app_id = app_id,
-            pki_prepare_ms = t_pki.elapsed().as_millis() as u64,
-            trusted_client_certs = config.trusted_client_certs.len(),
-            "opcua-server runtime: PKI prepared (reusing connector-owned cert)"
-        );
-
         // ---- Server build -------------------------------------------------
         let endpoint_path = primary.path.as_str();
         let config_for_nm = Arc::clone(&config);
         let write_dispatch_for_nm = Arc::clone(&write_dispatch);
-        let user_token_ids: &[&str] = &[ANONYMOUS_USER_TOKEN_ID];
-        let builder = ServerBuilder::new()
-            .application_name("NG-Gateway OPC UA Server")
-            .application_uri(config.application_uri.clone())
-            .product_uri(config.product_uri.clone())
-            // PKI is now plugin-managed via `crate::pki`; we never let
-            // async-opcua auto-generate because its SAN list is non-extensible.
-            .create_sample_keypair(false)
-            .certificate_path("own/cert.der")
-            .private_key_path("private/private.pem")
-            .pki_dir(pki_dir.clone())
-            // `host()` and `port()` here only feed the advertised endpoint
-            // URL composer in `info::base_endpoint()`; the actual TCP bind is
-            // controlled by `Server::run_with(listener)` below.
-            .host(primary.host.clone())
-            .port(primary.port)
-            .discovery_urls(config.advertised_endpoints.clone())
-            .add_endpoint(
-                "no_security",
-                (
-                    endpoint_path,
-                    SecurityPolicy::None,
-                    MessageSecurityMode::None,
-                    user_token_ids,
-                ),
+        let write_cancellation = shutdown.child_token();
+        let t_build = Instant::now();
+        let (server, handle) = {
+            let builder = ServerBuilder::new()
+                .application_name("NG-Gateway OPC UA Server")
+                .application_uri(config.application_uri.clone())
+                .product_uri(config.product_uri.clone())
+                // PKI is now plugin-managed via `crate::pki`; we never let
+                // async-opcua auto-generate because its SAN list is non-extensible.
+                .create_sample_keypair(false)
+                .certificate_path("own/cert.der")
+                .private_key_path("private/private.pem")
+                .pki_dir(pki_dir.clone())
+                .trust_client_certs(false)
+                // `host()` and `port()` here only feed the advertised endpoint
+                // URL composer in `info::base_endpoint()`; the actual TCP bind is
+                // controlled by `Server::run_with(listener)` below.
+                .host(primary.host.clone())
+                .port(primary.port)
+                .discovery_urls(config.advertised_endpoints.clone());
+            let builder = configure_security_endpoints(
+                builder,
+                endpoint_path,
+                config.allow_no_security_endpoint,
+                app_id,
             )
-            .add_endpoint(
-                "basic256sha256_sign_encrypt",
-                (
-                    endpoint_path,
-                    SecurityPolicy::Basic256Sha256,
-                    MessageSecurityMode::SignAndEncrypt,
-                    user_token_ids,
-                ),
-            )
-            .add_endpoint(
-                "basic256_sign_encrypt",
-                (
-                    endpoint_path,
-                    SecurityPolicy::Basic256,
-                    MessageSecurityMode::SignAndEncrypt,
-                    user_token_ids,
-                ),
-            )
-            .default_endpoint("no_security")
             .with_node_manager(InMemoryNodeManagerBuilder::new(
                 move |context: ServerContext, address_space: &mut AddressSpace| {
                     // Ensure our namespace is registered in both type tree and address space
@@ -383,19 +421,21 @@ impl OpcuaServerRuntime {
                             ..Default::default()
                         }],
                         write_dispatch: Arc::clone(&write_dispatch_for_nm),
+                        cancellation: write_cancellation.clone(),
+                        allow_no_security_endpoint: config_for_nm.allow_no_security_endpoint,
                     }
                 },
             ))
             .token(shutdown.clone());
 
-        // IMPORTANT:
-        // `async-opcua-server` uses `tokio::spawn` in a few sync helpers
-        // (e.g. SyncSampler), so we must ensure we are inside *our* Tokio
-        // runtime context here.
-        let t_build = Instant::now();
-        let (server, handle) = builder
-            .build()
-            .map_err(|e| NorthwardError::GatewayError { reason: e })?;
+            // IMPORTANT:
+            // `async-opcua-server` uses `tokio::spawn` in a few sync helpers
+            // (e.g. SyncSampler), so we must ensure we are inside *our* Tokio
+            // runtime context here.
+            builder
+                .build()
+                .map_err(|e| NorthwardError::GatewayError { reason: e })?
+        };
         info!(
             target: log_fields::TARGET_PLUGIN,
             source = log_fields::SOURCE_PLUGIN,
@@ -417,6 +457,7 @@ impl OpcuaServerRuntime {
             .get_namespace_index(&config.namespace_uri)
             .unwrap_or(1);
         let root_id = NodeId::new(namespace_index, "NG-Gateway");
+        drop(build_span_guard);
 
         // ---- Bind dedicated listener (decoupled from advertised hostname) -
         let t_bind = Instant::now();
@@ -445,12 +486,7 @@ impl OpcuaServerRuntime {
             plugin_type = "opcua-server",
             app_id = i64::from(app_id)
         );
-        tokio::spawn(
-            async move {
-                let _ = server.run_with(listener).await;
-            }
-            .instrument(server_span),
-        );
+        let task = tokio::spawn(server.run_with(listener).instrument(server_span));
         info!(
             target: log_fields::TARGET_PLUGIN,
             source = log_fields::SOURCE_PLUGIN,
@@ -475,14 +511,38 @@ impl OpcuaServerRuntime {
             namespace_index,
             root_id,
             metadata,
+            shutdown,
+            completion: Arc::new(tokio::sync::Mutex::new(ServerCompletion::Running(task))),
         })
+    }
+
+    /// Confirm listener and native connection tasks have terminated before reuse.
+    pub(crate) async fn shutdown(&self) -> NorthwardResult<()> {
+        self.shutdown.cancel();
+        let mut completion = self.completion.lock().await;
+        if let ServerCompletion::Running(task) = &mut *completion {
+            let outcome = task
+                .await
+                .map_err(|error| format!("OPC UA server owner failed: {error}"))
+                .and_then(|result| result);
+            *completion = ServerCompletion::Finished(outcome);
+        }
+        match &*completion {
+            ServerCompletion::Finished(Ok(())) => Ok(()),
+            ServerCompletion::Finished(Err(reason)) => Err(NorthwardError::ShutdownIncomplete {
+                reason: reason.clone(),
+            }),
+            ServerCompletion::Running(_) => Err(NorthwardError::ShutdownIncomplete {
+                reason: "OPC UA server owner still running".into(),
+            }),
+        }
     }
 
     /// Create / update a `Variable` node for a given point.
     ///
     /// Accepts a typed `&NodeId` to avoid the `from_str` round-trip that the
     /// previous string-centric implementation paid on every materialisation.
-    pub fn upsert_point_node(&self, meta: &PointMeta, node_id: &NodeId) {
+    pub fn upsert_point_node(&self, meta: &PointMeta, node_id: &NodeId) -> Result<(), StatusCode> {
         let channel_obj = NodeId::new(
             self.namespace_index,
             format!("ch.{}", meta.channel_name.as_ref()),
@@ -531,122 +591,184 @@ impl OpcuaServerRuntime {
             if let Some(desc) = meta.description.as_ref() {
                 vb = vb.description(desc.as_ref());
             }
-            let _ = vb.insert(&mut *as_write);
+            if !vb.insert(&mut *as_write) {
+                return Err(StatusCode::BadInternalError);
+            }
+            let Some(NodeType::Variable(variable)) = as_write.find_mut(node_id) else {
+                return Err(StatusCode::BadNodeIdUnknown);
+            };
+            variable.set_data_value(DataValue {
+                value: Some(Variant::Empty),
+                status: Some(StatusCode::BadWaitingForInitialData),
+                ..Default::default()
+            });
         }
+        ensure_metadata_node(&mut as_write, node_id)
     }
 
     /// Delete a previously-materialised variable node.
     pub fn remove_node(&self, node_id: &NodeId) {
         let mut as_write = self.node_manager.address_space().write();
+        let _ = as_write.delete(&metadata_node_id(node_id), true);
         let _ = as_write.delete(node_id, true);
     }
 
-    /// Update a variable node's value in the address space.
-    ///
-    /// Accepts a fully-formed `DataValue` so the caller can control
-    /// `source_timestamp` / `server_timestamp` semantics.
-    pub fn set_value(&self, node_id: &NodeId, dv: DataValue) {
-        let _ = self
-            .node_manager
-            .set_value(self.handle.subscriptions(), node_id, None, dv);
+    /// Commit the observed value and its complete read-only metadata together.
+    pub fn set_sample(&self, node_id: &NodeId, sample: &PointSample) -> Result<(), StatusCode> {
+        let applied = {
+            let mut space = self.node_manager.address_space().write();
+            apply_sample(&mut space, node_id, sample)?
+        };
+        self.handle.subscriptions().notify_data_change(
+            [
+                (applied.value, node_id, AttributeId::Value),
+                (applied.metadata, &applied.metadata_id, AttributeId::Value),
+            ]
+            .into_iter(),
+        );
+        Ok(())
     }
 }
 
-fn materialize_trusted_client_certs(pki_dir: &Path, certs: &[String]) -> NorthwardResult<()> {
-    if certs.is_empty() {
-        return Ok(());
-    }
-
-    let trusted_dir = pki_dir.join("trusted");
-    fs::create_dir_all(&trusted_dir).map_err(|e| NorthwardError::ConfigurationError {
-        message: format!(
-            "failed to create PKI trusted directory {}: {e}",
-            trusted_dir.display()
-        ),
-    })?;
-
-    let decoded =
-        decode_cert_inputs_to_der(certs).map_err(|reason| NorthwardError::ConfigurationError {
-            message: format!("invalid trusted_client_certs: {reason}"),
-        })?;
-
-    for der in decoded {
-        let x509 = opcua::crypto::X509::from_der(&der).map_err(|e| {
-            NorthwardError::ConfigurationError {
-                message: format!("invalid certificate DER: {e}"),
-            }
-        })?;
-        let file_name = opcua::crypto::CertificateStore::cert_file_name(&x509);
-        let path = trusted_dir.join(file_name);
-        fs::write(&path, &der).map_err(|e| NorthwardError::ConfigurationError {
-            message: format!(
-                "failed to write trusted certificate {}: {e}",
-                path.display()
-            ),
-        })?;
-    }
-
+/// Parse and bound the full trust list before a desired app revision is committed.
+pub(crate) fn validate_trusted_client_certs(certs: &[String]) -> NorthwardResult<()> {
+    parse_trusted_client_certs(certs)?;
     Ok(())
 }
 
-fn decode_cert_inputs_to_der(inputs: &[String]) -> Result<Vec<Vec<u8>>, String> {
-    let mut out = Vec::new();
-    for (idx, raw) in inputs.iter().enumerate() {
-        let s = raw.trim();
-        if s.is_empty() {
-            continue;
-        }
+fn parse_trusted_client_certs(certs: &[String]) -> NorthwardResult<BTreeMap<String, Vec<u8>>> {
+    const MAX_CERTS: usize = 64;
+    const MAX_INPUT_BYTES: usize = 128 * 1024;
+    const MAX_DER_BYTES: usize = 64 * 1024;
+    const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
-        if s.contains("-----BEGIN CERTIFICATE-----") {
-            let before_len = out.len();
-            let mut in_block = false;
-            let mut b64 = String::new();
-            for line in s.lines() {
-                let line = line.trim();
-                if line == "-----BEGIN CERTIFICATE-----" {
-                    in_block = true;
-                    b64.clear();
-                    continue;
-                }
-                if line == "-----END CERTIFICATE-----" {
-                    if !b64.is_empty() {
-                        let bytes = decode_base64_stripped(&b64)
-                            .map_err(|e| format!("cert[{idx}] PEM base64 decode failed: {e}"))?;
-                        out.push(bytes);
-                    }
-                    in_block = false;
-                    b64.clear();
-                    continue;
-                }
-                if in_block {
-                    b64.push_str(line);
-                }
-            }
-            // If marker was present but we didn't decode anything, treat as error.
-            if out.len() == before_len {
-                return Err(format!(
-                    "cert[{idx}] contains PEM marker but no valid CERTIFICATE block"
+    let invalid = |message: String| NorthwardError::ConfigurationError { message };
+    if certs.len() > MAX_CERTS {
+        return Err(invalid("too many trusted client certificates".into()));
+    }
+    let mut pins = BTreeMap::new();
+    let mut total = 0usize;
+    for (index, input) in certs.iter().enumerate() {
+        if input.is_empty() || input.len() > MAX_INPUT_BYTES {
+            return Err(invalid(format!(
+                "trusted_client_certs[{index}] size is invalid"
+            )));
+        }
+        let cert = if input.contains("-----BEGIN CERTIFICATE-----") {
+            opcua::crypto::X509::from_pem(input.as_bytes())
+                .map_err(|_| invalid(format!("trusted_client_certs[{index}] is invalid PEM")))?
+        } else {
+            let compact: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(compact)
+                .map_err(|_| invalid(format!("trusted_client_certs[{index}] is invalid base64")))?;
+            opcua::crypto::X509::from_der(&der)
+                .map_err(|_| invalid(format!("trusted_client_certs[{index}] is invalid DER")))?
+        };
+        let der = cert
+            .to_der()
+            .map_err(|_| invalid(format!("trusted_client_certs[{index}] cannot encode DER")))?;
+        if der.len() > MAX_DER_BYTES {
+            return Err(invalid(format!(
+                "trusted_client_certs[{index}] DER is too large"
+            )));
+        }
+        total = total
+            .checked_add(der.len())
+            .ok_or_else(|| invalid("trusted client certificate total size overflow".into()))?;
+        if total > MAX_TOTAL_BYTES {
+            return Err(invalid(
+                "trusted client certificate total size is too large".into(),
+            ));
+        }
+        let filename = opcua::crypto::CertificateStore::cert_file_name(&cert);
+        if filename.contains('\\')
+            || !matches!(
+                Path::new(&filename)
+                    .components()
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [Component::Normal(_)]
+            )
+        {
+            return Err(invalid(format!(
+                "trusted_client_certs[{index}] filename is unsafe"
+            )));
+        }
+        if let Some(previous) = pins.insert(filename, der.clone()) {
+            if previous != der {
+                return Err(invalid(
+                    "trusted client certificate thumbprint collision".into(),
                 ));
             }
-        } else {
-            let bytes = decode_base64_stripped(s)
-                .map_err(|e| format!("cert[{idx}] base64 DER decode failed: {e}"))?;
-            out.push(bytes);
         }
     }
-    Ok(out)
+
+    Ok(pins)
 }
 
-fn decode_base64_stripped(s: &str) -> Result<Vec<u8>, String> {
-    let mut compact = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if !ch.is_whitespace() {
-            compact.push(ch);
+/// Replace the complete client trust list before the listener is created.
+/// Removing a pin therefore revokes it on the next configured plugin instance.
+pub(crate) fn materialize_trusted_client_certs(
+    pki_dir: &Path,
+    certs: &[String],
+) -> NorthwardResult<()> {
+    let pins = parse_trusted_client_certs(certs)?;
+    let invalid = |message: String| NorthwardError::ConfigurationError { message };
+    let rejected = pki_dir.join("rejected");
+    fs::create_dir_all(&rejected)
+        .map_err(|error| invalid(format!("cannot create client rejection store: {error}")))?;
+    let stage = tempfile::tempdir_in(pki_dir)
+        .map_err(|error| invalid(format!("cannot stage client trust list: {error}")))?;
+    for (filename, der) in &pins {
+        fs::write(stage.path().join(filename), der)
+            .map_err(|error| invalid(format!("cannot stage client certificate pin: {error}")))?;
+    }
+
+    let trusted = pki_dir.join("trusted");
+    if let Ok(metadata) = fs::symlink_metadata(&trusted) {
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(invalid(
+                "client trust store is not a regular directory".into(),
+            ));
         }
     }
-    base64::engine::general_purpose::STANDARD
-        .decode(compact.as_bytes())
-        .map_err(|e| e.to_string())
+    for filename in pins.keys() {
+        let old_rejection = rejected.join(filename);
+        if old_rejection.exists() {
+            fs::remove_file(&old_rejection)
+                .map_err(|error| invalid(format!("cannot clear client rejection: {error}")))?;
+        }
+    }
+
+    let backup = if trusted.exists() {
+        let backup = tempfile::tempdir_in(pki_dir).map_err(|error| {
+            invalid(format!("cannot stage previous client trust list: {error}"))
+        })?;
+        fs::remove_dir(backup.path())
+            .map_err(|error| invalid(format!("cannot prepare client trust backup: {error}")))?;
+        fs::rename(&trusted, backup.path())
+            .map_err(|error| invalid(format!("cannot move previous client trust list: {error}")))?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(stage.path(), &trusted) {
+        if let Some(ref backup) = backup {
+            fs::rename(backup.path(), &trusted).map_err(|restore_error| {
+                invalid(format!(
+                    "client trust replacement failed: {error}; restoration failed: {restore_error}"
+                ))
+            })?;
+        }
+        return Err(invalid(format!("client trust replacement failed: {error}")));
+    }
+    if let Some(backup) = backup {
+        backup.close().map_err(|error| {
+            invalid(format!("cannot remove previous client trust list: {error}"))
+        })?;
+    }
+    Ok(())
 }
 
 fn map_access_level(mode: AccessMode) -> AccessLevel {
@@ -667,11 +789,125 @@ fn map_data_type(dt: DataType) -> DataTypeId {
         DataType::Int32 => DataTypeId::Int32,
         DataType::UInt32 => DataTypeId::UInt32,
         DataType::Int64 => DataTypeId::Int64,
+        DataType::Int128 => DataTypeId::String,
         DataType::UInt64 => DataTypeId::UInt64,
         DataType::Float32 => DataTypeId::Float,
         DataType::Float64 => DataTypeId::Double,
         DataType::String => DataTypeId::String,
         DataType::Binary => DataTypeId::ByteString,
         DataType::Timestamp => DataTypeId::DateTime,
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::{configure_security_endpoints, materialize_trusted_client_certs};
+    use base64::Engine as _;
+    use opcua::{
+        crypto::{CertificateStore, SecurityPolicy, X509Data, X509},
+        server::ServerBuilder,
+        types::{ApplicationDescription, ApplicationType},
+    };
+    use std::{fs, path::Path};
+
+    #[test]
+    fn no_security_endpoint_requires_explicit_configuration() {
+        let secure = configure_security_endpoints(ServerBuilder::new(), "/", false, 1);
+        assert_eq!(secure.config().endpoints.len(), 1);
+        assert!(!secure.config().endpoints.contains_key("no_security"));
+        assert_eq!(
+            secure.config().default_endpoint.as_deref(),
+            Some("basic256sha256_sign_encrypt")
+        );
+
+        let both = configure_security_endpoints(ServerBuilder::new(), "/", true, 1);
+        assert_eq!(both.config().endpoints.len(), 2);
+        assert!(both.config().endpoints.contains_key("no_security"));
+        assert_eq!(
+            both.config().default_endpoint.as_deref(),
+            Some("basic256sha256_sign_encrypt")
+        );
+    }
+
+    fn certificate(path: &Path, uri: &str) -> Result<X509, Box<dyn std::error::Error>> {
+        let description = ApplicationDescription {
+            application_uri: uri.into(),
+            product_uri: uri.into(),
+            application_name: uri.into(),
+            application_type: ApplicationType::Client,
+            ..Default::default()
+        };
+        let data: X509Data = (description, Some(vec!["127.0.0.1".into()])).into();
+        let (_, cert, key) =
+            CertificateStore::new_with_x509_data(path, false, None, None, Some(data));
+        if key.is_none() {
+            return Err("certificate fixture did not create a key".into());
+        }
+        cert.ok_or_else(|| "certificate fixture did not create a certificate".into())
+    }
+
+    #[test]
+    fn replacing_client_pins_revokes_old_and_empty_configuration_clears_trust(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pki = dir.path().join("server");
+        fs::create_dir_all(pki.join("rejected"))?;
+        let first = certificate(&dir.path().join("first"), "urn:client:first")?;
+        let second = certificate(&dir.path().join("second"), "urn:client:second")?;
+        let first_name = CertificateStore::cert_file_name(&first);
+        fs::write(pki.join("rejected").join(&first_name), first.to_der()?)?;
+        materialize_trusted_client_certs(
+            &pki,
+            &[base64::engine::general_purpose::STANDARD.encode(first.to_der()?)],
+        )?;
+        assert!(!pki.join("rejected").join(&first_name).exists());
+        let store = CertificateStore::new(&pki);
+        store.validate_application_instance_cert(
+            &first,
+            SecurityPolicy::Basic256Sha256,
+            None,
+            Some("urn:client:first"),
+        )?;
+        assert!(store
+            .validate_application_instance_cert(
+                &second,
+                SecurityPolicy::Basic256Sha256,
+                None,
+                Some("urn:client:second"),
+            )
+            .is_err());
+
+        materialize_trusted_client_certs(
+            &pki,
+            &[base64::engine::general_purpose::STANDARD.encode(second.to_der()?)],
+        )?;
+        let store = CertificateStore::new(&pki);
+        assert!(!pki.join("trusted").join(first_name).exists());
+        assert!(store
+            .validate_application_instance_cert(
+                &first,
+                SecurityPolicy::Basic256Sha256,
+                None,
+                Some("urn:client:first"),
+            )
+            .is_err());
+        store.validate_application_instance_cert(
+            &second,
+            SecurityPolicy::Basic256Sha256,
+            None,
+            Some("urn:client:second"),
+        )?;
+
+        materialize_trusted_client_certs(&pki, &[])?;
+        assert_eq!(fs::read_dir(pki.join("trusted"))?.count(), 0);
+        assert!(CertificateStore::new(&pki)
+            .validate_application_instance_cert(
+                &second,
+                SecurityPolicy::Basic256Sha256,
+                None,
+                Some("urn:client:second"),
+            )
+            .is_err());
+        Ok(())
     }
 }

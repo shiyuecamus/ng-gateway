@@ -1,7 +1,8 @@
+use super::pk_auto;
 use crate::initializer::{InitContext, NGInitializer};
 use ng_gateway_macros::UnseedableInitializer;
+use sea_orm::sea_query::*;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, UnseedableInitializer)]
 #[unseedable(meta(
@@ -22,7 +23,6 @@ pub enum Action {
 fn create_action_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Action::Table)
-        .if_not_exists()
         .col(pk_auto(Action::Id))
         .col(
             ColumnDef::new(Action::DeviceId)

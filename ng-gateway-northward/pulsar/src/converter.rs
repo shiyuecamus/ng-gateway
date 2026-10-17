@@ -6,7 +6,9 @@
 
 use super::config::PulsarPluginConfig;
 use ng_gateway_sdk::{
-    supervision::converter::NorthwardModelConverter, NorthwardError, NorthwardResult, PluginConfig,
+    error::{NorthwardError, NorthwardResult},
+    northward::PluginConfig,
+    supervision::converter::NorthwardModelConverter,
 };
 use std::sync::Arc;
 
@@ -23,6 +25,22 @@ impl NorthwardModelConverter for PulsarConverter {
             serde_json::from_value(config).map_err(|e| NorthwardError::SerializationError {
                 reason: e.to_string(),
             })?;
+        config.validate()?;
         Ok(Arc::new(config))
+    }
+
+    fn validate_config_transition(
+        &self,
+        previous: &dyn PluginConfig,
+        candidate: &dyn PluginConfig,
+    ) -> NorthwardResult<()> {
+        if previous.downcast_ref::<PulsarPluginConfig>().is_none()
+            || candidate.downcast_ref::<PulsarPluginConfig>().is_none()
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message: "Pulsar plugin config type changed".into(),
+            });
+        }
+        Ok(())
     }
 }

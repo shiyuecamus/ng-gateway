@@ -5,6 +5,9 @@ publish = { workspace = true }
 version = { workspace = true }
 rust-version = { workspace = true }
 
+[dependencies.ng-gateway-sdk]
+workspace = true
+
 # Error Handling
 [dependencies.thiserror]
 workspace = true

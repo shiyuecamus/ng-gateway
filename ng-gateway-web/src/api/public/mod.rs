@@ -4,7 +4,7 @@
 //! must be registered outside the `/api` router prefix scope.
 //!
 //! # Why this module exists
-//! The v1 API routes are mounted under `/api` (or configured router prefix), so
+//! The boot API routes are mounted under `/api` (or configured router prefix), so
 //! they cannot serve browser-required root paths such as `/favicon.ico`.
 
 mod branding;

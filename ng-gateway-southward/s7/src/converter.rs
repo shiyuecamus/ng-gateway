@@ -7,15 +7,16 @@
 //! - Conversions MUST be deterministic.
 //! - Conversions MUST NOT perform any network or blocking I/O.
 
-use super::{
-    protocol::frame::parse_s7_address,
-    types::{S7Action, S7Channel, S7Device, S7Parameter, S7Point},
-};
+use super::types::{S7Action, S7Channel, S7Device, S7Parameter, S7Point};
 use ng_gateway_sdk::{
-    supervision::converter::SouthwardModelConverter, ActionModel, ChannelModel, DeviceModel,
-    DriverError, DriverResult, PointModel, RuntimeAction, RuntimeChannel, RuntimeDevice,
-    RuntimePoint,
+    error::{DriverError, DriverResult},
+    southward::{
+        model::{ActionModel, ChannelModel, DeviceModel, PointModel},
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::converter::SouthwardModelConverter,
 };
+use ng_proto_s7::address::Address;
 use std::sync::Arc;
 use tracing::info;
 
@@ -74,7 +75,7 @@ impl SouthwardModelConverter for S7Converter {
                 .driver_config
                 .get("address")
                 .and_then(|v| v.as_str())
-                .map(parse_s7_address)
+                .map(str::parse::<Address>)
                 .ok_or(DriverError::ConfigurationError(
                     "address is required for S7 point".to_string(),
                 ))?
@@ -100,7 +101,7 @@ impl SouthwardModelConverter for S7Converter {
                         .driver_config
                         .get("address")
                         .and_then(|v| v.as_str())
-                        .map(parse_s7_address)
+                        .map(str::parse::<Address>)
                         .ok_or(DriverError::ConfigurationError(format!(
                             "address is invalid for S7 parameter: {}",
                             input.name
@@ -115,7 +116,12 @@ impl SouthwardModelConverter for S7Converter {
             device_id: action.device_id,
             name: action.name,
             command: action.command,
-            input_parameters: inputs,
+            input_parameters: inputs
+                .into_iter()
+                .map(|parameter| {
+                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
+                })
+                .collect(),
         }))
     }
 }

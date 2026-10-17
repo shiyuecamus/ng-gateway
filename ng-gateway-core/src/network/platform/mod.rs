@@ -246,7 +246,7 @@ pub async fn scan_wifi_native() -> NGResult<Vec<WifiAccessPoint>> {
                     .then(b.signal_quality.cmp(&a.signal_quality))
             });
             aps.dedup_by(|a, b| a.ssid == b.ssid && a.bssid == b.bssid && a.channel == b.channel);
-            aps.sort_unstable_by(|a, b| b.signal_quality.cmp(&a.signal_quality));
+            aps.sort_unstable_by_key(|ap| std::cmp::Reverse(ap.signal_quality));
 
             Ok(aps)
         }

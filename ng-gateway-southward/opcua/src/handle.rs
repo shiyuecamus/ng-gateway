@@ -4,49 +4,62 @@
 //! It provides:
 //! - polling reads (`collect_data`)
 //! - writes (`write_point`, `execute_action`)
-//! - best-effort runtime delta application for subscription mode
+//! - immutable subscription topology for one activated configuration
 //!
 //! Connection lifecycle is governed by the SDK supervisor; the current `opcua::client::Session`
 //! is attached/detached by `OpcUaSession`.
 
+mod collect;
+
 use super::{
-    codec::OpcUaCodec,
-    subscribe::{SubscriptionCommand, SubscriptionManager},
+    capacity::SubscriptionCapacity,
+    node_ref::OpcUaNodeRef,
+    subscribe::SubscriptionPlan,
     types::{
-        DeviceMeta, OpcUaAction, OpcUaChannel, OpcUaDevice, OpcUaParameter, OpcUaPoint,
-        OpcUaReadMode, PointMeta, PointSnapshot,
+        DeviceMeta, OpcUaAction, OpcUaChannel, OpcUaDevice, OpcUaParameter, OpcUaPoint, PointMeta,
+        PointSnapshot,
     },
+    value_codec::OpcUaCodec,
 };
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use chrono::Utc;
-use dashmap::DashMap;
 use ng_gateway_sdk::{
-    downcast_parameters, supervision::ReconnectHandle, AccessMode, CollectItem, CollectionGroupKey,
-    CollectionType, DeviceBuffers, DriverError, DriverResult, ExecuteOutcome, ExecuteResult,
-    NGValue, NorthwardData, NorthwardPublisher, PointValue, RuntimeAction, RuntimeDelta,
-    RuntimeDevice, RuntimeParameter, RuntimePoint, SouthwardHandle, SouthwardInitContext, Status,
-    WriteOutcome, WriteResult,
-};
-use opcua::{
-    client::Session,
-    types::{
-        constants::MAX_ARRAY_LENGTH, NodeId, ReadValueId, StatusCode, TimestampsToReturn,
-        WriteValue,
+    control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlSendPhase},
+    control_binding::{ControlBinding, PhysicalAuthorityId},
+    error::{DriverError, DriverResult},
+    ingress::SampleIngress,
+    southward::{
+        model::SouthwardInitContext,
+        supervised::SouthwardHandle,
+        types::{AccessMode, CollectionType},
+        CollectItem, CollectionGroupKey, RuntimeAction, RuntimeDevice, RuntimeParameter,
+        RuntimePoint,
     },
+    supervision::protocol::ReconnectHandle,
+    value::NGValue,
 };
-use serde_json::json;
+use opcua::types::{NodeId, StatusCode, WriteResponse, WriteValue};
+use opcua_client::{services::write::Write, Session};
 use std::{
     collections::{HashMap, HashSet},
-    str::FromStr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
     },
+    time::Instant,
 };
-use tokio::{sync::Mutex, task::JoinHandle, time::Duration as TokioDuration};
-use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
+
+/// A fully validated write and its persisted physical identity.
+struct ResolvedWrite {
+    reference: OpcUaNodeRef,
+    request: WriteValue,
+}
+
+/// Identity retained while the native owner holds the write payload.
+struct WriteTarget {
+    reference: OpcUaNodeRef,
+    node_id: NodeId,
+}
 
 /// OPC UA data-plane handle.
 pub struct OpcUaHandle {
@@ -63,25 +76,14 @@ pub struct OpcUaHandle {
     /// exceeding [`Self::RECONNECT_TIMEOUT_THRESHOLD`] to avoid churn when
     /// the server is briefly slow.
     consecutive_timeouts: AtomicU64,
-    /// Cached NodeIds parsed from string to avoid repeated parsing costs on hot path.
-    ///
-    /// Uses `DashMap` for lock-free concurrent reads. Writes (cache miss → insert)
-    /// are rare after the first collection cycle and confined to the shard level.
-    /// Deadlock-safe: `parse_node_id_cached` always drops the read guard before
-    /// calling `entry()`, so no nested guard holding is possible.
-    node_id_cache: DashMap<String, NodeId>,
+    /// Engineering references never contain session-local namespace indexes.
+    point_catalog: Vec<PointMeta>,
+    device_catalog: HashMap<i32, DeviceMeta>,
 
     /// Subscription mode config.
     subscribe_enabled: bool,
     subscribe_batch_size: usize,
-    publisher: Arc<dyn NorthwardPublisher>,
-
-    /// Snapshot used by subscription callbacks and runtime delta.
-    snapshot: Option<Arc<ArcSwap<PointSnapshot>>>,
-    /// Current subscription manager (attempt-scoped; replaced on reconnect).
-    subs_mgr: Mutex<Option<Arc<SubscriptionManager>>>,
-    /// Current subscription actor task handle (attempt-scoped).
-    subs_task: Mutex<Option<JoinHandle<()>>>,
+    ingress: Arc<dyn SampleIngress>,
 }
 
 impl OpcUaHandle {
@@ -93,35 +95,25 @@ impl OpcUaHandle {
     /// Create a new handle from init context (no I/O).
     pub fn new(
         inner: Arc<OpcUaChannel>,
-        publisher: Arc<dyn NorthwardPublisher>,
+        ingress: Arc<dyn SampleIngress>,
         ctx: &SouthwardInitContext,
-    ) -> Self {
-        let subscribe_enabled = inner.collection_type == CollectionType::Report
-            && inner.config.read_mode == OpcUaReadMode::Subscribe;
-        let snapshot = if subscribe_enabled {
-            Some(Self::build_initial_snapshot_static(&inner, ctx))
-        } else {
-            None
-        };
-
-        Self {
+    ) -> DriverResult<Self> {
+        inner.config.validate()?;
+        let subscribe_enabled = inner.collection_type == CollectionType::Report;
+        let (point_catalog, device_catalog) = Self::build_catalog(ctx)?;
+        let subscribe_batch_size = inner.config.subscribe_batch_size.max(1);
+        Ok(Self {
             inner,
             session: ArcSwapOption::from(None),
             reconnect: OnceLock::new(),
             read_chunk_size: AtomicU64::new(0),
             consecutive_timeouts: AtomicU64::new(0),
-            node_id_cache: DashMap::new(),
+            point_catalog,
+            device_catalog,
             subscribe_enabled,
-            subscribe_batch_size: ctx
-                .runtime_channel
-                .downcast_ref::<OpcUaChannel>()
-                .map(|c| c.config.subscribe_batch_size.max(1))
-                .unwrap_or(256),
-            publisher,
-            snapshot,
-            subs_mgr: Mutex::new(None),
-            subs_task: Mutex::new(None),
-        }
+            subscribe_batch_size,
+            ingress,
+        })
     }
 
     /// Attach a connected session for this attempt.
@@ -138,7 +130,10 @@ impl OpcUaHandle {
 
     /// Inject reconnect handle (best-effort, idempotent).
     #[inline]
-    pub(crate) fn set_reconnect(&self, reconnect: ng_gateway_sdk::supervision::ReconnectHandle) {
+    pub(crate) fn set_reconnect(
+        &self,
+        reconnect: ng_gateway_sdk::supervision::protocol::ReconnectHandle,
+    ) {
         let _ = self.reconnect.set(reconnect);
     }
 
@@ -186,401 +181,373 @@ impl OpcUaHandle {
             .store(n.max(1) as u64, Ordering::Release);
     }
 
-    /// (Re)create subscription manager for this attempt and spawn its actor task.
-    pub(crate) async fn replace_subscription_manager(
+    /// Complete registration for this exact namespace snapshot before the SDK
+    /// publishes Connected. The native event loop is the sole long-lived owner.
+    pub(crate) async fn initialize_subscriptions(
         &self,
-        cancel: CancellationToken,
-    ) -> Option<Arc<SubscriptionManager>> {
+        session: &Session,
+        snapshot: Arc<PointSnapshot>,
+        capacity: &SubscriptionCapacity,
+        deadline: Instant,
+        reconnect: ReconnectHandle,
+    ) -> DriverResult<()> {
         if !self.subscribe_enabled {
-            return None;
+            return Ok(());
         }
-        let snapshot = self.snapshot.as_ref()?.clone();
-        let (mgr, actor) = SubscriptionManager::new_with_actor(
-            cancel,
-            Arc::clone(&self.publisher),
-            snapshot,
-            self.subscribe_batch_size.max(1),
-        );
-        let mgr = Arc::new(mgr);
-
-        // Replace manager and task handle.
-        *self.subs_mgr.lock().await = Some(Arc::clone(&mgr));
-        // Preserve the current tracing span (contains `channel_id`) for the spawned task,
-        // so per-channel dynamic log level overrides can work reliably.
-        let task = tokio::spawn(async move { actor.run().await }.in_current_span());
-        *self.subs_task.lock().await = Some(task);
-        Some(mgr)
+        let generation = self
+            .ingress
+            .generation()
+            .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+        SubscriptionPlan::new(&snapshot, capacity, self.subscribe_batch_size)?
+            .install(
+                session,
+                Arc::clone(&self.ingress),
+                generation,
+                Arc::clone(&snapshot),
+                deadline,
+                reconnect,
+            )
+            .await
     }
 
-    /// Build initial snapshot for subscription mode.
-    fn build_initial_snapshot_static(
-        _inner: &Arc<OpcUaChannel>,
-        ctx: &ng_gateway_sdk::SouthwardInitContext,
-    ) -> Arc<ArcSwap<PointSnapshot>> {
-        // Cold-path init: pre-allocate to reduce HashMap rehashing and Vec growth.
-        let approx_total_points = ctx
-            .points_by_device
-            .values()
-            .map(|ps| ps.len())
-            .sum::<usize>();
-
-        let mut node_to_meta = HashMap::with_capacity(approx_total_points);
-        let mut point_id_to_node = HashMap::with_capacity(approx_total_points);
-        let mut device_to_nodes: HashMap<i32, Vec<NodeId>> =
-            HashMap::with_capacity(ctx.points_by_device.len());
-
-        let devices = ctx
-            .devices
-            .iter()
-            .filter_map(|d| d.downcast_ref::<OpcUaDevice>())
-            .map(|d| {
-                (
-                    d.id,
-                    DeviceMeta {
-                        name: d.device_name.clone(),
-                        status: d.status(),
-                    },
-                )
-            })
-            .collect();
-
-        // Parse NodeId without cache at init time (cold path).
-        // Keep `device_to_nodes` grouped and pre-sized by device to reduce reallocations.
-        for (dev_id, ps) in ctx.points_by_device.iter() {
-            let mut nodes = Vec::with_capacity(ps.len());
-            for p_any in ps.iter() {
-                let Ok(p) = Arc::clone(p_any).downcast_arc::<OpcUaPoint>() else {
-                    continue;
-                };
-                if !p.readable() {
-                    continue;
+    /// Validate every configured model before building an immutable engineering catalog.
+    fn build_catalog(
+        ctx: &SouthwardInitContext,
+    ) -> DriverResult<(Vec<PointMeta>, HashMap<i32, DeviceMeta>)> {
+        let mut devices = HashMap::with_capacity(ctx.devices.len());
+        for device in &ctx.devices {
+            let device = device.downcast_ref::<OpcUaDevice>().ok_or_else(|| {
+                DriverError::ConfigurationError("RuntimeDevice is not OpcUaDevice".into())
+            })?;
+            devices.insert(
+                device.id,
+                DeviceMeta {
+                    name: device.device_name.clone(),
+                    status: device.status(),
+                },
+            );
+        }
+        let mut points = Vec::new();
+        for (device_id, configured) in &ctx.points_by_device {
+            for point in configured {
+                let point = Arc::clone(point)
+                    .downcast_arc::<OpcUaPoint>()
+                    .map_err(|_| {
+                        DriverError::ConfigurationError("RuntimePoint is not OpcUaPoint".into())
+                    })?;
+                if point.device_id != *device_id || !devices.contains_key(device_id) {
+                    return Err(DriverError::ConfigurationError(
+                        "OPC UA point belongs to an unregistered device".into(),
+                    ));
                 }
-                let Ok(id) = NodeId::from_str(&p.node_id) else {
-                    continue;
-                };
-
-                let meta = PointMeta {
-                    device_id: p.device_id,
-                    point: Arc::clone(&p),
-                };
-                node_to_meta.insert(id.clone(), meta);
-                point_id_to_node.insert(p.id, id.clone());
-                nodes.push(id);
-            }
-            if !nodes.is_empty() {
-                device_to_nodes.insert(*dev_id, nodes);
+                points.push(PointMeta {
+                    device_id: *device_id,
+                    point,
+                });
             }
         }
-
-        Arc::new(ArcSwap::from_pointee(PointSnapshot {
-            node_to_meta,
-            point_id_to_node,
-            device_to_nodes,
-            devices,
-        }))
+        Ok((points, devices))
     }
 
-    /// Parse NodeId from string with an internal cache.
-    ///
-    /// Fast path (cache hit): shard-level read lock only, returns clone.
-    /// Slow path (cache miss): parse string, insert via `entry()` API.
-    ///
-    /// # Deadlock safety
-    /// The `get()` guard is always dropped before `entry()` is called,
-    /// so no nested DashMap guard holding can occur.
-    #[inline]
-    fn parse_node_id_cached(&self, node_id_str: &str) -> Option<NodeId> {
-        // Fast path: shard-level read lock, released immediately on return.
-        if let Some(entry) = self.node_id_cache.get(node_id_str) {
-            return Some(entry.value().clone());
+    /// Resolve one association's wire addresses only after its NamespaceArray was validated.
+    pub(crate) fn resolve_session_nodes(
+        &self,
+        session: &Session,
+    ) -> DriverResult<Arc<PointSnapshot>> {
+        let context = session.encoding_context().read();
+        let namespaces = context.namespaces();
+        let mut snapshot = PointSnapshot {
+            devices: self.device_catalog.clone(),
+            ..PointSnapshot::default()
+        };
+        for meta in &self.point_catalog {
+            if !self
+                .device_catalog
+                .get(&meta.device_id)
+                .is_some_and(|device| {
+                    device.status == ng_gateway_sdk::southward::types::Status::Enabled
+                })
+            {
+                continue;
+            }
+            let node = meta.point.node_id.resolve(namespaces)?;
+            if meta.point.readable() {
+                snapshot
+                    .node_to_meta
+                    .entry(node)
+                    .or_default()
+                    .push(meta.clone());
+            }
         }
-        // Guard from `get()` is dropped here — safe to call `entry()` below.
-
-        // Slow path: parse and insert (rare after first collection cycle).
-        let parsed = NodeId::from_str(node_id_str).ok()?;
-        self.node_id_cache
-            .entry(node_id_str.to_string())
-            .or_insert(parsed)
-            .value()
-            .clone()
-            .into()
+        Ok(Arc::new(snapshot))
     }
 
-    #[inline]
     fn load_session(&self) -> DriverResult<Arc<Session>> {
         self.session
             .load_full()
             .ok_or(DriverError::ServiceUnavailable)
     }
 
-    /// Apply point deltas to snapshot and return (creates, deletes) nodes for subscriptions.
-    fn diff_points_delta(
+    /// Preparation and exclusion resolution consume the same immutable models.
+    fn prepare_writes(
         &self,
-        snapshot: &ArcSwap<PointSnapshot>,
-        added: &[Arc<dyn RuntimePoint>],
-        updated: &[Arc<dyn RuntimePoint>],
-        removed: &[Arc<dyn RuntimePoint>],
-    ) -> (Vec<NodeId>, Vec<NodeId>) {
-        let old = snapshot.load();
-        let mut node_to_meta = old.node_to_meta.clone();
-        let mut point_id_to_node = old.point_id_to_node.clone();
-        let mut device_to_nodes = old.device_to_nodes.clone();
-        let devices = old.devices.clone();
-
-        let mut creates: Vec<NodeId> = Vec::new();
-        let mut deletes: Vec<NodeId> = Vec::new();
-
-        for p in added
-            .iter()
-            .filter_map(|p| Arc::clone(p).downcast_arc::<OpcUaPoint>().ok())
-        {
-            if !p.readable() {
-                continue;
-            }
-            if let Some(dm) = devices.get(&p.device_id) {
-                if dm.status != Status::Enabled {
-                    continue;
+        session: &Session,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<Vec<ResolvedWrite>> {
+        let namespaces = session.encoding_context().read();
+        let prepare =
+            |reference: &OpcUaNodeRef, value: &NGValue, data_type| -> DriverResult<ResolvedWrite> {
+                let node = reference.resolve(namespaces.namespaces())?;
+                let variant = OpcUaCodec::value_to_variant(value, data_type).ok_or_else(|| {
+                    DriverError::ValidationError(format!(
+                        "OPC UA value cannot be encoded as {data_type:?}"
+                    ))
+                })?;
+                Ok(ResolvedWrite {
+                    reference: reference.clone(),
+                    request: WriteValue::value_attr(node, variant),
+                })
+            };
+        match request {
+            ControlBindingRequest::Point {
+                device,
+                point,
+                value,
+            } => {
+                let device = device.downcast_ref::<OpcUaDevice>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimeDevice is not OpcUaDevice".into())
+                })?;
+                let point = point.downcast_ref::<OpcUaPoint>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimePoint is not OpcUaPoint".into())
+                })?;
+                if device.channel_id != self.inner.id
+                    || point.device_id != device.id
+                    || !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite)
+                {
+                    return Err(DriverError::ValidationError(
+                        "OPC UA writable point does not belong to this channel/device".into(),
+                    ));
                 }
+                Ok(vec![prepare(
+                    &point.node_id,
+                    value,
+                    point.wire_data_type(),
+                )?])
             }
-            if let Some(id) = self.parse_node_id_cached(&p.node_id) {
-                let meta = PointMeta {
-                    device_id: p.device_id,
-                    point: Arc::clone(&p),
-                };
-                node_to_meta.insert(id.clone(), meta);
-                point_id_to_node.insert(p.id, id.clone());
-                device_to_nodes
-                    .entry(p.device_id)
-                    .or_default()
-                    .push(id.clone());
-                creates.push(id);
-            }
-        }
-
-        for p in updated
-            .iter()
-            .filter_map(|p| Arc::clone(p).downcast_arc::<OpcUaPoint>().ok())
-        {
-            if let Some(old_id) = point_id_to_node.get(&p.id).cloned() {
-                if let Some(new_id) = self.parse_node_id_cached(&p.node_id) {
-                    if new_id != old_id {
-                        deletes.push(old_id.clone());
-                        if let Some(dm) = devices.get(&p.device_id) {
-                            if dm.status == Status::Enabled {
-                                creates.push(new_id.clone());
-                            }
-                        } else {
-                            creates.push(new_id.clone());
-                        }
-                        point_id_to_node.insert(p.id, new_id.clone());
-                        if let Some(list) = device_to_nodes.get_mut(&p.device_id) {
-                            if let Some(pos) = list.iter().position(|n| *n == old_id) {
-                                list.swap_remove(pos);
-                            }
-                            list.push(new_id.clone());
-                        }
-                        let _ = node_to_meta.remove(&old_id);
-                        node_to_meta.insert(
-                            new_id.clone(),
-                            PointMeta {
-                                device_id: p.device_id,
-                                point: Arc::clone(&p),
-                            },
-                        );
+            ControlBindingRequest::Action {
+                device,
+                action,
+                parameters,
+            } => {
+                let device = device.downcast_ref::<OpcUaDevice>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimeDevice is not OpcUaDevice".into())
+                })?;
+                let action = action.downcast_ref::<OpcUaAction>().ok_or_else(|| {
+                    DriverError::ConfigurationError("RuntimeAction is not OpcUaAction".into())
+                })?;
+                if device.channel_id != self.inner.id || action.device_id != device.id {
+                    return Err(DriverError::ValidationError(
+                        "OPC UA action does not belong to this channel/device".into(),
+                    ));
+                }
+                if parameters.is_empty() {
+                    return Err(DriverError::ValidationError(
+                        "OPC UA action has no writes".into(),
+                    ));
+                }
+                let mut unique = HashSet::with_capacity(parameters.len());
+                let mut writes = Vec::with_capacity(parameters.len());
+                for (parameter, value) in parameters {
+                    let parameter =
+                        parameter.downcast_ref::<OpcUaParameter>().ok_or_else(|| {
+                            DriverError::ConfigurationError(
+                                "RuntimeParameter is not OpcUaParameter".into(),
+                            )
+                        })?;
+                    if !action.input_parameters.iter().any(|declared| {
+                        let Some(declared) =
+                            declared.downcast_ref::<crate::types::OpcUaParameter>()
+                        else {
+                            return false;
+                        };
+                        declared.key == parameter.key
+                            && declared.node_id == parameter.node_id
+                            && declared.wire_data_type() == parameter.wire_data_type()
+                    }) {
+                        return Err(DriverError::ValidationError(
+                            "OPC UA parameter is not declared by the authorized action".into(),
+                        ));
                     }
-                }
-            }
-        }
-
-        for p in removed
-            .iter()
-            .filter_map(|p| Arc::clone(p).downcast_arc::<OpcUaPoint>().ok())
-        {
-            if let Some(id) = point_id_to_node.remove(&p.id) {
-                deletes.push(id.clone());
-                let _ = node_to_meta.remove(&id);
-                if let Some(list) = device_to_nodes.get_mut(&p.device_id) {
-                    if let Some(pos) = list.iter().position(|n| *n == id) {
-                        list.swap_remove(pos);
+                    if !unique.insert(&parameter.node_id) {
+                        return Err(DriverError::ValidationError("OPC UA action writes the same node more than once; service operation ordering is undefined".into()));
                     }
+                    writes.push(prepare(
+                        &parameter.node_id,
+                        value,
+                        parameter.wire_data_type(),
+                    )?);
                 }
+                Ok(writes)
             }
         }
+    }
 
-        snapshot.store(Arc::new(PointSnapshot {
-            node_to_meta,
-            point_id_to_node,
-            device_to_nodes,
-            devices,
-        }));
+    fn binding_for_writes(
+        authority_id: PhysicalAuthorityId,
+        writes: &[ResolvedWrite],
+    ) -> DriverResult<ControlBinding> {
+        if writes.is_empty() {
+            return Err(DriverError::ValidationError(
+                "OPC UA control has no writes".into(),
+            ));
+        }
+        let mut footprints = writes
+            .iter()
+            .map(|write| write.reference.footprint())
+            .collect::<DriverResult<Vec<_>>>()?;
+        footprints.sort_unstable();
+        footprints.dedup();
+        Ok(ControlBinding {
+            authority_id,
+            footprints,
+            requires_termination: false,
+            requires_release: false,
+        })
+    }
 
-        (creates, deletes)
+    fn validate_write_session(
+        &self,
+        session: &Arc<Session>,
+        binding: &ControlBinding,
+        targets: &[WriteTarget],
+        context: &ControlContext,
+    ) -> DriverResult<()> {
+        if !self
+            .session
+            .load()
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            return Err(DriverError::InvalidStateError(
+                "OPC UA session changed while preparing the operation".into(),
+            ));
+        }
+        if !context.target().binding.covers(binding) {
+            return Err(DriverError::ValidationError(
+                "OPC UA writes are outside the authorized physical binding".into(),
+            ));
+        }
+        let namespaces = session.encoding_context().read();
+        for target in targets {
+            if target.reference.resolve(namespaces.namespaces())? != target.node_id {
+                return Err(DriverError::InvalidStateError(
+                    "OPC UA namespace mapping changed before dispatch".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn dispatch_writes(
+        &self,
+        session: Arc<Session>,
+        writes: Vec<ResolvedWrite>,
+        context: ControlContext,
+        phase: ControlSendPhase,
+    ) -> DriverResult<ControlOutcome> {
+        context.remaining()?;
+        let binding = Self::binding_for_writes(context.target().binding.authority_id, &writes)?;
+        let (targets, values): (Vec<_>, Vec<_>) = writes
+            .into_iter()
+            .map(|write| {
+                (
+                    WriteTarget {
+                        reference: write.reference,
+                        node_id: write.request.node_id.clone(),
+                    },
+                    write.request,
+                )
+            })
+            .unzip();
+        self.validate_write_session(&session, &binding, &targets, &context)?;
+        let identities = targets
+            .iter()
+            .map(|target| (target.reference.to_string(), target.node_id.to_string()))
+            .collect::<Vec<_>>();
+        let request = Write::new(&session)
+            .nodes_to_write(values)
+            .deadline(context.deadline());
+        let request_handle = request.header().request_handle;
+        let prepared = tokio::select! {
+            biased;
+            _ = context.cancellation().cancelled() => return Err(DriverError::InvalidStateError("OPC UA control was cancelled before native preparation".into())),
+            result = request.prepare(session.channel()) => result.map_err(|status| {
+                if status == StatusCode::BadTcpNotEnoughResources {
+                    DriverError::ResourceExhausted { resource: "OPC UA native pending service requests".into() }
+                } else {
+                    DriverError::SessionError(format!("OPC UA Write preparation failed before dispatch: {status}"))
+                }
+            })?,
+        };
+        let permission = async {
+            self.validate_write_session(&session, &binding, &targets, &context)?;
+            context.before_send(phase).await?;
+            self.validate_write_session(&session, &binding, &targets, &context)?;
+            context.remaining().map(|_| ())
+        }
+        .await;
+        if let Err(error) = permission {
+            // The consuming native submission has not run. The exact request
+            // remains owned here and cannot be present in a writer queue.
+            return Ok(ControlOutcome::NotSent {
+                reason: error.to_string(),
+                evidence: serde_json::json!({
+                    "requestHandle": request_handle,
+                    "nodes": identities,
+                    "nativeSubmission": "preparedNotEnqueued",
+                }),
+            });
+        }
+        let response = tokio::select! {
+            biased;
+            _ = context.cancellation().cancelled() => return Err(DriverError::InvalidStateError("OPC UA control was cancelled; remote effects may be unknown".into())),
+            response = prepared.send() => response,
+        };
+        Ok(match response {
+            Ok(response) => classify_write_response(&identities, request_handle, response),
+            Err(status) => ControlOutcome::Indeterminate {
+                reason: "OPC UA ended without a complete correlated WriteResponse".into(),
+                evidence: Some(
+                    serde_json::json!({"requestHandle":request_handle,"nodes":identities,"nativeErrorCode":status.bits(),"nativeError":status.to_string()}),
+                ),
+            },
+        })
     }
 }
 
 #[async_trait]
 impl SouthwardHandle for OpcUaHandle {
+    fn resolve_control_binding(
+        &self,
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        let session = self.load_session()?;
+        Self::binding_for_writes(authority_id, &self.prepare_writes(&session, request)?)
+    }
+
     fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
         device
             .downcast_ref::<OpcUaDevice>()
             .map(|d| CollectionGroupKey::from_u64(Self::KIND_OPCUA_CHANNEL, d.channel_id as u64))
     }
 
-    async fn collect_data(&self, items: &[CollectItem]) -> DriverResult<Vec<NorthwardData>> {
-        if items.is_empty() {
-            return Err(DriverError::ValidationError(
-                "collect_data called with empty items".to_string(),
-            ));
-        }
-
-        let mut buffers = HashMap::with_capacity(items.len());
-        let mut points = Vec::new();
-        let mut nodes_to_read = Vec::new();
-
-        for (dev_any, points_any) in items.iter() {
-            let dev =
-                dev_any
-                    .downcast_ref::<OpcUaDevice>()
-                    .ok_or(DriverError::ConfigurationError(
-                        "RuntimeDevice is not OpcUaDevice for OpcUaHandle".to_string(),
-                    ))?;
-
-            buffers
-                .entry(dev.id)
-                .or_insert_with(|| DeviceBuffers::new(dev.device_name.clone()));
-
-            for p_any in points_any.iter() {
-                let Ok(p) = Arc::clone(p_any).downcast_arc::<OpcUaPoint>() else {
-                    continue;
-                };
-                if !p.readable() {
-                    continue;
-                }
-                let Some(id) = self.parse_node_id_cached(&p.node_id) else {
-                    continue;
-                };
-                points.push(p);
-                nodes_to_read.push(ReadValueId::new_value(id));
-            }
-        }
-
-        if nodes_to_read.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let max_read_nodes_per_call = match self.read_chunk_size.load(Ordering::Acquire) {
-            0 => MAX_ARRAY_LENGTH.max(1),
-            n => (n as usize).max(1),
-        };
-
-        let timeout_ms = self.inner.connection_policy.read_timeout_ms.max(1);
-        let timeout_duration = TokioDuration::from_millis(timeout_ms);
-
-        let session = self.load_session()?;
-
-        // Pre-build chunk ranges for concurrent execution.
-        let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
-        {
-            let mut i = 0usize;
-            while i < nodes_to_read.len() {
-                let end = (i + max_read_nodes_per_call).min(nodes_to_read.len());
-                chunk_ranges.push((i, end));
-                i = end;
-            }
-        }
-
-        // Execute all chunks concurrently via join_all (not try_join_all).
-        //
-        // OPC UA sessions support concurrent Read service calls. Using `join_all`
-        // preserves partial results: successful chunks produce data while failed
-        // chunks are logged and skipped. Only when ALL chunks fail do we return Err.
-        let futs = chunk_ranges.iter().map(|&(start, end)| {
-            let nodes_chunk = &nodes_to_read[start..end];
-            let session = Arc::clone(&session);
-            async move {
-                match tokio::time::timeout(
-                    timeout_duration,
-                    session.read(nodes_chunk, TimestampsToReturn::Both, 0.0),
-                )
-                .await
-                {
-                    Ok(Ok(values)) => Ok((start, end, values)),
-                    Ok(Err(sc)) => Err(DriverError::ExecutionError(format!(
-                        "OPC UA read status: {sc}"
-                    ))),
-                    Err(_) => {
-                        self.record_timeout_and_maybe_reconnect();
-                        Err(DriverError::Timeout(timeout_duration))
-                    }
-                }
-            }
-        });
-        let chunk_results = futures::future::join_all(futs).await;
-
-        let mut any_success = false;
-        let mut last_err: Option<DriverError> = None;
-
-        // Decode and distribute results into per-device buffers.
-        for r in chunk_results {
-            let (start, end, values) = match r {
-                Ok(v) => {
-                    any_success = true;
-                    self.reset_timeout_counter();
-                    v
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "OPC UA chunk read failed; skipping chunk");
-                    last_err = Some(e);
-                    continue;
-                }
-            };
-            let points_chunk = &points[start..end];
-            for (p, dv) in points_chunk.iter().zip(values.iter()) {
-                if dv.status.as_ref().map(|s| s.is_bad()).unwrap_or(false) {
-                    continue;
-                }
-                let value_opt = dv.value.as_ref().and_then(|variant| {
-                    OpcUaCodec::coerce_variant_value(variant, p.logical_data_type(), p.transform())
-                });
-                let Some(value) = value_opt else { continue };
-                let Some(buf) = buffers.get_mut(&p.device_id) else {
-                    continue;
-                };
-                let ts = dv
-                    .source_timestamp
-                    .as_ref()
-                    .or(dv.server_timestamp.as_ref())
-                    .map(|dt| dt.as_chrono());
-                buf.push(
-                    p.r#type(),
-                    PointValue {
-                        point_id: p.id,
-                        point_key: Arc::<str>::from(p.key.as_str()),
-                        value,
-                        ts,
-                    },
-                );
-            }
-        }
-
-        // If every chunk failed, propagate the last error.
-        if !any_success && !chunk_ranges.is_empty() {
-            return Err(last_err.unwrap_or(DriverError::ExecutionError(
-                "All OPC UA read chunks failed".to_string(),
-            )));
-        }
-
-        let ts = Utc::now();
-        let mut device_ids: Vec<i32> = buffers.keys().copied().collect();
-        device_ids.sort_unstable();
-        let mut out: Vec<NorthwardData> = Vec::with_capacity(device_ids.len() * 2);
-        for device_id in device_ids {
-            let Some(buf) = buffers.remove(&device_id) else {
-                continue;
-            };
-            out.extend(buf.into_northward(device_id, ts));
-        }
-        Ok(out)
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: ng_gateway_sdk::collection::CollectionContext,
+    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        self.collect(items, context).await
     }
 
     async fn execute_action(
@@ -588,261 +555,177 @@ impl SouthwardHandle for OpcUaHandle {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
-    ) -> DriverResult<ExecuteResult> {
-        let _device =
-            device
-                .downcast_ref::<OpcUaDevice>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeDevice is not OpcUaDevice".to_string(),
-                ))?;
-        let action =
-            action
-                .downcast_ref::<OpcUaAction>()
-                .ok_or(DriverError::ConfigurationError(
-                    "RuntimeAction is not OpcUaAction".to_string(),
-                ))?;
-
-        let resolved = downcast_parameters::<OpcUaParameter>(parameters)?;
-        let timeout_ms = self.inner.connection_policy.write_timeout_ms.max(1);
-        let timeout_duration = TokioDuration::from_millis(timeout_ms);
-
-        let mut writes: Vec<WriteValue> = Vec::with_capacity(resolved.len());
-        for (p, value) in resolved.into_iter() {
-            let node_id = NodeId::from_str(&p.node_id).map_err(|_| {
-                DriverError::ConfigurationError(format!(
-                    "Invalid OPC UA node id for parameter '{}': {}",
-                    p.key, p.node_id
-                ))
-            })?;
-            let wire_dt = p.wire_data_type();
-            let variant = OpcUaCodec::value_to_variant(&value, wire_dt).ok_or(
-                DriverError::ValidationError(format!(
-                    "OPC UA value conversion failed for parameter '{}': expected={:?}, actual={:?}, value={:?}",
-                    p.key,
-                    wire_dt,
-                    value.data_type(),
-                    value
-                )),
-            )?;
-            writes.push(WriteValue::value_attr(node_id, variant));
-        }
-
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
         let session = self.load_session()?;
-        let res: DriverResult<Vec<StatusCode>> =
-            match tokio::time::timeout(timeout_duration, session.write(&writes)).await {
-                Ok(Ok(sc_list)) => Ok(sc_list),
-                Ok(Err(sc)) => Err(DriverError::ExecutionError(format!(
-                    "OPC UA write status: {sc}"
-                ))),
-                Err(_) => {
-                    self.record_timeout_and_maybe_reconnect();
-                    Err(DriverError::Timeout(timeout_duration))
-                }
-            };
-
-        let sc_list = res?;
-        self.reset_timeout_counter();
-        if sc_list.iter().any(|s| !s.is_good()) {
-            return Err(DriverError::ExecutionError(format!(
-                "Some writes failed: {:?}",
-                sc_list
-            )));
-        }
-        Ok(ExecuteResult {
-            outcome: ExecuteOutcome::Completed,
-            payload: Some(json!(format!("Action '{}' executed", action.name()))),
-        })
+        let writes = self.prepare_writes(
+            &session,
+            ControlBindingRequest::Action {
+                device: device.as_ref(),
+                action: action.as_ref(),
+                parameters: &parameters,
+            },
+        )?;
+        self.dispatch_writes(session, writes, context, ControlSendPhase::Action)
+            .await
     }
 
     async fn write_point(
         &self,
-        _device: Arc<dyn RuntimeDevice>,
+        device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: &NGValue,
-        timeout_ms: Option<u64>,
-    ) -> DriverResult<WriteResult> {
-        let point = point
-            .downcast_ref::<OpcUaPoint>()
-            .ok_or(DriverError::ConfigurationError(
-                "RuntimePoint is not OpcUaPoint".to_string(),
-            ))?;
-
-        if !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite) {
-            return Err(DriverError::ValidationError(
-                "point is not writeable".to_string(),
-            ));
-        }
-
-        let effective_timeout_ms = timeout_ms
-            .unwrap_or(self.inner.connection_policy.write_timeout_ms)
-            .max(1);
-        let timeout_duration = TokioDuration::from_millis(effective_timeout_ms);
-
-        let node_id =
-            self.parse_node_id_cached(&point.node_id)
-                .ok_or(DriverError::ConfigurationError(format!(
-                    "Invalid OPC UA node id for point '{}': {}",
-                    point.key, point.node_id
-                )))?;
-        let wire_dt = point.wire_data_type();
-        let variant = OpcUaCodec::value_to_variant(value, wire_dt).ok_or(
-            DriverError::ValidationError(format!(
-            "OPC UA value conversion failed for point '{}': expected={:?}, actual={:?}, value={:?}",
-            point.key,
-            wire_dt,
-            value.data_type(),
-            value
-        )),
-        )?;
-        let write = WriteValue::value_attr(node_id, variant);
-
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
         let session = self.load_session()?;
-        let res = if timeout_ms.is_some() {
-            match tokio::time::timeout(timeout_duration, session.write(&[write])).await {
-                Ok(inner) => inner.map_err(|e| DriverError::ExecutionError(e.to_string())),
-                Err(_) => {
-                    self.record_timeout_and_maybe_reconnect();
-                    Err(DriverError::Timeout(timeout_duration))
-                }
-            }
-        } else {
-            session
-                .write(&[write])
-                .await
-                .map_err(|e| DriverError::ExecutionError(e.to_string()))
-        };
-
-        let sc_list = res?;
-        self.reset_timeout_counter();
-        if sc_list.iter().any(|s| !s.is_good()) {
-            return Err(DriverError::ExecutionError(format!(
-                "OPC UA write failed: {:?}",
-                sc_list
-            )));
-        }
-        Ok(WriteResult {
-            outcome: WriteOutcome::Applied,
-            applied_value: Some(value.clone()),
-        })
-    }
-
-    async fn apply_runtime_delta(&self, delta: RuntimeDelta) -> DriverResult<()> {
-        if !self.subscribe_enabled {
-            return Ok(());
-        }
-        let snapshot_arc = match &self.snapshot {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-
-        let mgr_opt = { self.subs_mgr.lock().await.clone() };
-        let Some(mgr) = mgr_opt else { return Ok(()) };
-
-        match delta {
-            RuntimeDelta::DevicesChanged {
-                added,
-                updated,
-                removed,
-                status_changed,
-            } => {
-                // Update device metadata in the snapshot and map enable/disable to subscription membership.
-                let old = snapshot_arc.load();
-                let mut snap = (**old).clone();
-
-                let mut creates: Vec<NodeId> = Vec::new();
-                let mut deletes: Vec<NodeId> = Vec::new();
-
-                let mut upsert_device = |d: &OpcUaDevice| {
-                    snap.devices.insert(
-                        d.id,
-                        DeviceMeta {
-                            name: d.device_name.clone(),
-                            status: d.status(),
-                        },
-                    );
-                };
-
-                // Added/updated devices: keep metadata in sync (name/status).
-                for d_any in added.iter().chain(updated.iter()) {
-                    if let Some(d) = d_any.downcast_ref::<OpcUaDevice>() {
-                        upsert_device(d);
-                    }
-                }
-
-                // Removed devices: drop metadata and unsubscribe all its nodes.
-                for d_any in removed.iter() {
-                    if let Some(d) = d_any.downcast_ref::<OpcUaDevice>() {
-                        snap.devices.remove(&d.id);
-                        if let Some(nodes) = snap.device_to_nodes.remove(&d.id) {
-                            deletes.extend(nodes.iter().cloned());
-                            for n in nodes.iter() {
-                                let _ = snap.node_to_meta.remove(n);
-                            }
-                            // Remove any point_id -> node mappings that refer to removed nodes.
-                            let nodes_set: HashSet<NodeId> = nodes.into_iter().collect();
-                            snap.point_id_to_node.retain(|_, v| !nodes_set.contains(v));
-                        }
-                    }
-                }
-
-                // Device status transitions: enable -> subscribe, disable -> unsubscribe.
-                for (d_any, new_status) in status_changed.iter() {
-                    if let Some(d) = d_any.downcast_ref::<OpcUaDevice>() {
-                        let prev = snap.devices.get(&d.id).map(|m| m.status);
-                        // Update snapshot status (and name, in case it drifted).
-                        snap.devices.insert(
-                            d.id,
-                            DeviceMeta {
-                                name: d.device_name.clone(),
-                                status: *new_status,
-                            },
-                        );
-
-                        if prev == Some(*new_status) {
-                            continue;
-                        }
-
-                        if let Some(nodes) = snap.device_to_nodes.get(&d.id) {
-                            match *new_status {
-                                Status::Enabled => creates.extend(nodes.iter().cloned()),
-                                _ => deletes.extend(nodes.iter().cloned()),
-                            }
-                        }
-                    }
-                }
-
-                // Publish updated snapshot first so callbacks see fresh device metadata.
-                snapshot_arc.store(Arc::new(snap));
-
-                // Apply subscription changes.
-                if !deletes.is_empty() {
-                    mgr.send_command(SubscriptionCommand::DeleteNodes(deletes))
-                        .await;
-                }
-                if !creates.is_empty() {
-                    mgr.send_command(SubscriptionCommand::CreateNodes(creates))
-                        .await;
-                }
-            }
-            RuntimeDelta::PointsChanged {
-                added,
-                updated,
-                removed,
-                ..
-            } => {
-                let (creates, deletes) =
-                    self.diff_points_delta(snapshot_arc, &added, &updated, &removed);
-                if !deletes.is_empty() {
-                    mgr.send_command(SubscriptionCommand::DeleteNodes(deletes))
-                        .await;
-                }
-                if !creates.is_empty() {
-                    mgr.send_command(SubscriptionCommand::CreateNodes(creates))
-                        .await;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+        let writes = self.prepare_writes(
+            &session,
+            ControlBindingRequest::Point {
+                device: device.as_ref(),
+                point: point.as_ref(),
+                value,
+            },
+        )?;
+        self.dispatch_writes(session, writes, context, ControlSendPhase::ParameterWrite)
+            .await
     }
 }
+
+/// Operation results preserve ordering and cardinality from the exact Write request.
+fn classify_write_response(
+    identities: &[(String, String)],
+    request_handle: u32,
+    response: WriteResponse,
+) -> ControlOutcome {
+    let results = response.results.as_ref().map(|statuses| {
+        statuses
+            .iter()
+            .enumerate()
+            .map(|(index, status)| {
+                serde_json::json!({
+                    "index": index, "nodeId": identities.get(index).map(|item| &item.0),
+                    "wireNodeId": identities.get(index).map(|item| &item.1),
+                    "statusCode": status.bits(), "status": status.to_string(),
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let evidence = serde_json::json!({"requestHandle":request_handle,"responseHandle":response.response_header.request_handle,
+        "serviceStatus":response.response_header.service_result.bits(),"expectedResults":identities.len(),"results":results});
+    let unresolved = |reason: &str| ControlOutcome::Indeterminate {
+        reason: reason.into(),
+        evidence: Some(evidence.clone()),
+    };
+    if response.response_header.request_handle != request_handle
+        || !response.response_header.service_result.is_good()
+    {
+        return unresolved(
+            "OPC UA WriteResponse header does not establish a matching successful service response",
+        );
+    }
+    let Some(statuses) = response.results else {
+        return unresolved("OPC UA WriteResponse omitted per-node results");
+    };
+    if identities.is_empty() || statuses.len() != identities.len() {
+        return unresolved("OPC UA WriteResponse result count differs from the request");
+    }
+    let good = statuses.iter().filter(|status| status.is_good()).count();
+    let bad = statuses.iter().filter(|status| status.is_bad()).count();
+    if good + bad != statuses.len() {
+        return unresolved("OPC UA returned an uncertain or reserved per-node status");
+    }
+    if good == statuses.len() {
+        ControlOutcome::ServiceAccepted {
+            response: Some(evidence),
+        }
+    } else if bad == statuses.len() {
+        ControlOutcome::ProtocolRejected { evidence }
+    } else {
+        ControlOutcome::PartialServiceAcceptance { evidence }
+    }
+}
+
+#[cfg(test)]
+mod write_result_tests {
+    use super::*;
+    use opcua::types::{ResponseHeader, StatusCode};
+
+    fn response(handle: u32, results: Option<Vec<StatusCode>>) -> WriteResponse {
+        WriteResponse {
+            response_header: ResponseHeader {
+                request_handle: handle,
+                service_result: StatusCode::Good,
+                ..Default::default()
+            },
+            results,
+            diagnostic_infos: None,
+        }
+    }
+    fn identities() -> Vec<(String, String)> {
+        vec![
+            ("nsu=urn:device;s=a".into(), "ns=2;s=a".into()),
+            ("nsu=urn:device;s=b".into(), "ns=2;s=b".into()),
+        ]
+    }
+
+    #[test]
+    fn only_correlated_complete_good_results_are_service_accepted() {
+        let ids = identities();
+        assert!(matches!(
+            classify_write_response(&ids, 7, response(7, Some(vec![StatusCode::Good; 2]))),
+            ControlOutcome::ServiceAccepted { .. }
+        ));
+        for actual in [
+            response(8, Some(vec![StatusCode::Good; 2])),
+            response(7, None),
+            response(7, Some(vec![StatusCode::Good])),
+            response(7, Some(vec![StatusCode::Good; 3])),
+            response(7, Some(vec![StatusCode::Good, StatusCode::Uncertain])),
+        ] {
+            assert!(matches!(
+                classify_write_response(&ids, 7, actual),
+                ControlOutcome::Indeterminate {
+                    evidence: Some(_),
+                    ..
+                }
+            ));
+        }
+        let mut bad_header = response(7, Some(vec![StatusCode::Good; 2]));
+        bad_header.response_header.service_result = StatusCode::BadInternalError;
+        assert!(matches!(
+            classify_write_response(&ids, 7, bad_header),
+            ControlOutcome::Indeterminate { .. }
+        ));
+    }
+
+    #[test]
+    fn partial_acceptance_preserves_every_correlated_node_result() {
+        let ids = identities();
+        let outcome = classify_write_response(
+            &ids,
+            7,
+            response(7, Some(vec![StatusCode::Good, StatusCode::BadNotWritable])),
+        );
+        let ControlOutcome::PartialServiceAcceptance { evidence } = outcome else {
+            panic!("mixed confirmed results must remain partial");
+        };
+        assert_eq!(evidence["results"][0]["nodeId"], ids[0].0);
+        assert_eq!(evidence["results"][1]["wireNodeId"], ids[1].1);
+        assert_eq!(
+            evidence["results"][1]["statusCode"],
+            StatusCode::BadNotWritable.bits()
+        );
+        assert!(matches!(
+            classify_write_response(
+                &ids,
+                7,
+                response(7, Some(vec![StatusCode::BadNotWritable; 2]))
+            ),
+            ControlOutcome::ProtocolRejected { .. }
+        ));
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/handle/control.rs"]
+mod control_tests;

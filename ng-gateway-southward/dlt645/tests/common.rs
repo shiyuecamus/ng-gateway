@@ -1,28 +1,68 @@
-use ng_driver_dlt645::{
-    protocol::frame::{encode_address_from_str, parse_di_str},
+use ng_driver_dlt645::types::{
     Dl645Channel, Dl645ChannelConfig, Dl645Connection, Dl645Device, Dl645Point, Dl645Version,
 };
 use ng_gateway_sdk::{
-    supervision::NoopObserverFactory, AccessMode, CollectionType, ConnectionPolicy, DataPointType,
-    DataType, NoopSouthwardTransportMeter, NorthwardData, NorthwardPublisher, ReportType,
-    RuntimeChannel, RuntimeDevice, RuntimePoint, SouthwardInitContext, Status, Transform,
+    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress},
+    northward::NorthwardData,
+    southward::{
+        model::{ConnectionPolicy, SouthwardInitContext},
+        transport::noop::NoopSouthwardTransportMeter,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        RuntimeChannel, RuntimeDevice, RuntimePoint,
+    },
+    supervision::observer::NoopObserverFactory,
+    transform::Transform,
 };
+use ng_proto_dlt645::{address::Address, di::Di};
 use std::{
     collections::HashMap,
     sync::{Arc, Once},
 };
 use tracing::Level;
 
-/// Simple no-op northward publisher used only for testing.
+/// Simple no-op northward ingress used only for testing.
 ///
 /// This implementation discards all published data but records that the
 /// driver was able to call into the northbound path without blocking.
 #[derive(Debug)]
-pub struct TestPublisher;
+pub struct TestIngress;
 
-impl NorthwardPublisher for TestPublisher {
-    fn try_publish(&self, _data: Arc<NorthwardData>) -> ng_gateway_sdk::NorthwardResult<()> {
-        Ok(())
+impl SampleIngress for TestIngress {
+    fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+        // This observation-only fixture has no authoritative withdrawal owner.
+        Err(IngressError::RetirementUnconfirmed)
+    }
+
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
+        Ok(IngressGeneration {
+            config_epoch: 1,
+            session_epoch: 1,
+        })
+    }
+    fn accept(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
+        Ok(IngressReceipt {
+            accepted_samples: 0,
+            changed_samples: 0,
+        })
+    }
+    fn accept_before(
+        &self,
+        _: IngressGeneration,
+        _: &[NorthwardData],
+        _: std::time::Instant,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
+    }
+    fn accept_patches(
+        &self,
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
 }
 
@@ -81,7 +121,10 @@ pub fn build_test_topology_for_version(
         // Use a low threshold in tests so that consecutive timeouts are
         // detected quickly and reconnect behavior becomes visible during
         // short manual runs.
-        max_timeouts: 1,
+        max_response_frames: 8,
+        max_response_bytes: 1600,
+        max_noise_bytes: 1024,
+        max_pending_requests: 32,
     };
 
     let channel = Dl645Channel {
@@ -102,7 +145,9 @@ pub fn build_test_topology_for_version(
         device_name: "test-meter".to_string(),
         device_type: "dlt645-simulator".to_string(),
         status: Status::Enabled,
-        address: encode_address_from_str(device_address).unwrap(),
+        address: device_address
+            .parse::<Address>()
+            .expect("valid meter fixture address"),
         password: "00000000".to_string(),
         operator_code: None,
     };
@@ -114,9 +159,9 @@ pub fn build_test_topology_for_version(
         .iter()
         .enumerate()
         .map(|(idx, di)| {
-            let di_parsed = match parse_di_str(di) {
-                Some(v) => v,
-                None => {
+            let di_parsed = match di.parse::<Di>() {
+                Ok(v) => v.0,
+                Err(_) => {
                     panic!("invalid DI in test topology, expected 4 or 8 hex chars: {di}");
                 }
             };
@@ -134,6 +179,8 @@ pub fn build_test_topology_for_version(
                 transform: Transform::default(),
                 di: di_parsed,
                 decimals: Some(2),
+                bcd_bytes: Some(4),
+                bcd_signed: false,
             }
         })
         .collect();
@@ -177,10 +224,21 @@ pub fn build_init_context(
     points_by_device.insert(device_id, runtime_points_vec);
 
     let ctx = SouthwardInitContext {
+        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            64 * 1024 * 1024,
+        )),
+        prepared: None,
+        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        ethernet_captures:
+            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
+                16,
+                64 * 1024 * 1024,
+            )
+            .expect("valid test Ethernet interface registry"),
         devices: vec![Arc::clone(&device_arc)],
         points_by_device,
         runtime_channel,
-        publisher: Arc::new(TestPublisher),
+        ingress: Arc::new(TestIngress),
         channel_id,
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         observer_factory: Arc::new(NoopObserverFactory),

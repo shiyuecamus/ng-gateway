@@ -1,15 +1,48 @@
-use std::env;
+mod build_support;
 
-fn main() {
-    // SDK API version: bump when breaking changes to plugin ABI occur
-    // Priority:
-    // 1) Respect explicit env `NG_SDK_API_VERSION` if provided by CI/workspace
-    // 2) Otherwise, default to Cargo package major version to reduce config burden
-    let api_version = env::var("NG_SDK_API_VERSION")
-        .unwrap_or(env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or("1".to_string()));
-    println!("cargo:rustc-env=NG_SDK_API_VERSION={}", api_version);
+use std::{env, fs, path::PathBuf};
 
-    // SDK crate version (SemVer)
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or("0.0.0".to_string());
-    println!("cargo:rustc-env=NG_SDK_VERSION={}", pkg_version);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let boot_contract_text = fs::read_to_string(manifest_dir.join("boot-contract"))?;
+    if boot_contract_text.trim() != "boot" {
+        return Err("SDK API contract must be boot".into());
+    }
+    let boot_contract = "boot";
+
+    let identity = build_support::build_identity(&manifest_dir)?;
+    println!("cargo:rustc-env=NG_SDK_BUILD_ID={}", identity.id);
+    for path in identity.inputs {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    for key in build_support::TRACKED_ENV {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    for key in identity.environment {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let sdk_version = env::var("CARGO_PKG_VERSION")?;
+    let generated = format!(
+        "/// Independent plugin contract version.\n\
+         pub const SDK_BOOT_CONTRACT: &str = {boot_contract:?};\n\
+         /// NUL-terminated boot contract for the C identity gate.\n\
+         pub const SDK_BOOT_CONTRACT_CSTR: &[u8] = b\"boot\\0\";\n\
+         /// Exact SDK package version.\n\
+         pub const SDK_VERSION: &str = {sdk_version:?};\n\
+         /// Shared build provenance fingerprint; this is not a stable Rust ABI.\n\
+         pub const SDK_BUILD_ID: &str = {build_id:?};\n\
+         /// NUL-terminated static SDK version for the C identity gate.\n\
+         pub const SDK_VERSION_CSTR: &[u8] = b\"{sdk_version}\\0\";\n\
+         /// NUL-terminated static build identity for the C identity gate.\n\
+         pub const SDK_BUILD_ID_CSTR: &[u8] = b\"{build_id}\\0\";\n",
+        build_id = identity.id,
+    );
+    let output = PathBuf::from(env::var("OUT_DIR")?).join("sdk_build_identity.rs");
+    match fs::read(&output) {
+        Ok(existing) if existing == generated.as_bytes() => {}
+        Ok(_) => fs::write(output, generated)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::write(output, generated)?,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }

@@ -7,14 +7,14 @@ use std::{
 /// Stable JSON envelope used by northward plugins for interop.
 ///
 /// # Design
-/// - **Stable**: the top-level shape is versioned with `schema_version`.
+/// - **Exact**: the top-level shape declares the boot contract.
 /// - **Routable**: `event.kind` is a stable string discriminator for mixed-topic scenarios.
 /// - **Extensible**: `envelope` metadata is optional to allow minimal downlink inputs.
 ///
-/// # JSON shape (schema_version = 1)
+/// # JSON shape
 /// ```json
 /// {
-///   "schema_version": 1,
+///   "boot_contract": "boot",
 ///   "event": { "kind": "telemetry" },
 ///   "envelope": {
 ///     "ts_ms": 1734870900000,
@@ -30,9 +30,10 @@ use std::{
 /// The payload is intentionally stored under `payload.data` **without enum tagging**.
 /// The discriminator is always `event.kind`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireEnvelope<T> {
-    /// Schema version for evolution.
-    pub schema_version: u32,
+    /// Exact boot contract.
+    pub boot_contract: String,
     /// Event discriminator used for routing/matching.
     pub event: EnvelopeEvent,
     /// Optional metadata envelope (uplink typically includes it; downlink may omit it).
@@ -43,21 +44,14 @@ pub struct WireEnvelope<T> {
 }
 
 impl<T> WireEnvelope<T> {
-    /// Create an envelope with a specific schema version and event kind.
-    #[inline]
-    pub fn new(schema_version: u32, kind: EnvelopeKind, data: T) -> Self {
+    /// Construct the sole supported envelope profile.
+    pub fn boot(kind: EnvelopeKind, data: T) -> Self {
         Self {
-            schema_version,
+            boot_contract: crate::sdk::SDK_BOOT_CONTRACT.into(),
             event: EnvelopeEvent { kind },
             envelope: None,
             payload: WirePayload { data },
         }
-    }
-
-    /// Create a v1 envelope.
-    #[inline]
-    pub fn v1(kind: EnvelopeKind, data: T) -> Self {
-        Self::new(1, kind, data)
     }
 
     /// Attach envelope metadata.
@@ -70,6 +64,7 @@ impl<T> WireEnvelope<T> {
 
 /// Envelope event discriminator.
 #[derive(Debug, Clone, Serialize, Deserialize, Copy)]
+#[serde(deny_unknown_fields)]
 pub struct EnvelopeEvent {
     /// Stable event kind string (snake_case).
     pub kind: EnvelopeKind,
@@ -77,12 +72,7 @@ pub struct EnvelopeEvent {
 
 /// Stable envelope kind discriminator.
 ///
-/// # Compatibility mode
-/// The current implementation is **strict**: unknown kinds are rejected by serde deserialization.
-///
-/// If you need rolling-upgrade compatibility (preserve unknown kinds), introduce a separate
-/// "compat kind" wrapper (e.g. `EnvelopeKindExt`) or gate an `Other(String)` variant behind a
-/// feature flag.
+/// Unknown kinds are rejected. This protocol does not expose a pass-through compatibility mode.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvelopeKind {
@@ -127,6 +117,7 @@ impl EnvelopeKind {
 
 /// Envelope payload wrapper.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WirePayload<T> {
     /// Event payload data.
     pub data: T,
@@ -134,6 +125,7 @@ pub struct WirePayload<T> {
 
 /// Metadata envelope for observability and templating.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvelopeMeta {
     /// Timestamp (unix ms).
     pub ts_ms: i64,
@@ -145,6 +137,7 @@ pub struct EnvelopeMeta {
 
 /// Application metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvelopeApp {
     /// App id in gateway.
     pub id: i32,
@@ -156,6 +149,7 @@ pub struct EnvelopeApp {
 
 /// Device metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvelopeDevice {
     /// Device id in gateway.
     pub id: i32,
@@ -168,6 +162,7 @@ pub struct EnvelopeDevice {
 
 /// Channel metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvelopeChannel {
     /// Channel name.
     pub name: Arc<str>,

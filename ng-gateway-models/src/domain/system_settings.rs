@@ -262,7 +262,6 @@ pub enum RuntimeSettingKey {
     GeneralCollectorRetryPolicyRandomizationFactor,
     GeneralCollectorRetryPolicyMultiplier,
     GeneralCollectorRetryPolicyMaxElapsedTimeMs,
-    GeneralCollectorOutboundQueueCapacity,
     GeneralNorthwardQueueCapacity,
     LoggingControlOverrideDefaultTtlMs,
     LoggingControlOverrideMinTtlMs,
@@ -283,7 +282,6 @@ pub enum RuntimeSettingKey {
     LoggingCleanupIntervalMs,
     GeneralSouthwardStartTimeoutMs,
     GeneralNorthwardStartTimeoutMs,
-    GeneralSouthwardDeviceChangeCacheTtlMs,
     GeneralSouthwardSnapshotGcIntervalMs,
     GeneralSouthwardSnapshotGcWorkers,
     GeneralSouthwardMaxDevicesPerSnapshotTick,
@@ -415,7 +413,6 @@ pub struct CollectorSettingsView {
     pub collection_timeout_ms: SettingField<u64>,
     pub max_concurrent_collections: SettingField<u64>,
     pub retry_policy: RetryPolicySettingsView,
-    pub outbound_queue_capacity: SettingField<u64>,
 }
 
 /// Retry policy settings view (collector).
@@ -432,7 +429,7 @@ pub struct RetryPolicySettingsView {
 
 /// Collector settings patch (partial update).
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PatchCollectorSettingsRequest {
     #[serde(default)]
     #[validate(range(min = 1))]
@@ -443,17 +440,27 @@ pub struct PatchCollectorSettingsRequest {
     #[serde(default)]
     #[validate(nested)]
     pub retry_policy: Option<PatchRetryPolicyRequest>,
-    #[serde(default)]
-    #[validate(range(min = 1))]
-    pub outbound_queue_capacity: Option<u64>,
 }
 
 /// Northward settings view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NorthwardSettingsView {
+    pub event_limits: EventLimitsView,
     pub queue_capacity: SettingField<u64>,
     pub start_timeout_ms: SettingField<u64>,
+}
+
+/// Startup-only limits shared by active and draining northward event queues.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventLimitsView {
+    pub max_depth: usize,
+    pub max_pending: usize,
+    pub max_bytes: usize,
+    pub max_event_bytes: usize,
+    pub max_in_flight: usize,
+    pub restart_required: bool,
 }
 
 /// Northward settings patch (partial update).
@@ -472,24 +479,31 @@ pub struct PatchNorthwardSettingsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SouthwardSettingsView {
+    /// Startup-only ingress resource limits; changing them requires restarting the process.
+    pub ingress_limits: IngressLimitsView,
     pub start_timeout_ms: SettingField<u64>,
-    pub device_change_cache_ttl_ms: SettingField<u64>,
     pub snapshot_gc_interval_ms: SettingField<u64>,
     pub snapshot_gc_workers: SettingField<u64>,
     pub max_devices_per_snapshot_tick: SettingField<u64>,
 }
 
+/// Read-only view of ingress allocation limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngressLimitsView {
+    pub max_sample_bytes: usize,
+    pub max_channel_bytes: usize,
+    pub max_state_bytes: usize,
+    pub restart_required: bool,
+}
+
 /// Southward settings patch (partial update).
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PatchSouthwardSettingsRequest {
     #[serde(default)]
     #[validate(range(min = 1, max = 300_000))]
     pub start_timeout_ms: Option<u64>,
-    /// `0` disables eviction; otherwise recommended range: [10_000, 86_400_000]
-    #[serde(default)]
-    #[validate(custom(function = "validate_ttl_ms_or_zero"))]
-    pub device_change_cache_ttl_ms: Option<u64>,
     /// Recommended range: [200, 300_000]
     #[serde(default)]
     #[validate(range(min = 200, max = 300_000))]
@@ -683,17 +697,6 @@ pub struct PatchLoggingCleanupSettingsRequest {
     #[serde(default)]
     #[validate(range(min = 1))]
     pub interval_ms: Option<u64>,
-}
-
-#[inline]
-fn validate_ttl_ms_or_zero(v: u64) -> Result<(), ValidationError> {
-    if v == 0 {
-        return Ok(());
-    }
-    if !(10_000..=86_400_000).contains(&v) {
-        return Err(ValidationError::new("out_of_range"));
-    }
-    Ok(())
 }
 
 #[inline]

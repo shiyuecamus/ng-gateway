@@ -1,10 +1,13 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::Validate;
 
-#[derive(Debug, Serialize, Deserialize, Validate)]
+#[derive(Serialize, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
 pub struct LoginRequest {
+    /// Stable login intent identity, retained across a lost HTTP response.
+    #[serde(rename = "requestId")]
+    pub request_id: Uuid,
     #[validate(required(message = "username is required"))]
     pub username: Option<String>,
     #[validate(required(message = "password is required"))]
@@ -13,6 +16,9 @@ pub struct LoginRequest {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LoginResponse {
+    /// Restricted first-login sessions must complete credential bootstrap.
+    #[serde(rename = "mustChangePassword")]
+    pub must_change_password: bool,
     pub jti: String,
     pub sub: String,
     pub iss: String,
@@ -38,29 +44,4 @@ pub struct Claims {
     pub user_id: String,
     pub username: String,
     pub access_token_expire: i64,
-}
-
-impl Claims {
-    pub fn new(
-        iss: String,
-        aud: Option<Vec<String>>,
-        user_id: String,
-        username: String,
-        access_token_expire: i64,
-    ) -> Self {
-        let jti = Uuid::new_v4().into();
-        let now = Utc::now();
-        Self {
-            jti,
-            sub: user_id.clone(),
-            iss,
-            aud,
-            exp: now.timestamp() + access_token_expire,
-            nbf: now.timestamp(),
-            iat: now.timestamp(),
-            user_id,
-            username,
-            access_token_expire,
-        }
-    }
 }

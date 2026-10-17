@@ -142,14 +142,41 @@ gateway:
       caCertPath: "ca.crt"
       caKeyPath: "ca.key"
 
+      shutdownTimeoutMs: 60000
+      nativeLibraries:
+        maxImages: 64
+        maxImageBytes: 134217728
+        maxTotalBytes: 536870912
+        maxConcurrentLoads: 2
+      control:
+        maxPreflight: 32
+        maxPreflightBytes: 2097152
+        maxPending: 64
+        maxPendingBytes: 16777216
+        maxRequestBytes: 65536
+        maxOperations: 100000
+        maxRetainedBytes: 536870912
+        maxEventBytes: 16384
+        maxJsonDepth: 32
+        maxJsonNodes: 8192
+        maxFootprints: 64
+        maxBindingBytes: 16384
+        defaultTimeoutMs: 10000
+        maxTimeoutMs: 120000
+        persistenceRetryMs: 1000
+        persistenceMaxAttempts: 3
+
       # Southward communication configuration
       southward:
+        ingressMaxSampleBytes: 1048576
+        ingressMaxChannelBytes: 33554432
+        ingressMaxStateBytes: 268435456
+        ingressMaxPendingBytes: 67108864
+        ingressRetryIntervalMs: 1000
+        configurationMaxPending: 64
+        configurationMaxPendingBytes: 16777216
         # milliseconds
         startTimeoutMs: 5000
-        # Device snapshot TTL GC (point-level baseline eviction).
-        #
-        # Point baseline TTL in milliseconds. 0 disables eviction.
-        deviceChangeCacheTtlMs: 600000
         # Snapshot GC scan interval in milliseconds.
         snapshotGcIntervalMs: 60000
         # Number of async snapshot GC workers.
@@ -159,6 +186,20 @@ gateway:
 
       # Northward communication configuration
       northward:
+        # Startup budgets cover queued, executing and undelivered extension-store replies.
+        extensionStore:
+          maxPending: 128
+          maxBytes: 16777216
+          maxRequestBytes: 262144
+          maxResultBytes: 262144
+          maxKeys: 256
+          maxJsonDepth: 32
+          requestTimeoutMs: 5000
+        eventsMaxPending: 1024
+        eventsMaxBytes: 16777216
+        eventMaxBytes: 1048576
+        eventsMaxInFlight: 64
+        eventMaxDepth: 32
         queueCapacity: 10000
         # milliseconds
         startTimeoutMs: 5000
@@ -168,7 +209,6 @@ gateway:
         # milliseconds
         collectionTimeoutMs: 30000
         maxConcurrentCollections: 200
-        outboundQueueCapacity: 10000
         retryPolicy:
           maxAttempts: 3
           initialIntervalMs: 1000
@@ -247,12 +287,40 @@ gateway:
             - "Content-Type"
           credentials: true
 
+      # Authentication and WebSocket capacity; these settings require a restart.
+      authentication:
+        maxPending: 32
+        maxCryptoWorkers: 2
+        requestTimeoutMs: 5000
+        loginBurst: 32
+        loginRefillMs: 250
+        loginAccountBurst: 5
+        loginAccountRefillMs: 30000
+        maxLoginAccounts: 4096
+        maxSessions: 4096
+        maxSessionsPerUser: 8
+        maxPolicyEntries: 16384
+        maxPolicyBytes: 8388608
+        allowedWsOrigins: []
+        maxWsMessagesPerSecond: 32
+        maxWsTickets: 512
+        maxWsTicketsPerSession: 8
+        wsTicketTtlMs: 30000
+        maxWsConnections: 128
+        maxWsConnectionsPerSession: 8
+        maxWsSubscriptions: 128
+        maxWsSnapshotEntries: 4096
+        maxWsFrameBytes: 65536
+        maxWsBatchBytes: 1048576
+        wsAckTimeoutMs: 5000
+
       # JWT configuration
       jwt:
-        secret: "ng-gateway"
-        # milliseconds
-        expire: 3600000
+        signingKeyFile: ""
+        # seconds
+        ttlSeconds: 3600
         issuer: "ng-gateway"
+        audience: "ng-gateway-console"
 
     # Cache configuration
     cache:

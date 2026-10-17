@@ -2,9 +2,20 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+pub type DriverResult<T> = Result<T, DriverError>;
+pub type NorthwardResult<T> = Result<T, NorthwardError>;
+
 /// Driver specific errors
 #[derive(Error, Debug, Default)]
 pub enum DriverError {
+    #[error("Driver capability {capability_id} is not supported")]
+    CapabilityNotSupported { capability_id: String },
+    /// A bounded runtime resource could not admit this operation or its result.
+    #[error("Resource exhausted: {resource}")]
+    ResourceExhausted { resource: String },
+    /// The previous session has not proved that all work has stopped.
+    #[error("Shutdown incomplete: {reason}")]
+    ShutdownIncomplete { reason: String },
     #[error("Service unavailable")]
     #[default]
     ServiceUnavailable,
@@ -56,6 +67,9 @@ impl DriverError {
 /// Northward communication specific errors
 #[derive(Error, Debug)]
 pub enum NorthwardError {
+    /// Native work may still be active; replacement must remain blocked.
+    #[error("Shutdown incomplete: {reason}")]
+    ShutdownIncomplete { reason: String },
     /// Authentication failed
     #[error("Authentication failed for platform '{platform}': {reason}")]
     AuthenticationFailed { platform: String, reason: String },

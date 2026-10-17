@@ -1,5 +1,7 @@
-use crate::get_db_connection;
-use crate::sort::{apply_sort_with_tiebreaker, effective_order};
+use crate::{
+    get_db_connection,
+    sort::{apply_sort_with_tiebreaker, effective_order},
+};
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
     domain::prelude::{DeviceInfo, DevicePageParams, PageResult, SortParams},

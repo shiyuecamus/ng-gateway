@@ -1,5 +1,5 @@
+pub mod authentication;
 pub mod cache;
-pub mod casbin;
 pub mod constants;
 pub mod core;
 pub mod domain;
@@ -14,19 +14,18 @@ pub mod web;
 
 use crate::{
     cache::NGBaseCache,
-    casbin::{CasbinCmd, CasbinResult},
     core::metrics::GatewayStatusSnapshot,
     domain::prelude::{
-        Claims, NewAction, NewApp, NewAppSub, NewChannel, NewDevice, NewPoint, RuntimeSettingKey,
-        UpdateAction, UpdateApp, UpdateAppSub, UpdateChannel, UpdateDevice, UpdatePoint,
+        ChangeAppStatus, NewAction, NewApp, NewAppSub, NewChannel, NewDevice, NewPoint,
+        RuntimeSettingKey, UpdateAction, UpdateApp, UpdateAppSub, UpdateChannel, UpdateDevice,
+        UpdatePoint,
     },
-    entities::prelude::{AppModel, ChannelModel, DeviceModel},
+    entities::prelude::{ChannelModel, DeviceModel},
     enums::common::Status,
     event::NGEvent,
     rbac::PermRule,
     web::PrometheusTextPayload,
 };
-use ::casbin::Error as CasbinError;
 use actix_web::http::Method;
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
@@ -36,7 +35,7 @@ use ng_gateway_error::{
     storage::{CacheError, StorageError},
     NGResult,
 };
-use ng_gateway_sdk::{ConnectionState, NorthwardData};
+use ng_gateway_sdk::{northward::NorthwardData, supervision::state::ConnectionState};
 use sea_orm::DatabaseConnection;
 use settings::Settings;
 use std::{path::Path, sync::Arc, time::Duration};
@@ -51,7 +50,6 @@ impl_downcast!(sync Gateway);
 impl_downcast!(sync SouthwardManager);
 impl_downcast!(sync NorthwardManager);
 impl_downcast!(sync PermChecker);
-impl_downcast!(sync CasbinService);
 impl_downcast!(sync ChannelRuntimeCmd);
 impl_downcast!(sync DeviceRuntimeCmd);
 impl_downcast!(sync PointRuntimeCmd);
@@ -177,34 +175,6 @@ pub trait EventBus: DowncastSync + Send + Sync + 'static {
         E: NGEvent + 'static;
 }
 
-/// Casbin service for handling Casbin commands.
-///
-/// Provides a service for handling Casbin commands.
-#[async_trait]
-pub trait CasbinService: DowncastSync + Send + Sync + 'static {
-    /// Initializes the Casbin service.
-    ///
-    /// # Arguments
-    /// * `db` - The database connection
-    ///
-    /// # Returns
-    /// An Arc-wrapped instance of the service
-    async fn init(db: DatabaseConnection) -> NGResult<Arc<Self>, InitContextError>
-    where
-        Self: Sized;
-
-    /// Handles a Casbin command.
-    ///
-    /// # Arguments
-    /// * `cmd` - The Casbin command
-    ///
-    /// # Returns
-    /// A Casbin result or an error if the command couldn't be handled
-    async fn handle_cmd(&self, cmd: CasbinCmd) -> NGResult<CasbinResult, CasbinError>
-    where
-        Self: Sized;
-}
-
 /// Web server interface for HTTP services.
 ///
 /// Manages the platform's HTTP API endpoints and web services.
@@ -272,7 +242,7 @@ pub trait PermChecker: DowncastSync + Send + Sync + 'static {
         &self,
         method: &str,
         path: &str,
-        claims: Arc<Claims>,
+        context: rbac::AuthorizationContext,
     ) -> NGResult<bool, RBACError>;
 }
 
@@ -292,6 +262,16 @@ pub trait Gateway:
     + Sync
     + 'static
 {
+    /// Shared host authority; transports cannot construct independent authorization caches.
+    fn authentication(&self) -> Arc<dyn authentication::AuthenticationAuthority>;
+    /// Offline engineering has its own resource/lifetime owner and needs no live driver.
+    fn engineering(&self) -> Arc<dyn domain::engineering::Engineering>;
+    /// Registered observations share host authorization, admission and lifecycle ownership.
+    fn southward_capabilities(&self) -> Arc<dyn domain::capability::SouthwardCapabilities>;
+    /// Reviewed source publication uses the sole desired/activation authority.
+    fn engineering_publication(
+        &self,
+    ) -> Arc<dyn domain::engineering_publication::EngineeringPublication>;
     /// Initialize the gateway from settings
     async fn init(
         settings: &Settings,
@@ -299,6 +279,47 @@ pub trait Gateway:
     ) -> NGResult<Arc<Self>, InitContextError>
     where
         Self: Sized;
+
+    /// Expose control admission failures separately from driver connectivity.
+    fn control_status(&self) -> domain::control_request::ControlServiceStatus;
+
+    /// Register authenticated intent and return its durable operation identity.
+    async fn submit_control(
+        &self,
+        request: domain::control_request::ControlRequest,
+        caller: domain::control_request::ControlCaller,
+    ) -> NGResult<domain::control::ControlOperation>;
+
+    /// Read protocol evidence separately from current field observations.
+    async fn control_operation(
+        &self,
+        id: uuid::Uuid,
+    ) -> NGResult<Option<domain::control_request::ControlOperationDetails>>;
+
+    /// Request cancellation on the original retained human control, without a new route lookup.
+    async fn cancel_control_operation(
+        &self,
+        id: uuid::Uuid,
+        request: domain::control_request::CancelControlRequest,
+        principal: authentication::AuthenticatedPrincipal,
+    ) -> NGResult<domain::control::ControlOperation>;
+
+    /// Recover this authenticated caller's control registration after a lost response.
+    async fn find_control_operation(
+        &self,
+        principal: String,
+        key: String,
+    ) -> NGResult<Option<domain::control_request::ControlOperationDetails>>;
+
+    /// Explicit operator verification preserves the original unknown result in history.
+    async fn reconcile_control(
+        &self,
+        id: uuid::Uuid,
+        principal: String,
+        expected_fingerprint: String,
+        reason: String,
+        evidence: serde_json::Value,
+    ) -> NGResult<domain::control::ControlOperation>;
 
     /// Stop the gateway
     async fn stop(&self) -> NGResult<()>;
@@ -336,7 +357,6 @@ pub trait Gateway:
         &self,
         changed: &[RuntimeSettingKey],
         max_concurrent_collections: usize,
-        outbound_queue_capacity: usize,
     ) -> NGResult<()>;
 
     /// Apply runtime tuning changes for northward-related settings.
@@ -347,12 +367,16 @@ pub trait Gateway:
     ) -> NGResult<()>;
 }
 
-/// Trait for accessing southward channel connection states
+/// Trait for accessing southward channel state and driver-owned capabilities.
+#[async_trait]
 pub trait SouthwardManager: DowncastSync + Send + Sync + 'static {
     /// Get the connection state for a channel
     ///
     /// Returns `None` if the channel is not found in the runtime manager.
     fn get_channel_connection_state(&self, channel_id: i32) -> Option<Arc<ConnectionState>>;
+
+    /// Protocol type of the currently installed runtime, which may differ from desired config.
+    fn get_channel_runtime_driver_type(&self, channel_id: i32) -> Option<String>;
 }
 
 /// Trait for accessing northward app connection states and capabilities.
@@ -411,6 +435,9 @@ pub trait ChannelRuntimeCmd: DowncastSync + Send + Sync + 'static {
 
     /// Change the status of an existing channel in the gateway
     async fn change_channel_status(&self, channel: ChannelModel, status: Status) -> NGResult<()>;
+
+    /// Reapply exactly the desired revision observed by the operator.
+    async fn activate_channel(&self, channel_id: i32, expected_revision: u64) -> NGResult<()>;
 }
 
 #[async_trait::async_trait]
@@ -438,31 +465,6 @@ pub trait PointRuntimeCmd: DowncastSync + Send + Sync + 'static {
 
     /// Batch delete points (DB delete + runtime remove, transactional with compensation)
     async fn delete_points(&self, ids: Vec<i32>) -> NGResult<()>;
-
-    /// Write a value to a specific point identified by device ID and point key.
-    ///
-    /// This is the web-API entry point for control-plane writes. The gateway
-    /// implementation resolves the point from the runtime index, validates
-    /// access mode / data type / range, converts logical → wire value, and
-    /// delegates to the underlying driver with per-channel serialization.
-    ///
-    /// The `value` is accepted as raw `serde_json::Value` because JSON has no
-    /// concept of narrow numeric types (f32 vs f64, i8 vs i64, etc.).  The
-    /// implementation uses `NGValue::try_from_json_scalar` with the point's
-    /// declared `DataType` to produce the correctly-typed `NGValue`.
-    ///
-    /// # Arguments
-    /// * `device_id`  - Target device identifier (primary key).
-    /// * `point_key`  - Point key within the device (e.g. `"p1"`).
-    /// * `value`      - Raw JSON value; converted to `NGValue` internally.
-    /// * `timeout_ms` - Optional overall timeout in milliseconds (queue wait + driver I/O).
-    async fn write_point(
-        &self,
-        device_id: i32,
-        point_key: String,
-        value: serde_json::Value,
-        timeout_ms: Option<u64>,
-    ) -> NGResult<()>;
 }
 
 #[async_trait::async_trait]
@@ -475,27 +477,30 @@ pub trait ActionRuntimeCmd: DowncastSync + Send + Sync + 'static {
 
     /// Batch delete actions (DB delete + runtime remove, transactional with compensation)
     async fn delete_actions(&self, ids: Vec<i32>) -> NGResult<()>;
-
-    /// Execute an action synchronously for debugging via Web API
-    async fn debug_action(
-        &self,
-        action_id: i32,
-        params: serde_json::Value,
-        timeout_ms: Option<u64>,
-    ) -> NGResult<serde_json::Value>;
 }
 
 #[async_trait::async_trait]
 pub trait DriverRuntimeCmd: DowncastSync + Send + Sync + 'static {
-    /// Install a new driver from uploaded file path (already stored in controlled dir)
-    async fn install_driver(&self, driver_id: i32, file_path: &Path) -> NGResult<()>;
+    /// Inspect an uploaded image under the process native image budget.
+    async fn probe_driver(
+        &self,
+        file_path: &Path,
+    ) -> NGResult<ng_gateway_sdk::southward::probe::DriverProbeInfo>;
 
-    /// Uninstall a driver (force stop related channels, remove file and DB)
-    async fn uninstall_driver(&self, driver_id: i32, file_path: &Path) -> NGResult<()>;
+    /// Load the immutable artifact recorded in the database, after durable file publication.
+    async fn install_driver(&self, driver_id: i32) -> NGResult<()>;
+
+    /// Delete an unreferenced registration transactionally; mapped images remain resident until exit.
+    async fn uninstall_driver(&self, driver_id: i32) -> NGResult<()>;
 }
 
 #[async_trait::async_trait]
 pub trait PluginRuntimeCmd: DowncastSync + Send + Sync + 'static {
+    /// Inspect an uploaded northward image without an unbudgeted dlopen path.
+    async fn probe_plugin(
+        &self,
+        file_path: &Path,
+    ) -> NGResult<ng_gateway_sdk::northward::probe::NorthwardProbeInfo>;
     /// Install a new northward plugin from uploaded file path (already stored in controlled dir)
     async fn install_plugin(&self, plugin_id: i32, file_path: &Path) -> NGResult<()>;
 
@@ -512,10 +517,10 @@ pub trait AppRuntimeCmd: DowncastSync + Send + Sync + 'static {
     async fn update_app(&self, app: UpdateApp) -> NGResult<()>;
 
     /// Delete an existing northward app in the gateway
-    async fn delete_app(&self, app_id: i32) -> NGResult<()>;
+    async fn delete_app(&self, app_id: i32, expected_revision: String) -> NGResult<()>;
 
     /// Change the status of an existing northward app in the gateway
-    async fn change_app_status(&self, app: AppModel, status: Status) -> NGResult<()>;
+    async fn change_app_status(&self, change: ChangeAppStatus) -> NGResult<()>;
 }
 
 #[async_trait::async_trait]

@@ -1,4 +1,7 @@
-use ng_gateway_sdk::{ui_text, DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType};
+use ng_gateway_sdk::{
+    ui_schema::{DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType},
+    ui_text,
+};
 use serde_json::json;
 
 /// Build static metadata once to be embedded as JSON for the gateway UI/config.
@@ -108,58 +111,75 @@ fn build_channel_nodes() -> Vec<Node> {
             }),
             when: None,
         })),
-        // Planner tuning (optional)
         Node::Field(Box::new(Field {
-            path: "maxPointsPerBatch".into(),
-            label: ui_text!(en = "Max Points Per Batch", zh = "单批最大点数"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(480)),
-            order: Some(4),
-            ui: None,
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 1.0,
-                    message: Some(ui_text!(en = "Min 1", zh = "最小为 1")),
-                }),
-                ..Default::default()
-            }),
-            when: None,
+            path: "frame".into(), label: ui_text!(en = "Binary Frame", zh = "二进制帧"),
+            data_type: UiDataType::Enum { items: vec![ EnumItem { key: json!("1e"), label: ui_text!(en = "1E Binary", zh = "1E 二进制") }, EnumItem { key: json!("3e"), label: ui_text!(en = "3E Binary", zh = "3E 二进制") }, EnumItem { key: json!("4e"), label: ui_text!(en = "4E Binary", zh = "4E 二进制") } ] }, default_value: Some(json!("3e")), order: Some(4), ui: None,
+            rules: Some(Rules { required: Some(RuleValue::Value(true)), ..Default::default() }), when: None,
         })),
         Node::Field(Box::new(Field {
-            path: "maxBytesPerFrame".into(),
-            label: ui_text!(en = "Max Bytes Per Frame", zh = "单帧最大字节数"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(4096)),
-            order: Some(5),
-            ui: None,
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 1.0,
-                    message: Some(ui_text!(en = "Min 1", zh = "最小为 1")),
-                }),
-                ..Default::default()
-            }),
-            when: None,
+            path: "maxPointsPerBatch".into(), label: ui_text!(en = "Batch Point Cap", zh = "批次点数上限"),
+            data_type: UiDataType::Integer, default_value: None, order: Some(5), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(1.0)), max: Some(RuleValue::Value(960.0)), ..Default::default() }), when: None,
         })),
         Node::Field(Box::new(Field {
-            path: "concurrentRequests".into(),
-            label: ui_text!(en = "Concurrent Requests", zh = "并发请求数"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(1)),
-            order: Some(6),
-            ui: None,
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 1.0,
-                    message: Some(ui_text!(en = "Min 1", zh = "最小为 1")),
-                }),
-                max: Some(RuleValue::WithMessage {
-                    value: 64.0,
-                    message: Some(ui_text!(en = "Max 64", zh = "最大为 64")),
-                }),
-                ..Default::default()
-            }),
-            when: None,
+            path: "maxBytesPerFrame".into(), label: ui_text!(en = "Full Frame Bytes", zh = "完整帧字节上限"),
+            data_type: UiDataType::Integer, default_value: Some(json!(4096)), order: Some(6), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(32.0)), max: Some(RuleValue::Value(65535.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "connectionCount".into(), label: ui_text!(en = "TCP Connections", zh = "TCP 连接数"),
+            data_type: UiDataType::Integer, default_value: Some(json!(1)), order: Some(7), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(1.0)), max: Some(RuleValue::Value(64.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "route.network".into(), label: ui_text!(en = "Network Number", zh = "网络号"),
+            data_type: UiDataType::Integer, default_value: Some(json!(0)), order: Some(8), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(0.0)), max: Some(RuleValue::Value(255.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "route.pc".into(), label: ui_text!(en = "PC Number", zh = "PC 号"),
+            data_type: UiDataType::Integer, default_value: Some(json!(255)), order: Some(9), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(0.0)), max: Some(RuleValue::Value(255.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "route.moduleIo".into(), label: ui_text!(en = "Module I/O Number", zh = "模块 I/O 号"),
+            data_type: UiDataType::Integer, default_value: Some(json!(1023)), order: Some(10), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(0.0)), max: Some(RuleValue::Value(65535.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "route.station".into(), label: ui_text!(en = "Module Station Number", zh = "模块站号"),
+            data_type: UiDataType::Integer, default_value: Some(json!(0)), order: Some(11), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(0.0)), max: Some(RuleValue::Value(255.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "monitoringTimer".into(), label: ui_text!(en = "PLC Monitoring Timer (250 ms)", zh = "PLC 监视定时器（250 ms）"),
+            data_type: UiDataType::Integer, default_value: Some(json!(16)), order: Some(12), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(1.0)), max: Some(RuleValue::Value(65535.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "maxOperationItems".into(), label: ui_text!(en = "Operation Item Cap", zh = "单次操作点数上限"),
+            data_type: UiDataType::Integer, default_value: Some(json!(4096)), order: Some(13), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "maxOperationBytes".into(), label: ui_text!(en = "Operation Native Byte Cap", zh = "单次操作原生数据字节上限"),
+            data_type: UiDataType::Integer, default_value: Some(json!(8388608)), order: Some(14), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "maxOperationFrames".into(), label: ui_text!(en = "Operation Frame Cap", zh = "单次操作帧数上限"),
+            data_type: UiDataType::Integer, default_value: Some(json!(4096)), order: Some(15), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "requestQueueCapacity".into(), label: ui_text!(en = "Requests per Connection", zh = "单连接请求容量"),
+            data_type: UiDataType::Integer, default_value: Some(json!(64)), order: Some(16), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(1.0)), ..Default::default() }), when: None,
+        })),
+        Node::Field(Box::new(Field {
+            path: "maxQueuedBytes".into(), label: ui_text!(en = "Queued Bytes per Connection", zh = "单连接排队字节上限"),
+            data_type: UiDataType::Integer, default_value: Some(json!(1048576)), order: Some(17), ui: None,
+            rules: Some(Rules { min: Some(RuleValue::Value(32.0)), max: Some(RuleValue::Value(4294967295.0)), ..Default::default() }), when: None,
         })),
     ]
 }

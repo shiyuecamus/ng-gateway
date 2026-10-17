@@ -1,17 +1,31 @@
 use super::types::{AlarmSeverity, DropPolicy, TargetType};
-use crate::{AccessMode, DataPointType, DataType, NGValue, PointValue, Transform};
+use crate::{
+    sample::PointSample,
+    southward::types::{AccessMode, DataPointType, DataType},
+    transform::Transform,
+    value::NGValue,
+};
 use bytes::Bytes;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sea_orm::FromJsonQueryResult;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
 use uuid::Uuid;
 
+/// Exact method for a sub-device point write carried by an RPC transport.
+pub const POINT_WRITE_RPC_METHOD: &str = "ng.point.write";
+
 /// Command message received from platform
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Command {
-    /// Command identifier
-    pub command_id: String,
+    /// Monotonic receipt at the protocol ingress; serialization cannot transfer a local clock.
+    #[serde(skip, default = "std::time::Instant::now")]
+    pub received_at: std::time::Instant,
+    /// Transport/platform response correlation only; never a durable business identity.
+    pub correlation_id: String,
+    /// Caller-owned business identity. Sub-device control without it must be rejected by the host.
+    pub idempotency_key: Option<String>,
     /// Command type/name
     pub key: String,
     /// Target type
@@ -32,7 +46,8 @@ pub struct Command {
 impl Command {
     /// Create new command
     pub fn new(
-        command_id: String,
+        correlation_id: String,
+        idempotency_key: Option<String>,
         key: String,
         target_type: TargetType,
         device_id: i32,
@@ -40,7 +55,9 @@ impl Command {
         params: serde_json::Value,
     ) -> Self {
         Self {
-            command_id,
+            received_at: std::time::Instant::now(),
+            correlation_id,
+            idempotency_key,
             key,
             target_type,
             device_id: Some(device_id),
@@ -60,11 +77,9 @@ impl Command {
     #[inline]
     /// Check if command has expired
     pub fn is_expired(&self) -> bool {
-        if let Some(expires_at) = self.timeout_ms {
-            Utc::now() > self.timestamp + Duration::milliseconds(expires_at as i64)
-        } else {
-            false
-        }
+        self.timeout_ms.is_some_and(|timeout| {
+            self.received_at.elapsed() >= std::time::Duration::from_millis(timeout)
+        })
     }
 }
 
@@ -74,23 +89,110 @@ impl Command {
 /// - `point_id` is the stable primary key in gateway runtime.
 /// - `value` uses `NGValue` to avoid JSON allocations on the hot path.
 /// - `timeout_ms` is an overall upper bound that gateway may split across queueing + driver I/O.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct WritePoint {
+    /// Monotonic receipt retained through plugin and host queues, never accepted from JSON.
+    pub received_at: std::time::Instant,
     /// Request identifier for correlating async response.
     pub request_id: String,
+    /// Stable caller-owned business intent key, independent of the reply correlation identifier.
+    pub idempotency_key: String,
     /// Target point identifier.
     pub point_id: i32,
-    /// Value to write.
+    /// Native typed value; its declared type is mandatory on the JSON boundary.
     pub value: NGValue,
     /// Timestamp when the request was created at the plugin boundary.
     pub timestamp: DateTime<Utc>,
     /// Optional overall timeout in milliseconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+impl Serialize for WritePoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if matches!(&self.value, NGValue::Float32(value) if !value.is_finite())
+            || matches!(&self.value, NGValue::Float64(value) if !value.is_finite())
+        {
+            return Err(serde::ser::Error::custom(
+                "non-finite control value is forbidden",
+            ));
+        }
+        let mut wire = serializer
+            .serialize_struct("WritePoint", if self.timeout_ms.is_some() { 7 } else { 6 })?;
+        serde::ser::SerializeStruct::serialize_field(&mut wire, "requestId", &self.request_id)?;
+        serde::ser::SerializeStruct::serialize_field(
+            &mut wire,
+            "idempotencyKey",
+            &self.idempotency_key,
+        )?;
+        serde::ser::SerializeStruct::serialize_field(&mut wire, "pointId", &self.point_id)?;
+        serde::ser::SerializeStruct::serialize_field(
+            &mut wire,
+            "valueType",
+            &self.value.data_type(),
+        )?;
+        serde::ser::SerializeStruct::serialize_field(&mut wire, "value", &self.value)?;
+        serde::ser::SerializeStruct::serialize_field(&mut wire, "timestamp", &self.timestamp)?;
+        if let Some(timeout) = self.timeout_ms {
+            serde::ser::SerializeStruct::serialize_field(&mut wire, "timeoutMs", &timeout)?;
+        }
+        serde::ser::SerializeStruct::end(wire)
+    }
+}
+
+/// JSON control values have one declared type; old untyped payloads are rejected.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WritePointWire {
+    request_id: String,
+    idempotency_key: String,
+    point_id: i32,
+    value_type: DataType,
+    value: serde_json::Value,
+    timestamp: DateTime<Utc>,
+    timeout_ms: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for WritePoint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let received_at = std::time::Instant::now();
+        let wire = WritePointWire::deserialize(deserializer)?;
+        if wire.idempotency_key.trim().is_empty()
+            || wire.idempotency_key.len() > 256
+            || wire.idempotency_key.chars().any(char::is_control)
+        {
+            return Err(serde::de::Error::custom(
+                "idempotencyKey requires 1..=256 UTF-8 bytes without control characters",
+            ));
+        }
+        let value = if wire.value_type == DataType::Binary {
+            let encoded = wire.value.as_str().ok_or_else(|| {
+                serde::de::Error::custom(
+                    "binary write value must be its default hexadecimal JSON encoding",
+                )
+            })?;
+            NGValue::Binary(Bytes::from(
+                hex::decode(encoded).map_err(serde::de::Error::custom)?,
+            ))
+        } else {
+            NGValue::try_from_json_scalar(wire.value_type, &wire.value).ok_or_else(|| {
+                serde::de::Error::custom("write value does not match its declared valueType")
+            })?
+        };
+        Ok(Self {
+            received_at,
+            request_id: wire.request_id,
+            idempotency_key: wire.idempotency_key,
+            point_id: wire.point_id,
+            value,
+            timestamp: wire.timestamp,
+            timeout_ms: wire.timeout_ms,
+        })
+    }
 }
 
 /// Write-point response (Gateway -> northward plugin).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WritePointResponse {
     /// Correlates to `WritePoint.request_id`.
     pub request_id: String,
@@ -113,44 +215,27 @@ pub struct WritePointResponse {
     /// - This is included to support best-practice "reported state" publishing without additional lookups.
     #[serde(with = "arc_str_serde")]
     pub point_key: Arc<str>,
-    /// Unified status.
-    pub status: WritePointStatus,
-    /// Optional error details when failed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<WritePointError>,
-    /// Applied value (optional). Gateway may echo the requested value on success.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub applied_value: Option<NGValue>,
-    /// Completion time generated by gateway.
+    /// Durable execution evidence or a rejection before registration.
+    pub result: WritePointResult,
+    /// Time of the response snapshot, not a claim of field completion.
     pub completed_at: DateTime<Utc>,
 }
 
-impl WritePointResponse {
-    #[inline]
-    pub fn success(
-        request_id: String,
-        point_id: i32,
-        device_id: i32,
-        device_name: Arc<str>,
-        point_key: Arc<str>,
-        applied_value: Option<NGValue>,
-        completed_at: DateTime<Utc>,
-    ) -> Self {
-        Self {
-            request_id,
-            point_id,
-            device_id,
-            device_name,
-            point_key,
-            status: WritePointStatus::Success,
-            error: None,
-            applied_value,
-            completed_at,
-        }
-    }
+/// Registration failures and protocol outcomes are disjoint representations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WritePointResult {
+    Operation {
+        receipt: crate::control_operation::ControlReceipt,
+    },
+    Rejected {
+        error: WritePointError,
+    },
+}
 
-    #[inline]
-    pub fn failed(
+impl WritePointResponse {
+    /// Report an admission failure; no operation or successful field value is invented.
+    pub fn rejected(
         request_id: String,
         point_id: i32,
         device_id: i32,
@@ -165,18 +250,10 @@ impl WritePointResponse {
             device_id,
             device_name,
             point_key,
-            status: WritePointStatus::Failed,
-            error: Some(error),
-            applied_value: None,
+            result: WritePointResult::Rejected { error },
             completed_at,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum WritePointStatus {
-    Success,
-    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +286,10 @@ pub enum WritePointErrorKind {
     NotConnected,
     // ===== Queueing/serialization =====
     QueueTimeout,
+    /// Rejected before execution because an admission budget is exhausted.
+    ResourceExhausted,
+    /// Rejected because the payload is invalid or exceeds a single-request limit.
+    InvalidRequest,
     // ===== Driver execution =====
     DriverError,
 }
@@ -247,7 +328,7 @@ pub struct TelemetryData {
     /// Telemetry values as point-id keyed updates.
     ///
     /// `point_id` is the primary key for all hot-path operations.
-    pub values: Vec<PointValue>,
+    pub values: Vec<PointSample>,
     /// Additional metadata
     #[serde(default)]
     pub metadata: HashMap<String, serde_json::Value>,
@@ -255,7 +336,7 @@ pub struct TelemetryData {
 
 impl TelemetryData {
     /// Create new telemetry data with `Utc::now()` as the batch timestamp.
-    pub fn new(device_id: i32, device_name: impl Into<String>, values: Vec<PointValue>) -> Self {
+    pub fn new(device_id: i32, device_name: impl Into<String>, values: Vec<PointSample>) -> Self {
         Self {
             device_id,
             device_name: device_name.into(),
@@ -273,7 +354,7 @@ impl TelemetryData {
         device_id: i32,
         device_name: impl Into<String>,
         timestamp: DateTime<Utc>,
-        values: Vec<PointValue>,
+        values: Vec<PointSample>,
     ) -> Self {
         Self {
             device_id,
@@ -308,13 +389,13 @@ pub struct AttributeData {
     pub timestamp: DateTime<Utc>,
     /// Client-side attributes (point-id keyed updates).
     #[serde(default)]
-    pub client_attributes: Vec<PointValue>,
+    pub client_attributes: Vec<PointSample>,
     /// Shared attributes (point-id keyed updates).
     #[serde(default)]
-    pub shared_attributes: Vec<PointValue>,
+    pub shared_attributes: Vec<PointSample>,
     /// Server-side attributes (point-id keyed updates).
     #[serde(default)]
-    pub server_attributes: Vec<PointValue>,
+    pub server_attributes: Vec<PointSample>,
 }
 
 impl AttributeData {
@@ -322,7 +403,7 @@ impl AttributeData {
     pub fn new_client_attributes(
         device_id: i32,
         device_name: impl Into<String>,
-        attributes: Vec<PointValue>,
+        attributes: Vec<PointSample>,
     ) -> Self {
         Self {
             device_id,
@@ -342,7 +423,7 @@ impl AttributeData {
         device_id: i32,
         device_name: impl Into<String>,
         timestamp: DateTime<Utc>,
-        attributes: Vec<PointValue>,
+        attributes: Vec<PointSample>,
     ) -> Self {
         Self {
             device_id,
@@ -358,7 +439,7 @@ impl AttributeData {
     pub fn new_shared_attributes(
         device_id: i32,
         device_name: impl Into<String>,
-        attributes: Vec<PointValue>,
+        attributes: Vec<PointSample>,
     ) -> Self {
         Self {
             device_id,
@@ -414,6 +495,7 @@ pub struct ServerRpcResponse {
 
 /// Client RPC response message
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClientRpcResponse {
     /// Device identifier
     pub device_id: i32,
@@ -558,9 +640,66 @@ pub struct QueuePolicy {
     /// Buffer expiration time in milliseconds (0 means no expiration)
     #[serde(default = "QueuePolicy::default_buffer_expire_ms")]
     pub buffer_expire_ms: u64,
+    /// Maximum point identities retained for this destination.
+    pub latest_capacity: u32,
+    /// Maximum retained latest-state bytes for this destination.
+    pub latest_max_bytes: u64,
+    /// Maximum deliveries awaiting final confirmation.
+    pub delivery_max_in_flight: u32,
+    /// Maximum encoded bytes in one delivery (including all fragments).
+    pub delivery_max_payload_bytes: u64,
+    /// Admission and completion share this overall time budget.
+    pub delivery_timeout_ms: u64,
+    /// Delay before retrying an unconfirmed latest state.
+    pub delivery_retry_ms: u64,
+}
+
+impl Default for QueuePolicy {
+    fn default() -> Self {
+        Self {
+            capacity: Self::default_capacity(),
+            drop_policy: Self::default_drop_policy(),
+            block_duration: Self::default_block_duration_ms(),
+            buffer_enabled: Self::default_buffer_enabled(),
+            buffer_capacity: Self::default_buffer_capacity(),
+            buffer_expire_ms: Self::default_buffer_expire_ms(),
+            latest_capacity: 10_000,
+            latest_max_bytes: 32 * 1024 * 1024,
+            delivery_max_in_flight: 16,
+            delivery_max_payload_bytes: 256 * 1024,
+            delivery_timeout_ms: 30_000,
+            delivery_retry_ms: 1000,
+        }
+    }
 }
 
 impl QueuePolicy {
+    /// Reject invalid resource budgets before starting any destination workers.
+    pub fn validate(&self) -> crate::error::NorthwardResult<()> {
+        let in_flight_bytes = self
+            .delivery_max_payload_bytes
+            .checked_mul(u64::from(self.delivery_max_in_flight))
+            .and_then(|bytes| bytes.checked_mul(2));
+        if self.capacity == 0
+            || self.latest_capacity == 0
+            || self.latest_capacity > 1_000_000
+            || self.latest_max_bytes == 0
+            || self.latest_max_bytes > 1024 * 1024 * 1024
+            || self.delivery_max_in_flight < 2
+            || self.delivery_max_in_flight > 1024
+            || self.delivery_max_payload_bytes == 0
+            || in_flight_bytes.is_none_or(|bytes| bytes >= self.latest_max_bytes)
+            || self.delivery_timeout_ms == 0
+            || self.delivery_timeout_ms > 300_000
+            || self.delivery_retry_ms == 0
+            || self.delivery_retry_ms > 300_000
+        {
+            return Err(crate::error::NorthwardError::ConfigurationError {
+                message: "invalid latest-state delivery budget: positive limits, at least two delivery slots, and in-flight payloads within the byte budget are required".into(),
+            });
+        }
+        Ok(())
+    }
     fn default_capacity() -> u32 {
         1000
     }
@@ -721,5 +860,89 @@ impl PointMeta {
     #[inline]
     pub fn writable(&self) -> bool {
         matches!(self.access_mode, AccessMode::Write | AccessMode::ReadWrite)
+    }
+}
+
+#[cfg(test)]
+mod control_json_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn write_point_wire_requires_exact_type_and_keeps_local_receipt_time_local(
+    ) -> Result<(), serde_json::Error> {
+        for value in [
+            NGValue::Int64(i64::MIN),
+            NGValue::UInt64(u64::MAX),
+            NGValue::Int128(i128::MAX),
+            NGValue::String(Arc::from("18446744073709551615")),
+            NGValue::Int16(-7),
+            NGValue::Binary(Bytes::from_static(&[0, 1, 255])),
+            NGValue::Float32(1.25),
+            NGValue::Timestamp(1_700_000_000_000),
+        ] {
+            let request = WritePoint {
+                received_at: std::time::Instant::now(),
+                request_id: "correlation-1".into(),
+                idempotency_key: "business-request-1".into(),
+                point_id: 7,
+                value: value.clone(),
+                timestamp: Utc::now(),
+                timeout_ms: Some(5000),
+            };
+            let json = serde_json::to_value(&request)?;
+            assert_eq!(json["valueType"], serde_json::to_value(value.data_type())?);
+            assert!(json.get("received_at").is_none());
+            let before_decode = std::time::Instant::now();
+            let decoded: WritePoint = serde_json::from_value(json.clone())?;
+            assert_eq!(decoded.value, value);
+            assert_eq!(decoded.request_id, request.request_id);
+            assert!(decoded.received_at >= before_decode);
+            let mut unknown = json.clone();
+            unknown
+                .as_object_mut()
+                .expect("serialized request object")
+                .remove("valueType");
+            assert!(serde_json::from_value::<WritePoint>(unknown).is_err());
+            let mut forged = json;
+            forged["received_at"] = json!("forged monotonic receipt");
+            assert!(serde_json::from_value::<WritePoint>(forged).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_point_requires_an_independent_business_identity() -> Result<(), serde_json::Error> {
+        let base = json!({"requestId":"1","idempotencyKey":"intent-A","pointId":7,"valueType":DataType::Boolean,"value":true,"timestamp":Utc::now()});
+        let decoded: WritePoint = serde_json::from_value(base.clone())?;
+        assert_eq!(decoded.request_id, "1");
+        assert_eq!(decoded.idempotency_key, "intent-A");
+        for invalid in [
+            serde_json::Value::Null,
+            json!(""),
+            json!(" "),
+            json!("a\nb"),
+            json!("x".repeat(257)),
+            json!(1),
+        ] {
+            let mut wire = base.clone();
+            wire["idempotencyKey"] = invalid;
+            assert!(serde_json::from_value::<WritePoint>(wire).is_err());
+        }
+        let mut missing = base;
+        missing
+            .as_object_mut()
+            .expect("request object")
+            .remove("idempotencyKey");
+        assert!(serde_json::from_value::<WritePoint>(missing).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_json_cannot_be_relabelled_as_a_wide_control_integer() {
+        for kind in [DataType::Int64, DataType::UInt64, DataType::Int128] {
+            let json = json!({"requestId":"request","idempotencyKey":"business-request","pointId":7,"valueType":kind,"value":9007199254740993_u64,"timestamp":Utc::now()});
+            assert!(serde_json::from_value::<WritePoint>(json).is_err());
+        }
     }
 }

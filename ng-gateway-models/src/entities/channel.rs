@@ -5,9 +5,10 @@ use crate::{
     entities::NGEntity,
     enums::common::{CollectionType, EntityType, ReportType, Status},
 };
-use ng_gateway_sdk::{ChannelModel, ConnectionPolicy};
+use ng_gateway_sdk::southward::model::{ChannelModel, ConnectionPolicy};
 use sea_orm::{entity::prelude::*, ActiveValue};
-#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+use serde::Serialize;
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
 #[sea_orm(table_name = "channel")]
 pub struct Model {
     #[sea_orm(primary_key)]

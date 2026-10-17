@@ -1,12 +1,14 @@
-use crate::protocol::frame::CpuType;
-
-use super::protocol::frame::addr::S7Address;
 use ng_gateway_sdk::{
-    AccessMode, CollectionType, ConnectionPolicy, DataPointType, DataType, DriverConfig,
-    ReportType, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
-    Status, Transform,
+    southward::{
+        model::ConnectionPolicy,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
+    },
+    transform::Transform,
 };
+use ng_proto_s7::{address::Address, tsap::Tsap};
 use serde::{Deserialize, Serialize};
+use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +151,8 @@ pub struct S7Point {
     #[serde(default)]
     pub transform: Transform,
     /// Address expression like "DB1.DBD0" or "I0.0"
-    pub address: S7Address,
+    #[serde(with = "address_serde")]
+    pub address: Address,
 }
 
 impl RuntimePoint for S7Point {
@@ -203,7 +206,8 @@ pub struct S7Parameter {
     #[serde(default)]
     pub transform: Transform,
     /// Address expression if needed for write
-    pub address: S7Address,
+    #[serde(with = "address_serde")]
+    pub address: Address,
 }
 
 impl RuntimeParameter for S7Parameter {
@@ -219,8 +223,8 @@ impl RuntimeParameter for S7Parameter {
     fn required(&self) -> bool {
         self.required
     }
-    fn default_value(&self) -> Option<serde_json::Value> {
-        self.default_value.clone()
+    fn default_value(&self) -> Option<&serde_json::Value> {
+        self.default_value.as_ref()
     }
     fn max_value(&self) -> Option<f64> {
         self.max_value
@@ -235,14 +239,13 @@ impl RuntimeParameter for S7Parameter {
 }
 
 /// S7 runtime action
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct S7Action {
     pub id: i32,
     pub device_id: i32,
     pub name: String,
     pub command: String,
-    pub input_parameters: Vec<S7Parameter>,
+    pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
 }
 
 impl RuntimeAction for S7Action {
@@ -258,10 +261,81 @@ impl RuntimeAction for S7Action {
     fn command(&self) -> &str {
         &self.command
     }
-    fn input_parameters(&self) -> Vec<Arc<dyn RuntimeParameter>> {
-        self.input_parameters
-            .iter()
-            .map(|p| Arc::new(p.clone()) as Arc<dyn RuntimeParameter>)
-            .collect()
+    fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
+        &self.input_parameters
+    }
+}
+
+/// PLC family used only to choose this adapter's configured TSAP policy.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize_repr, Deserialize_repr)]
+#[repr(i16)]
+pub enum CpuType {
+    /// Classic S7-200.
+    S7200 = 0,
+    /// S7-200 SMART.
+    S7200Smart = 1,
+    /// S7-300.
+    S7300 = 2,
+    /// S7-400.
+    S7400 = 3,
+    /// S7-1200.
+    S71200 = 4,
+    /// S7-1500.
+    S71500 = 5,
+    /// LOGO! 0BA8.
+    Logo0BA8 = 6,
+}
+
+impl CpuType {
+    /// Apply family-specific adapter policy after native rack/slot qualification.
+    pub fn tsaps(self, rack: u8, slot: u8) -> Result<(Tsap, Tsap), ng_proto_s7::error::Error> {
+        let station = Tsap::station(3, rack, slot)?;
+        Ok(match self {
+            Self::S7200 => (Tsap::from(0x1000), Tsap::from(0x1001)),
+            Self::Logo0BA8 => (Tsap::from(0x0100), Tsap::from(0x0102)),
+            _ => (Tsap::from(0x0100), station),
+        })
+    }
+}
+
+/// Serialization is an adapter boundary, not a dependency of native addresses.
+mod address_serde {
+    use ng_proto_s7::{address::Address, variable::Variable};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Exact existing runtime-model field names, validated before native construction.
+    #[derive(Serialize, Deserialize)]
+    struct AddressFields {
+        area: u8,
+        db_number: u16,
+        byte_address: u32,
+        bit_index: u8,
+        transport_size: u8,
+    }
+
+    /// Preserve the runtime-model serialized form without a compatibility protocol API.
+    pub fn serialize<S: Serializer>(address: &Address, serializer: S) -> Result<S::Ok, S::Error> {
+        AddressFields {
+            area: address.area,
+            db_number: address.db_number,
+            byte_address: address.byte_address,
+            bit_index: address.bit_index,
+            transport_size: address.transport_size,
+        }
+        .serialize(serializer)
+    }
+
+    /// Untrusted serialized runtime addresses must pass native admission.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Address, D::Error> {
+        let fields = AddressFields::deserialize(deserializer)?;
+        let address = Address {
+            area: fields.area,
+            db_number: fields.db_number,
+            byte_address: fields.byte_address,
+            bit_index: fields.bit_index,
+            transport_size: fields.transport_size,
+        };
+        Variable::try_from(&address).map_err(serde::de::Error::custom)?;
+        Ok(address)
     }
 }

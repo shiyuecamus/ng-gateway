@@ -1,9 +1,10 @@
 use super::{
     super::{
-        supervision::{NoopObserverFactory, ObserverFactory},
-        NorthwardPublisher, RetryPolicy, Transform,
+        retry::RetryPolicy,
+        supervision::observer::{NoopObserverFactory, ObserverFactory},
+        transform::Transform,
     },
-    transport::{NoopSouthwardTransportMeter, SouthwardTransportMeter},
+    transport::{noop::NoopSouthwardTransportMeter, SouthwardTransportMeter},
     types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
     RuntimeChannel, RuntimeDevice, RuntimePoint,
 };
@@ -125,14 +126,22 @@ pub struct Parameter {
 /// @author saiki
 #[derive(Clone)]
 pub struct SouthwardInitContext {
+    /// Host-global sample staging capacity shared by every channel and producer.
+    pub pending_ingress: Arc<crate::ingress::PendingIngressBudget>,
+    /// Canonical compiled resources retain their host byte admission until native retirement.
+    pub prepared: Option<super::preparation::Prepared>,
+    /// Host-owned durable revocation knowledge; offline contexts fail closed.
+    pub revocations: Arc<dyn crate::revocation::Authority>,
+    /// Host-shared physical Ethernet capture ownership, retained through native shutdown.
+    pub ethernet_captures: Arc<super::transport::ethernet::EthernetCaptureRegistry>,
     /// All devices under this channel
     pub devices: Vec<Arc<dyn RuntimeDevice>>,
     /// Points grouped by device id
     pub points_by_device: HashMap<i32, Vec<Arc<dyn RuntimePoint>>>,
     /// Runtime channel configuration and policies
     pub runtime_channel: Arc<dyn RuntimeChannel>,
-    /// Northbound publisher injected by the host
-    pub publisher: Arc<dyn NorthwardPublisher>,
+    /// Host-owned authoritative latest-state admission boundary.
+    pub ingress: Arc<dyn crate::ingress::SampleIngress>,
     /// Channel id (fast access; avoid repeated downcasts).
     pub channel_id: i32,
     /// Host-injected transport meter (authoritative measured bytes).

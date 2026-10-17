@@ -1,5 +1,6 @@
 # General
 [general]
+shutdown_timeout_ms = 60000
 # Runtime root directory for all relative paths (./data, ./drivers, ./plugins, ./certs, ...).
 #
 # Best practice:
@@ -15,17 +16,96 @@ ca_cert_path = "ca.crt"
 ca_key_path = "ca.key"
 
 # Southward communication configuration
+# Offline IEC engineering has separate job/model/output and durable-source budgets.
+[general.capabilities]
+max_pending = 8
+max_pending_bytes = 16777216
+
+[general.engineering]
+asset_dir = "data/engineering"
+validator_path = "/usr/bin/xmllint"
+prlimit_path = "/usr/bin/prlimit"
+max_jobs = 2
+max_cached_models = 8
+model_pool_bytes = 268435456
+max_input_bytes = 16777216
+max_model_bytes = 67108864
+request_timeout_ms = 15000
+validator_timeout_ms = 8000
+max_diagnostic_bytes = 16384
+validator_heap_bytes = 134217728
+validator_address_space_bytes = 268435456
+max_assets = 128
+max_asset_bytes = 268435456
+max_preview_page = 64
+max_browse_bytes = 262144
+# Per owned comparison job; source models and response pages have separate admission.
+max_comparison_items = 1000000
+max_comparison_bytes = 16777216
+max_comparison_work = 4194304
+# GOOSE source preflight: independent construction and retained response admissions.
+max_source_work = 1048576
+max_source_bytes = 16777216
+max_mapping_points = 8192
+max_mapping_bytes = 16777216
+max_publications = 16384
+max_publication_bytes = 268435456
+
+[general.native_libraries]
+# Resident native artifact bytes; this does not bound native heap/RSS.
+max_images = 64
+max_image_bytes = 134217728
+max_total_bytes = 536870912
+max_concurrent_loads = 2
+
+[general.control]
+max_preflight = 32
+max_preflight_bytes = 2097152
+# Startup admission, durable audit and absolute execution limits.
+max_pending = 64
+max_pending_bytes = 16777216
+max_request_bytes = 65536
+max_operations = 100000
+max_retained_bytes = 536870912
+max_event_bytes = 16384
+max_json_depth = 32
+max_json_nodes = 8192
+max_footprints = 64
+max_binding_bytes = 16384
+default_timeout_ms = 10000
+max_timeout_ms = 120000
+persistence_retry_ms = 1000
+persistence_max_attempts = 3
+
+[general.revocation]
+# Durable issuer/scope floors are retained across channel replacement and process restart.
+max_scopes = 8192
+max_pending = 16
+max_pending_bytes = 1048576
+max_generations = 256
+
 [general.southward]
+# Ingress memory budgets; changes require a process restart.
+ingress_max_sample_bytes = 1048576
+ingress_max_channel_bytes = 33554432
+ingress_max_state_bytes = 268435456
+# Shared retained poll results and concurrent report patch staging; separate from current state.
+ingress_max_pending_bytes = 67108864
+# Exclusive Ethernet capture leases across all driver instances; restart required.
+ethernet_capture_max_interfaces = 16
+ethernet_capture_max_bytes = 67108864
+ingress_retry_interval_ms = 1000
+# Immutable material compilation and retained resource admission (logical bytes, not RSS).
+material_max_compiling = 4
+material_max_bytes = 134217728
+material_prepare_timeout_ms = 5000
+configuration_max_pending = 64
+configuration_max_pending_bytes = 16777216
 # API synchronous start wait timeout for driver connection (milliseconds)
 start_timeout_ms = 5000
 
-# Southward device snapshot TTL GC (point-level).
-#
-# This controls how long a point baseline (for ReportType::Change detection) can stay in memory
-# without being refreshed by a value change. Expired points will be evicted by a background GC task.
-#
-# Point baseline TTL in milliseconds. 0 disables eviction.
-device_change_cache_ttl_ms = 600000
+# Prune removed point registrations; active latest-state samples do not expire here.
+# Latest configured point values are retained; protocols mark freshness explicitly.
 # Snapshot GC scan interval in milliseconds.
 snapshot_gc_interval_ms = 60000
 # Number of async snapshot GC workers.
@@ -35,18 +115,37 @@ max_devices_per_snapshot_tick = 256
 
 # Northward communication configuration
 [general.northward]
+# Startup limits cover queued and executing command/RPC events across queue rebuilds.
+events_max_pending = 1024
+events_max_bytes = 16777216
+event_max_bytes = 1048576
+events_max_in_flight = 64
+event_max_depth = 32
 # Internal bounded queue capacity for northward manager
 queue_capacity = 10000
 # API synchronous start wait timeout for northward app (milliseconds)
 start_timeout_ms = 5000
+# Durable app configuration: bounded concurrent publications and request bytes.
+[general.northward.app_configuration]
+max_pending = 8
+max_request_bytes = 8388608
+# Host extension storage: bounded admission, replies and absolute request lifetime.
+[general.northward.extension_store]
+max_pending = 128
+max_bytes = 16777216
+max_request_bytes = 262144
+max_result_bytes = 262144
+max_keys = 256
+max_json_depth = 32
+request_timeout_ms = 5000
+
 # Collector configuration
 [general.collector]
 # Collection timeout for each device (in milliseconds)
 collection_timeout_ms = 30000
 # Maximum concurrent collections per channel
 max_concurrent_collections = 200
-# Outbound queue capacity from collector to gateway (bounded channel)
-outbound_queue_capacity = 10000
+# Latest samples are merged at ingress; notifications carry no sample payload.
 # Retry policy for failed collections (unified with SDK retry semantics)
 [general.collector.retry_policy]
 # Maximum number of retries after a failure.
@@ -172,14 +271,43 @@ credentials = true
 
 # JWT
 [web.jwt]
-# secret
-secret = "ng-gateway"
-# expire
-expire = 3600000
+# A protected signing key is generated in the database identity directory.
+# An external 32-byte key can be provided using signing_key_file.
+# Lifetime in seconds
+ttl_seconds = 3600
 # issuer
 issuer = "ng-gateway"
+audience = "ng-gateway-console"
 
 # Cache
+# Startup-only authentication and live-stream budgets.
+[web.authentication]
+max_pending = 32
+max_crypto_workers = 2
+request_timeout_ms = 5000
+login_burst = 32
+login_refill_ms = 250
+login_account_burst = 5
+login_account_refill_ms = 30000
+max_login_accounts = 4096
+max_sessions = 4096
+max_sessions_per_user = 8
+max_policy_entries = 16384
+max_policy_bytes = 8388608
+# Same-origin UI is permitted. List exact additional origins for reverse proxies.
+allowed_ws_origins = []
+max_ws_messages_per_second = 32
+max_ws_tickets = 512
+max_ws_tickets_per_session = 8
+ws_ticket_ttl_ms = 30000
+max_ws_connections = 128
+max_ws_connections_per_session = 8
+max_ws_subscriptions = 128
+max_ws_snapshot_entries = 4096
+max_ws_frame_bytes = 65536
+max_ws_batch_bytes = 1048576
+ws_ack_timeout_ms = 5000
+
 [cache]
 # type
 # only moka is supported

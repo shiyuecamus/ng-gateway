@@ -60,6 +60,56 @@ require_commands() {
   fi
 }
 
+boot_manifest_path() {
+  case "$1" in
+    *.img.zst) printf '%s.manifest.json\n' "${1%.img.zst}" ;;
+    *.img.gz)  printf '%s.manifest.json\n' "${1%.img.gz}" ;;
+    *.img)     printf '%s.manifest.json\n' "${1%.img}" ;;
+    *)         die "Unsupported boot image suffix: $1" ;;
+  esac
+}
+
+verify_boot_image_artifact() {
+  local image="$1"
+  local manifest="$2"
+  local sidecar="${image}.sha256"
+  local expected recorded_name actual manifest_digest raw_digest hash_key root_partition compression
+
+  require_commands jq sha256sum
+  [[ -s "$image" ]] || die "Boot image is missing or empty: $image"
+  [[ -f "$manifest" ]] || die "Boot manifest is missing: $manifest"
+  [[ -f "$sidecar" ]] || die "Boot checksum is missing: $sidecar"
+  jq -e '.boot_contract == "boot"' "$manifest" >/dev/null \
+    || die "Image does not declare the boot contract: $manifest"
+  root_partition="$(jq -er '.root_partnum' "$manifest")" \
+    || die "Boot manifest has no root partition"
+  [[ "$root_partition" =~ ^[1-9][0-9]*$ ]] \
+    || die "Boot manifest root partition is invalid"
+  raw_digest="$(jq -er '.sha256_raw' "$manifest")" \
+    || die "Boot manifest omits the raw image digest"
+  [[ "$raw_digest" =~ ^[0-9a-f]{64}$ ]] \
+    || die "Boot manifest raw image digest is invalid"
+  [[ $(wc -l < "$sidecar") -eq 1 ]] || die "Boot checksum must have exactly one line"
+  read -r expected recorded_name < "$sidecar" || die "Boot checksum is unreadable"
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "Boot checksum is invalid"
+  [[ "$recorded_name" == "$(basename "$image")" ]] \
+    || die "Boot checksum names another image"
+
+  actual="$(sha256sum "$image" | awk '{print $1}')"
+  [[ "$expected" == "$actual" ]] || die "Boot image checksum mismatch"
+  case "$image" in
+    *.img) hash_key="sha256_raw"; compression="none" ;;
+    *.img.zst) hash_key="sha256_compressed"; compression="zstd" ;;
+    *.img.gz) hash_key="sha256_compressed"; compression="gzip" ;;
+  esac
+  [[ "$(jq -er '.compression' "$manifest")" == "$compression" ]] \
+    || die "Boot manifest compression differs from the image"
+  manifest_digest="$(jq -er --arg key "$hash_key" '.[$key]' "$manifest")" \
+    || die "Boot manifest omits $hash_key"
+  [[ "$manifest_digest" == "$actual" ]] \
+    || die "Boot manifest checksum differs from the image"
+}
+
 # ─────────────────────────────────────────────
 # Block-device helpers
 # ─────────────────────────────────────────────

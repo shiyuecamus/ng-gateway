@@ -165,10 +165,7 @@ impl SouthwardChannelMetricHandles {
     #[inline]
     pub fn record_device_report_success(&self, device_id: i32, now_ms: u64) {
         self.record_report_success(now_ms);
-        let entry = self
-            .device_metrics
-            .entry(device_id)
-            .or_insert_with(SouthwardDeviceMetricEntry::default);
+        let entry = self.device_metrics.entry(device_id).or_default();
         entry.report_success_total.fetch_add(1, Ordering::Relaxed);
         entry.last_report_ms.store(now_ms, Ordering::Relaxed);
         entry.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -177,10 +174,7 @@ impl SouthwardChannelMetricHandles {
     #[inline]
     pub fn record_device_report_dropped(&self, device_id: i32, now_ms: u64) {
         self.record_report_dropped();
-        let entry = self
-            .device_metrics
-            .entry(device_id)
-            .or_insert_with(SouthwardDeviceMetricEntry::default);
+        let entry = self.device_metrics.entry(device_id).or_default();
         entry.report_dropped_total.fetch_add(1, Ordering::Relaxed);
         entry.last_report_ms.store(now_ms, Ordering::Relaxed);
         entry.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -189,10 +183,7 @@ impl SouthwardChannelMetricHandles {
     #[inline]
     pub fn record_device_report_fail(&self, device_id: i32, now_ms: u64) {
         self.record_report_fail();
-        let entry = self
-            .device_metrics
-            .entry(device_id)
-            .or_insert_with(SouthwardDeviceMetricEntry::default);
+        let entry = self.device_metrics.entry(device_id).or_default();
         entry.report_fail_total.fetch_add(1, Ordering::Relaxed);
         entry.last_report_ms.store(now_ms, Ordering::Relaxed);
         entry.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -224,10 +215,7 @@ impl SouthwardChannelMetricHandles {
         elapsed_ns: u64,
         now_ms: u64,
     ) {
-        let entry = self
-            .device_metrics
-            .entry(device_id)
-            .or_insert_with(SouthwardDeviceMetricEntry::default);
+        let entry = self.device_metrics.entry(device_id).or_default();
 
         if ok {
             entry.collect_success_total.fetch_add(1, Ordering::Relaxed);

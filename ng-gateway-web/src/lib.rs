@@ -3,6 +3,7 @@ mod api;
 mod middleware;
 mod rbac;
 mod static_ui;
+mod streams;
 mod validation;
 
 use actix_web::{
@@ -23,21 +24,40 @@ use ng_gateway_utils::tls::configure_rustls_server_config;
 use static_ui::{UiAssets, UiRuntimeConfig};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{error, info, instrument, Instrument};
+use tracing::{info, instrument, Instrument};
 use validation::{manager::ValidationManager, prelude::create_default_manager, EntityValidator};
 
 /// Shared application state
 #[derive(Clone)]
 pub struct AppState {
+    streams: Arc<streams::Streams>,
+    permissions: Arc<dyn PermChecker>,
+    router_prefix: String,
     validator: Arc<ValidationManager>,
     gateway: Arc<dyn Gateway>,
+    native_uploads: Arc<tokio::sync::Semaphore>,
+    native_max_image_bytes: u64,
+    /// HTTP upload buffers are admitted before consuming multipart payloads.
+    engineering_uploads: Arc<tokio::sync::Semaphore>,
+    /// Mirrors the service's original-source bound at the transport boundary.
+    engineering_max_input_bytes: usize,
+    /// A slow multipart stream cannot retain an upload slot indefinitely.
+    engineering_upload_timeout_ms: u64,
 }
 
 /// NGWebServer handles the web server initialization and management
 #[derive(Clone)]
 pub struct NGWebServer {
+    streams: Arc<streams::Streams>,
     /// Server handle for graceful shutdown
-    server: Arc<Mutex<Option<ServerHandle>>>,
+    server: Arc<Mutex<ServerOwner>>,
+}
+
+/// Retaining the join handle makes repeated or cancelled shutdown waits observable.
+struct ServerOwner {
+    handle: ServerHandle,
+    task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    failure: Option<String>,
 }
 
 impl NGWebServer {
@@ -46,9 +66,10 @@ impl NGWebServer {
         settings: &Settings,
         perm_checker: Arc<dyn PermChecker>,
         gateway: Arc<dyn Gateway>,
+        streams: Arc<streams::Streams>,
     ) -> NGResult<Server> {
         // Initialize RBAC rules before starting the server
-        api::init_rbac_rules(&settings.web.router_prefix, perm_checker)
+        api::init_rbac_rules(&settings.web.router_prefix, Arc::clone(&perm_checker))
             .await
             .map_err(|e| NGError::from(format!("Failed to initialize RBAC rules: {e}")))?;
 
@@ -86,6 +107,18 @@ impl NGWebServer {
         let ui_assets_data: Option<Data<UiAssets>> = ui_assets.map(Data::new);
 
         let state = AppState {
+            streams,
+            permissions: perm_checker,
+            router_prefix: router_prefix.clone(),
+            native_uploads: Arc::new(tokio::sync::Semaphore::new(
+                settings.general.native_libraries.max_concurrent_loads,
+            )),
+            native_max_image_bytes: settings.general.native_libraries.max_image_bytes,
+            engineering_uploads: Arc::new(tokio::sync::Semaphore::new(
+                settings.general.engineering.max_jobs,
+            )),
+            engineering_max_input_bytes: settings.general.engineering.max_input_bytes,
+            engineering_upload_timeout_ms: settings.general.engineering.request_timeout_ms,
             validator: Arc::new(validation_manager),
             gateway,
         };
@@ -169,25 +202,23 @@ impl WebServer for NGWebServer {
         perm_checker: Arc<dyn PermChecker>,
         gateway: Arc<dyn Gateway>,
     ) -> NGResult<Arc<Self>, InitContextError> {
-        let server = Self::create_server(settings, perm_checker, gateway)
+        let streams = streams::Streams::new(settings.web.authentication.clone())
+            .map_err(|error| InitContextError::Primitive(error.to_string()))?;
+        let server = Self::create_server(settings, perm_checker, gateway, Arc::clone(&streams))
             .await
             .map_err(|e| {
                 InitContextError::Primitive(format!("Failed to create web server: {e}"))
             })?;
         let server_handle = server.handle();
 
-        // Spawn server task
-        tokio::spawn(
-            async move {
-                if let Err(e) = server.await {
-                    error!(error=%e, "Web server failed to start");
-                }
-            }
-            .in_current_span(),
-        );
-
+        let task = tokio::spawn(server.in_current_span());
         let web_server = NGWebServer {
-            server: Arc::new(Mutex::new(Some(server_handle))),
+            streams,
+            server: Arc::new(Mutex::new(ServerOwner {
+                handle: server_handle,
+                task: Some(task),
+                failure: None,
+            })),
         };
 
         Ok(Arc::new(web_server))
@@ -198,10 +229,24 @@ impl WebServer for NGWebServer {
     /// Gracefully stop the web server
     async fn stop(&self) -> NGResult<()> {
         info!("🛑 Stopping web server...");
-        let mut server_guard = self.server.lock().await;
-        if let Some(handle) = server_guard.take() {
-            handle.stop(true).await;
+        let streams_result = self.streams.stop().await;
+        let mut owner = self.server.lock().await;
+        if owner.task.is_some() {
+            owner.handle.stop(true).await;
+            if let Some(task) = owner.task.as_mut() {
+                let result = task.await;
+                owner.task = None;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => owner.failure = Some(error.to_string()),
+                    Err(error) => owner.failure = Some(error.to_string()),
+                }
+            }
         }
+        if let Some(failure) = owner.failure.as_ref() {
+            return Err(NGError::ShutdownError(failure.clone()));
+        }
+        streams_result?;
         info!("✅ Web server stopped successfully");
 
         Ok(())

@@ -8,8 +8,11 @@
 //! - `Session::init()` performs post-connect initialization that defines "Ready".
 //! - `Session::run()` drives the session until disconnect/cancel/reconnect request.
 
-use super::{super::CollectorConcurrencyProfile, FailureKind, FailurePhase, FailureReport};
-use crate::{NorthwardError, NorthwardResult};
+use super::state::{FailureKind, FailurePhase, FailureReport};
+use crate::{
+    error::{NorthwardError, NorthwardResult},
+    southward::concurrency::CollectorConcurrencyProfile,
+};
 use std::{error, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -87,6 +90,20 @@ impl SessionContext {
 /// Establish a `Session`.
 #[async_trait::async_trait]
 pub trait Connector: Send + Sync + 'static {
+    /// No-IO logical bound for channel-specific immutable material compilation.
+    fn preparation_bytes(
+        _: &dyn crate::southward::RuntimeChannel,
+    ) -> crate::error::DriverResult<usize> {
+        Ok(0)
+    }
+    /// Prepare without creating a connection, capture lease, or publishing revocation knowledge.
+    async fn prepare_configuration(
+        context: crate::southward::preparation::Context,
+    ) -> crate::error::DriverResult<Option<Arc<dyn crate::southward::preparation::Resources>>> {
+        context.check()?;
+        Ok(None)
+    }
+
     /// Initialization context type for constructing this connector.
     type InitContext: Send + 'static;
     /// Data-plane handle type to publish when Ready.
@@ -119,18 +136,18 @@ pub trait Connector: Send + Sync + 'static {
     /// - [`tokio::spawn`] for connector-scoped background tasks (cert
     ///   monitors, periodic refreshers, internal mailboxes, …),
     /// - [`tokio::time`] / [`tokio::fs`] / [`tokio::sync::*`] freely,
-    /// - [`tokio::task::spawn_blocking`] (`.await` it) for CPU-bound
-    ///   bootstrap such as RSA keygen, large config decoding, etc.
+    /// - CPU-bound bootstrap only with an explicit concurrency and memory
+    ///   budget and a completion owner that survives caller cancellation.
     ///
     /// # Cancellation contract
     ///
     /// This future MUST be cancel-safe. Any partial state created before
     /// an `.await` (temporary files, spawned tasks, allocated channels,
-    /// background mailboxes) MUST be reclaimed via `Drop`. The recommended
-    /// pattern is to bind such state to RAII guards (e.g. a struct that
-    /// cancels a [`tokio_util::sync::CancellationToken`] in its `Drop`
-    /// implementation) and only commit them into `Self` once construction
-    /// is fully successful.
+    /// background mailboxes) MUST be reclaimed via `Drop` or retained by an
+    /// owner that later joins actual completion. Cancelling an awaited
+    /// `spawn_blocking` handle does not stop its blocking closure; never use
+    /// that pattern for mutating PKI, credentials or other durable state.
+    /// Connector-scoped background work must be joined in [`Connector::shutdown`].
     ///
     /// # Where to do heavy work
     ///
@@ -161,6 +178,15 @@ pub trait Connector: Send + Sync + 'static {
         ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error>;
 
+    /// Finish connector-scoped work after the final session has stopped.
+    ///
+    /// Implementations that own background tasks must cancel and join them here.
+    /// A failed or cancelled shutdown must retain the same completion owner so
+    /// a later call can observe the real terminal result.
+    async fn shutdown(&self) -> Result<(), <Self::Session as Session>::Error> {
+        Ok(())
+    }
+
     /// Invoke a plugin/driver-specific low-frequency capability.
     ///
     /// # Notes
@@ -174,6 +200,26 @@ pub trait Connector: Send + Sync + 'static {
     ) -> NorthwardResult<serde_json::Value> {
         Err(NorthwardError::CapabilityNotSupported {
             capability_id: capability_id.to_string(),
+        })
+    }
+
+    /// Static driver observations, registered without constructing a live connection.
+    fn driver_capabilities() -> &'static [crate::southward::capability::Definition]
+    where
+        Self: Sized,
+    {
+        &[]
+    }
+
+    /// Driver-specific observational capability, independent of northward and control dispatch.
+    async fn invoke_driver_capability(
+        &self,
+        capability_id: &str,
+        _: bytes::Bytes,
+        _: crate::southward::capability::Context,
+    ) -> crate::error::DriverResult<crate::southward::capability::Reply> {
+        Err(crate::error::DriverError::CapabilityNotSupported {
+            capability_id: capability_id.to_owned(),
         })
     }
 
@@ -218,5 +264,10 @@ pub trait Session: Send + 'static {
     async fn init(&mut self, ctx: &SessionContext) -> Result<(), Self::Error>;
 
     /// Drive the session until disconnect/cancel/reconnect.
-    async fn run(self, ctx: SessionContext) -> Result<RunOutcome, Self::Error>;
+    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error>;
+
+    /// Revoke admission and confirm that every attempt-owned native task and
+    /// transport has stopped. Called after init failure and every run exit.
+    /// Cancellation must preserve resource ownership so a later call can resume.
+    async fn shutdown(&mut self) -> Result<(), Self::Error>;
 }

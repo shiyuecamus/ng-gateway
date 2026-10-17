@@ -1,11 +1,10 @@
-use crate::{
-    envelope::EnvelopeKind,
+use crate::northward::{
+    codec::{decode_downlink_envelope, DecodeError},
+    envelope::wire::EnvelopeKind,
     mapping::{CompiledMappedJson, MappedJsonSpec, MappedRule},
-    northward::{
-        codec::{decode_downlink_envelope, DecodeError},
-        payload::MappedJsonConfig,
-    },
-    NorthwardEvent, ServerRpcResponse, WritePoint,
+    model::{ServerRpcResponse, WritePoint},
+    payload::MappedJsonConfig,
+    NorthwardEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -123,7 +122,7 @@ impl EventDownlink {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum DownlinkPayloadConfig {
     /// Recommended stable envelope json:
-    /// { schema_version, event:{kind}, payload:{data} }
+    /// { boot_contract, event:{kind}, payload:{data} }
     #[default]
     EnvelopeJson,
     /// Declarative mapping from input JSON to the target event struct.
@@ -398,7 +397,7 @@ fn decode_mapped(
             Ok(Some(NorthwardEvent::WritePoint(wp)))
         }
         DownlinkKind::CommandReceived => {
-            let cmd: crate::Command =
+            let cmd: crate::northward::model::Command =
                 serde_json::from_value(out).map_err(|e| DecodeError::Payload(e.to_string()))?;
             Ok(Some(NorthwardEvent::CommandReceived(cmd)))
         }

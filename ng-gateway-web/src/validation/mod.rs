@@ -4,8 +4,10 @@ pub mod validators;
 
 use async_trait::async_trait;
 use ng_gateway_error::WebResult;
-use ng_gateway_models::entities::NGEntity;
-use ng_gateway_models::enums::common::{EntityType, Operation};
+use ng_gateway_models::{
+    entities::NGEntity,
+    enums::common::{EntityType, Operation},
+};
 use std::sync::Arc;
 
 /// Core trait for entity validators

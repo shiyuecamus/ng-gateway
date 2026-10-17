@@ -1,0 +1,17 @@
+{
+  "origin": "https://assets.iec.ch/public/tc57/IEC_61850-7-3.NSD.2007B3.light.zip",
+  "zip_sha256": "fd7ec05220c5c3d5446e542d384b02f31f43e41e0de36fc43d961a692c536e09",
+  "namespace": "http://www.iec.ch/61850/2016/NSD",
+  "files": {
+    "NSD.xsd": {
+      "sha256": "64f9bf80677fa28ca3c4951a7d646d946875cc2aab950bc6de206ed455ef5d16",
+      "bytes": 70272
+    },
+    "IECCopyright.xsd": {
+      "sha256": "fcce17347bc949b1bda0a218c03628d1ffcde50716d643815be22adde60af31a",
+      "bytes": 3180
+    }
+  },
+  "unmodified": true,
+  "scope": "Schema dialect only; not a data namespace, publication edition, official model or activation grant. Original copyright declarations are preserved."
+}

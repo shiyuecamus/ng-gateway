@@ -6,7 +6,8 @@ use super::{
 };
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
 use ng_gateway_sdk::{
-    Driver, DriverFactory, PointMeta, RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint,
+    northward::model::PointMeta,
+    southward::{Driver, DriverFactory, RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint},
 };
 use std::sync::Arc;
 use tokio::sync::broadcast;

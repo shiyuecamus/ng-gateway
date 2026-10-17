@@ -1,0 +1,174 @@
+/* Independent lib60870-only peer. No product code or physical outputs are linked. */
+#include "cs104_slave.h"
+#include "hal_thread.h"
+#include "hal_time.h"
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t release_general = 0;
+static bool failed;
+static bool silent_mode;
+static int base_address;
+static CS104_Slave server;
+static IMasterConnection active_connection;
+static CS101_ASDU pending_general;
+static unsigned associations;
+static unsigned observations;
+
+static void stop(int signal_number) { (void)signal_number; running = 0; }
+static void release(int signal_number) { (void)signal_number; release_general = 1; }
+
+static bool valid_request(CS101_ASDU asdu)
+{
+    return CS101_ASDU_getCA(asdu) == 0x1234 && CS101_ASDU_getOA(asdu) == 0
+        && !CS101_ASDU_isTest(asdu) && !CS101_ASDU_isNegative(asdu)
+        && CS101_ASDU_getCOT(asdu) == CS101_COT_ACTIVATION
+        && CS101_ASDU_getNumberOfElements(asdu) == 1;
+}
+
+static void connection_event(void* parameter, IMasterConnection connection, CS104_PeerConnectionEvent event)
+{
+    (void)parameter;
+    if (event == CS104_CON_EVENT_ACTIVATED) {
+        if (active_connection != NULL && active_connection != connection) { failed = true; return; }
+        active_connection = connection;
+        ++associations;
+        printf("ASSOCIATION:%u\n", associations);
+        fflush(stdout);
+    }
+    if (event == CS104_CON_EVENT_CONNECTION_CLOSED && active_connection == connection) {
+        active_connection = NULL;
+        if (pending_general != NULL) { CS101_ASDU_destroy(pending_general); pending_general = NULL; }
+    }
+}
+
+static bool general(void* parameter, IMasterConnection connection, CS101_ASDU asdu, uint8_t qoi)
+{
+    (void)parameter;
+    bool valid = valid_request(asdu) && qoi >= 20 && qoi <= 36 && pending_general == NULL;
+    printf("GI_REQUEST:%u:%s\n", qoi, valid ? "OK" : "INVALID");
+    fflush(stdout);
+    if (!valid) { failed = true; IMasterConnection_sendACT_CON(connection, asdu, true); return true; }
+    if (!IMasterConnection_sendACT_CON(connection, asdu, false)) { failed = true; return true; }
+    pending_general = CS101_ASDU_clone(asdu, NULL);
+    if (pending_general == NULL) failed = true;
+    puts("GI_HELD");
+    fflush(stdout);
+    return true;
+}
+
+static bool counter(void* parameter, IMasterConnection connection, CS101_ASDU asdu, QualifierOfCIC qcc)
+{
+    (void)parameter;
+    bool valid = valid_request(asdu) && qcc >= 1 && qcc <= 5;
+    printf("CI_REQUEST:%u:%s\n", (unsigned)qcc, valid ? "READ_ONLY" : "INVALID");
+    fflush(stdout);
+    if (!valid || !IMasterConnection_sendACT_CON(connection, asdu, true)) failed = true;
+    return true;
+}
+
+static bool control(void* parameter, IMasterConnection connection, CS101_ASDU asdu)
+{
+    (void)parameter;
+    if (CS101_ASDU_getTypeID(asdu) != C_SE_NA_1) return false;
+    InformationObject object = CS101_ASDU_getElement(asdu, 0);
+    bool valid = valid_request(asdu) && object != NULL
+        && InformationObject_getObjectAddress(object) == base_address
+        && !SetpointCommandNormalized_isSelect((SetpointCommandNormalized)object)
+        && SetpointCommandNormalized_getValue((SetpointCommandNormalized)object) == 0.5f
+        && SetpointCommandNormalized_getQL((SetpointCommandNormalized)object) == 0;
+    if (object != NULL) InformationObject_destroy(object);
+    printf("CONTROL:48:%s\n", valid ? "OK" : "INVALID");
+    fflush(stdout);
+    if (!valid || !IMasterConnection_sendACT_CON(connection, asdu, !valid)
+        || (valid && !IMasterConnection_sendACT_TERM(connection, asdu))) failed = true;
+    return true;
+}
+
+static void observation(void)
+{
+    if (active_connection == NULL) return;
+    InformationObject object;
+    CS101_CauseOfTransmission cause;
+    if (silent_mode) {
+        object = (InformationObject)EndOfInitialization_create(NULL, 0);
+        cause = CS101_COT_INITIALIZED;
+    }
+    else {
+        object = (InformationObject)SinglePointInformation_create(NULL, base_address + 16,
+            (observations & 1u) != 0, IEC60870_QUALITY_GOOD);
+        cause = CS101_COT_SPONTANEOUS;
+    }
+    CS101_ASDU asdu = CS101_ASDU_create(CS104_Slave_getAppLayerParameters(server), false,
+        cause, 0, 0x1234, false, false);
+    if (object == NULL || asdu == NULL) failed = true;
+    else if (!CS101_ASDU_addInformationObject(asdu, object)
+        || !IMasterConnection_sendASDU(active_connection, asdu)) failed = true;
+    if (object != NULL) InformationObject_destroy(object);
+    if (asdu != NULL) CS101_ASDU_destroy(asdu);
+    if (!failed) {
+        ++observations;
+        printf("SOURCE:%u:%s\n", observations, silent_mode ? "SYSTEM_ONLY" : "PROCESS");
+        fflush(stdout);
+    }
+}
+
+int main(int argc, char** argv)
+{
+    if (argc != 3 && argc != 4) return 2;
+    char* end = NULL;
+    errno = 0;
+    long port = strtol(argv[1], &end, 10);
+    if (errno || end == argv[1] || *end || port < 1 || port > 65535) return 2;
+    errno = 0;
+    long address = strtol(argv[2], &end, 10);
+    if (errno || end == argv[2] || *end || address < 1 || address > 16777199) return 2;
+    base_address = (int)address;
+    if (argc == 4) {
+        if (strcmp(argv[3], "silent") != 0) return 2;
+        silent_mode = true;
+    }
+    signal(SIGTERM, stop);
+    signal(SIGINT, stop);
+    signal(SIGUSR1, release);
+    server = CS104_Slave_create(64, 64);
+    if (server == NULL) return 3;
+    CS104_Slave_setLocalAddress(server, "127.0.0.1");
+    CS104_Slave_setLocalPort(server, (int)port);
+    CS104_Slave_setMaxOpenConnections(server, 1);
+    CS104_Slave_setConnectionEventHandler(server, connection_event, NULL);
+    CS104_Slave_setInterrogationHandler(server, general, NULL);
+    CS104_Slave_setCounterInterrogationHandler(server, counter, NULL);
+    CS104_Slave_setASDUHandler(server, control, NULL);
+    /* One public threadless owner avoids connection-pointer lifetime races. */
+    CS104_Slave_startThreadless(server);
+    if (!CS104_Slave_isRunning(server)) { CS104_Slave_destroy(server); return 4; }
+    puts("ready");
+    fflush(stdout);
+    uint64_t next_observation = 0;
+    while (running && !failed) {
+        CS104_Slave_tick(server);
+        if (pending_general != NULL && active_connection != NULL && release_general) {
+            if (!IMasterConnection_sendACT_TERM(active_connection, pending_general)) failed = true;
+            CS101_ASDU_destroy(pending_general);
+            pending_general = NULL;
+            puts("GI_COMPLETED");
+            fflush(stdout);
+        }
+        uint64_t now = Hal_getTimeInMs();
+        if (now >= next_observation) {
+            observation();
+            next_observation = now + 100;
+        }
+        Thread_sleep(5);
+    }
+    if (pending_general != NULL) { CS101_ASDU_destroy(pending_general); pending_general = NULL; }
+    CS104_Slave_stopThreadless(server);
+    active_connection = NULL;
+    CS104_Slave_destroy(server);
+    return failed ? 5 : 0;
+}

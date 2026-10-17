@@ -1,4 +1,4 @@
-use crate::DataType;
+use crate::southward::types::DataType;
 use serde::{Deserialize, Serialize};
 
 /// Logical-layer value transformation rules.

@@ -13,8 +13,22 @@ env:
   NFPM_VERSION: v2.44.1
 
 jobs:
+  validate_boot_release:
+    name: Require the boot release contract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject other release tags
+        run: test "${RELEASE_TAG}" = "0.0.0-boot"
+      - name: Reject an already populated release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count="$(gh release view "${RELEASE_TAG}" --repo "${REPO}" --json assets --jq '.assets | length')"
+          test "${count}" -eq 0
+
   build_ui_zip:
     name: Build UI dist zip
+    needs: [validate_boot_release]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -141,7 +155,7 @@ jobs:
           sha="${tarball}.sha256"
           test -f "${tarball}"
           test -f "${sha}"
-          gh release upload "${RELEASE_TAG}" "${tarball}" "${sha}" --repo "${REPO}" --clobber
+          gh release upload "${RELEASE_TAG}" "${tarball}" "${sha}" --repo "${REPO}"
 
   generate_homebrew_formula:
     name: Generate Homebrew formula
@@ -164,8 +178,6 @@ jobs:
             --pattern "ng-gateway-${RELEASE_TAG}-darwin-amd64.tar.gz.sha256"
 
       - name: Generate ng-gateway.rb
-        env:
-          VERSION: ${{ env.RELEASE_TAG }}
         run: |
           set -euo pipefail
           sha_arm64="$(cat "/tmp/ng-gateway-release-assets/ng-gateway-${RELEASE_TAG}-darwin-arm64.tar.gz.sha256")"
@@ -184,7 +196,7 @@ jobs:
           set -euo pipefail
           formula="deploy/homebrew/Formula/ng-gateway.rb"
           test -f "${formula}"
-          gh release upload "${RELEASE_TAG}" "${formula}" --repo "${REPO}" --clobber
+          gh release upload "${RELEASE_TAG}" "${formula}" --repo "${REPO}"
 
   update_homebrew_tap_repo:
     name: Update Homebrew tap repository
@@ -302,16 +314,12 @@ jobs:
 
       - name: Build .deb
         env:
-          RELEASE_TAG: ${{ env.RELEASE_TAG }}
-          PKG_VERSION: ${{ env.RELEASE_TAG }}
           TARGET_TRIPLE: ${{ matrix.target }}
           PKG_ARCH: ${{ matrix.deb_arch }}
           XTASK_CARGO: cross
           PKG_CONFIG_ALLOW_CROSS: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '1' || '' }}
         run: |
           set -euo pipefail
-          PKG_VERSION="${PKG_VERSION#v}"
-          export PKG_VERSION
           bash deploy/linux/scripts/packaging/package.sh --format deb
 
       - name: Upload .deb
@@ -319,10 +327,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          pkg_version="${RELEASE_TAG#v}"
-          pkg="deploy/linux/dist/ng-gateway_${pkg_version}_${{ matrix.deb_arch }}.deb"
+          pkg="deploy/linux/dist/ng-gateway_0.0.0~boot_${{ matrix.deb_arch }}.deb"
           test -f "${pkg}"
-          gh release upload "${RELEASE_TAG}" "${pkg}" --repo "${REPO}" --clobber
+          gh release upload "${RELEASE_TAG}" "${pkg}" --repo "${REPO}"
 
   build_linux_rpm:
     name: Build Linux .rpm (${{ matrix.rpm_arch }})
@@ -390,16 +397,12 @@ jobs:
 
       - name: Build .rpm
         env:
-          RELEASE_TAG: ${{ env.RELEASE_TAG }}
-          PKG_VERSION: ${{ env.RELEASE_TAG }}
           TARGET_TRIPLE: ${{ matrix.target }}
           PKG_ARCH: ${{ matrix.rpm_arch }}
           XTASK_CARGO: cross
           PKG_CONFIG_ALLOW_CROSS: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '1' || '' }}
         run: |
           set -euo pipefail
-          PKG_VERSION="${PKG_VERSION#v}"
-          export PKG_VERSION
           bash deploy/linux/scripts/packaging/package.sh --format rpm
 
       - name: Upload .rpm
@@ -407,13 +410,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          pkg_version="${RELEASE_TAG#v}"
-          pkg="deploy/linux/dist/ng-gateway-${pkg_version}-1.${{ matrix.rpm_arch }}.rpm"
+          pkg="deploy/linux/dist/ng-gateway-0.0.0~boot-1.${{ matrix.rpm_arch }}.rpm"
           test -f "${pkg}"
-          gh release upload "${RELEASE_TAG}" "${pkg}" --repo "${REPO}" --clobber
+          gh release upload "${RELEASE_TAG}" "${pkg}" --repo "${REPO}"
 
   docker_image_push_arch:
     name: Build & Push Docker image (${{ matrix.platform }})
+    needs: [validate_boot_release]
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 180
     permissions:
@@ -441,7 +444,7 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          ver="${RELEASE_TAG#v}"
+          ver="${RELEASE_TAG}"
           echo "release_version=${ver}" >> "${GITHUB_OUTPUT}"
 
       - name: Detect proxy from runner / docker daemon
@@ -552,7 +555,7 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          ver="${RELEASE_TAG#v}"
+          ver="${RELEASE_TAG}"
           echo "release_version=${ver}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
@@ -582,19 +585,8 @@ jobs:
             "shiyuecamus/ng-gateway@${digest_arm64}"
           docker buildx imagetools inspect "shiyuecamus/ng-gateway:${ver}"
 
-      - name: Create and push multi-arch tag (latest)
-        if: ${{ github.event.release.prerelease == false }}
-        run: |
-          set -euo pipefail
-          digest_amd64="$(cat digest-amd64.txt)"
-          digest_arm64="$(cat digest-arm64.txt)"
-          docker buildx imagetools create \
-            -t "shiyuecamus/ng-gateway:latest" \
-            "shiyuecamus/ng-gateway@${digest_amd64}" \
-            "shiyuecamus/ng-gateway@${digest_arm64}"
-          docker buildx imagetools inspect "shiyuecamus/ng-gateway:latest"
-
   helm_chart_push:
+    needs: [validate_boot_release]
     name: Package & Push Helm chart
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -603,13 +595,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Compute release version
-        id: version
-        run: |
-          set -euo pipefail
-          ver="${RELEASE_TAG#v}"
-          echo "release_version=${ver}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup Helm
         uses: azure/setup-helm@v4
@@ -636,15 +621,12 @@ jobs:
           set -euo pipefail
           out_dir="/tmp/ng-gateway-charts"
           mkdir -p "${out_dir}"
-          helm package deploy/helm/ng-gateway \
-            --destination "${out_dir}" \
-            --version "${{ steps.version.outputs.release_version }}" \
-            --app-version "${{ steps.version.outputs.release_version }}"
+          helm package deploy/helm/ng-gateway --destination "${out_dir}"
           ls -lh "${out_dir}"
 
       - name: Push chart to Docker Hub (OCI)
         run: |
           set -euo pipefail
-          chart="/tmp/ng-gateway-charts/ng-gateway-chart-${{ steps.version.outputs.release_version }}.tgz"
+          chart="/tmp/ng-gateway-charts/ng-gateway-chart-0.0.0-boot.tgz"
           test -f "${chart}"
           helm push "${chart}" oci://registry-1.docker.io/shiyuecamus

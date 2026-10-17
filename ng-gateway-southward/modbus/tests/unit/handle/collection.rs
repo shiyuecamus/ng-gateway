@@ -1,0 +1,282 @@
+use super::ModbusHandle;
+use crate::{
+    connection::Connection,
+    types::{Endianness, ModbusChannel, ModbusDevice, ModbusFunctionCode, ModbusPoint},
+};
+use ng_gateway_sdk::{
+    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+    ingress::{IngressGeneration, PendingIngressBudget},
+    northward::NorthwardData,
+    sample::QualityValidity,
+    southward::{
+        model::ConnectionPolicy,
+        supervised::SouthwardHandle,
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        CollectItem, RuntimeDevice, RuntimePoint,
+    },
+    transform::Transform,
+    value::NGValue,
+};
+use std::{
+    error::Error,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_util::sync::CancellationToken;
+
+fn fixture(
+    byte_order: Endianness,
+    word_order: Endianness,
+) -> Result<(ModbusHandle, Arc<ModbusDevice>, DuplexStream), Box<dyn Error>> {
+    let channel = ModbusChannel {
+        id: 1,
+        name: "native-collection".into(),
+        driver_id: 1,
+        collection_type: CollectionType::Collection,
+        report_type: ReportType::Always,
+        period: Some(1000),
+        status: Status::Enabled,
+        connection_policy: ConnectionPolicy::default(),
+        config: serde_json::from_value(serde_json::json!({
+            "connection":{"kind":"tcp","host":"127.0.0.1","port":1},
+            "byteOrder":byte_order,"wordOrder":word_order,
+            "maxBatchRegisters":125,"maxGapRegisters":0,
+        }))?,
+    };
+    let handle = ModbusHandle::new(Arc::new(channel));
+    let (stream, peer) = tokio::io::duplex(4096);
+    handle.attach(Arc::new(Connection::tcp(
+        stream,
+        CancellationToken::new(),
+        32,
+        32 * 1024 * 1024,
+        None,
+    )));
+    let device = Arc::new(ModbusDevice {
+        id: 1,
+        channel_id: 1,
+        device_name: "native-collection".into(),
+        device_type: "test".into(),
+        status: Status::Enabled,
+        slave_id: 1,
+    });
+    Ok((handle, device, peer))
+}
+
+fn point(id: i32, address: u16, quantity: u16, data_type: DataType) -> ModbusPoint {
+    ModbusPoint {
+        id,
+        device_id: 1,
+        name: format!("p{id}"),
+        key: format!("p{id}"),
+        r#type: DataPointType::Telemetry,
+        data_type,
+        access_mode: AccessMode::Read,
+        unit: None,
+        min_value: None,
+        max_value: None,
+        transform: Transform::default(),
+        function_code: ModbusFunctionCode::ReadHoldingRegisters,
+        address,
+        quantity,
+    }
+}
+
+fn items(device: Arc<ModbusDevice>, points: Vec<ModbusPoint>) -> Vec<CollectItem> {
+    vec![(
+        device as Arc<dyn RuntimeDevice>,
+        points
+            .into_iter()
+            .map(|point| Arc::new(point) as Arc<dyn RuntimePoint>)
+            .collect(),
+    )]
+}
+
+fn context(items: &[CollectItem]) -> Result<CollectionContext, Box<dyn Error>> {
+    Ok(CollectionContext::new(
+        CollectionIdentity {
+            generation: IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            },
+            attempt: 1,
+        },
+        CollectionPoint::from_items(items)?,
+        Instant::now() + Duration::from_millis(500),
+        CancellationToken::new(),
+        Arc::new(PendingIngressBudget::new(16 * 1024 * 1024)),
+    )?)
+}
+
+async fn request(peer: &mut DuplexStream) -> io::Result<[u8; 12]> {
+    let mut bytes = [0; 12];
+    peer.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn respond(peer: &mut DuplexStream, request: &[u8; 12], pdu: &[u8]) -> io::Result<()> {
+    let mut response = Vec::from(&request[..4]);
+    response.extend_from_slice(
+        &u16::try_from(pdu.len() + 1)
+            .map_err(io::Error::other)?
+            .to_be_bytes(),
+    );
+    response.push(request[6]);
+    response.extend_from_slice(pdu);
+    peer.write_all(&response).await
+}
+
+#[tokio::test]
+async fn complete_large_fields_aliases_last_address_and_all_orders_use_each_pdu_once(
+) -> Result<(), Box<dyn Error>> {
+    for byte_order in [Endianness::BigEndian, Endianness::LittleEndian] {
+        for word_order in [Endianness::BigEndian, Endianness::LittleEndian] {
+            let (handle, device, mut peer) = fixture(byte_order, word_order)?;
+            let items = items(
+                device,
+                vec![
+                    point(1, 65400, 136, DataType::Binary),
+                    point(2, 65535, 1, DataType::UInt16),
+                    point(3, 65400, 136, DataType::Binary),
+                ],
+            );
+            let context = context(&items)?;
+            let server = async {
+                let mut observed = Vec::new();
+                for (start, count) in [(65400u16, 125u16), (65525, 11)] {
+                    let request = request(&mut peer).await?;
+                    assert_eq!((request[6], request[7]), (1, 3));
+                    assert_eq!(u16::from_be_bytes([request[8], request[9]]), start);
+                    assert_eq!(u16::from_be_bytes([request[10], request[11]]), count);
+                    observed.push((start, count));
+                    let mut pdu = vec![3, (count * 2) as u8];
+                    for address in u32::from(start)..u32::from(start) + u32::from(count) {
+                        pdu.extend_from_slice(&(0x1200 + (address - 65400) as u16).to_be_bytes());
+                    }
+                    respond(&mut peer, &request, &pdu).await?;
+                }
+                Ok::<_, io::Error>((peer, observed))
+            };
+            let (result, peer) = tokio::join!(handle.collect_data(&items, context), server);
+            let (mut peer, observed) = peer?;
+            assert_eq!(observed.len(), 2);
+            let result = result?;
+            assert!(result.fully_observed());
+            let samples = match result.data() {
+                [NorthwardData::Telemetry(telemetry)] => &telemetry.values,
+                _ => return Err("unexpected Modbus envelopes".into()),
+            };
+            assert_eq!(samples.len(), 3);
+            let mut expected_words = (0..136u16).map(|index| 0x1200 + index).collect::<Vec<_>>();
+            if word_order == Endianness::LittleEndian {
+                expected_words.reverse();
+            }
+            let expected = expected_words
+                .iter()
+                .flat_map(|word| match byte_order {
+                    Endianness::BigEndian => word.to_be_bytes(),
+                    Endianness::LittleEndian => word.to_le_bytes(),
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(&samples[0].value, Some(NGValue::Binary(value)) if value.as_ref() == expected)
+            );
+            assert_eq!(samples[0].value, samples[2].value);
+            assert_eq!(samples[0].received_time, samples[2].received_time);
+            assert_eq!(samples[0].received_time, samples[1].received_time);
+            let last = if byte_order == Endianness::BigEndian {
+                0x1287
+            } else {
+                0x8712
+            };
+            assert_eq!(samples[1].value, Some(NGValue::UInt16(last)));
+            for sample in samples {
+                assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
+                assert!(sample.source_time.is_none());
+                assert!(sample.received_time.is_some());
+            }
+            assert!(handle.connection()?.available().await);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), peer.read(&mut [0; 1]))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_later_pdu_never_publishes_zero_filled_or_partial_original_fields(
+) -> Result<(), Box<dyn Error>> {
+    for mode in 0..4 {
+        let (handle, device, mut peer) = fixture(Endianness::BigEndian, Endianness::BigEndian)?;
+        let items = items(device, vec![point(1, 65400, 136, DataType::Binary)]);
+        let server = async {
+            let first = request(&mut peer).await?;
+            let mut pdu = vec![3, 250];
+            pdu.extend_from_slice(&[0x12; 250]);
+            respond(&mut peer, &first, &pdu).await?;
+            let mut second = request(&mut peer).await?;
+            match mode {
+                0 => respond(&mut peer, &second, &[3, 0]).await?,
+                1 => respond(&mut peer, &second, &[0x83, 2]).await?,
+                2 => {
+                    second[1] ^= 1;
+                    let mut pdu = vec![3, 22];
+                    pdu.extend_from_slice(&[0x12; 22]);
+                    respond(&mut peer, &second, &pdu).await?;
+                }
+                _ => {
+                    peer.write_all(&[second[0], second[1], 0, 0, 0xff, 0xff, 1])
+                        .await?;
+                }
+            }
+            Ok::<_, io::Error>(peer)
+        };
+        let (result, peer) = tokio::join!(handle.collect_data(&items, context(&items)?), server);
+        let mut peer = peer?;
+        assert!(
+            result.is_err(),
+            "failed PDU cannot become a partial or fabricated sample"
+        );
+        if mode == 1 {
+            assert!(
+                handle.connection()?.available().await,
+                "a complete native exception preserves the connection"
+            );
+        } else {
+            assert!(!handle.connection()?.available().await);
+            assert_eq!(peer.read(&mut [0; 1]).await?, 0);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_field_shape_or_address_is_denied_before_any_wire_byte(
+) -> Result<(), Box<dyn Error>> {
+    for invalid in [
+        point(1, 65535, 2, DataType::Binary),
+        point(1, 1, 0, DataType::UInt16),
+        point(1, 1, 3, DataType::Float32),
+        point(1, 1, 126, DataType::UInt16),
+        ModbusPoint {
+            function_code: ModbusFunctionCode::ReadCoils,
+            ..point(1, 1, 2, DataType::Boolean)
+        },
+    ] {
+        let (handle, device, mut peer) = fixture(Endianness::BigEndian, Endianness::BigEndian)?;
+        let items = items(device, vec![invalid]);
+        assert!(handle.collect_data(&items, context(&items)?).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), peer.read(&mut [0; 1]))
+                .await
+                .is_err()
+        );
+        assert!(handle.connection()?.available().await);
+    }
+    Ok(())
+}

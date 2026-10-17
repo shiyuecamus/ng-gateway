@@ -4,7 +4,10 @@
 //! - All config structs are `Serialize`/`Deserialize` and compatible with the gateway UI schema.
 //! - This module intentionally mirrors the shape of `ng-plugin-pulsar` for consistent UX.
 
-use ng_gateway_sdk::PluginConfig;
+use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
+    northward::{template::validate_stream_routing_template, PluginConfig},
+};
 use serde::{Deserialize, Serialize};
 
 // Re-export SDK types used in configuration
@@ -28,6 +31,80 @@ pub struct KafkaPluginConfig {
 }
 
 impl PluginConfig for KafkaPluginConfig {}
+
+impl KafkaPluginConfig {
+    /// Validate ordering invariants before any native producer is created.
+    pub(crate) fn validate(&self) -> NorthwardResult<()> {
+        self.uplink.producer.validate()?;
+        for mapping in [
+            &self.uplink.device_connected,
+            &self.uplink.device_disconnected,
+            &self.uplink.telemetry,
+            &self.uplink.attributes,
+        ] {
+            if mapping.enabled {
+                validate_stream_routing_template(&mapping.topic)
+                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
+                validate_stream_routing_template(&mapping.key)
+                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::KafkaProducerConfig;
+    use ng_gateway_sdk::northward::template::validate_stream_routing_template;
+
+    #[test]
+    fn time_dependent_or_ambiguous_stream_routing_is_rejected() {
+        for template in [
+            "",
+            " ",
+            "{{ts}}",
+            "{{random}}",
+            "{{default device_id ts}}",
+            "{{#if device_id}}a{{/if}}",
+            "{{{device_id}}}",
+            "{{device_id",
+        ] {
+            assert!(
+                validate_stream_routing_template(template).is_err(),
+                "accepted {template:?}"
+            );
+        }
+        for template in [
+            "fixed-stream",
+            "{{device_id}}",
+            "ng.{{event_kind}}.{{device_name}}",
+        ] {
+            assert!(
+                validate_stream_routing_template(template).is_ok(),
+                "rejected {template:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_native_ordering_settings_are_not_configurable() {
+        for old in [
+            serde_json::json!({"enableIdempotence":false}),
+            serde_json::json!({"acks":"one"}),
+        ] {
+            assert!(serde_json::from_value::<KafkaProducerConfig>(old).is_err());
+        }
+        for max_inflight in [0, 6] {
+            assert!(KafkaProducerConfig {
+                max_inflight,
+                ..KafkaProducerConfig::default()
+            }
+            .validate()
+            .is_err());
+        }
+    }
+}
 
 /// Kafka transport configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,16 +205,8 @@ pub enum KafkaSaslMechanism {
 
 /// Producer configuration (mapped to librdkafka producer options).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KafkaProducerConfig {
-    /// Enable idempotent producer for stronger delivery guarantees.
-    ///
-    /// When enabled, the plugin will also apply safe defaults to align with Kafka requirements.
-    #[serde(default = "KafkaProducerConfig::default_enable_idempotence")]
-    pub enable_idempotence: bool,
-    /// Acks policy.
-    #[serde(default)]
-    pub acks: KafkaAcks,
     /// Compression algorithm.
     #[serde(default)]
     pub compression: KafkaCompression,
@@ -161,12 +230,24 @@ pub struct KafkaProducerConfig {
     /// This can affect ordering guarantees when retries happen.
     #[serde(default = "KafkaProducerConfig::default_max_inflight")]
     pub max_inflight: u32,
+    /// Maximum time allowed to clear native queued/in-flight sends during shutdown.
+    #[serde(default = "KafkaProducerConfig::default_close_timeout_ms")]
+    pub close_timeout_ms: u64,
 }
 
 impl KafkaProducerConfig {
-    #[inline]
-    fn default_enable_idempotence() -> bool {
-        true
+    pub(crate) fn validate(&self) -> NorthwardResult<()> {
+        if !(1..=5).contains(&self.max_inflight) || self.close_timeout_ms == 0 {
+            return Err(NorthwardError::ConfigurationError {
+                message: "Kafka maxInflight must be 1..=5 and closeTimeoutMs must be positive"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn default_close_timeout_ms() -> u64 {
+        10_000
     }
 
     #[inline]
@@ -204,8 +285,6 @@ impl KafkaProducerConfig {
 impl Default for KafkaProducerConfig {
     fn default() -> Self {
         Self {
-            enable_idempotence: KafkaProducerConfig::default_enable_idempotence(),
-            acks: KafkaAcks::default(),
             compression: KafkaCompression::default(),
             linger_ms: KafkaProducerConfig::default_linger_ms(),
             batch_num_messages: KafkaProducerConfig::default_batch_num_messages(),
@@ -213,21 +292,9 @@ impl Default for KafkaProducerConfig {
             message_timeout_ms: KafkaProducerConfig::default_message_timeout_ms(),
             request_timeout_ms: KafkaProducerConfig::default_request_timeout_ms(),
             max_inflight: KafkaProducerConfig::default_max_inflight(),
+            close_timeout_ms: KafkaProducerConfig::default_close_timeout_ms(),
         }
     }
-}
-
-/// Acks policy for Kafka producer.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum KafkaAcks {
-    /// `acks=0`
-    None,
-    /// `acks=1`
-    One,
-    /// `acks=all`
-    #[default]
-    All,
 }
 
 /// Compression for Kafka producer.
@@ -264,7 +331,7 @@ pub struct UplinkConfig {
     /// # Why this exists
     /// The gateway core already applies backpressure on the "Gateway -> Plugin" queue
     /// via `QueuePolicy.capacity`, but the Kafka plugin has its own internal queue to keep
-    /// `process_data()` CPU-only and non-blocking.
+    /// `submit_delivery()` CPU-only and non-blocking.
     ///
     /// If this value is too small, high-throughput uplink may hit `try_send` failures and report
     /// `outbound queue rejected`.

@@ -1,10 +1,11 @@
+use super::pk_auto;
 use crate::{
     enums::common::{CollectionType, ReportType, Status},
     initializer::{InitContext, NGInitializer},
 };
 use ng_gateway_macros::UnseedableInitializer;
+use sea_orm::sea_query::*;
 use sea_orm::{DatabaseBackend, DeriveIden};
-use sea_orm_migration::{prelude::*, schema::pk_auto};
 
 #[derive(DeriveIden, UnseedableInitializer)]
 #[unseedable(meta(
@@ -29,7 +30,6 @@ pub enum Channel {
 fn create_channel_table(_: DatabaseBackend) -> TableCreateStatement {
     Table::create()
         .table(Channel::Table)
-        .if_not_exists()
         .col(pk_auto(Channel::Id))
         .col(
             ColumnDef::new(Channel::DriverId)

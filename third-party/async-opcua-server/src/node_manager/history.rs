@@ -1,11 +1,12 @@
 use crate::session::{continuation_points::ContinuationPoint, instance::Session};
 use opcua_crypto::random;
+use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
     match_extension_object_owned, ByteString, DeleteAtTimeDetails, DeleteEventDetails,
     DeleteRawModifiedDetails, DynEncodable, ExtensionObject, HistoryData, HistoryEvent,
     HistoryModifiedData, HistoryReadResult, HistoryReadValueId, HistoryUpdateResult, NodeId,
-    NumericRange, ObjectId, QualifiedName, ReadAnnotationDataDetails, ReadAtTimeDetails,
-    ReadEventDetails, ReadProcessedDetails, ReadRawModifiedDetails, StatusCode, UpdateDataDetails,
+    ObjectId, QualifiedName, ReadAnnotationDataDetails, ReadAtTimeDetails, ReadEventDetails,
+    ReadProcessedDetails, ReadRawModifiedDetails, StatusCode, UpdateDataDetails,
     UpdateEventDetails, UpdateStructureDataDetails,
 };
 
@@ -106,13 +107,20 @@ impl HistoryNode {
     ) -> Self {
         let mut status = StatusCode::BadNodeIdUnknown;
 
-        if !matches!(node.index_range, NumericRange::None) && is_events {
+        let index_range = match node.index_range.as_ref().parse::<NumericRange>() {
+            Ok(range) => range,
+            Err(error) => {
+                status = StatusCode::from(error);
+                NumericRange::default()
+            }
+        };
+        if !index_range.is_none() && is_events {
             status = StatusCode::BadIndexRangeDataMismatch;
         }
 
         Self {
             node_id: node.node_id,
-            index_range: node.index_range,
+            index_range,
             data_encoding: node.data_encoding,
             input_continuation_point: cp,
             next_continuation_point: None,

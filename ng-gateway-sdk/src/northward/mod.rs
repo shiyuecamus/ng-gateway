@@ -5,22 +5,26 @@ pub mod envelope;
 pub mod extension;
 pub mod log;
 pub mod mapping;
-pub(crate) mod model;
+pub mod model;
 pub mod opcua_server;
 pub mod payload;
 pub mod probe;
 pub mod runtime_api;
 pub mod supervised;
 pub mod template;
-pub(crate) mod types;
+pub mod types;
 
 use crate::{
-    supervision::{NoopObserverFactory, ObserverFactory},
-    ConnectionState, ExtensionStore, NorthwardError, NorthwardResult,
+    error::{NorthwardError, NorthwardResult},
+    northward::extension::ExtensionStore,
+    supervision::{
+        observer::{NoopObserverFactory, ObserverFactory},
+        state::ConnectionState,
+    },
 };
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
-use envelope::EnvelopeKind;
+use envelope::wire::EnvelopeKind;
 use model::{
     AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
     DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint, WritePointResponse,
@@ -50,7 +54,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 /// async fn init(&mut self, ctx: NorthwardInitContext) -> NorthwardResult<()> {
 ///     // Downcast config to plugin-specific type
 ///     let config = ctx.config.downcast_arc::<MyPluginConfig>()?;
-///     
+///
 ///     // Check for existing credentials
 ///     if let Some(creds) = ctx.extension_store.get("provision_credentials").await? {
 ///         // Use existing credentials
@@ -58,11 +62,11 @@ use tokio::sync::{broadcast, mpsc, watch};
 ///         // Perform provision and store credentials
 ///         ctx.extension_store.set("provision_credentials", &creds).await?;
 ///     }
-///     
+///
 ///     // Use retry policy for connection management
 ///     let supervisor = MySupervisor::new(config, ctx.retry_policy, ctx.events_tx);
 ///     supervisor.run().await?;
-///     
+///
 ///     Ok(())
 /// }
 /// ```
@@ -84,7 +88,7 @@ pub struct NorthwardInitContext {
     /// gateway core internal data structures.
     pub runtime: Arc<dyn NorthwardRuntimeApi>,
     /// Retry policy for connection management with exponential backoff
-    pub retry_policy: crate::RetryPolicy,
+    pub retry_policy: crate::retry::RetryPolicy,
     /// Host-provided supervision observer factory (low-frequency control plane).
     pub observer_factory: Arc<dyn ObserverFactory>,
 }
@@ -111,7 +115,7 @@ impl NorthwardInitContext {
 /// Usage example in an external northward plugin crate:
 ///
 /// ```ignore
-/// use ng_gateway_sdk::{NorthwardPluginFactory, PluginConfigSchemas, ng_northward_factory};
+/// use ng_gateway_sdk::{NorthwardPluginFactory, ui_schema::PluginConfigSchemas, ng_northward_factory};
 ///
 /// fn build_metadata() -> PluginConfigSchemas { /* ... */ }
 ///
@@ -165,34 +169,33 @@ macro_rules! ng_plugin_factory {
             }
         }
 
-        #[$crate::export::async_trait::async_trait]
-        impl $crate::PluginFactory for __NgComponentPluginFactory {
+        #[::async_trait::async_trait]
+        impl $crate::northward::PluginFactory for __NgComponentPluginFactory {
             async fn create_plugin(
                 &self,
-                ctx: $crate::NorthwardInitContext,
-            ) -> $crate::NorthwardResult<Box<dyn $crate::Plugin>> {
+                ctx: $crate::northward::NorthwardInitContext,
+            ) -> $crate::error::NorthwardResult<Box<dyn $crate::northward::Plugin>> {
                 // Compile-time contract checks (clear error messages for implementers).
-                fn __assert_handle_is_northward_handle<H: $crate::NorthwardHandle>() {}
-                __assert_handle_is_northward_handle::<<$component as $crate::supervision::Connector>::Handle>();
+                fn __assert_handle_is_northward_handle<H: $crate::northward::supervised::NorthwardHandle>() {}
+                __assert_handle_is_northward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
 
                 // Compile-time contract check:
                 // `Connector::InitContext` MUST be exactly `NorthwardInitContext`.
                 fn __assert_init_ctx_is_northward_init_context<C>()
                 where
-                    C: $crate::supervision::Connector<InitContext = $crate::NorthwardInitContext>,
+                    C: $crate::supervision::protocol::Connector<InitContext = $crate::northward::NorthwardInitContext>,
                 {
                 }
                 __assert_init_ctx_is_northward_init_context::<$component>();
 
-                use $crate::export::tracing::info_span;
-                let span = info_span!(
+                let span = ::tracing::info_span!(
                     "northward-plugin",
                     app_id = ctx.app_id,
                     plugin_type = $plugin_type
                 );
 
                 let observer = ctx.observer_factory.create_northward(
-                    $crate::supervision::NorthwardObserverLabels {
+                    $crate::supervision::observer::NorthwardObserverLabels {
                         app_id: ctx.app_id,
                         plugin_kind: ::std::sync::Arc::<str>::from($plugin_type),
                     }
@@ -204,30 +207,43 @@ macro_rules! ng_plugin_factory {
                 // connector is free to use any tokio primitive during
                 // construction (`tokio::spawn`, `tokio::time`, `tokio::fs`,
                 // `tokio::task::spawn_blocking`).
-                let connector = <$component as $crate::supervision::Connector>::new(ctx).await?;
+                let connector = <$component as $crate::supervision::protocol::Connector>::new(ctx).await?;
 
-                let params = $crate::supervision::SupervisorParams {
+                let params = $crate::supervision::r#loop::SupervisorParams {
                     retry_policy,
-                    reconnect_queue: 8,
+                    ..$crate::supervision::r#loop::SupervisorParams::default()
                 };
-                let (loop_, _state_rx) = $crate::supervision::SupervisorLoop::new_with_span(
+                let (supervisor, _) = $crate::supervision::r#loop::SupervisorLoop::new_with_span(
                     connector,
                     params,
                     observer,
                     span,
+                    None,
                 );
 
-                let plugin = $crate::SupervisedPlugin::new(loop_);
+                let plugin = $crate::northward::supervised::SupervisedPlugin::new(supervisor);
                 Ok(Box::new(plugin))
             }
 
             fn convert_plugin_config(
                 &self,
-                config: $crate::export::serde_json::Value,
-            ) -> $crate::NorthwardResult<std::sync::Arc<dyn $crate::PluginConfig>> {
+                config: ::serde_json::Value,
+            ) -> $crate::error::NorthwardResult<std::sync::Arc<dyn $crate::northward::PluginConfig>> {
                 <$model_convert as $crate::supervision::converter::NorthwardModelConverter>::convert_plugin_config(
                     &self.model_convert,
                     config,
+                )
+            }
+
+            fn validate_config_transition(
+                &self,
+                previous: &dyn $crate::northward::PluginConfig,
+                candidate: &dyn $crate::northward::PluginConfig,
+            ) -> $crate::error::NorthwardResult<()> {
+                <$model_convert as $crate::supervision::converter::NorthwardModelConverter>::validate_config_transition(
+                    &self.model_convert,
+                    previous,
+                    candidate,
                 )
             }
         }
@@ -265,33 +281,32 @@ macro_rules! ng_plugin_factory {
             }
         }
 
-        #[$crate::export::async_trait::async_trait]
-        impl $crate::PluginFactory for __NgComponentPluginFactory {
+        #[::async_trait::async_trait]
+        impl $crate::northward::PluginFactory for __NgComponentPluginFactory {
             async fn create_plugin(
                 &self,
-                ctx: $crate::NorthwardInitContext,
-            ) -> $crate::NorthwardResult<Box<dyn $crate::Plugin>> {
-                fn __assert_handle_is_northward_handle<H: $crate::NorthwardHandle>() {}
-                __assert_handle_is_northward_handle::<<$component as $crate::supervision::Connector>::Handle>();
+                ctx: $crate::northward::NorthwardInitContext,
+            ) -> $crate::error::NorthwardResult<Box<dyn $crate::northward::Plugin>> {
+                fn __assert_handle_is_northward_handle<H: $crate::northward::supervised::NorthwardHandle>() {}
+                __assert_handle_is_northward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
 
                 // Compile-time contract check:
                 // `Connector::InitContext` MUST be exactly `NorthwardInitContext`.
                 fn __assert_init_ctx_is_northward_init_context<C>()
                 where
-                    C: $crate::supervision::Connector<InitContext = $crate::NorthwardInitContext>,
+                    C: $crate::supervision::protocol::Connector<InitContext = $crate::northward::NorthwardInitContext>,
                 {
                 }
                 __assert_init_ctx_is_northward_init_context::<$component>();
 
-                use $crate::export::tracing::info_span;
-                let span = info_span!(
+                let span = ::tracing::info_span!(
                     "northward-plugin",
                     app_id = ctx.app_id,
                     plugin_type = $plugin_type
                 );
 
                 let observer = ctx.observer_factory.create_northward(
-                    $crate::supervision::NorthwardObserverLabels {
+                    $crate::supervision::observer::NorthwardObserverLabels {
                         app_id: ctx.app_id,
                         plugin_kind: ::std::sync::Arc::<str>::from($plugin_type),
                     }
@@ -300,30 +315,43 @@ macro_rules! ng_plugin_factory {
                 let retry_policy = ctx.retry_policy;
                 // SAFETY: this future is polled on the plugin's own NG_RUNTIME
                 // (the FFI wrapper guarantees the runtime hop).
-                let connector = <$component as $crate::supervision::Connector>::new(ctx).await?;
+                let connector = <$component as $crate::supervision::protocol::Connector>::new(ctx).await?;
 
-                let params = $crate::supervision::SupervisorParams {
+                let params = $crate::supervision::r#loop::SupervisorParams {
                     retry_policy,
-                    reconnect_queue: 8,
+                    ..$crate::supervision::r#loop::SupervisorParams::default()
                 };
-                let (loop_, _state_rx) = $crate::supervision::SupervisorLoop::new_with_span(
+                let (supervisor, _) = $crate::supervision::r#loop::SupervisorLoop::new_with_span(
                     connector,
                     params,
                     observer,
                     span,
+                    None,
                 );
 
-                let plugin = $crate::SupervisedPlugin::new(loop_);
+                let plugin = $crate::northward::supervised::SupervisedPlugin::new(supervisor);
                 Ok(Box::new(plugin))
             }
 
             fn convert_plugin_config(
                 &self,
-                config: $crate::export::serde_json::Value,
-            ) -> $crate::NorthwardResult<std::sync::Arc<dyn $crate::PluginConfig>> {
+                config: ::serde_json::Value,
+            ) -> $crate::error::NorthwardResult<std::sync::Arc<dyn $crate::northward::PluginConfig>> {
                 <$model_convert as $crate::supervision::converter::NorthwardModelConverter>::convert_plugin_config(
                     &self.model_convert,
                     config,
+                )
+            }
+
+            fn validate_config_transition(
+                &self,
+                previous: &dyn $crate::northward::PluginConfig,
+                candidate: &dyn $crate::northward::PluginConfig,
+            ) -> $crate::error::NorthwardResult<()> {
+                <$model_convert as $crate::supervision::converter::NorthwardModelConverter>::validate_config_transition(
+                    &self.model_convert,
+                    previous,
+                    candidate,
                 )
             }
         }
@@ -341,52 +369,45 @@ macro_rules! ng_plugin_factory {
     // Core implementation with optional description and explicit factory ctor
     (@core name = $name:expr, description = $desc_opt:expr, plugin_type = $plugin_type:expr, factory_ty = $factory:ty, metadata_fn = $metadata_fn:path, channel_capacity = $cap:expr) => {
         #[no_mangle]
-        pub extern "C" fn ng_plugin_api_version() -> u32 {
-            $crate::sdk::sdk_api_version()
+        pub extern "C" fn ng_plugin_boot_contract() -> *const ::std::os::raw::c_char {
+            $crate::sdk::SDK_BOOT_CONTRACT_CSTR.as_ptr().cast()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_plugin_sdk_version() -> *const ::std::os::raw::c_char {
-            static SDK_VER: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized($crate::sdk::SDK_VERSION))
-            };
-            SDK_VER.as_ptr()
+            $crate::sdk::SDK_VERSION_CSTR.as_ptr().cast()
+        }
+
+        #[no_mangle]
+        pub extern "C" fn ng_plugin_build_id() -> *const ::std::os::raw::c_char {
+            $crate::sdk::SDK_BUILD_ID_CSTR.as_ptr().cast()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_plugin_version() -> *const ::std::os::raw::c_char {
-            static VER: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized(env!("CARGO_PKG_VERSION")))
-            };
+            static VER: ::std::sync::LazyLock<::std::ffi::CString> =
+                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized(env!("CARGO_PKG_VERSION")));
             VER.as_ptr()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_plugin_type() -> *const ::std::os::raw::c_char {
-            static TYPE_STR: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized($plugin_type))
-            };
+            static TYPE_STR: ::std::sync::LazyLock<::std::ffi::CString> =
+                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($plugin_type));
             TYPE_STR.as_ptr()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_plugin_name() -> *const ::std::os::raw::c_char {
-            static NAME_STR: $crate::export::once_cell::sync::Lazy<::std::ffi::CString> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $crate::ffi::cstring_sanitized($name))
-            };
+            static NAME_STR: ::std::sync::LazyLock<::std::ffi::CString> =
+                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($name));
             NAME_STR.as_ptr()
         }
 
         #[no_mangle]
         pub extern "C" fn ng_plugin_description() -> *const ::std::os::raw::c_char {
-            static DESC_STR: $crate::export::once_cell::sync::Lazy<Option<::std::ffi::CString>> = {
-                use $crate::export::once_cell::sync::Lazy;
-                Lazy::new(|| $desc_opt.map($crate::ffi::cstring_sanitized))
-            };
+            static DESC_STR: ::std::sync::LazyLock<Option<::std::ffi::CString>> =
+                ::std::sync::LazyLock::new(|| $desc_opt.map($crate::ffi::util::cstring_sanitized));
             match DESC_STR.as_ref() {
                 Some(c) => c.as_ptr(),
                 None => ::std::ptr::null(),
@@ -396,15 +417,12 @@ macro_rules! ng_plugin_factory {
         // Lazily materialize metadata JSON bytes inside the plugin to avoid
         // allocations across the FFI boundary. Host copies immediately.
         #[doc(hidden)]
-        pub static NG_PLUGIN_METADATA_JSON: $crate::export::once_cell::sync::Lazy<Vec<u8>> = {
-            use $crate::export::once_cell::sync::Lazy;
-            use $crate::export::serde_json;
-            Lazy::new(|| {
-                let md: $crate::PluginConfigSchemas = $metadata_fn();
+        pub static NG_PLUGIN_METADATA_JSON: ::std::sync::LazyLock<Vec<u8>> =
+            ::std::sync::LazyLock::new(|| {
+                let md: $crate::ui_schema::PluginConfigSchemas = $metadata_fn();
                 // MUST NOT panic across FFI boundaries; return empty metadata on serialization error.
-                serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
-            })
-        };
+                ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
+            });
 
         /// Expose pointer and length to metadata JSON bytes. Ownership stays in plugin.
         #[no_mangle]
@@ -412,7 +430,7 @@ macro_rules! ng_plugin_factory {
             out_ptr: *mut *const u8,
             out_len: *mut usize,
         ) {
-            $crate::ffi::write_slice_ptr_len(out_ptr, out_len, &NG_PLUGIN_METADATA_JSON);
+            $crate::ffi::util::write_slice_ptr_len(out_ptr, out_len, &NG_PLUGIN_METADATA_JSON);
         }
 
         /// Register host log sink into this plugin library.
@@ -421,7 +439,7 @@ macro_rules! ng_plugin_factory {
         /// - 0: ok
         /// - 1: abi mismatch
         #[no_mangle]
-        pub extern "C" fn ng_plugin_set_log_sink(sink: $crate::log::LogSinkV1) -> u32 {
+        pub extern "C" fn ng_plugin_set_log_sink(sink: $crate::log::LogSink) {
             $crate::northward::log::set_log_sink(sink)
         }
 
@@ -435,23 +453,21 @@ macro_rules! ng_plugin_factory {
         }
 
         #[no_mangle]
-        pub extern "C" fn create_plugin_factory() -> *mut dyn $crate::PluginFactory {
+        pub extern "C" fn create_plugin_factory() -> *mut dyn $crate::northward::PluginFactory {
             // The runtime-aware wrapper needs to clone its `inner` factory
             // into the spawned construction task, so we hold the inner as
             // an `Arc` and pass that into the wrapper.
-            let inner: ::std::sync::Arc<dyn $crate::PluginFactory> =
+            let inner: ::std::sync::Arc<dyn $crate::northward::PluginFactory> =
                 ::std::sync::Arc::new(<$factory as ::core::default::Default>::default());
             let rt_handle = NG_RUNTIME.as_ref().map(|rt| rt.handle().clone());
-            let wrapper: Box<dyn $crate::PluginFactory> =
-                Box::new($crate::ffi::RuntimeAwarePluginFactory::new(inner, $cap, rt_handle));
+            let wrapper: Box<dyn $crate::northward::PluginFactory> =
+                Box::new($crate::ffi::runtime_aware::RuntimeAwarePluginFactory::new(inner, $cap, rt_handle));
             Box::into_raw(wrapper)
         }
 
         #[doc(hidden)]
-        pub static NG_RUNTIME: $crate::export::once_cell::sync::Lazy<Option<tokio::runtime::Runtime>> = {
-            use $crate::export::once_cell::sync::Lazy;
-            Lazy::new(|| $crate::ffi::build_runtime(concat!($plugin_type, "-plugin")))
-        };
+        pub static NG_RUNTIME: ::std::sync::LazyLock<Option<tokio::runtime::Runtime>> =
+            ::std::sync::LazyLock::new(|| $crate::ffi::util::build_runtime(concat!($plugin_type, "-plugin")));
 
         /// Initialize tracing for this northward plugin library.
         #[no_mangle]
@@ -471,20 +487,9 @@ macro_rules! ng_plugin_factory {
     };
 }
 
-impl_downcast!(sync NorthwardPublisher);
 impl_downcast!(sync PluginFactory);
 impl_downcast!(sync Plugin);
 impl_downcast!(sync PluginConfig);
-
-/// Publisher interface used by drivers to send northbound data efficiently.
-///
-/// Implementations should be non-blocking and back pressure-aware. Prefer
-/// batched publishing to reduce per-item overhead on hot paths.
-pub trait NorthwardPublisher: DowncastSync + Send + Sync + Debug {
-    /// Try to publish a single item without blocking. Implementations should
-    /// propagate back pressure via an error instead of awaiting.
-    fn try_publish(&self, data: Arc<NorthwardData>) -> NorthwardResult<()>;
-}
 
 /// Factory trait for creating northward plugin instances.
 ///
@@ -492,7 +497,7 @@ pub trait NorthwardPublisher: DowncastSync + Send + Sync + Debug {
 ///
 /// `create_plugin` is asynchronous. When the host loads a `cdylib` plugin,
 /// the macro-generated entrypoint (`create_plugin_factory`) wraps the
-/// concrete factory in [`crate::ffi::RuntimeAwarePluginFactory`], which:
+/// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwarePluginFactory`], which:
 ///
 /// - spawns the inner construction future onto the plugin's own
 ///   `NG_RUNTIME` (so plugin authors see plugin tokio TLS for the entire
@@ -526,6 +531,14 @@ pub trait PluginFactory: DowncastSync + Send + Sync {
         &self,
         config: serde_json::Value,
     ) -> NorthwardResult<Arc<dyn PluginConfig>>;
+
+    /// Validate an app config replacement before database commit and old
+    /// instance shutdown. This is a pure protocol-owner decision.
+    fn validate_config_transition(
+        &self,
+        previous: &dyn PluginConfig,
+        candidate: &dyn PluginConfig,
+    ) -> NorthwardResult<()>;
 }
 
 pub trait PluginConfig: DowncastSync + Send + Sync + Debug {}
@@ -535,10 +548,10 @@ pub trait PluginConfig: DowncastSync + Send + Sync + Debug {}
 /// # Intended implementation path
 ///
 /// External plugin crates should **not** implement this trait directly. Plugin authors
-/// implement [`crate::supervision::Connector`], [`crate::supervision::Session`], and
-/// [`crate::NorthwardHandle`] for their component type, provide `async fn new(ctx:
+/// implement [`crate::supervision::protocol::Connector`], [`crate::supervision::protocol::Session`], and
+/// [`crate::northward::supervised::NorthwardHandle`] for their component type, provide `async fn new(ctx:
 /// NorthwardInitContext)` on the connector (via the trait impl), and use
-/// `ng_plugin_factory!`, which builds a [`crate::SupervisedPlugin`] implementing this
+/// `ng_plugin_factory!`, which builds a [`crate::northward::supervised::SupervisedPlugin`] implementing this
 /// `Plugin` trait.
 ///
 /// That keeps retry/budget/state publication/handle publication inside the SDK
@@ -584,37 +597,15 @@ pub trait Plugin: DowncastSync + Send + Sync {
     /// ```
     fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>>;
 
-    /// Process outbound data using internal connection
+    /// Admit bounded delivery work and return its independent completion ticket.
     ///
-    /// This method is called by AppActor when southbound data needs to be
-    /// sent to the platform. It should:
-    /// - Check if connection is available (via internal state)
-    /// - Convert data to platform-specific format
-    /// - Send data using internal connection
-    /// - Return quickly (non-blocking)
-    ///
-    /// # Arguments
-    /// * `data` - Internal data to send (telemetry, attributes, etc.)
-    ///
-    /// # Returns
-    /// * `Ok(())` - Data sent successfully
-    /// * `Err(NorthwardError::NotConnected)` - Connection not available
-    /// * `Err(...)` - Send failed
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()> {
-    ///     let client = self.client.read().await;
-    ///     let client = client.as_ref().ok_or(NorthwardError::NotConnected)?;
-    ///     
-    ///     let payload = self.encode(data)?;
-    ///     client.publish("topic", payload).await?;
-    ///     
-    ///     Ok(())
-    /// }
-    /// ```
-    async fn process_data(&self, data: Arc<NorthwardData>) -> NorthwardResult<()>;
+    /// Success confirms admission only. The host awaits the ticket outside this
+    /// mailbox; a plugin must finish it at a native broker or local-application
+    /// boundary, never merely after queueing the payload.
+    async fn submit_delivery(
+        &self,
+        request: crate::delivery::DeliveryRequest,
+    ) -> NorthwardResult<crate::delivery::DeliveryTicket>;
 
     /// Invoke a plugin-specific control-plane capability.
     ///
@@ -622,7 +613,7 @@ pub trait Plugin: DowncastSync + Send + Sync {
     /// This is a JSON-RPC style extension point for plugin-specific runtime
     /// introspection or management operations that do not belong to the hot
     /// telemetry path. Capability identifiers should be stable, versioned,
-    /// URI-like strings such as `ng:northward:opcua-server:inspector:v1`.
+    /// URI-like strings such as `ng:northward:opcua-server:inspector:boot`.
     ///
     /// # Performance
     /// This API is intentionally for low-frequency control-plane operations.
@@ -655,11 +646,11 @@ pub trait Plugin: DowncastSync + Send + Sync {
     /// ```ignore
     /// async fn stop(&self) -> NorthwardResult<()> {
     ///     self.shutdown_token.cancel();
-    ///     
+    ///
     ///     if let Some(client) = self.client.write().await.take() {
     ///         client.disconnect().await?;
     ///     }
-    ///     
+    ///
     ///     Ok(())
     /// }
     /// ```
