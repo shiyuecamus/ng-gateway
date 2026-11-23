@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part18/5.2.4
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UserManagementDataType {
-    pub user_name: opcua::types::string::UAString,
+    pub user_name: crate::string::UAString,
     pub user_configuration: super::enums::UserConfigurationMask,
-    pub description: opcua::types::string::UAString,
+    pub description: crate::string::UAString,
 }
-impl opcua::types::MessageInfo for UserManagementDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UserManagementDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for UserManagementDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UserManagementDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UserManagementDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UserManagementDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UserManagementDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UserManagementDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::UserManagementDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::UserManagementDataType
     }
 }

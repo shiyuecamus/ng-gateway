@@ -112,7 +112,7 @@ gateway:
     failureThreshold: 30
 
   # Service configuration
-  # Ports are automatically read from gateway.config.web.port and gateway.config.web.ssl.port
+  # Ports are automatically read from gateway.config.web.port and gateway.config.web.tls.port
   service:
     type: ClusterIP
     httpPort: 5678
@@ -138,9 +138,7 @@ gateway:
       # Recommendation for this Helm chart:
       # - Keep it as "." because the gateway container image uses WORKDIR=/app.
       runtimeDir: "."
-      # CA cert/key file names under ./certs (resolved under runtime root).
-      caCertPath: "ca.crt"
-      caKeyPath: "ca.key"
+
 
       shutdownTimeoutMs: 60000
       nativeLibraries:
@@ -251,14 +249,22 @@ gateway:
       # 0 = use CPU count, >0 = exact number, <0 = CPU count / abs(workers)
       workers: 0
 
-      # SSL configuration
-      ssl:
-        enabled: true
+      # Explicit private identity owner; no pair writer or implicit CA replacement.
+      tls:
+        mode: "disabled"
         port: 5679
-        # auto: generate or load from ca_cert_path and ca_key_path, local: load from cert and key
-        type: "auto"
-        cert: "./certs/cert.pem"
-        key: "./certs/key.pem"
+        # A managed authority requires this stable, operator-selected PVC.
+        # The Deployment is a singleton with Recreate strategy in this mode.
+        managed:
+          existingClaim: ""
+          store: "/app/pki/web"
+          dnsNames: ["ng.local", "localhost"]
+          ipAddresses: ["127.0.0.1"]
+        # Original regular files in the existing /app/data volume. No copying,
+        # Secret projection dereference, or automatic identity import is done.
+        provided:
+          certificate: ""
+          privateKey: ""
 
       # CORS configuration
       cors:
@@ -478,6 +484,18 @@ observability:
   # PrometheusRule alerts (requires Prometheus Operator).
   alerts:
     enabled: true
+    # Forward the durable ExtensionStore quota alarm states to the operator's Alertmanager route.
+    extensionStoreQuotaNotifications:
+      enabled: false
+    # Forward durable quota-management alerts through the operator's Alertmanager route.
+    quotaManagementNotifications:
+      enabled: false
+    # Aggregate application signals by metric and severity for the configured Alertmanager route.
+    # Route NGGatewayNorthwardAppQueueQuotaAlarmSilenced to a quiet receiver.
+    # Inhibit NGGatewayNorthwardAppQueueQuotaAlarm using that silence source with
+    # equal instance, resource, metric and severity labels.
+    northwardAppQueueNotifications:
+      enabled: false
     labels: {}
     annotations: {}
     # Default alert thresholds (tune per deployment).

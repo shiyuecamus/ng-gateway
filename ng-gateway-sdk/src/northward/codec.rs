@@ -27,9 +27,9 @@ use crate::{
     southward::types::DataType,
 };
 use chrono::Utc;
-use serde::Serialize;
+use serde::{ser::SerializeSeq, Serialize, Serializer};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, io::Write, sync::Arc};
 use thiserror::Error;
 
 /// Uplink encoding formats supported by SDK.
@@ -92,20 +92,58 @@ pub fn encode_uplink(
     app_name: &Arc<str>,
     data: &NorthwardData,
     runtime: &dyn NorthwardRuntimeApi,
-) -> Result<Vec<u8>, EncodeError> {
+    output: &mut impl Write,
+) -> Result<(), EncodeError> {
     match format {
         NorthwardUplinkFormat::EnvelopeJson => {
             let env = NorthwardEnvelopeRef::boot(NorthwardEnvelopePayloadRef::Data(data))
                 .with_meta(build_envelope_meta(plugin_type, app_id, app_name, data));
-            Ok(serde_json::to_vec(&env)?)
+            serde_json::to_writer(output, &env)?;
         }
         NorthwardUplinkFormat::Kv { include_meta } => {
-            let kv = build_kv(data, runtime, include_meta);
-            Ok(serde_json::to_vec(&kv)?)
+            serde_json::to_writer(output, &build_kv(data, runtime, include_meta))?;
         }
         NorthwardUplinkFormat::TimeseriesRows { include_meta } => {
-            let rows = build_timeseries_rows(data, runtime, include_meta);
-            Ok(serde_json::to_vec(&rows)?)
+            serde_json::to_writer(
+                output,
+                &TimeseriesRows {
+                    data,
+                    runtime,
+                    include_meta,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl From<EncodeError> for crate::error::NorthwardError {
+    /// Keep controlled output allocation refusal separate from serialization or mapping errors.
+    fn from(error: EncodeError) -> Self {
+        if let EncodeError::Mapping(error) = error {
+            return Self::from(error);
+        }
+        if matches!(&error,EncodeError::Json(json) if json.io_error_kind()==Some(std::io::ErrorKind::ConnectionAborted))
+        {
+            return Self::NotConnected;
+        }
+        if matches!(&error,EncodeError::Json(json) if json.io_error_kind()==Some(std::io::ErrorKind::TimedOut))
+        {
+            return Self::Timeout {
+                timeout_ms: 0,
+                operation: "payload encoding".into(),
+            };
+        }
+        if matches!(&error, EncodeError::Mapping(MappingError::Allocation))
+            || matches!(&error, EncodeError::Json(json) if json.io_error_kind() == Some(std::io::ErrorKind::OutOfMemory))
+        {
+            Self::MemoryAdmission {
+                kind: std::io::ErrorKind::OutOfMemory,
+            }
+        } else {
+            Self::SerializationError {
+                reason: error.to_string(),
+            }
         }
     }
 }
@@ -118,7 +156,7 @@ pub fn encode_uplink(
 /// - Err(e)       => message claimed to be this kind but failed to decode (error).
 pub fn decode_downlink_envelope(
     bytes: &[u8],
-    expected_kind: EnvelopeKind,
+    includes: impl FnOnce(EnvelopeKind) -> bool,
 ) -> Result<Option<NorthwardEvent>, DecodeError> {
     let wire: WireEnvelope<Value> = serde_json::from_slice(bytes)?;
     if wire.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
@@ -127,14 +165,15 @@ pub fn decode_downlink_envelope(
             wire.boot_contract
         )));
     }
-    if wire.event.kind != expected_kind {
+    let kind = wire.event.kind;
+    if !includes(kind) {
         return Ok(None);
     }
 
     // Now that kind is matched, decode the strongly-typed payload and validate shape.
     let env = NorthwardEnvelope::try_from(wire).map_err(|e| DecodeError::Payload(e.to_string()))?;
 
-    match (expected_kind, env.payload) {
+    match (kind, env.payload) {
         (
             EnvelopeKind::WritePoint,
             NorthwardEnvelopePayload::Event(ev @ NorthwardEvent::WritePoint(_)),
@@ -211,25 +250,25 @@ fn build_envelope_meta(
 }
 
 #[derive(Debug, Serialize)]
-pub struct KvEnvelope {
+pub struct KvEnvelope<'a> {
     ts_ms: i64,
-    values: BTreeMap<Arc<str>, KvValue>,
+    values: BTreeMap<&'a Arc<str>, KvValue<'a>>,
 }
 
 /// A complete point sample with optional runtime type metadata.
 #[derive(Debug, Serialize)]
-pub struct KvValue {
+pub struct KvValue<'a> {
     #[serde(flatten)]
-    sample: PointSample,
+    sample: &'a PointSample,
     #[serde(skip_serializing_if = "Option::is_none")]
     data_type: Option<DataType>,
 }
 
-fn build_kv(
-    data: &NorthwardData,
+fn build_kv<'a>(
+    data: &'a NorthwardData,
     runtime: &dyn NorthwardRuntimeApi,
     include_meta: bool,
-) -> KvEnvelope {
+) -> KvEnvelope<'a> {
     let (timestamp, samples): (_, Box<dyn Iterator<Item = &PointSample> + '_>) = match data {
         NorthwardData::Telemetry(t) => (t.timestamp, Box::new(t.values.iter())),
         NorthwardData::Attributes(a) => (
@@ -257,13 +296,7 @@ fn build_kv(
             } else {
                 None
             };
-            (
-                Arc::clone(&sample.point_key),
-                KvValue {
-                    sample: sample.clone(),
-                    data_type,
-                },
-            )
+            (&sample.point_key, KvValue { sample, data_type })
         })
         .collect();
     KvEnvelope {
@@ -272,43 +305,51 @@ fn build_kv(
     }
 }
 
+/// One borrowed row retains the complete original sample contract.
 #[derive(Debug, Serialize)]
-pub struct TimeseriesRow {
+pub struct TimeseriesRow<'a> {
     ts_ms: Option<i64>,
     #[serde(flatten)]
-    sample: PointSample,
+    sample: &'a PointSample,
     data_type: Option<DataType>,
 }
 
-fn build_timeseries_rows(
-    data: &NorthwardData,
-    runtime: &dyn NorthwardRuntimeApi,
+/// Serialize rows lazily: no cloned sample Vec is built before the first output write.
+struct TimeseriesRows<'a> {
+    data: &'a NorthwardData,
+    runtime: &'a dyn NorthwardRuntimeApi,
     include_meta: bool,
-) -> Vec<TimeseriesRow> {
-    let mk_row = |pv: &PointSample| -> TimeseriesRow {
-        let ts_ms = pv.data_time().map(|time| time.time.timestamp_millis());
-        let data_type = if include_meta {
-            runtime.get_point_meta(pv.point_id).map(|m| m.data_type)
-        } else {
-            None
-        };
-        TimeseriesRow {
-            ts_ms,
-            sample: pv.clone(),
-            data_type,
-        }
-    };
+}
 
-    match data {
-        NorthwardData::Telemetry(t) => t.values.iter().map(mk_row).collect(),
-        NorthwardData::Attributes(a) => a
-            .client_attributes
-            .iter()
-            .chain(a.shared_attributes.iter())
-            .chain(a.server_attributes.iter())
-            .map(mk_row)
-            .collect(),
-        _ => vec![],
+impl Serialize for TimeseriesRows<'_> {
+    /// Preserve input scope order, per-point time, optional type metadata and empty fallback.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut output = serializer.serialize_seq(None)?;
+        let mut row = |sample: &PointSample| {
+            let data_type = if self.include_meta {
+                self.runtime
+                    .get_point_meta(sample.point_id)
+                    .map(|meta| meta.data_type)
+            } else {
+                None
+            };
+            output.serialize_element(&TimeseriesRow {
+                ts_ms: sample.data_time().map(|time| time.time.timestamp_millis()),
+                sample,
+                data_type,
+            })
+        };
+        match self.data {
+            NorthwardData::Telemetry(data) => data.values.iter().try_for_each(&mut row)?,
+            NorthwardData::Attributes(data) => data
+                .client_attributes
+                .iter()
+                .chain(data.shared_attributes.iter())
+                .chain(data.server_attributes.iter())
+                .try_for_each(&mut row)?,
+            _ => {}
+        }
+        output.end()
     }
 }
 
@@ -340,7 +381,7 @@ mod control_schema_tests {
         assert_eq!(json["payload"]["data"]["requestId"], "business-1");
         assert_eq!(json["payload"]["data"]["value"], u64::MAX.to_string());
         let Some(NorthwardEvent::WritePoint(decoded)) =
-            decode_downlink_envelope(&bytes, EnvelopeKind::WritePoint)?
+            decode_downlink_envelope(&bytes, |kind| kind == EnvelopeKind::WritePoint)?
         else {
             return Err("missing typed control".into());
         };
@@ -348,11 +389,11 @@ mod control_schema_tests {
         for contract in ["", "pre-boot", "future"] {
             let mut invalid = json.clone();
             invalid["boot_contract"] = serde_json::json!(contract);
-            assert!(decode_downlink_envelope(
-                &serde_json::to_vec(&invalid)?,
-                EnvelopeKind::WritePoint
-            )
-            .is_err());
+            assert!(
+                decode_downlink_envelope(&serde_json::to_vec(&invalid)?, |kind| kind
+                    == EnvelopeKind::WritePoint)
+                .is_err()
+            );
             assert!(serde_json::from_value::<NorthwardEnvelope>(invalid).is_err());
         }
         let mut invalid = envelope.clone();
@@ -361,14 +402,16 @@ mod control_schema_tests {
         let mut numeric = json.clone();
         numeric["boot_contract"] = serde_json::json!(2);
         assert!(
-            decode_downlink_envelope(&serde_json::to_vec(&numeric)?, EnvelopeKind::WritePoint)
-                .is_err()
+            decode_downlink_envelope(&serde_json::to_vec(&numeric)?, |kind| kind
+                == EnvelopeKind::WritePoint)
+            .is_err()
         );
         let mut extra = json.clone();
         extra["schema_version"] = serde_json::json!(2);
         assert!(
-            decode_downlink_envelope(&serde_json::to_vec(&extra)?, EnvelopeKind::WritePoint)
-                .is_err()
+            decode_downlink_envelope(&serde_json::to_vec(&extra)?, |kind| kind
+                == EnvelopeKind::WritePoint)
+            .is_err()
         );
         let mut legacy = json.clone();
         let body = legacy["payload"]["data"]
@@ -377,8 +420,9 @@ mod control_schema_tests {
         let request_id = body.remove("requestId").ok_or("request identity")?;
         body.insert("request_id".into(), request_id);
         assert!(
-            decode_downlink_envelope(&serde_json::to_vec(&legacy)?, EnvelopeKind::WritePoint)
-                .is_err()
+            decode_downlink_envelope(&serde_json::to_vec(&legacy)?, |kind| kind
+                == EnvelopeKind::WritePoint)
+            .is_err()
         );
         Ok(())
     }
@@ -404,7 +448,9 @@ mod control_schema_tests {
             "operator-intent-1"
         );
         let Some(NorthwardEvent::CommandReceived(decoded)) =
-            decode_downlink_envelope(&serde_json::to_vec(&json)?, EnvelopeKind::CommandReceived)?
+            decode_downlink_envelope(&serde_json::to_vec(&json)?, |kind| {
+                kind == EnvelopeKind::CommandReceived
+            })?
         else {
             return Err("missing command event".into());
         };
@@ -420,11 +466,11 @@ mod control_schema_tests {
                 .ok_or("command body")?
                 .remove("correlationId");
             invalid["payload"]["data"][old_field] = serde_json::json!("1");
-            assert!(decode_downlink_envelope(
-                &serde_json::to_vec(&invalid)?,
-                EnvelopeKind::CommandReceived
-            )
-            .is_err());
+            assert!(
+                decode_downlink_envelope(&serde_json::to_vec(&invalid)?, |kind| kind
+                    == EnvelopeKind::CommandReceived)
+                .is_err()
+            );
         }
         Ok(())
     }
@@ -432,14 +478,38 @@ mod control_schema_tests {
     #[test]
     fn write_point_response_uses_one_camel_case_contract_without_success_booleans(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+        let receiving = ng_gateway_runtime::allocation::Shared::try_new(&original, || {
+            ng_gateway_runtime::admission::DataLease::from(
+                ng_gateway_runtime::admission::ByteLease::new(original.clone()),
+            )
+        })?;
+        let labels = ["device", "point"]
+            .into_iter()
+            .try_fold(0usize, |total, label| {
+                let layout = std::alloc::Layout::new::<[usize; 2]>()
+                    .extend(std::alloc::Layout::array::<u8>(label.len()).ok()?)
+                    .ok()?
+                    .0
+                    .pad_to_align();
+                total.checked_add(layout.size())
+            })
+            .ok_or("label layout")?;
+        receiving.grow(labels)?;
         let response = WritePointResponse::rejected(
-            "business-1".into(),
-            7,
-            10,
-            Arc::from("device"),
-            Arc::from("point"),
-            WritePointError::new(WritePointErrorKind::InvalidRequest, "invalid request"),
+            crate::northward::model::WritePointResponseTarget {
+                request_id: receiving.format(format_args!("business-1"))?,
+                point_id: 7,
+                device_id: 10,
+                device_name: Arc::from("device"),
+                point_key: Arc::from("point"),
+            },
+            WritePointError::new(
+                WritePointErrorKind::InvalidRequest,
+                receiving.format(format_args!("invalid request"))?,
+            ),
             Utc::now(),
+            receiving,
         );
         let json = serde_json::to_value(&response)?;
         assert_eq!(json["requestId"], "business-1");
@@ -449,6 +519,10 @@ mod control_schema_tests {
         assert!(json.get("success").is_none());
         let restored: WritePointResponse = serde_json::from_value(json)?;
         assert_eq!(restored.request_id, "business-1");
+        assert!(restored.receiving().is_none());
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod uplink_writer_tests;

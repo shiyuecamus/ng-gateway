@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.4.2/#6.4.2.3.5
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrokerWriterGroupTransportDataType {
-    pub queue_name: opcua::types::string::UAString,
-    pub resource_uri: opcua::types::string::UAString,
-    pub authentication_profile_uri: opcua::types::string::UAString,
+    pub queue_name: crate::string::UAString,
+    pub resource_uri: crate::string::UAString,
+    pub authentication_profile_uri: crate::string::UAString,
     pub requested_delivery_guarantee: super::enums::BrokerTransportQualityOfService,
 }
-impl opcua::types::MessageInfo for BrokerWriterGroupTransportDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerWriterGroupTransportDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for BrokerWriterGroupTransportDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerWriterGroupTransportDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerWriterGroupTransportDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerWriterGroupTransportDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerWriterGroupTransportDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerWriterGroupTransportDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::BrokerWriterGroupTransportDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::BrokerWriterGroupTransportDataType
     }
 }

@@ -129,7 +129,7 @@ async fn test_address_read() {
     {
         Ok(m) => {
             tracing::info!("time: {:?}", start.elapsed());
-            for ele in m {
+            for ele in m.iter() {
                 tracing::info!("ele: {:?}", ele);
             }
         }
@@ -193,8 +193,8 @@ async fn it_read_coalesce_adjacent() {
         }
     };
 
-    if merged.len() != item_count {
-        panic!("error: merged.len() != item_count");
+    if merged.iter().len() != item_count {
+        panic!("error: merged result count differs from item_count");
     }
     for it in merged.iter() {
         if !matches!(it.status, ReadStatus::Peer(ReturnCode::Success)) {
@@ -256,10 +256,12 @@ async fn it_read_split_large_single_item() {
         Ok(m) => m,
         Err(error) => panic!("S7 test read_var failed: {error}"),
     };
-    if merged.is_empty() {
-        panic!("error: merged.is_empty()");
-    }
-    let got = merged[0].data.len();
+    let got = merged
+        .iter()
+        .next()
+        .expect("large read produced an item")
+        .data
+        .len();
     // We cannot assert exact length due to PLC DB size uncertainty; ensure non-zero result.
     if got == 0 {
         panic!("error: got == 0");

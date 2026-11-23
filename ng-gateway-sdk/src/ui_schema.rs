@@ -1,4 +1,11 @@
-use calamine::Reader;
+#[cfg(test)]
+mod cell_tests;
+#[cfg(test)]
+mod union_tests;
+pub mod workbook;
+
+use self::workbook::TemplateReadLimits;
+use calamine::{Data as CData, Reader};
 use rust_xlsxwriter::{
     workbook::Workbook, Color, DataValidation, DataValidationErrorStyle, DataValidationRule,
     Format, FormatPattern, Formula,
@@ -9,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Display, Formatter},
     io::{Read as IoRead, Seek as IoSeek, Write as IoWrite},
     path::Path,
+    sync::Arc,
 };
 
 /// Inline i18n helper for driver metadata (UiSchema)
@@ -99,9 +107,50 @@ pub struct DriverSchemas {
 pub type PluginConfigSchemas = Vec<Node>;
 
 impl DriverSchemas {
+    /// Parse one workbook using its qualified metadata before choosing localized headers or enums.
+    /// Rows remain unvalidated until the caller applies this returned template's row rules.
+    pub fn parse_template<R, F>(
+        &self,
+        mut reader: R,
+        driver_type: &str,
+        entity: FlattenEntity,
+        limits: &TemplateReadLimits,
+        mut check: F,
+    ) -> Result<ParsedDriverTemplate, DriverError>
+    where
+        R: IoRead + IoSeek,
+        F: FnMut() -> Result<(), DriverError>,
+    {
+        workbook::preflight(&mut reader, limits, &mut check)?;
+        let mut workbook = calamine::Xlsx::new(reader)
+            .map_err(|error| DriverError::ExecutionError(format!("xlsx open: {error}")))?;
+        let metadata = TemplateMetadata::try_from(&mut workbook)?;
+        metadata.validate(driver_type, entity)?;
+        check()?;
+        let template = self.build_template(entity, &metadata.locale);
+        if template.columns.len() > limits.max_columns as usize {
+            return Err(DriverError::ResourceExhausted {
+                resource: "workbook template columns".into(),
+            });
+        }
+        let name = workbook
+            .sheet_names()
+            .first()
+            .cloned()
+            .ok_or_else(|| DriverError::ValidationError("missing import worksheet".into()))?;
+        let range = workbook::range(&mut workbook, &name, limits, &mut check)?;
+        let rows = template.read_rows_from_range(&metadata.locale, range, limits, &mut check)?;
+        check()?;
+        Ok(ParsedDriverTemplate {
+            metadata,
+            template,
+            rows,
+        })
+    }
+
     pub fn build_template(&self, entity: FlattenEntity, locale: &str) -> DriverEntityTemplate {
         let mut columns = Vec::new();
-        let mut discriminator_keys = Vec::new();
+        let mut discriminators = Vec::new();
 
         match entity {
             FlattenEntity::DevicePoints => {
@@ -115,8 +164,7 @@ impl DriverSchemas {
                     "device_driver_config.",
                     locale,
                     &mut columns,
-                    &mut discriminator_keys,
-                    None,
+                    &mut discriminators,
                     None,
                 );
 
@@ -129,8 +177,7 @@ impl DriverSchemas {
                     "driver_config.",
                     locale,
                     &mut columns,
-                    &mut discriminator_keys,
-                    None,
+                    &mut discriminators,
                     None,
                 );
             }
@@ -149,16 +196,75 @@ impl DriverSchemas {
                     prefix,
                     locale,
                     &mut columns,
-                    &mut discriminator_keys,
-                    None,
+                    &mut discriminators,
                     None,
                 );
             }
         }
 
+        // Resolve after all fields are flattened, independently of authoring order.
+        // An existing typed field is the sole source for its discriminator.
+        for discriminator in &discriminators {
+            if !columns.iter().any(|column| {
+                column.key == discriminator.key.as_ref()
+                    && UnionCondition::same_scope(&column.union_condition, &discriminator.condition)
+            }) {
+                let items = discriminator
+                    .values
+                    .iter()
+                    .map(|key| EnumItem {
+                        key: key.clone(),
+                        label: UiText::Simple {
+                            value: key.as_str().map_or_else(|| key.to_string(), str::to_owned),
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                let localized = UiDataType::localize_enum_items(&items, locale);
+                columns.push(FlattenColumn {
+                    key: discriminator.key.to_string(),
+                    label: discriminator.label.clone(),
+                    data_type: UiDataType::Enum { items },
+                    rules: None,
+                    when: None,
+                    union_condition: discriminator.condition.as_ref().map(Arc::clone),
+                    enum_items_localized: Some(localized),
+                });
+            }
+        }
+
+        let mut labels = BTreeMap::new();
+        for column in &columns {
+            *labels.entry(column.label.as_str()).or_insert(0_usize) += 1;
+        }
+        let ambiguous_headers: Vec<String> = labels
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(label, _)| label.to_owned())
+            .collect();
+        if !ambiguous_headers.is_empty() {
+            // A prefix absent from every original label prevents a generated header
+            // from aliasing an existing label, including deliberately bracketed names.
+            let mut salt = 0_usize;
+            let mut marker = format!("#{salt}:");
+            while columns
+                .iter()
+                .any(|column| column.label.starts_with(&marker))
+            {
+                // Distinct finite prefixes require at most columns.len() + 1 trials.
+                salt += 1;
+                marker = format!("#{salt}:");
+            }
+            for (index, column) in columns.iter_mut().enumerate() {
+                if ambiguous_headers.contains(&column.label) {
+                    column.label =
+                        format!("{marker}{}: {} [{}]", index + 1, column.label, column.key);
+                }
+            }
+        }
         DriverEntityTemplate {
             columns,
-            discriminator_keys,
+            discriminators,
+            ambiguous_headers,
         }
     }
 
@@ -167,71 +273,61 @@ impl DriverSchemas {
         prefix: &str,
         locale: &str,
         out: &mut Vec<FlattenColumn>,
-        discriminators: &mut Vec<String>,
-        union_discriminator: Option<&str>,
-        union_case_value: Option<&serde_json::Value>,
+        discriminators: &mut Vec<UnionDiscriminator>,
+        condition: Option<&Arc<UnionCondition>>,
     ) {
-        for n in nodes {
-            match n {
+        for node in nodes {
+            match node {
                 Node::Field(field) => {
-                    let label = field.label.resolve(locale);
-                    let key = format!("{}{}", prefix, field.path);
-
                     let enum_items_localized = match &field.data_type {
                         UiDataType::Enum { items } => {
                             Some(UiDataType::localize_enum_items(items, locale))
                         }
                         _ => None,
                     };
-
                     out.push(FlattenColumn {
-                        key,
-                        label,
+                        key: format!("{prefix}{}", field.path),
+                        label: field.label.resolve(locale),
                         data_type: field.data_type.clone(),
                         rules: field.rules.clone(),
                         when: field.when.clone(),
-                        union_discriminator: union_discriminator.map(|s| s.to_string()),
-                        union_case_value: union_case_value.cloned(),
+                        union_condition: condition.map(Arc::clone),
                         enum_items_localized,
                     });
                 }
-                Node::Group(g) => {
-                    Self::flatten_nodes(
-                        &g.children,
-                        prefix,
-                        locale,
-                        out,
-                        discriminators,
-                        union_discriminator,
-                        union_case_value,
-                    );
-                }
-                Node::Union(u) => {
-                    let discr_key = format!("{}{}", prefix, u.discriminator);
-                    discriminators.push(discr_key.clone());
-
-                    // Discriminator column itself (string/numeric depending on downstream usage).
-                    // We keep it as String type for template header label equal to discriminator key.
-                    out.push(FlattenColumn {
-                        key: discr_key.clone(),
-                        label: u.discriminator.clone(),
-                        data_type: UiDataType::String,
-                        rules: None,
-                        when: None,
-                        union_discriminator: None,
-                        union_case_value: None,
-                        enum_items_localized: None,
+                Node::Group(group) => Self::flatten_nodes(
+                    &group.children,
+                    prefix,
+                    locale,
+                    out,
+                    discriminators,
+                    condition,
+                ),
+                Node::Union(union) => {
+                    let key: Arc<str> = Arc::from(format!("{prefix}{}", union.discriminator));
+                    discriminators.push(UnionDiscriminator {
+                        key: Arc::clone(&key),
+                        label: union.discriminator.clone(),
+                        condition: condition.map(Arc::clone),
+                        values: union
+                            .mapping
+                            .iter()
+                            .map(|case| case.case_value.clone())
+                            .collect(),
                     });
-
-                    for case in u.mapping.iter() {
+                    for case in &union.mapping {
+                        let branch = Arc::new(UnionCondition {
+                            discriminator: Arc::clone(&key),
+                            case_value: case.case_value.clone(),
+                            parent: condition.map(Arc::clone),
+                        });
                         Self::flatten_nodes(
                             &case.children,
                             prefix,
                             locale,
                             out,
                             discriminators,
-                            Some(&discr_key),
-                            Some(&case.case_value),
+                            Some(&branch),
                         );
                     }
                 }
@@ -254,8 +350,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // device_type (readonly in many flows, but exported for clarity)
@@ -268,8 +363,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
             }
@@ -284,8 +378,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // key
@@ -298,8 +391,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // type (DataPointType)
@@ -314,8 +406,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // data_type (DataType)
@@ -330,8 +421,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // access_mode (AccessMode)
@@ -346,8 +436,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // unit
@@ -357,8 +446,7 @@ impl DriverSchemas {
                     data_type: UiDataType::String,
                     rules: None,
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // min_value, max_value
@@ -372,8 +460,7 @@ impl DriverSchemas {
                         data_type: UiDataType::Float,
                         rules: None,
                         when: None,
-                        union_discriminator: None,
-                        union_case_value: None,
+                        union_condition: None,
                         enum_items_localized: None,
                     });
                 }
@@ -387,8 +474,7 @@ impl DriverSchemas {
                     },
                     rules: None,
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 for (k, l_en, l_zh, dt) in [
@@ -417,8 +503,7 @@ impl DriverSchemas {
                         data_type: dt,
                         rules: None,
                         when: None,
-                        union_discriminator: None,
-                        union_case_value: None,
+                        union_condition: None,
                         enum_items_localized: None,
                     });
                 }
@@ -434,8 +519,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 out.push(FlattenColumn {
@@ -447,8 +531,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 // Parameter-level base fields
@@ -461,8 +544,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 out.push(FlattenColumn {
@@ -474,8 +556,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 out.push(FlattenColumn {
@@ -489,8 +570,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 out.push(FlattenColumn {
@@ -502,8 +582,7 @@ impl DriverSchemas {
                         ..Default::default()
                     }),
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 out.push(FlattenColumn {
@@ -512,8 +591,7 @@ impl DriverSchemas {
                     data_type: UiDataType::Any,
                     rules: None,
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 out.push(FlattenColumn {
@@ -522,8 +600,7 @@ impl DriverSchemas {
                     data_type: UiDataType::Float,
                     rules: None,
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 out.push(FlattenColumn {
@@ -532,8 +609,7 @@ impl DriverSchemas {
                     data_type: UiDataType::Float,
                     rules: None,
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
 
@@ -546,8 +622,7 @@ impl DriverSchemas {
                     },
                     rules: None,
                     when: None,
-                    union_discriminator: None,
-                    union_case_value: None,
+                    union_condition: None,
                     enum_items_localized: None,
                 });
                 for (k, l_en, l_zh, dt) in [
@@ -576,8 +651,7 @@ impl DriverSchemas {
                         data_type: dt,
                         rules: None,
                         when: None,
-                        union_discriminator: None,
-                        union_case_value: None,
+                        union_condition: None,
                         enum_items_localized: None,
                     });
                 }
@@ -807,6 +881,35 @@ impl TemplateMetadata {
     }
 }
 
+impl<R> TryFrom<&mut calamine::Xlsx<R>> for TemplateMetadata
+where
+    R: IoRead + IoSeek,
+{
+    type Error = DriverError;
+
+    /// Read and qualify the exact metadata sheet without reopening the workbook.
+    fn try_from(workbook: &mut calamine::Xlsx<R>) -> Result<Self, Self::Error> {
+        // The metadata grammar has five fields and its two-column header. Refuse
+        // sparse coordinates before constructing even this small dense Range.
+        let limits = TemplateReadLimits {
+            max_rows: 6,
+            max_columns: 2,
+            max_cells: 12,
+            ..Default::default()
+        };
+        let range =
+            workbook::range(workbook, "__meta__", &limits, &mut || Ok(())).map_err(|error| {
+                match error {
+                    DriverError::ResourceExhausted { .. } => DriverError::ValidationError(
+                        "template metadata exceeds its fixed field/header shape".into(),
+                    ),
+                    error => error,
+                }
+            })?;
+        Self::from_range(&range)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum Node {
@@ -892,6 +995,38 @@ pub struct EnumItem {
 }
 
 impl EnumItem {
+    /// Numeric XLSX cells may be floating representations of exact integer keys.
+    /// Compare only losslessly representable values, then keep this declared key's type.
+    fn matches_key(declared: &Json, candidate: &Json) -> bool {
+        let (Json::Number(key), Json::Number(value)) = (declared, candidate) else {
+            return declared == candidate;
+        };
+        if key == value {
+            return true;
+        }
+        let (integer, floating) = match (key.is_f64(), value.is_f64()) {
+            (false, true) => (key, value),
+            (true, false) => (value, key),
+            _ => return false,
+        };
+        let Some(floating) = floating
+            .as_f64()
+            .filter(|value| value.is_finite() && value.fract() == 0.0)
+        else {
+            return false;
+        };
+        if let Some(integer) = integer.as_i64() {
+            // Upper bounds are exclusive because each integer MAX rounds up in binary64.
+            floating >= i64::MIN as f64
+                && floating < -(i64::MIN as f64)
+                && floating as i64 == integer
+        } else if let Some(integer) = integer.as_u64() {
+            floating >= 0.0 && floating < u64::MAX as f64 && floating as u64 == integer
+        } else {
+            false
+        }
+    }
+
     /// Localize the enum item into (key,label) pairs using the same locale strategy
     #[inline]
     pub fn localize(&self, locale: &str) -> (serde_json::Value, String) {
@@ -1003,10 +1138,19 @@ impl From<&str> for UiText {
 }
 
 impl UiText {
+    /// Resolve the exact locale, then its primary language when available.
     pub fn resolve(&self, locale: &str) -> String {
         match self {
             UiText::Simple { value } => value.clone(),
-            UiText::Localized { locales } => locales.get(locale).cloned().unwrap_or_default(),
+            UiText::Localized { locales } => locales
+                .get(locale)
+                .or_else(|| {
+                    locale
+                        .split_once('-')
+                        .and_then(|(language, _)| locales.get(language))
+                })
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 }
@@ -1055,7 +1199,71 @@ pub struct ValidateRowContext<'a> {
     pub values: &'a serde_json::Map<String, serde_json::Value>,
 }
 
-/// A single flattened column derived from DriverSchemas
+/// One immutable selected case, retaining every outer branch owner.
+#[derive(Debug, Clone)]
+pub struct UnionCondition {
+    /// Original selector path shared by all cases in this union.
+    pub discriminator: Arc<str>,
+    /// Native declared scalar key, without lossy numeric conversion.
+    pub case_value: Json,
+    /// Every outer branch must also be active.
+    pub parent: Option<Arc<UnionCondition>>,
+}
+impl UnionCondition {
+    /// Bound every ancestry key/value visit before processing the first data row.
+    fn work(mut current: Option<&Self>) -> Result<usize, DriverError> {
+        let mut total = 0_usize;
+        while let Some(gate) = current {
+            let value = serde_json::to_vec(&gate.case_value)
+                .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+            total = total
+                .checked_add(gate.discriminator.len())
+                .and_then(|n| n.checked_add(value.len()))
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| DriverError::ResourceExhausted {
+                    resource: "workbook union work".into(),
+                })?;
+            current = gate.parent.as_deref();
+        }
+        Ok(total)
+    }
+    /// Compare scope ownership without copying or interpreting its metadata.
+    fn same_scope(left: &Option<Arc<Self>>, right: &Option<Arc<Self>>) -> bool {
+        match (left, right) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+    /// Visit the original ancestry without recursive stack growth.
+    fn matches(&self, values: &serde_json::Map<String, Json>) -> bool {
+        let mut current = Some(self);
+        while let Some(gate) = current {
+            if !DriverEntityTemplate::get_value_by_path(values, &gate.discriminator)
+                .is_some_and(|value| EnumItem::matches_key(&gate.case_value, value))
+            {
+                return false;
+            }
+            current = gate.parent.as_deref();
+        }
+        true
+    }
+}
+
+/// One union's actual typed selector and the scope in which it is required.
+#[derive(Debug, Clone)]
+pub struct UnionDiscriminator {
+    /// Native driver key; independent selectors never share a wire alias.
+    pub key: Arc<str>,
+    /// Original unprefixed header when the selector has no explicit typed field.
+    pub label: String,
+    /// A nested selector is required only when its parent scope is active.
+    pub condition: Option<Arc<UnionCondition>>,
+    /// Complete declared case keys; unknown tags cannot silently discard all fields.
+    pub values: Vec<Json>,
+}
+
+/// A single flattened column derived from DriverSchemas.
 #[derive(Debug, Clone)]
 pub struct FlattenColumn {
     /// Fully-qualified machine key, e.g. "driver_config.host" or "inputs.ioa"
@@ -1068,15 +1276,31 @@ pub struct FlattenColumn {
     pub rules: Option<Rules>,
     /// When conditions (raw) that affect visibility/requirement
     pub when: Option<Vec<When>>,
-    /// If this column belongs to a union case, the discriminator key
-    pub union_discriminator: Option<String>,
-    /// If this column belongs to a union case, the case value
-    pub union_case_value: Option<serde_json::Value>,
+    /// Complete immutable branch ancestry; shared metadata never discards an outer gate.
+    pub union_condition: Option<Arc<UnionCondition>>,
     /// Localized enum items for UI/Excel dropdowns (key,label)
     pub enum_items_localized: Option<Vec<(serde_json::Value, String)>>,
 }
 
 impl FlattenColumn {
+    /// Decode an active native cell without dropping an unsupported nonempty scalar.
+    fn read_cell(
+        &self,
+        cell: &CData,
+        locale: &str,
+        row: usize,
+    ) -> Result<Option<Json>, DriverError> {
+        if matches!(
+            cell,
+            CData::DateTime(_) | CData::DateTimeIso(_) | CData::DurationIso(_)
+        ) && matches!(
+            self.data_type,
+            UiDataType::Integer | UiDataType::Float | UiDataType::Boolean
+        ) {
+            return Err(DriverError::ValidationError(format!("invalid Excel cell at row {row}, field '{}': date/duration is not a numeric or Boolean scalar",self.key)));
+        }
+        Ok(DriverEntityTemplate::map_cell_to_json(cell, self, locale))
+    }
     #[inline]
     fn evaluate_when(
         op: &Operator,
@@ -1360,14 +1584,9 @@ impl FlattenColumn {
 
     #[inline]
     fn union_applicable(&self, ctx: &ValidateRowContext<'_>) -> bool {
-        if let (Some(discr), Some(case_val)) = (&self.union_discriminator, &self.union_case_value) {
-            matches!(
-                DriverEntityTemplate::get_value_by_path(ctx.values, discr),
-                Some(v) if Self::loosely_equal(v, case_val)
-            )
-        } else {
-            true
-        }
+        self.union_condition
+            .as_deref()
+            .is_none_or(|gate| gate.matches(ctx.values))
     }
 
     #[inline]
@@ -1461,8 +1680,8 @@ impl FlattenColumn {
             UiDataType::Float => match value {
                 Json::Number(n) if n.as_f64().is_some() => value.clone(),
                 Json::String(s) => match s.parse::<f64>() {
-                    Ok(n) => Json::from(n),
-                    Err(_) => {
+                    Ok(n) if n.is_finite() => Json::from(n),
+                    _ => {
                         return Err(FieldError {
                             row: ctx.row_index + 2,
                             field: self.key.clone(),
@@ -1504,8 +1723,11 @@ impl FlattenColumn {
                 }
             },
             UiDataType::Enum { items } => {
-                if items.iter().any(|it| it.key == *value) {
-                    value.clone()
+                if let Some(item) = items
+                    .iter()
+                    .find(|item| EnumItem::matches_key(&item.key, value))
+                {
+                    item.key.clone()
                 } else {
                     match value {
                         Json::String(s) => {
@@ -1736,98 +1958,282 @@ impl FlattenColumn {
 pub struct DriverEntityTemplate {
     /// All columns (including union discriminator and case fields)
     pub columns: Vec<FlattenColumn>,
-    /// All discriminator keys that appear in the plan (e.g. ["driver_config.kind"])
-    pub discriminator_keys: Vec<String>,
+    /// Typed selectors and their original parent scope, ordered before descendant selectors.
+    pub discriminators: Vec<UnionDiscriminator>,
+    /// Unqualified colliding labels are rejected rather than mapped to an arbitrary field.
+    /// Generated templates replace only these labels with unique qualified headers.
+    pub ambiguous_headers: Vec<String>,
+}
+
+/// Metadata-qualified locale, localized schema and raw rows from one workbook read.
+#[derive(Debug)]
+pub struct ParsedDriverTemplate {
+    /// Exact driver/entity/boot metadata already checked against the requested route.
+    pub metadata: TemplateMetadata,
+    /// Header and enum rules built from this workbook's metadata locale.
+    pub template: DriverEntityTemplate,
+    /// Parsed source rows; callers still perform complete row and domain validation.
+    pub rows: Vec<TemplateRow>,
+}
+
+/// Original worksheet position and raw values, before row validation.
+#[derive(Debug, Clone)]
+pub struct TemplateRow {
+    /// One-based physical Excel row, retaining gaps and an offset header.
+    pub row_index: usize,
+    /// Raw mapped values awaiting this entity template's complete validation.
+    pub values: serde_json::Map<String, Json>,
 }
 
 impl DriverEntityTemplate {
-    /// Read only TemplateMetadata from `__meta__` sheet. Useful to build a correct
-    /// template with the appropriate locale before parsing the data sheet.
-    pub fn read_template_metadata<R>(reader: R) -> Result<TemplateMetadata, DriverError>
-    where
-        R: IoRead + IoSeek,
-    {
-        let mut workbook = calamine::Xlsx::new(reader)
-            .map_err(|e| DriverError::ExecutionError(format!("xlsx open: {e}")))?;
-        let meta_range = workbook
-            .worksheet_range("__meta__")
-            .map_err(|e| DriverError::ExecutionError(format!("xlsx read: {e}")))?;
-
-        TemplateMetadata::from_range(&meta_range)
-    }
-
-    /// Validate and normalize rows; currently implements required checks and basic visibility logic.
-    /// Further rules (range/length/pattern/union) can extend this method without breaking API.
-    pub fn validate_and_normalize_rows(
+    /// Validate every row under its original physical position and bounded diagnostic owner.
+    pub fn validate_and_normalize_rows<F>(
         &self,
-        rows: Vec<serde_json::Map<String, Json>>,
+        rows: Vec<TemplateRow>,
         locale: &str,
-    ) -> (Vec<ValidatedRow>, Vec<FieldError>, usize) {
-        let mut valids = Vec::with_capacity(rows.len());
-        let mut errors = Vec::new();
-        let warn_count = 0usize;
-
-        for (idx, row) in rows.into_iter().enumerate() {
-            // Initialize normalized row first
-            let mut normalized_row = row;
-            let mut row_has_error = false;
-
-            // Discriminator presence (coarse check)
-            for discr in &self.discriminator_keys {
-                if normalized_row.get(discr).is_none() {
-                    errors.push(FieldError {
-                        row: idx + 2,
-                        field: discr.clone(),
-                        code: ValidationCode::DiscriminatorMissing,
-                        message: format!("missing discriminator: {discr}"),
-                    });
-                    row_has_error = true;
-                }
+        limits: &TemplateReadLimits,
+        mut check: F,
+    ) -> Result<RowValidation, DriverError>
+    where
+        F: FnMut() -> Result<(), DriverError>,
+    {
+        limits.validate()?;
+        self.check_validation_work(rows.len(), limits)?;
+        let selector_columns = self.selector_columns()?;
+        let selector_indices = selector_columns.iter().copied().collect::<BTreeSet<_>>();
+        let total = rows.len();
+        let mut valids = Vec::new();
+        valids
+            .try_reserve_exact(total)
+            .map_err(|_| DriverError::ResourceExhausted {
+                resource: "validated workbook row storage".into(),
+            })?;
+        let mut diagnostics = FieldDiagnostics::default();
+        for row in rows {
+            check()?;
+            let row_index = row.row_index;
+            if !(2..=limits.max_rows as usize).contains(&row_index) {
+                return Err(DriverError::ValidationError(
+                    "invalid physical worksheet row".into(),
+                ));
             }
-
-            for col in &self.columns {
-                // Avoid cloning `serde_json::Value` unless we actually need to update/remove it.
-                // On large imports (e.g. 100k rows), repeated clones here become a major hotspot.
-                let present_value_ref =
-                    DriverEntityTemplate::get_value_by_path(&normalized_row, &col.key);
-                let ctx_row = ValidateRowContext {
-                    row_index: idx,
+            let mut normalized_row = row.values;
+            let mut row_has_error = false;
+            // Selectors normalize before their children, regardless of sheet/column order.
+            for (discriminator, index) in self.discriminators.iter().zip(&selector_columns) {
+                check()?;
+                if discriminator
+                    .condition
+                    .as_deref()
+                    .is_some_and(|gate| !gate.matches(&normalized_row))
+                {
+                    continue;
+                }
+                let column = &self.columns[*index];
+                let context = ValidateRowContext {
+                    row_index: row_index.saturating_sub(2),
                     locale,
                     values: &normalized_row,
                 };
-
-                match col.validate(&ctx_row) {
-                    Ok(Some(new_value)) => {
-                        let needs_update = match present_value_ref {
-                            Some(v) => v != &new_value,
-                            None => true,
+                let value = column.validate(&context);
+                match value {
+                    Ok(Some(value))
+                        if discriminator
+                            .values
+                            .iter()
+                            .any(|key| EnumItem::matches_key(key, &value)) =>
+                    {
+                        Self::insert_nested(&mut normalized_row, &column.key, value);
+                    }
+                    result => {
+                        let error = match result {
+                            Err(error) => error,
+                            Ok(value) => FieldError {
+                                row: row_index,
+                                field: column.key.clone(),
+                                code: if value.is_some() {
+                                    ValidationCode::DiscriminatorMismatch
+                                } else {
+                                    ValidationCode::DiscriminatorMissing
+                                },
+                                message: format!(
+                                    "missing or unknown discriminator: {}",
+                                    column.key
+                                ),
+                            },
                         };
-                        if needs_update {
-                            Self::insert_nested(&mut normalized_row, &col.key, new_value);
+                        diagnostics.push(error, limits)?;
+                        row_has_error = true;
+                        let _ = Self::remove_by_path(&mut normalized_row, &column.key);
+                    }
+                }
+            }
+            let mut active = BTreeSet::new();
+            for column in &self.columns {
+                let context = ValidateRowContext {
+                    row_index: row_index.saturating_sub(2),
+                    locale,
+                    values: &normalized_row,
+                };
+                if column.union_applicable(&context) && !active.insert(column.key.as_str()) {
+                    return Err(DriverError::ConfigurationError(format!(
+                        "multiple active template columns own field '{}'",
+                        column.key
+                    )));
+                }
+            }
+            // A field retires only when no active column owns that property.
+            for column in &self.columns {
+                if !active.contains(column.key.as_str()) {
+                    let _ = Self::remove_by_path(&mut normalized_row, &column.key);
+                }
+            }
+            for (index, column) in self.columns.iter().enumerate() {
+                check()?;
+                if !active.contains(column.key.as_str()) || selector_indices.contains(&index) {
+                    continue;
+                }
+                // An inactive alias of an active key never validates or removes that key.
+                let context = ValidateRowContext {
+                    row_index: row_index.saturating_sub(2),
+                    locale,
+                    values: &normalized_row,
+                };
+                if !column.union_applicable(&context) {
+                    continue;
+                }
+                let present = Self::get_value_by_path(&normalized_row, &column.key);
+                match column.validate(&context) {
+                    Ok(Some(value)) => {
+                        if present != Some(&value) {
+                            Self::insert_nested(&mut normalized_row, &column.key, value);
                         }
                     }
                     Ok(None) => {
-                        if present_value_ref.is_some() {
-                            let _ = Self::remove_by_path(&mut normalized_row, &col.key);
-                        }
+                        let _ = Self::remove_by_path(&mut normalized_row, &column.key);
                     }
-                    Err(err) => {
-                        errors.push(err);
+                    Err(error) => {
+                        diagnostics.push(error, limits)?;
                         row_has_error = true;
                     }
                 }
             }
-
             if !row_has_error {
-                // Note: at this stage `row` already had prefixes folded in read phase
                 valids.push(ValidatedRow {
-                    row_index: idx + 2,
+                    row_index,
                     values: normalized_row,
                 });
             }
         }
+        check()?;
+        Ok(RowValidation {
+            summary: ValidationSummary {
+                total,
+                valid: valids.len(),
+                invalid: total - valids.len(),
+                warn: 0,
+            },
+            rows: valids,
+            errors: diagnostics.values,
+            error_count: diagnostics.count,
+        })
+    }
 
-        (valids, errors, warn_count)
+    fn check_validation_work(
+        &self,
+        rows: usize,
+        limits: &TemplateReadLimits,
+    ) -> Result<(), DriverError> {
+        if rows > limits.max_rows.saturating_sub(1) as usize
+            || self.columns.len() > limits.max_columns as usize
+            || self.discriminators.len() > limits.max_columns as usize
+        {
+            return Err(DriverError::ResourceExhausted {
+                resource: "workbook rows or columns".into(),
+            });
+        }
+        let resource = || DriverError::ResourceExhausted {
+            resource: "workbook row validation work".into(),
+        };
+        let discriminator_work =
+            self.discriminators
+                .iter()
+                .try_fold(0_usize, |sum, discriminator| {
+                    let values = serde_json::to_vec(&discriminator.values)
+                        .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+                    discriminator
+                        .key
+                        .len()
+                        .checked_add(values.len())
+                        .and_then(|n| n.checked_mul(3))
+                        .and_then(|n| sum.checked_add(n))
+                        .ok_or_else(resource)
+                })?;
+        let visits = self
+            .columns
+            .iter()
+            .try_fold(discriminator_work, |sum, column| {
+                if column.key.len() > limits.max_cell_bytes
+                    || column.label.len() > limits.max_cell_bytes
+                {
+                    return Err(DriverError::ResourceExhausted {
+                        resource: "workbook template column bytes".into(),
+                    });
+                }
+                let rules = serde_json::to_vec(&(&column.rules, &column.when))
+                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+                let variants = column.enum_items_localized.as_ref().map_or(0, |items| {
+                    items.iter().fold(0_usize, |bytes, (_, label)| {
+                        bytes.saturating_add(label.len() + 1)
+                    })
+                });
+                let gates = UnionCondition::work(column.union_condition.as_deref())?;
+                column
+                    .key
+                    .len()
+                    .checked_add(column.label.len())
+                    .and_then(|n| n.checked_add(rules.len()))
+                    .and_then(|n| n.checked_add(variants))
+                    .and_then(|n| n.checked_add(gates))
+                    .and_then(|n| n.checked_mul(2))
+                    .and_then(|n| n.checked_add(1))
+                    .and_then(|n| sum.checked_add(n))
+                    .ok_or_else(resource)
+            })?;
+        let lookup = self
+            .columns
+            .len()
+            .checked_mul(discriminator_work)
+            .ok_or_else(resource)?;
+        if rows
+            .checked_mul(visits)
+            .and_then(|work| work.checked_add(lookup))
+            .is_none_or(|work| work > limits.max_validation_work)
+        {
+            return Err(resource());
+        }
+        Ok(())
+    }
+
+    /// Resolve each selector to exactly one typed column in its original parent scope.
+    fn selector_columns(&self) -> Result<Vec<usize>, DriverError> {
+        self.discriminators
+            .iter()
+            .map(|discriminator| {
+                self.columns
+                    .iter()
+                    .position(|column| {
+                        column.key == discriminator.key.as_ref()
+                            && UnionCondition::same_scope(
+                                &column.union_condition,
+                                &discriminator.condition,
+                            )
+                    })
+                    .ok_or_else(|| {
+                        DriverError::ConfigurationError("union selector has no typed column".into())
+                    })
+            })
+            .collect()
     }
 
     /// Find a column by its machine key
@@ -1836,47 +2242,182 @@ impl DriverEntityTemplate {
     }
 
     /// Read rows from a range
-    #[inline]
-    fn read_rows_from_range(
+    fn read_rows_from_range<F>(
         &self,
         locale: &str,
         range: calamine::Range<calamine::Data>,
-    ) -> Result<Vec<serde_json::Map<String, Json>>, DriverError> {
+        limits: &TemplateReadLimits,
+        check: &mut F,
+    ) -> Result<Vec<TemplateRow>, DriverError>
+    where
+        F: FnMut() -> Result<(), DriverError>,
+    {
+        let resource = |name: &str| DriverError::ResourceExhausted {
+            resource: name.into(),
+        };
+        self.check_validation_work(range.height().saturating_sub(1), limits)?;
+        let first_row = range.start().map_or(0, |position| position.0 as usize);
         let mut rows_iter = range.rows();
         // read header row
         let header = match rows_iter.next() {
             Some(r) => r,
-            None => return Ok(Vec::new()),
+            None => {
+                return Err(DriverError::ValidationError(
+                    "import worksheet is missing its header row".into(),
+                ))
+            }
         };
 
         // Build column index mapping: header label -> plan index
         let mut header_to_idx = Vec::with_capacity(header.len());
         for cell in header {
             let h = cell.to_string();
+            if self.ambiguous_headers.contains(&h) {
+                return Err(DriverError::ValidationError(format!(
+                    "ambiguous import header: {h}; download the current template with qualified headers"
+                )));
+            }
             let idx = self.columns.iter().position(|c| c.label == h);
             header_to_idx.push(idx);
         }
+        for index in 0..header_to_idx.len() {
+            if let Some(column) = header_to_idx[index] {
+                if header_to_idx[..index].contains(&Some(column)) {
+                    return Err(DriverError::ValidationError(format!(
+                        "duplicate import header: {}",
+                        self.columns[column].label
+                    )));
+                }
+            }
+        }
+        if header_to_idx.iter().all(Option::is_none) {
+            return Err(DriverError::ValidationError(
+                "import worksheet has no recognized headers for its metadata locale and entity"
+                    .into(),
+            ));
+        }
 
+        let selector_columns = self.selector_columns()?;
+        let selector_indices = selector_columns.iter().copied().collect::<BTreeSet<_>>();
         let mut out = Vec::new();
-        for row in rows_iter {
-            let mut obj = serde_json::Map::new();
+        out.try_reserve_exact(range.height().saturating_sub(1))
+            .map_err(|_| resource("workbook row storage"))?;
+        let mut mapped_bytes = 0_usize;
+        for (offset, row) in rows_iter.enumerate() {
+            check()?;
+            let row_index = first_row + offset + 2;
+            let mut cells = vec![None; self.columns.len()];
             let mut has_any = false;
-            for (ci, cell) in row.iter().enumerate() {
-                if let Some(Some(pi)) = header_to_idx.get(ci) {
-                    let col = &self.columns[*pi];
-                    if let Some(v) = Self::map_cell_to_json(cell, col, locale) {
-                        obj.insert(col.key.clone(), v);
-                        has_any = true;
+            for (index, cell) in row.iter().enumerate() {
+                if let Some(Some(column)) = header_to_idx.get(index) {
+                    cells[*column] = Some(cell);
+                    has_any |= !matches!(cell, CData::Empty)
+                        && !matches!(cell,CData::String(value) if value.trim().is_empty());
+                    // Invalid native number/error records remain file errors in every recognized column.
+                    if matches!(cell, CData::Error(_))
+                        || matches!(cell,CData::Float(value) if !value.is_finite())
+                    {
+                        return Err(DriverError::ValidationError(format!("invalid Excel cell at row {row_index}, field '{}': Excel error or non-finite number",self.columns[*column].key)));
                     }
                 }
             }
-            if has_any {
-                // Fold special prefixes into nested objects (driver_config.*, inputs.*)
-                Self::fold_special_prefixes(&mut obj);
-                out.push(obj);
+            if !has_any {
+                continue;
             }
+            let mut selections = serde_json::Map::new();
+            for (discriminator, index) in self.discriminators.iter().zip(&selector_columns) {
+                check()?;
+                if discriminator
+                    .condition
+                    .as_deref()
+                    .is_some_and(|gate| !gate.matches(&selections))
+                {
+                    continue;
+                }
+                let column = &self.columns[*index];
+                if let Some(cell) = cells[*index] {
+                    if let Some(value) = column.read_cell(cell, locale, row_index)? {
+                        let value = match value {
+                            Json::String(value) => Json::String(value.trim().to_owned()),
+                            value => value,
+                        };
+                        let context = ValidateRowContext {
+                            row_index: row_index.saturating_sub(2),
+                            locale,
+                            values: &selections,
+                        };
+                        // Preserve invalid selectors for the canonical validator's bounded diagnostic.
+                        let value = match column.normalize_value_for_type(&value, &context) {
+                            Ok(value) => value,
+                            Err(_) => value,
+                        };
+                        Self::insert_nested(&mut selections, &column.key, value);
+                    }
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            let mut active = BTreeSet::new();
+            for (index, column) in self.columns.iter().enumerate() {
+                check()?;
+                let context = ValidateRowContext {
+                    row_index: row_index.saturating_sub(2),
+                    locale,
+                    values: &selections,
+                };
+                if !column.union_applicable(&context) {
+                    continue;
+                }
+                if !active.insert(column.key.as_str()) {
+                    return Err(DriverError::ConfigurationError(format!(
+                        "multiple active template columns own field '{}'",
+                        column.key
+                    )));
+                }
+                let value = if selector_indices.contains(&index) {
+                    Self::get_value_by_path(&selections, &column.key).cloned()
+                } else {
+                    match cells[index] {
+                        Some(cell) => column.read_cell(cell, locale, row_index)?,
+                        None => None,
+                    }
+                };
+                if let Some(value) = value {
+                    mapped_bytes = mapped_bytes
+                        .checked_add(column.key.len())
+                        .and_then(|n| {
+                            Self::mapped_value_bytes(&value).and_then(|bytes| n.checked_add(bytes))
+                        })
+                        .ok_or_else(|| resource("workbook mapped bytes"))?;
+                    if mapped_bytes > limits.max_mapped_bytes {
+                        return Err(resource("workbook mapped bytes"));
+                    }
+                    obj.insert(column.key.clone(), value);
+                }
+            }
+            Self::fold_special_prefixes(&mut obj);
+            out.push(TemplateRow {
+                row_index,
+                values: obj,
+            });
         }
         Ok(out)
+    }
+
+    /// Count application JSON data only; opaque tree/allocator control blocks remain unmeasured.
+    fn mapped_value_bytes(value: &Json) -> Option<usize> {
+        let own = std::mem::size_of::<Json>();
+        match value {
+            Json::String(value) => own.checked_add(value.capacity()),
+            Json::Number(value) => own.checked_add(value.to_string().len()),
+            Json::Array(values) => values.iter().try_fold(own, |sum, value| {
+                sum.checked_add(Self::mapped_value_bytes(value)?)
+            }),
+            Json::Object(values) => values.iter().try_fold(own, |sum, (key, value)| {
+                sum.checked_add(key.capacity())?
+                    .checked_add(Self::mapped_value_bytes(value)?)
+            }),
+            _ => Some(own),
+        }
     }
 
     /// Map a single Excel cell (calamine::Data) to a serde_json::Value according to UiDataType.
@@ -1887,12 +2428,10 @@ impl DriverEntityTemplate {
     /// - Enum: accept localized label (String); or raw key when types match (String/Number/Bool)
     /// - Boolean: prefer Data::Bool; numeric non-zero => true; string aliases supported
     /// - Integer/Float: prefer numeric cells; fallback parse from string; bool -> 1/0
+    /// - Integer conversion is exact; nonempty invalid scalar text reaches field validation
     /// - Any: preserve native cell types; for String use parse_any_str for rich parsing
     #[inline]
     fn map_cell_to_json(cell: &calamine::Data, col: &FlattenColumn, locale: &str) -> Option<Json> {
-        use calamine::Data as CData;
-        use serde_json::Value as Json;
-
         // Normalize Empty and whitespace-only strings to None
         match cell {
             CData::Empty => return None,
@@ -1915,14 +2454,23 @@ impl DriverEntityTemplate {
 
             UiDataType::Integer => match cell {
                 CData::Int(n) => Some(Json::from(*n)),
-                CData::Float(f) => Some(Json::from(*f as i64)),
+                // i64::MAX rounds to 2^63 as f64, so the upper comparison is strict.
+                CData::Float(f)
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && *f >= i64::MIN as f64
+                        && *f < -(i64::MIN as f64) =>
+                {
+                    Some(Json::from(*f as i64))
+                }
+                CData::Float(f) => Some(Json::from(*f)),
                 CData::Bool(b) => Some(Json::from(if *b { 1i64 } else { 0i64 })),
                 CData::String(s) => {
                     let st = s.trim();
                     if let Ok(n) = st.parse::<i64>() {
                         Some(Json::from(n))
                     } else {
-                        None
+                        Some(Json::String(s.clone()))
                     }
                 }
                 _ => None,
@@ -1934,10 +2482,9 @@ impl DriverEntityTemplate {
                 CData::Bool(b) => Some(Json::from(if *b { 1.0 } else { 0.0 })),
                 CData::String(s) => {
                     let st = s.trim();
-                    if let Ok(n) = st.parse::<f64>() {
-                        Some(Json::from(n))
-                    } else {
-                        None
+                    match st.parse::<f64>() {
+                        Ok(n) if n.is_finite() => Some(Json::from(n)),
+                        _ => Some(Json::String(s.clone())),
                     }
                 }
                 _ => None,
@@ -1950,7 +2497,7 @@ impl DriverEntityTemplate {
                 CData::String(s) => match s.trim().to_ascii_lowercase().as_str() {
                     "true" | "1" | "yes" | "on" | "y" | "t" | "是" => Some(Json::Bool(true)),
                     "false" | "0" | "no" | "off" | "n" | "f" | "否" => Some(Json::Bool(false)),
-                    _ => None,
+                    _ => Some(Json::String(s.clone())),
                 },
                 _ => None,
             },
@@ -1971,15 +2518,14 @@ impl DriverEntityTemplate {
                     CData::String(s) => Json::String(s.clone()),
                     _ => Json::String(cell.to_string()),
                 };
-                if items.iter().any(|it| it.key == candidate) {
-                    Some(candidate)
-                } else {
-                    // Keep original string (if any) for later normalize to decide
-                    match cell {
-                        CData::String(s) => Some(Json::String(s.clone())),
-                        _ => None,
-                    }
-                }
+                // Unmatched nonempty cells remain visible to field validation;
+                // they must not be relabelled as missing or silently removed.
+                Some(
+                    items
+                        .iter()
+                        .find(|item| EnumItem::matches_key(&item.key, &candidate))
+                        .map_or(candidate, |item| item.key.clone()),
+                )
             }
 
             UiDataType::Any => Some(match cell {
@@ -2283,37 +2829,6 @@ impl DriverEntityTemplate {
         Ok(())
     }
 
-    /// Extract TemplateMetadata from a calamine workbook's hidden `__meta__` sheet.
-    #[inline]
-    fn extract_metadata_from_workbook<R>(
-        workbook: &mut calamine::Xlsx<R>,
-    ) -> Result<TemplateMetadata, DriverError>
-    where
-        R: IoRead + IoSeek,
-    {
-        let meta_range = workbook
-            .worksheet_range("__meta__")
-            .map_err(|e| DriverError::ExecutionError(format!("xlsx read: {e}")))?;
-
-        TemplateMetadata::from_range(&meta_range)
-    }
-
-    /// Read the first worksheet as data with header row at Row(1).
-    #[inline]
-    fn read_first_data_range<R>(
-        workbook: &mut calamine::Xlsx<R>,
-    ) -> Result<calamine::Range<calamine::Data>, DriverError>
-    where
-        R: IoRead + IoSeek,
-    {
-        workbook
-            .worksheet_range_at(0)
-            .ok_or(DriverError::ExecutionError(
-                "missing first worksheet".to_string(),
-            ))
-            .and_then(|r| r.map_err(|e| DriverError::ExecutionError(format!("xlsx read: {e}"))))
-    }
-
     /// Build a workbook and append a hidden `__meta__` sheet containing TemplateMetadata,
     /// then return the serialized buffer.
     #[inline]
@@ -2364,41 +2879,6 @@ impl DriverEntityTemplate {
             .map_err(|e| DriverError::ExecutionError(format!("xlsx save writer: {e}")))
     }
 
-    /// Read `__meta__` sheet first to resolve locale, then parse the first data worksheet
-    /// using localized headers. Returns the metadata and the parsed rows.
-    #[inline]
-    pub fn read_with_meta_from_reader<R>(
-        &self,
-        reader: R,
-    ) -> Result<(TemplateMetadata, Vec<serde_json::Map<String, Json>>), DriverError>
-    where
-        R: IoRead + IoSeek,
-    {
-        let mut workbook = calamine::Xlsx::new(reader)
-            .map_err(|e| DriverError::ExecutionError(format!("xlsx open: {e}")))?;
-
-        let metadata = Self::extract_metadata_from_workbook(&mut workbook)?;
-        let data_range = Self::read_first_data_range(&mut workbook)?;
-        let rows = self.read_rows_from_range(&metadata.locale, data_range)?;
-        Ok((metadata, rows))
-    }
-
-    /// Read `__meta__` sheet first from a file path, then parse the first data worksheet
-    /// using localized headers. Returns the metadata and the parsed rows.
-    #[inline]
-    pub fn read_with_meta_from_file(
-        &self,
-        path: &Path,
-    ) -> Result<(TemplateMetadata, Vec<serde_json::Map<String, Json>>), DriverError> {
-        let mut workbook: calamine::Xlsx<_> = calamine::open_workbook(path)
-            .map_err(|e| DriverError::ExecutionError(format!("xlsx open: {e}")))?;
-
-        let metadata = Self::extract_metadata_from_workbook(&mut workbook)?;
-        let data_range = Self::read_first_data_range(&mut workbook)?;
-        let rows = self.read_rows_from_range(&metadata.locale, data_range)?;
-        Ok((metadata, rows))
-    }
-
     /// Parse a string into a JSON value for UiDataType::Any.
     ///
     /// Order of attempts:
@@ -2439,10 +2919,19 @@ impl DriverEntityTemplate {
         if let Ok(n) = st.parse::<i64>() {
             return Some(Json::from(n));
         }
-        if let Ok(n) = st.parse::<f64>() {
+        if let Ok(n) = st.parse::<u64>() {
             return Some(Json::from(n));
         }
-        Some(Json::String(st.to_string()))
+        // An integer outside JSON's exact native integer range remains text. Only
+        // explicitly fractional/exponent syntax may fall through to floating point.
+        let digits = st.strip_prefix(['-', '+']).unwrap_or(st);
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some(Json::String(st.to_string()));
+        }
+        match st.parse::<f64>() {
+            Ok(n) if n.is_finite() => Some(Json::from(n)),
+            _ => Some(Json::String(st.to_string())),
+        }
     }
 
     /// Fold keys with well-known prefixes into nested JSON objects. Unlimited depth is supported,
@@ -2607,6 +3096,53 @@ pub struct ValidationSummary {
     pub warn: usize,
 }
 
+/// Complete validation statistics and only the bounded retained field-error projection.
+#[derive(Debug)]
+pub struct RowValidation {
+    /// Rows without blocking errors, retaining original worksheet positions.
+    pub rows: Vec<ValidatedRow>,
+    /// Exact row-level totals independent of diagnostic truncation.
+    pub summary: ValidationSummary,
+    /// Bounded first diagnostics; an invalid row may have more than one field error.
+    pub errors: Vec<FieldError>,
+    /// Exact field-error count, even after count/bytes stop retaining diagnostics.
+    pub error_count: usize,
+}
+
+#[derive(Default)]
+struct FieldDiagnostics {
+    values: Vec<FieldError>,
+    count: usize,
+    bytes: usize,
+}
+
+impl FieldDiagnostics {
+    fn push(&mut self, error: FieldError, limits: &TemplateReadLimits) -> Result<(), DriverError> {
+        let exhausted = || DriverError::ResourceExhausted {
+            resource: "workbook error diagnostic bytes".into(),
+        };
+        self.count = self.count.checked_add(1).ok_or_else(exhausted)?;
+        if self.values.len() >= limits.max_errors {
+            return Ok(());
+        }
+        let bytes = std::mem::size_of::<FieldError>()
+            .checked_add(error.field.capacity())
+            .and_then(|n| n.checked_add(error.message.capacity()))
+            .and_then(|n| self.bytes.checked_add(n))
+            .ok_or_else(exhausted)?;
+        if bytes > limits.max_error_bytes {
+            if self.values.is_empty() {
+                return Err(exhausted());
+            }
+            return Ok(());
+        }
+        self.values.try_reserve_exact(1).map_err(|_| exhausted())?;
+        self.values.push(error);
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
 /// Public response shape for import preview.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportValidationPreview {
@@ -2664,7 +3200,71 @@ impl DriverEntityTemplate {
 
 #[cfg(test)]
 mod boot_template_tests {
-    use super::{BTreeMap, TemplateMetadata};
+    use super::{
+        workbook::TemplateReadLimits, BTreeMap, DriverEntityTemplate, DriverError, DriverSchemas,
+        EnumItem, Field, FlattenEntity, Json, Node, TemplateMetadata, UiDataType,
+        ValidateRowContext, ValidationCode, Workbook,
+    };
+    use calamine::{Reader, Xlsx};
+    use std::{error::Error, io::Cursor};
+
+    impl DriverSchemas {
+        /// Exercise distinct localized field and enum labels in every supported import shape.
+        fn locale_fixture() -> Self {
+            let field = |en: &str, zh: &str| {
+                Node::Field(Box::new(Field {
+                    path: "mode".into(),
+                    label: crate::ui_text!(en = en, zh = zh),
+                    data_type: UiDataType::Enum {
+                        items: vec![EnumItem {
+                            key: Json::String("native".into()),
+                            label: crate::ui_text!(en = "Native", zh = "原生"),
+                        }],
+                    },
+                    default_value: None,
+                    order: None,
+                    ui: None,
+                    rules: None,
+                    when: None,
+                }))
+            };
+            Self {
+                device: vec![field("Device Mode", "设备模式")],
+                point: vec![field("Point Mode", "点位模式")],
+                action: vec![field("Action Mode", "动作模式")],
+                ..Self::default()
+            }
+        }
+
+        /// Write real XLSX cells with independent content and metadata locales.
+        fn workbook_fixture(
+            &self,
+            content_locale: &str,
+            metadata: &TemplateMetadata,
+            unknown_headers: bool,
+        ) -> Result<Vec<u8>, Box<dyn Error>> {
+            let entity = FlattenEntity::try_from(metadata.entity.as_str())?;
+            let template = self.build_template(entity, content_locale);
+            let mut workbook = template.build_template_workbook(content_locale)?;
+            let sheet = workbook.worksheet_from_index(0)?;
+            sheet.write_string(1, 0, "row")?;
+            for (index, column) in template.columns.iter().enumerate() {
+                let index = u16::try_from(index)?;
+                if unknown_headers {
+                    sheet.write_string(0, index, format!("unrecognized-{index}"))?;
+                }
+                if let Some((_, label)) = column
+                    .enum_items_localized
+                    .as_ref()
+                    .and_then(|items| items.first())
+                {
+                    sheet.write_string(1, index, label)?;
+                }
+            }
+            DriverEntityTemplate::append_meta_sheet(&mut workbook, metadata)?;
+            Ok(workbook.save_to_buffer()?)
+        }
+    }
 
     fn metadata() -> BTreeMap<String, String> {
         BTreeMap::from([
@@ -2687,5 +3287,248 @@ mod boot_template_tests {
         let mut extra = metadata();
         extra.insert("schema_version".into(), "1.0".into());
         assert!(TemplateMetadata::from_map(extra).is_err());
+    }
+
+    /// The metadata locale selects both headers and enum labels before any source row is read.
+    #[test]
+    fn metadata_selects_header_and_enum_locale_for_every_import_entity(
+    ) -> Result<(), Box<dyn Error>> {
+        let schemas = DriverSchemas::locale_fixture();
+        for entity in [
+            FlattenEntity::Device,
+            FlattenEntity::Point,
+            FlattenEntity::Action,
+            FlattenEntity::DevicePoints,
+        ] {
+            for locale in ["en-US", "zh-CN"] {
+                let metadata = TemplateMetadata {
+                    driver_type: "fixture".into(),
+                    driver_version: Some("0.0.0-boot".into()),
+                    boot_contract: "boot".into(),
+                    entity: entity.to_string(),
+                    locale: locale.into(),
+                };
+                let bytes = schemas.workbook_fixture(locale, &metadata, false)?;
+                let parsed = schemas.parse_template(
+                    Cursor::new(bytes),
+                    "fixture",
+                    entity,
+                    &TemplateReadLimits::default(),
+                    || Ok(()),
+                )?;
+                assert_eq!(parsed.metadata.locale, locale);
+                assert_eq!(parsed.rows.len(), 1);
+                let first = parsed
+                    .template
+                    .columns
+                    .first()
+                    .ok_or("missing base column")?;
+                assert_eq!(
+                    DriverEntityTemplate::get_value_by_path(&parsed.rows[0].values, &first.key),
+                    Some(&Json::String("row".into()))
+                );
+                let mut enums = 0;
+                for column in &parsed.template.columns {
+                    if column.enum_items_localized.is_some() {
+                        enums += 1;
+                        assert_eq!(
+                            DriverEntityTemplate::get_value_by_path(
+                                &parsed.rows[0].values,
+                                &column.key
+                            ),
+                            Some(&Json::String("native".into()))
+                        );
+                    }
+                }
+                assert!(enums > 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Route or header mismatch must be an error rather than a successful zero-row preview.
+    #[test]
+    fn metadata_route_and_header_mismatches_cannot_silently_drop_import_rows(
+    ) -> Result<(), Box<dyn Error>> {
+        let schemas = DriverSchemas::locale_fixture();
+        let mut metadata = TemplateMetadata {
+            driver_type: "fixture".into(),
+            driver_version: Some("0.0.0-boot".into()),
+            boot_contract: "boot".into(),
+            entity: "point".into(),
+            locale: "en-US".into(),
+        };
+        let bytes = schemas.workbook_fixture("en-US", &metadata, false)?;
+        assert!(matches!(
+            schemas.parse_template(Cursor::new(bytes.clone()), "other", FlattenEntity::Point, &TemplateReadLimits::default(), || Ok(())),
+            Err(DriverError::ExecutionError(message)) if message.contains("Driver type mismatch")
+        ));
+        assert!(matches!(
+            schemas.parse_template(Cursor::new(bytes), "fixture", FlattenEntity::Action, &TemplateReadLimits::default(), || Ok(())),
+            Err(DriverError::ExecutionError(message)) if message.contains("Entity mismatch")
+        ));
+        let bytes = schemas.workbook_fixture("en-US", &metadata, true)?;
+        assert!(matches!(
+            schemas.parse_template(Cursor::new(bytes), "fixture", FlattenEntity::Point, &TemplateReadLimits::default(), || Ok(())),
+            Err(DriverError::ValidationError(message)) if message.contains("recognized headers")
+        ));
+        metadata.locale = "zh-CN".into();
+        let bytes = schemas.workbook_fixture("en-US", &metadata, false)?;
+        assert!(matches!(
+            schemas.parse_template(Cursor::new(bytes), "fixture", FlattenEntity::Point, &TemplateReadLimits::default(), || Ok(())),
+            Err(DriverError::ValidationError(message)) if message.contains("recognized headers")
+        ));
+        let mut empty = Workbook::new();
+        empty.add_worksheet();
+        DriverEntityTemplate::append_meta_sheet(&mut empty, &metadata)?;
+        assert!(matches!(
+            schemas.parse_template(Cursor::new(empty.save_to_buffer()?), "fixture", FlattenEntity::Point, &TemplateReadLimits::default(), || Ok(())),
+            Err(DriverError::ValidationError(message)) if message.contains("header row")
+        ));
+        Ok(())
+    }
+
+    /// Standard numeric XLSX cells retain the declared integer enum keys in either locale.
+    #[test]
+    fn numeric_xlsx_enum_cells_keep_canonical_keys_and_required_zero() -> Result<(), Box<dyn Error>>
+    {
+        let schemas = DriverSchemas::default();
+        for locale in ["en-US", "zh-CN"] {
+            let template = schemas.build_template(FlattenEntity::Point, locale);
+            let mut workbook = template.build_template_workbook(locale)?;
+            let sheet = workbook.worksheet_from_index(0)?;
+            for (index, column) in template.columns.iter().enumerate() {
+                let index = u16::try_from(index)?;
+                match column.key.as_str() {
+                    "name" => {
+                        sheet.write_string(1, index, "numeric")?;
+                    }
+                    "key" => {
+                        sheet.write_string(1, index, "numeric-key")?;
+                    }
+                    "type" => {
+                        sheet.write_number(1, index, 1.0)?;
+                    }
+                    "data_type" => {
+                        sheet.write_number(1, index, 4.0)?;
+                    }
+                    "access_mode" => {
+                        sheet.write_number(1, index, 0.0)?;
+                    }
+                    _ => {}
+                }
+            }
+            let metadata = TemplateMetadata {
+                driver_type: "fixture".into(),
+                driver_version: None,
+                boot_contract: "boot".into(),
+                entity: "point".into(),
+                locale: locale.into(),
+            };
+            DriverEntityTemplate::append_meta_sheet(&mut workbook, &metadata)?;
+            let parsed = schemas.parse_template(
+                Cursor::new(workbook.save_to_buffer()?),
+                "fixture",
+                FlattenEntity::Point,
+                &TemplateReadLimits::default(),
+                || Ok(()),
+            )?;
+            let validation = parsed.template.validate_and_normalize_rows(
+                parsed.rows,
+                locale,
+                &TemplateReadLimits::default(),
+                || Ok(()),
+            )?;
+            let (valid, errors) = (validation.rows, validation.errors);
+            assert!(errors.is_empty(), "numeric enum XLSX errors: {errors:?}");
+            assert_eq!(valid.len(), 1);
+            for (key, expected) in [("type", 1), ("data_type", 4), ("access_mode", 0)] {
+                assert_eq!(
+                    valid[0].values.get(key).and_then(Json::as_i64),
+                    Some(expected)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The normal English workbook exposes labels stored under the primary language tag.
+    #[test]
+    fn english_workbook_builtin_enum_labels_roundtrip() -> Result<(), Box<dyn Error>> {
+        let locale = "en-US";
+        let template = DriverSchemas::default().build_template(FlattenEntity::Point, locale);
+        let mut workbook = template.build_template_workbook(locale)?;
+        let mut exported = Xlsx::new(Cursor::new(workbook.save_to_buffer()?))?;
+        let options = exported.worksheet_range("__lists__")?;
+        for (key, index, label, code) in [
+            ("type", 1, "Telemetry", 1),
+            ("data_type", 0, "Boolean", 0),
+            ("access_mode", 0, "Read", 0),
+        ] {
+            let (column_index, column) = template
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, column)| column.key == key)
+                .ok_or("missing built-in enum column")?;
+            let cell = options
+                .get_value((index, u32::try_from(column_index)?))
+                .ok_or("missing built-in enum label")?;
+            assert_eq!(cell, &calamine::Data::String(label.into()));
+            assert_eq!(
+                DriverEntityTemplate::map_cell_to_json(cell, column, locale),
+                Some(Json::from(code))
+            );
+        }
+        Ok(())
+    }
+
+    /// Numeric key equivalence cannot round large IDs, saturate at bounds or hide invalid cells.
+    #[test]
+    fn numeric_enum_matching_is_exact_and_unmatched_cells_are_type_errors(
+    ) -> Result<(), Box<dyn Error>> {
+        for (key, candidate, matches) in [
+            (Json::from(0), Json::from(-0.0), true),
+            (Json::from(4), Json::from(4.0), true),
+            (Json::from(4.0), Json::from(4), true),
+            (Json::from(4), Json::from(4.5), false),
+            (
+                Json::from(9_007_199_254_740_993_i64),
+                Json::from(9_007_199_254_740_992.0),
+                false,
+            ),
+            (Json::from(i64::MAX), Json::from(i64::MAX as f64), false),
+            (Json::from(i64::MIN), Json::from(i64::MIN as f64), true),
+            (Json::from(u64::MAX), Json::from(u64::MAX as f64), false),
+            (Json::from(0), Json::Bool(false), false),
+            (Json::from(1), Json::String("1".into()), false),
+        ] {
+            assert_eq!(EnumItem::matches_key(&key, &candidate), matches);
+        }
+        let template = DriverSchemas::default().build_template(FlattenEntity::Point, "en-US");
+        let column = template
+            .get_column("data_type")
+            .ok_or("missing numeric enum column")?;
+        for value in [4.5, 9999.0] {
+            let mapped = DriverEntityTemplate::map_cell_to_json(
+                &calamine::Data::Float(value),
+                column,
+                "en-US",
+            )
+            .ok_or("unmatched numeric cell was dropped")?;
+            assert_eq!(mapped, Json::from(value));
+            let values = serde_json::Map::from_iter([(column.key.clone(), mapped)]);
+            let context = ValidateRowContext {
+                row_index: 0,
+                locale: "en-US",
+                values: &values,
+            };
+            let error = column
+                .validate(&context)
+                .err()
+                .ok_or("invalid numeric enum was accepted")?;
+            assert!(matches!(error.code, ValidationCode::TypeMismatch));
+        }
+        Ok(())
     }
 }

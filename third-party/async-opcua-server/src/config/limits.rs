@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroUsize;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 /// Server limits configuration.
@@ -39,6 +40,12 @@ pub struct Limits {
     /// Maximum number of query continuation points per session.
     #[serde(default = "defaults::max_query_continuation_points")]
     pub max_query_continuation_points: usize,
+    /// Maximum physical TCP connections, including handshakes and tasks awaiting observed joins.
+    #[serde(default = "defaults::max_connections")]
+    pub max_connections: NonZeroUsize,
+    /// Maximum concurrent asynchronous service handlers per connection; Publish has its own limits.
+    #[serde(default = "defaults::max_pending_service_calls")]
+    pub max_pending_service_calls: NonZeroUsize,
     /// Maximum number of registered sessions before new ones are rejected.
     #[serde(default = "defaults::max_sessions")]
     pub max_sessions: usize,
@@ -60,6 +67,8 @@ impl Default for Limits {
             max_query_continuation_points: defaults::max_query_continuation_points(),
             operational: OperationalLimits::default(),
             max_sessions: defaults::max_sessions(),
+            max_pending_service_calls: defaults::max_pending_service_calls(),
+            max_connections: defaults::max_connections(),
         }
     }
 }
@@ -240,6 +249,14 @@ mod defaults {
     pub(super) fn max_query_continuation_points() -> usize {
         constants::MAX_QUERY_CONTINUATION_POINTS
     }
+    pub(super) fn max_connections() -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::MIN.saturating_add(63)
+    }
+
+    pub(super) fn max_pending_service_calls() -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::MIN.saturating_add(63)
+    }
+
     pub(super) fn max_sessions() -> usize {
         constants::MAX_SESSIONS
     }
@@ -331,5 +348,112 @@ mod defaults {
     }
     pub(super) fn max_subscriptions_per_call() -> usize {
         constants::MAX_SUBSCRIPTIONS_PER_CALL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Limits, OperationalLimits, SubscriptionLimits};
+    use serde::{
+        de::value::{Error, MapDeserializer},
+        Deserialize,
+    };
+
+    #[test]
+    fn connection_and_service_limits_deserialize_defaults_and_reject_zero(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Older configurations omit both distinct concurrency controls.
+        let limits = Limits::deserialize(MapDeserializer::<_, Error>::new(std::iter::empty::<(
+            &str,
+            u64,
+        )>()))?;
+        assert_eq!(limits, Limits::default());
+        for field in ["max_connections", "max_pending_service_calls"] {
+            let refused = Limits::deserialize(MapDeserializer::<_, Error>::new(
+                [(field, 0_u64)].into_iter(),
+            ));
+            assert!(
+                refused.is_err(),
+                "zero concurrency limit was accepted for {field}"
+            );
+        }
+        let limits = Limits::deserialize(MapDeserializer::<_, Error>::new(
+            [
+                ("max_connections", 3_u64),
+                ("max_pending_service_calls", 7_u64),
+                ("max_sessions", 11_u64),
+            ]
+            .into_iter(),
+        ))?;
+        assert_eq!(limits.max_connections.get(), 3);
+        assert_eq!(limits.max_pending_service_calls.get(), 7);
+        assert_eq!(limits.max_sessions, 11);
+        let bytes = postcard::to_stdvec(&limits)?;
+        assert_eq!(postcard::from_bytes::<Limits>(&bytes)?, limits);
+        Ok(())
+    }
+    /// Ensures that the `limits` section of `samples/server.conf` stays in
+    /// sync with the `Limits` struct fields.
+    #[test]
+    fn server_conf_limits_match_struct_field_names() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Deserialize)]
+        struct Sample {
+            limits: Limits,
+        }
+        let sample: Sample =
+            serde_yaml::from_str(include_str!("../../tests/fixtures/upstream019-limits.conf"))?;
+        let limits = sample.limits;
+
+        assert_eq!(
+            limits,
+            Limits {
+                max_array_length: 100_000,
+                max_string_length: 65_535,
+                max_byte_string_length: 65_535,
+                max_message_size: 327_675,
+                max_chunk_count: 5,
+                send_buffer_size: 65_535,
+                receive_buffer_size: 65_535,
+                max_browse_continuation_points: 5_000,
+                max_history_continuation_points: 500,
+                max_query_continuation_points: 500,
+                max_sessions: 20,
+                subscriptions: SubscriptionLimits {
+                    max_subscriptions_per_session: 100,
+                    max_pending_publish_requests: 20,
+                    max_publish_requests_per_subscription: 4,
+                    min_sampling_interval_ms: 100.0,
+                    min_publishing_interval_ms: 100.0,
+                    max_keep_alive_count: 30_000,
+                    default_keep_alive_count: 10,
+                    max_monitored_items_per_sub: 0,
+                    max_monitored_item_queue_size: 10,
+                    max_lifetime_count: 90_000,
+                    max_notifications_per_publish: 0,
+                    max_queued_notifications: 20,
+                },
+                operational: OperationalLimits {
+                    max_nodes_per_translate_browse_paths_to_node_ids: 100,
+                    max_nodes_per_read: 10_000,
+                    max_nodes_per_write: 10_000,
+                    max_nodes_per_method_call: 100,
+                    max_nodes_per_browse: 1_000,
+                    max_nodes_per_register_nodes: 1_000,
+                    max_monitored_items_per_call: 1_000,
+                    max_nodes_per_history_read_data: 100,
+                    max_nodes_per_history_read_events: 100,
+                    max_nodes_per_history_update: 100,
+                    max_references_per_browse_node: 1_000,
+                    max_node_descs_per_query: 100,
+                    max_data_sets_query_return: 1_000,
+                    max_references_query_return: 100,
+                    max_nodes_per_node_management: 1_000,
+                    max_references_per_references_management: 1_000,
+                    max_subscriptions_per_call: 10,
+                },
+                ..Limits::default()
+            }
+        );
+        Ok(())
     }
 }

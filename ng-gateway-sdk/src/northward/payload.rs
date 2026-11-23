@@ -1,7 +1,10 @@
+use super::mapping::control::MappingControl;
 use crate::{
     northward::{
         codec::{encode_uplink, EncodeError, NorthwardUplinkFormat},
-        mapping::{build_mapping_input, CompiledMappedJson, MappedJsonSpec, MappedRule},
+        mapping::{
+            build_mapping_input, CompiledMappedJson, MappedJsonSpec, MappedRule, MappingLimits,
+        },
         runtime_api::NorthwardRuntimeApi,
         NorthwardData,
     },
@@ -10,10 +13,76 @@ use crate::{
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{ser::SerializeMap, Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
+
+/// Bounded JSON output for a transport handoff, independent of native lifetime admission.
+/// All format writers share this fallible byte ceiling; intermediate mapping trees have
+/// their separate execution/admission responsibility.
+pub struct PayloadBuffer {
+    /// Actual serialized output; no full temporary JSON byte vector is produced first.
+    bytes: Vec<u8>,
+    /// Hard output ceiling supplied by the delivery or protocol owner.
+    limit: usize,
+}
+
+impl PayloadBuffer {
+    /// Start without allocation; every growth is checked before calling the allocator.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+impl AsRef<[u8]> for PayloadBuffer {
+    /// Borrow only initialized serialized bytes.
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+impl From<PayloadBuffer> for Vec<u8> {
+    /// Move the same transport backing without cloning it.
+    fn from(output: PayloadBuffer) -> Self {
+        output.bytes
+    }
+}
+impl std::io::Write for PayloadBuffer {
+    /// Enforce the wire ceiling before growing or copying any incoming output chunk.
+    fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
+        let required = self
+            .bytes
+            .len()
+            .checked_add(value.len())
+            .filter(|length| *length <= self.limit)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "encoded uplink exceeds configured payload ceiling",
+                )
+            })?;
+        if required > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(64)
+                .max(required)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+            if self.bytes.capacity() > self.limit {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+        }
+        self.bytes.extend_from_slice(value);
+        Ok(value.len())
+    }
+    /// In-memory output has no buffered I/O to flush.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Declarative mapping configuration for `mapped_json`.
 ///
@@ -38,7 +107,11 @@ pub enum UplinkPayloadConfig {
         include_meta: bool,
     },
     /// Declarative mapping: output a custom JSON object built from expressions.
-    MappedJson { config: MappedJsonConfig },
+    MappedJson {
+        config: MappedJsonConfig,
+        #[serde(default)]
+        limits: MappingLimits,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,41 +173,11 @@ pub struct RenderContext<'a> {
     pub device_name: &'a str,
     pub device_type: Option<&'a str>,
     pub channel_name: Option<Arc<str>>,
+    /// Original execution control, never serialized as business metadata.
+    pub control: MappingControl,
 }
 
-impl RenderContext<'_> {
-    /// Convert the context into string properties for headers / message properties.
-    ///
-    /// # Notes
-    /// This allocates `String` values because downstream transports typically require owned
-    /// strings. Prefer using this only when the platform actually uses headers/properties.
-    pub fn to_properties_map(&self) -> HashMap<String, String> {
-        // Pre-allocate to reduce per-message allocations on hot paths.
-        let mut props = HashMap::with_capacity(8);
-        props.insert("app_id".to_string(), self.app_id.to_string());
-        props.insert("app_name".to_string(), self.app_name.as_ref().to_string());
-        props.insert(
-            "plugin_type".to_string(),
-            self.plugin_type.as_ref().to_string(),
-        );
-        props.insert(
-            "event_kind".to_string(),
-            self.event_kind.as_str().to_string(),
-        );
-        props.insert("ts_ms".to_string(), self.ts.timestamp_millis().to_string());
-        // Broker timestamps describe the batch envelope; each sample retains its dataTime.
-        props.insert("ts_origin".to_string(), "batch".to_string());
-        props.insert("device_id".to_string(), self.device_id.to_string());
-        props.insert("device_name".to_string(), self.device_name.to_string());
-        if let Some(dt) = self.device_type {
-            props.insert("device_type".to_string(), dt.to_string());
-        }
-        if let Some(ch) = &self.channel_name {
-            props.insert("channel_name".to_string(), ch.as_ref().to_string());
-        }
-        props
-    }
-}
+mod properties;
 
 /// Serialize the render context as flat template variables.
 impl Serialize for RenderContext<'_> {
@@ -175,6 +218,7 @@ pub fn build_context<'a>(
     event_kind: UplinkEventKind,
     data: &'a NorthwardData,
     runtime: &Arc<dyn NorthwardRuntimeApi>,
+    control: MappingControl,
 ) -> Option<RenderContext<'a>> {
     match data {
         NorthwardData::DeviceConnected(d) => Some(RenderContext {
@@ -187,6 +231,7 @@ pub fn build_context<'a>(
             device_name: d.device_name.as_str(),
             device_type: Some(d.device_type.as_str()),
             channel_name: None,
+            control,
         }),
         NorthwardData::DeviceDisconnected(d) => Some(RenderContext {
             app_id,
@@ -198,6 +243,7 @@ pub fn build_context<'a>(
             device_name: d.device_name.as_str(),
             device_type: Some(d.device_type.as_str()),
             channel_name: None,
+            control,
         }),
         NorthwardData::Telemetry(t) => {
             let ch = t
@@ -215,6 +261,7 @@ pub fn build_context<'a>(
                 device_name: t.device_name.as_str(),
                 device_type: None,
                 channel_name: ch,
+                control,
             })
         }
         NorthwardData::Attributes(a) => {
@@ -236,6 +283,7 @@ pub fn build_context<'a>(
                 device_name: a.device_name.as_str(),
                 device_type: None,
                 channel_name: ch,
+                control,
             })
         }
         _ => None,
@@ -248,7 +296,14 @@ pub fn encode_uplink_payload(
     ctx: &RenderContext<'_>,
     data: &NorthwardData,
     runtime: &Arc<dyn NorthwardRuntimeApi>,
-) -> Result<Vec<u8>, EncodeError> {
+    output: &mut impl std::io::Write,
+) -> Result<(), EncodeError> {
+    ctx.control.check()?;
+    let mut controlled = ControlledWriter {
+        output,
+        control: &ctx.control,
+    };
+    let output = &mut controlled;
     match mode {
         UplinkPayloadConfig::EnvelopeJson => encode_uplink(
             NorthwardUplinkFormat::EnvelopeJson,
@@ -257,6 +312,7 @@ pub fn encode_uplink_payload(
             &ctx.app_name,
             data,
             runtime.as_ref(),
+            output,
         ),
         UplinkPayloadConfig::Kv { include_meta } => encode_uplink(
             NorthwardUplinkFormat::Kv {
@@ -267,6 +323,7 @@ pub fn encode_uplink_payload(
             &ctx.app_name,
             data,
             runtime.as_ref(),
+            output,
         ),
         UplinkPayloadConfig::TimeseriesRows { include_meta } => encode_uplink(
             NorthwardUplinkFormat::TimeseriesRows {
@@ -277,10 +334,11 @@ pub fn encode_uplink_payload(
             &ctx.app_name,
             data,
             runtime.as_ref(),
+            output,
         ),
-        UplinkPayloadConfig::MappedJson { config } => {
-            let v = encode_mapped_json(ctx, data, config)?;
-            encode_mapped_output(v, data)
+        UplinkPayloadConfig::MappedJson { config, limits } => {
+            let v = encode_mapped_json(ctx, data, config, limits)?;
+            encode_mapped_output(v, data, output)
         }
     }
 }
@@ -289,7 +347,9 @@ fn encode_mapped_json(
     ctx: &RenderContext<'_>,
     data: &NorthwardData,
     cfg: &MappedJsonConfig,
+    limits: &MappingLimits,
 ) -> Result<Value, EncodeError> {
+    limits.validate_config(cfg)?;
     let rules: Vec<MappedRule> = cfg
         .iter()
         .map(|(out_path, expr)| MappedRule {
@@ -297,16 +357,21 @@ fn encode_mapped_json(
             expr: expr.clone(),
         })
         .collect();
-    let spec = MappedJsonSpec { rules };
-    let compiled = CompiledMappedJson::compile(&spec)?;
+    let spec = MappedJsonSpec {
+        rules,
+        limits: limits.clone(),
+    };
+    let compiled = CompiledMappedJson::compile(&spec, &ctx.control)?;
 
     let input = build_mapping_input(
         ctx.plugin_type.as_ref(),
         ctx.app_id,
         ctx.app_name.as_ref(),
         data,
-    );
-    Ok(compiled.apply(&input)?)
+        limits,
+        &ctx.control,
+    )?;
+    Ok(compiled.apply(&input, &ctx.control)?)
 }
 
 /// Immutable canonical samples retained beside every user-defined state mapping.
@@ -345,7 +410,11 @@ struct MappedSampleEnvelope<'a> {
     sample_contract: &'static str,
 }
 
-fn encode_mapped_output(mapped: Value, data: &NorthwardData) -> Result<Vec<u8>, EncodeError> {
+fn encode_mapped_output(
+    mapped: Value,
+    data: &NorthwardData,
+    output: &mut impl std::io::Write,
+) -> Result<(), EncodeError> {
     let samples = match data {
         NorthwardData::Telemetry(data) => CanonicalSamples::Telemetry {
             device_id: data.device_id,
@@ -359,19 +428,40 @@ fn encode_mapped_output(mapped: Value, data: &NorthwardData) -> Result<Vec<u8>, 
             shared: &data.shared_attributes,
             server: &data.server_attributes,
         },
-        _ => return serde_json::to_vec(&mapped).map_err(EncodeError::Json),
+        _ => return serde_json::to_writer(output, &mapped).map_err(EncodeError::Json),
     };
-    serde_json::to_vec(&MappedSampleEnvelope {
-        mapped,
-        samples,
-        sample_contract: crate::sdk::SDK_BOOT_CONTRACT,
-    })
+    serde_json::to_writer(
+        output,
+        &MappedSampleEnvelope {
+            mapped,
+            samples,
+            sample_contract: crate::sdk::SDK_BOOT_CONTRACT,
+        },
+    )
     .map_err(EncodeError::Json)
+}
+
+/// Caller-owned output remains live until the real writer returns, including control failure.
+pub(super) struct ControlledWriter<'a, W: std::io::Write> {
+    pub(super) output: &'a mut W,
+    pub(super) control: &'a MappingControl,
+}
+impl<W: std::io::Write> std::io::Write for ControlledWriter<'_, W> {
+    fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
+        self.control.check_io()?;
+        let written = self.output.write(value)?;
+        self.control.check_io()?;
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.control.check_io()?;
+        self.output.flush()
+    }
 }
 
 #[cfg(test)]
 mod sample_mapping_tests {
-    use super::encode_mapped_output;
+    use super::{encode_mapped_output, PayloadBuffer};
     use crate::{
         northward::{model::AttributeData, NorthwardData},
         sample::{PointSample, QualityValidity, RawQuality},
@@ -403,11 +493,13 @@ mod sample_mapping_tests {
                 Arc::from("shared"),
                 Utc::now(),
             ));
-        let bytes = encode_mapped_output(
+        let mut bytes = PayloadBuffer::new(16384);
+        encode_mapped_output(
             serde_json::json!({"samples":"user-owned"}),
             &NorthwardData::Attributes(attributes),
+            &mut bytes,
         )?;
-        let decoded: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let decoded: serde_json::Value = serde_json::from_slice(bytes.as_ref())?;
         assert_eq!(decoded["mapped"]["samples"], "user-owned");
         assert_eq!(decoded["samples"]["kind"], "attributes");
         assert_eq!(
@@ -437,8 +529,9 @@ mod sample_mapping_tests {
                 "device",
                 vec![sample.clone()],
             ));
-            let bytes = encode_mapped_output(serde_json::json!({"projected":"custom"}), &data)?;
-            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let mut bytes = PayloadBuffer::new(16384);
+            encode_mapped_output(serde_json::json!({"projected":"custom"}), &data, &mut bytes)?;
+            let json: serde_json::Value = serde_json::from_slice(bytes.as_ref())?;
             let restored: PointSample =
                 serde_json::from_value(json["samples"]["client"][0].clone())?;
             assert_eq!(restored, sample);

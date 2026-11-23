@@ -243,6 +243,10 @@ bitflags! {
 pub mod generated;
 
 mod add_node_attributes;
+pub mod admission;
+#[cfg(test)]
+mod admission_tests;
+
 pub mod argument;
 pub mod array;
 pub mod attribute;
@@ -274,6 +278,7 @@ pub mod qualified_name;
 pub mod relative_path;
 pub mod request_header;
 pub mod response_header;
+pub mod session;
 pub mod status_code;
 pub mod string;
 pub mod type_loader;
@@ -283,22 +288,10 @@ pub mod variant;
 #[cfg(feature = "xml")]
 pub mod xml;
 
-#[cfg(feature = "json")]
-pub use opcua_macros::{JsonDecodable, JsonEncodable};
-
-#[cfg(feature = "xml")]
-pub use opcua_macros::{XmlDecodable, XmlEncodable, XmlType};
-
-pub use opcua_macros::ua_encodable;
-pub use opcua_macros::BinaryDecodable;
-pub use opcua_macros::BinaryEncodable;
-pub use opcua_macros::UaEnum;
-pub use opcua_macros::UaNullable;
 mod ua_enum;
 
 pub use self::{
     add_node_attributes::AddNodeAttributes,
-    argument::*,
     attribute::*,
     byte_string::*,
     data_change::*,
@@ -310,12 +303,10 @@ pub use self::{
     encoding::*,
     event_field::*,
     expanded_node_id::*,
-    extension_object::*,
     generated::{node_ids::*, types::*},
     guid::*,
     impls::*,
     localized_text::*,
-    namespaces::*,
     node_id::{Identifier, NodeId, NodeIdError},
     operand::*,
     qualified_name::*,
@@ -341,3 +332,6 @@ mod array_contract_regressions;
 use self::array::{Array, ArrayError};
 
 use self::numeric_range::NumericRange;
+
+#[cfg(test)]
+mod fixtures;

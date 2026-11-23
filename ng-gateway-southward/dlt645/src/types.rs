@@ -146,8 +146,16 @@ pub struct Dl645Channel {
 ///
 /// This enum allows a single driver implementation to support both native
 /// serial (RS-485) and TCP (e.g., serial device servers).
+///
+/// Serial fields use the metadata/API names `baudRate`, `dataBits` and `stopBits`.
+/// Migrate previously stored `baud_rate`, `data_bits` and `stop_bits` keys to
+/// those canonical names before loading; the accidental snake_case form has no alias.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 pub enum Dl645Connection {
     /// Native serial connection over RS-485.
     Serial {
@@ -334,7 +342,7 @@ impl Dl645Device {
             ));
         }
         let mut bytes = [0; 4];
-        for (i, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (i, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let text = std::str::from_utf8(pair).map_err(|_| {
                 DriverError::ConfigurationError("invalid DL/T645 credential".into())
             })?;
@@ -631,3 +639,7 @@ mod address_serde {
         Address::try_from(<[u8; 6]>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/types.rs"]
+mod tests;

@@ -1,5 +1,10 @@
-use crate::NamespaceMap;
+use crate::TypeTree;
+use opcua_types::namespaces::NamespaceMap;
 use opcua_types::numeric_range::NumericRange;
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    EncodingResult,
+};
 use opcua_types::{
     event_field::EventField, AttributeId, ByteString, DateTime, LocalizedText, NodeId,
     ObjectTypeId, QualifiedName, TimeZoneDataType, UAString, Variant,
@@ -12,13 +17,36 @@ use opcua_types::{
 pub trait Event: EventField {
     /// Get a field from the event. Should return [`Variant::Empty`]
     /// if the field is not valid for the event.
-    fn get_field(
+    fn select_field(
         &self,
+        type_tree: &dyn TypeTree,
         type_definition_id: &NodeId,
         attribute_id: AttributeId,
         index_range: &NumericRange,
         browse_path: &[QualifiedName],
-    ) -> Variant;
+    ) -> EncodingResult<Decoded<Variant>> {
+        if !type_tree
+            .namespaces()
+            .contains_index(self.event_type_id().namespace)
+        {
+            return Ok(
+                DecodeScope::new(type_tree.namespaces().allocation_budget()).finish(Variant::Empty)
+            );
+        }
+        if type_definition_id != &ObjectTypeId::BaseEventType
+            && !type_tree.is_subtype_of(self.event_type_id(), type_definition_id)
+        {
+            return Ok(
+                DecodeScope::new(type_tree.namespaces().allocation_budget()).finish(Variant::Empty)
+            );
+        }
+        self.select_value(
+            type_tree.namespaces(),
+            attribute_id,
+            index_range,
+            browse_path,
+        )
+    }
 
     /// Get the `Time` of this event.
     fn time(&self) -> &DateTime;
@@ -78,66 +106,77 @@ impl Event for BaseEventType {
         &self.time
     }
 
-    fn get_field(
-        &self,
-        type_definition_id: &NodeId,
-        attribute_id: AttributeId,
-        index_range: &NumericRange,
-        browse_path: &[QualifiedName],
-    ) -> Variant {
-        if type_definition_id == &ObjectTypeId::BaseEventType {
-            self.get_value(attribute_id, index_range, browse_path)
-        } else {
-            Variant::Empty
-        }
-    }
-
     fn event_type_id(&self) -> &NodeId {
         &self.event_type
     }
 }
 
 impl EventField for BaseEventType {
-    fn get_value(
+    fn select_value(
         &self,
+        namespaces: &NamespaceMap,
         attribute_id: AttributeId,
         index_range: &NumericRange,
         remaining_path: &[QualifiedName],
-    ) -> Variant {
+    ) -> EncodingResult<Decoded<Variant>> {
         if remaining_path.len() != 1 || attribute_id != AttributeId::Value {
             // Field is not from base event type.
-            return Variant::Empty;
+            return Ok(DecodeScope::new(namespaces.allocation_budget()).finish(Variant::Empty));
         }
         let field = &remaining_path[0];
         if field.namespace_index != 0 {
-            return Variant::Empty;
+            return Ok(DecodeScope::new(namespaces.allocation_budget()).finish(Variant::Empty));
         }
         match field.name.as_ref() {
-            "EventId" => self.event_id.get_value(attribute_id, index_range, &[]),
-            "EventType" => self.event_type.get_value(attribute_id, index_range, &[]),
-            "SourceNode" => self.source_node.get_value(attribute_id, index_range, &[]),
-            "SourceName" => self.source_name.get_value(attribute_id, index_range, &[]),
-            "Time" => self.time.get_value(attribute_id, index_range, &[]),
-            "ReceiveTime" => self.receive_time.get_value(attribute_id, index_range, &[]),
-            "LocalTime" => self.local_time.get_value(attribute_id, index_range, &[]),
-            "Message" => self.message.get_value(attribute_id, index_range, &[]),
-            "Severity" => self.severity.get_value(attribute_id, index_range, &[]),
-            "ConditionClassId" => self
-                .condition_class_id
-                .get_value(attribute_id, index_range, &[]),
+            "EventId" => self
+                .event_id
+                .select_value(namespaces, attribute_id, index_range, &[]),
+            "EventType" => self
+                .event_type
+                .select_value(namespaces, attribute_id, index_range, &[]),
+            "SourceNode" => {
+                self.source_node
+                    .select_value(namespaces, attribute_id, index_range, &[])
+            }
+            "SourceName" => {
+                self.source_name
+                    .select_value(namespaces, attribute_id, index_range, &[])
+            }
+            "Time" => self
+                .time
+                .select_value(namespaces, attribute_id, index_range, &[]),
+            "ReceiveTime" => {
+                self.receive_time
+                    .select_value(namespaces, attribute_id, index_range, &[])
+            }
+            "LocalTime" => self
+                .local_time
+                .select_value(namespaces, attribute_id, index_range, &[]),
+            "Message" => self
+                .message
+                .select_value(namespaces, attribute_id, index_range, &[]),
+            "Severity" => self
+                .severity
+                .select_value(namespaces, attribute_id, index_range, &[]),
+            "ConditionClassId" => {
+                self.condition_class_id
+                    .select_value(namespaces, attribute_id, index_range, &[])
+            }
             "ConditionClassName" => {
                 self.condition_class_name
-                    .get_value(attribute_id, index_range, &[])
+                    .select_value(namespaces, attribute_id, index_range, &[])
             }
             "ConditionSubClassId" => {
                 self.condition_sub_class_id
-                    .get_value(attribute_id, index_range, &[])
+                    .select_value(namespaces, attribute_id, index_range, &[])
             }
-            "ConditionSubClassName" => {
-                self.condition_sub_class_name
-                    .get_value(attribute_id, index_range, &[])
-            }
-            _ => Variant::Empty,
+            "ConditionSubClassName" => self.condition_sub_class_name.select_value(
+                namespaces,
+                attribute_id,
+                index_range,
+                &[],
+            ),
+            _ => Ok(DecodeScope::new(namespaces.allocation_budget()).finish(Variant::Empty)),
         }
     }
 }
@@ -175,10 +214,17 @@ impl BaseEventType {
         type_id: impl Into<NodeId>,
         event_id: ByteString,
         message: impl Into<LocalizedText>,
-        _namespace: &NamespaceMap,
+        namespaces: &NamespaceMap,
         time: DateTime,
-    ) -> Self {
-        Self::new(type_id, event_id, message, time)
+    ) -> opcua_types::encoding::EncodingResult<Self> {
+        let type_id: NodeId = type_id.into();
+        if !namespaces.contains_index(type_id.namespace) {
+            return Err(opcua_types::encoding::Error::new(
+                opcua_types::StatusCode::BadNodeIdUnknown,
+                "event type namespace is not registered",
+            ));
+        }
+        Ok(Self::new(type_id, event_id, message, time))
     }
 
     /// Set the event source node.
@@ -206,34 +252,26 @@ impl BaseEventType {
     }
 }
 
-pub use method_event_field::MethodEventField;
-
-mod method_event_field {
-    use opcua_macros::EventField;
-    use opcua_types::NodeId;
-
-    mod opcua {
-        pub(super) use crate as nodes;
-        pub(super) use opcua_types as types;
-    }
-    #[derive(Default, EventField, Debug)]
-    /// A field of an event that references a method.
-    pub struct MethodEventField {
-        /// Method node ID.
-        pub node_id: NodeId,
-    }
+/// A field of an event that references a method node.
+#[derive(Default, opcua_macros::EventField, Debug)]
+pub struct MethodEventField {
+    /// Actual method node identity.
+    pub node_id: NodeId,
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::NamespaceMap;
+    use crate::{
+        events::test_support::{attribute, body, context, literal},
+        DefaultTypeTree,
+    };
+    use opcua_macros::{Event, EventField};
+    use opcua_types::namespaces::NamespaceMap;
+    use opcua_types::NodeClass;
 
-    mod opcua {
-        pub(super) use crate as nodes;
-        pub(super) use opcua_types as types;
-    }
+    use crate::events::event::{BaseEventType, Event};
+    use opcua_types::event_field::EventField;
 
-    use crate::{BaseEventType, Event, EventField};
     use opcua_types::event_field::PlaceholderEventField;
     use opcua_types::numeric_range::NumericRange;
     use opcua_types::{
@@ -241,10 +279,10 @@ mod tests {
         QualifiedName, StatusCode, UAString, Variant,
     };
     #[derive(Event)]
-    #[opcua(identifier = "s=myevent", namespace = "uri:my:namespace")]
+    #[opcua(identifier = "s=myevent", namespace = "uri:my:namespace",nodes=crate)]
     struct BasicValueEvent {
         base: BaseEventType,
-        own_namespace_index: u16,
+
         // Some primitives
         float: f32,
         double: f64,
@@ -263,34 +301,66 @@ mod tests {
     }
 
     fn namespace_map() -> NamespaceMap {
-        let mut map = NamespaceMap::new();
-        map.add_namespace("uri:my:namespace");
+        let mut map = NamespaceMap::try_default().expect("test namespace root admission");
+        map.add_namespace("uri:my:namespace")
+            .expect("valid native event namespace fixture");
         map
     }
 
-    fn get(id: &NodeId, evt: &dyn Event, field: &str) -> Variant {
-        evt.get_field(
+    fn type_tree(namespaces: &NamespaceMap, id: &NodeId) -> DefaultTypeTree {
+        let mut tree = DefaultTypeTree::new(namespaces.clone());
+        tree.add_type_node(
+            id,
+            &ObjectTypeId::BaseEventType.into(),
+            NodeClass::ObjectType,
+        );
+        tree
+    }
+
+    fn get(
+        type_tree: &DefaultTypeTree,
+        id: &NodeId,
+        evt: &dyn Event,
+        field: &str,
+    ) -> opcua_types::admission::Decoded<Variant> {
+        evt.select_field(
+            type_tree,
             id,
             AttributeId::Value,
             &NumericRange::default(),
             &[field.into()],
         )
+        .expect("admitted native event field fixture")
     }
 
-    fn get_nested(id: &NodeId, evt: &dyn Event, fields: &[&str]) -> Variant {
+    fn get_nested(
+        type_tree: &DefaultTypeTree,
+        id: &NodeId,
+        evt: &dyn Event,
+        fields: &[&str],
+    ) -> opcua_types::admission::Decoded<Variant> {
         let fields: Vec<QualifiedName> = fields.iter().map(|f| (*f).into()).collect();
-        evt.get_field(id, AttributeId::Value, &NumericRange::default(), &fields)
+        evt.select_field(
+            type_tree,
+            id,
+            AttributeId::Value,
+            &NumericRange::default(),
+            &fields,
+        )
+        .expect("admitted native event field fixture")
     }
 
     #[test]
     fn test_basic_values() {
         let namespaces = namespace_map();
-        let mut evt = BasicValueEvent::new_event_now(
-            BasicValueEvent::event_type_id(&namespaces),
+        let mut evt = BasicValueEvent::new_event(
+            BasicValueEvent::event_type_id(&namespaces).expect("registered event type fixture"),
             ByteString::from_base64("dGVzdA==").unwrap(),
             "Some message",
             &namespaces,
-        );
+            opcua_types::DateTime::now(),
+        )
+        .expect("valid event construction fixture");
         evt.float = 1.0;
         evt.double = 2.0;
         evt.string = "foo".to_owned();
@@ -309,75 +379,110 @@ mod tests {
             display_name: "Some unit".into(),
             description: "Some unit desc".into(),
         };
-        let id = BasicValueEvent::event_type_id(&namespaces);
+        let id =
+            BasicValueEvent::event_type_id(&namespaces).expect("registered event type fixture");
+        let type_tree = type_tree(&namespaces, &id);
 
         // Get for some other event
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &ObjectTypeId::ProgressEventType.into(),
                 AttributeId::Value,
                 &NumericRange::default(),
                 &["Message".into()],
-            ),
-            Variant::Empty
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::Empty
         );
         // Get a field that doesn't exist
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::Value,
                 &NumericRange::default(),
                 &["FooBar".into()],
-            ),
-            Variant::Empty
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::Empty
         );
         // Get a child of a field without children
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::Value,
                 &NumericRange::default(),
                 &["Float".into(), "Child".into()],
-            ),
-            Variant::Empty
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::Empty
         );
         // Get a non-value attribute
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::NodeId,
                 &NumericRange::default(),
                 &["Float".into()],
-            ),
-            Variant::Empty
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::Empty
         );
 
         // Test equality for each field
-        assert_eq!(get(&id, &evt, "Float"), Variant::from(1f32));
-        assert_eq!(get(&id, &evt, "Double"), Variant::from(2.0));
-        assert_eq!(get(&id, &evt, "String"), Variant::from("foo"));
         assert_eq!(
-            get(&id, &evt, "Status"),
-            Variant::from(StatusCode::BadMaxAgeInvalid)
+            get(&type_tree, &id, &evt, "Float").as_ref(),
+            &Variant::from(1f32)
         );
-        let kvp: KeyValuePair = match get(&id, &evt, "Kvp") {
-            Variant::ExtensionObject(o) => *o.into_inner_as().unwrap(),
-            _ => panic!("Wrong variant type"),
+        assert_eq!(
+            get(&type_tree, &id, &evt, "Double").as_ref(),
+            &Variant::from(2.0)
+        );
+        assert_eq!(
+            get(&type_tree, &id, &evt, "String").as_ref(),
+            &Variant::from("foo")
+        );
+        assert_eq!(
+            get(&type_tree, &id, &evt, "Status").as_ref(),
+            &Variant::from(StatusCode::BadMaxAgeInvalid)
+        );
+        let selected = get(&type_tree, &id, &evt, "Kvp");
+        let Variant::ExtensionObject(object) = selected.as_ref() else {
+            panic!("Missing admitted key/value body");
         };
+        let kvp = object
+            .inner_as::<KeyValuePair>()
+            .expect("typed key/value fixture");
         assert_eq!(kvp.key, "Key".into());
         assert_eq!(kvp.value, 123.into());
 
-        assert_eq!(get(&id, &evt, "Int"), Variant::Empty);
-        assert_eq!(get(&id, &evt, "Int2"), Variant::from(5u64));
-        assert_eq!(get(&id, &evt, "Vec"), Variant::from(vec![1i64, 2i64, 3i64]));
+        assert_eq!(get(&type_tree, &id, &evt, "Int").as_ref(), &Variant::Empty);
         assert_eq!(
-            get(&id, &evt, "Optvec"),
-            Variant::from(vec![3i32, 2i32, 1i32])
+            get(&type_tree, &id, &evt, "Int2").as_ref(),
+            &Variant::from(5u64)
         );
-        let euinfo: EUInformation = match get(&id, &evt, "Euinfo") {
-            Variant::ExtensionObject(o) => *o.into_inner_as().unwrap(),
-            _ => panic!("Wrong variant type"),
+        assert_eq!(
+            get(&type_tree, &id, &evt, "Vec").as_ref(),
+            &Variant::from(vec![1i64, 2i64, 3i64])
+        );
+        assert_eq!(
+            get(&type_tree, &id, &evt, "Optvec").as_ref(),
+            &Variant::from(vec![3i32, 2i32, 1i32])
+        );
+        let selected = get(&type_tree, &id, &evt, "Euinfo");
+        let Variant::ExtensionObject(object) = selected.as_ref() else {
+            panic!("Missing admitted engineering-unit body");
         };
+        let euinfo = object
+            .inner_as::<EUInformation>()
+            .expect("typed engineering-unit fixture");
         assert_eq!(euinfo.namespace_uri.as_ref(), "uri:my:namespace");
         assert_eq!(euinfo.unit_id, 15);
         assert_eq!(euinfo.display_name, "Some unit".into());
@@ -409,10 +514,10 @@ mod tests {
     }
 
     #[derive(Event)]
-    #[opcua(identifier = "s=mynestedevent", namespace = "uri:my:namespace")]
+    #[opcua(identifier = "s=mynestedevent", namespace = "uri:my:namespace",nodes=crate)]
     struct NestedEvent {
         base: BasicValueEvent,
-        own_namespace_index: u16,
+
         complex: ComplexEventField,
         sub_complex: SubComplexEventField,
         var: ComplexVariable,
@@ -427,13 +532,16 @@ mod tests {
     #[test]
     fn test_nested_values() {
         let namespaces = namespace_map();
-        let mut evt = NestedEvent::new_event_now(
-            NestedEvent::event_type_id(&namespaces),
+        let mut evt = NestedEvent::new_event(
+            NestedEvent::event_type_id(&namespaces).expect("registered event type fixture"),
             ByteString::from_base64("dGVzdA==").unwrap(),
             "Some message",
             &namespaces,
-        );
-        let id = NestedEvent::event_type_id(&namespaces);
+            opcua_types::DateTime::now(),
+        )
+        .expect("valid event construction fixture");
+        let id = NestedEvent::event_type_id(&namespaces).expect("registered event type fixture");
+        let type_tree = type_tree(&namespaces, &id);
         evt.base.float = 2f32;
         evt.complex.float = 3f32;
         evt.sub_complex.base.float = 4f32;
@@ -446,61 +554,79 @@ mod tests {
         evt.var.value = 20;
 
         // Get field from middle event type
-        assert_eq!(get(&id, &evt, "Float"), Variant::from(2f32));
+        assert_eq!(
+            get(&type_tree, &id, &evt, "Float").as_ref(),
+            &Variant::from(2f32)
+        );
         // Get from grandparent
         assert_eq!(
-            get(&id, &evt, "Message"),
-            Variant::from(LocalizedText::from("Some message"))
+            get(&type_tree, &id, &evt, "Message").as_ref(),
+            &Variant::from(LocalizedText::from("Some message"))
         );
         // Ignored fields should be skipped
-        assert_eq!(get(&id, &evt, "Ignored"), Variant::Empty);
         assert_eq!(
-            get_nested(&id, &evt, &["SubComplex", "Data"]),
-            Variant::Empty
+            get(&type_tree, &id, &evt, "Ignored").as_ref(),
+            &Variant::Empty
+        );
+        assert_eq!(
+            get_nested(&type_tree, &id, &evt, &["SubComplex", "Data"]).as_ref(),
+            &Variant::Empty
         );
         // Get renamed
-        assert_eq!(get(&id, &evt, "Fancy Name"), Variant::from("bar"));
         assert_eq!(
-            get_nested(&id, &evt, &["SubComplex", "gnirtS"]),
-            Variant::from("foo")
+            get(&type_tree, &id, &evt, "Fancy Name").as_ref(),
+            &Variant::from("bar")
+        );
+        assert_eq!(
+            get_nested(&type_tree, &id, &evt, &["SubComplex", "gnirtS"]).as_ref(),
+            &Variant::from("foo")
         );
         // Get complex
         assert_eq!(
-            get_nested(&id, &evt, &["Complex", "Float"]),
-            Variant::from(3f32)
+            get_nested(&type_tree, &id, &evt, &["Complex", "Float"]).as_ref(),
+            &Variant::from(3f32)
         );
         assert_eq!(
-            get_nested(&id, &evt, &["SubComplex", "Float"]),
-            Variant::from(4f32)
+            get_nested(&type_tree, &id, &evt, &["SubComplex", "Float"]).as_ref(),
+            &Variant::from(4f32)
         );
 
         // Get node IDs
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::NodeId,
                 &NumericRange::default(),
                 &["SubComplex".into()],
-            ),
-            Variant::from(NodeId::new(0, 15))
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::from(NodeId::new(0, 15))
         );
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::NodeId,
                 &NumericRange::default(),
                 &["Var".into()],
-            ),
-            Variant::from(NodeId::new(0, 16))
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::from(NodeId::new(0, 16))
         );
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::Value,
                 &NumericRange::default(),
                 &["Var".into()],
-            ),
-            Variant::from(20i32)
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::from(20i32)
         );
 
         let name = QualifiedName::new(1, "Extra1");
@@ -514,42 +640,503 @@ mod tests {
         evt.extra_fields.get_field_mut(&name).unwrap().base.float = 21f32;
 
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::Value,
                 &NumericRange::default(),
                 &[QualifiedName::new(1, "Extra1"), "Float".into()],
-            ),
-            Variant::from(20f32)
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::from(20f32)
         );
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::Value,
                 &NumericRange::default(),
                 &[QualifiedName::new(1, "Extra2"), "Float".into()],
-            ),
-            Variant::from(21f32)
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::from(21f32)
         );
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::Value,
                 &NumericRange::default(),
                 &[QualifiedName::new(1, "Extra3"), "Float".into()],
-            ),
-            Variant::Empty
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::Empty
         );
 
         evt.var.extra.insert_field("Magic".into(), 15);
         assert_eq!(
-            evt.get_field(
+            evt.select_field(
+                &type_tree,
                 &id,
                 AttributeId::Value,
                 &NumericRange::default(),
                 &["Var".into(), "Magic".into()],
-            ),
-            Variant::from(15)
+            )
+            .expect("admitted native event selection")
+            .as_ref(),
+            &Variant::from(15)
         );
+    }
+
+    #[derive(opcua_macros::EventField)]
+    struct NamespaceNested {
+        field: i32,
+    }
+    #[derive(opcua_macros::Event)]
+    #[opcua(identifier="i=3000",nodes=crate)]
+    struct NamespaceParent {
+        base: BaseEventType,
+        shared: i32,
+    }
+    #[derive(opcua_macros::Event)]
+    #[opcua(identifier="i=3001",nodes=crate)]
+    struct NamespaceChild {
+        base: NamespaceParent,
+        shared: i32,
+    }
+    #[test]
+    fn event_namespace_ordinary_field_rejects_foreign_qname(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let namespaces = namespace_map();
+        let id = BasicValueEvent::event_type_id(&namespaces)?;
+        let tree = type_tree(&namespaces, &id);
+        let mut event = BasicValueEvent::new_event(
+            id,
+            ByteString::null(),
+            "test",
+            &namespaces,
+            opcua_types::DateTime::now(),
+        )?;
+        event.int = Some(42);
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &ObjectTypeId::BaseEventType.into(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &[QualifiedName::new(1, "Int")]
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::Empty
+        );
+        Ok(())
+    }
+    #[test]
+    fn event_namespace_nested_field_rejects_foreign_qname() {
+        let field = NamespaceNested { field: 42 };
+        let namespaces = namespace_map();
+        assert_eq!(
+            field
+                .select_value(
+                    &namespaces,
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &[QualifiedName::new(1, "Field")]
+                )
+                .expect("admitted native field selection")
+                .as_ref(),
+            &Variant::Empty
+        );
+    }
+    #[test]
+    fn event_namespace_ancestor_restriction_uses_derived_override() {
+        let namespaces = NamespaceMap::try_default().expect("test namespace root admission");
+        let mut tree = type_tree(&namespaces, &NamespaceParent::event_type_id());
+        tree.add_type_node(
+            &NamespaceChild::event_type_id(),
+            &NamespaceParent::event_type_id(),
+            NodeClass::ObjectType,
+        );
+        let event = NamespaceChild {
+            base: NamespaceParent {
+                base: BaseEventType::new(
+                    NamespaceChild::event_type_id(),
+                    ByteString::null(),
+                    "test",
+                    opcua_types::DateTime::now(),
+                ),
+                shared: 1,
+            },
+            shared: 9,
+        };
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &NamespaceParent::event_type_id(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &["Shared".into()]
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::from(9i32)
+        );
+    }
+    #[derive(Default, Debug, opcua_macros::EventField)]
+    struct ExactNested {
+        #[opcua(rename = "Shared", namespace = "urn:B")]
+        value_b: i32,
+    }
+    #[derive(opcua_macros::Event)]
+    #[opcua(identifier="i=500",namespace="urn:events",nodes=crate)]
+    struct ExactEvent {
+        base: BaseEventType,
+        #[opcua(rename = "Shared", namespace = "urn:A")]
+        a: i32,
+        #[opcua(rename = "Shared", namespace = "urn:B")]
+        b: i32,
+        #[opcua(rename = "Nested", namespace = "urn:A")]
+        nested: ExactNested,
+        optional: Option<ExactNested>,
+        values: Vec<i32>,
+        #[opcua(placeholder)]
+        first: PlaceholderEventField<i32>,
+        #[opcua(placeholder)]
+        second: PlaceholderEventField<i32>,
+    }
+    fn exact_map(order: &[&str]) -> Result<NamespaceMap, Box<dyn std::error::Error>> {
+        let mut map = NamespaceMap::try_default().expect("test namespace root admission");
+        for uri in order {
+            map.add_namespace(uri)?;
+        }
+        Ok(map)
+    }
+    fn exact_event(map: &NamespaceMap) -> Result<ExactEvent, Box<dyn std::error::Error>> {
+        let mut event = ExactEvent::new_event(
+            ExactEvent::event_type_id(map)?,
+            ByteString::from(vec![1u8]),
+            "event",
+            map,
+            opcua_types::DateTime::now(),
+        )?;
+        event.a = 10;
+        event.b = 20;
+        event.nested.value_b = 30;
+        event.optional = Some(ExactNested { value_b: 40 });
+        event.values = vec![1, 2, 3];
+        Ok(event)
+    }
+    fn index(map: &NamespaceMap, uri: &str) -> u16 {
+        map.get_index(uri).expect("declared namespace fixture")
+    }
+    #[test]
+    fn exact_uri_field_and_nested_selection_follow_original_index_order(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for order in [
+            ["urn:events", "urn:A", "urn:B"],
+            ["urn:B", "urn:events", "urn:A"],
+        ] {
+            let map = exact_map(&order)?;
+            let mut event = exact_event(&map)?;
+            let tree = type_tree(&map, event.event_type_id());
+            let read = |path: &[QualifiedName]| {
+                event
+                    .select_field(
+                        &tree,
+                        &ObjectTypeId::BaseEventType.into(),
+                        AttributeId::Value,
+                        &NumericRange::default(),
+                        path,
+                    )
+                    .expect("admitted native event selection")
+            };
+            assert_eq!(
+                read(&[QualifiedName::new(index(&map, "urn:A"), "Shared")]).as_ref(),
+                &Variant::from(10i32)
+            );
+            assert_eq!(
+                read(&[QualifiedName::new(index(&map, "urn:B"), "Shared")]).as_ref(),
+                &Variant::from(20i32)
+            );
+            assert_eq!(read(&["Shared".into()]).as_ref(), &Variant::Empty);
+            assert_eq!(
+                read(&[
+                    QualifiedName::new(index(&map, "urn:A"), "Nested"),
+                    QualifiedName::new(index(&map, "urn:B"), "Shared")
+                ])
+                .as_ref(),
+                &Variant::from(30i32)
+            );
+            assert_eq!(
+                read(&[
+                    QualifiedName::new(index(&map, "urn:A"), "Nested"),
+                    QualifiedName::new(index(&map, "urn:A"), "Shared")
+                ])
+                .as_ref(),
+                &Variant::Empty
+            );
+            assert_eq!(
+                read(&[
+                    "Optional".into(),
+                    QualifiedName::new(index(&map, "urn:B"), "Shared")
+                ])
+                .as_ref(),
+                &Variant::from(40i32)
+            );
+            let range = "1:2".parse::<NumericRange>()?;
+            assert_eq!(
+                event
+                    .select_field(
+                        &tree,
+                        &ObjectTypeId::BaseEventType.into(),
+                        AttributeId::Value,
+                        &range,
+                        &["Values".into()]
+                    )
+                    .expect("admitted native event selection")
+                    .as_ref(),
+                &Variant::from(vec![2i32, 3])
+            );
+            event.optional = None;
+            assert_eq!(
+                event
+                    .select_field(
+                        &tree,
+                        &ObjectTypeId::BaseEventType.into(),
+                        AttributeId::Value,
+                        &NumericRange::default(),
+                        &[
+                            "Optional".into(),
+                            QualifiedName::new(index(&map, "urn:B"), "Shared")
+                        ]
+                    )
+                    .expect("admitted native event selection")
+                    .as_ref(),
+                &Variant::Empty
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn unknown_uri_cannot_fall_back_to_zero_and_constructor_errors_are_typed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let map = exact_map(&["urn:events"])?;
+        let event = exact_event(&map)?;
+        let tree = type_tree(&map, event.event_type_id());
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &ObjectTypeId::BaseEventType.into(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &["Shared".into()]
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::Empty
+        );
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &ObjectTypeId::BaseEventType.into(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &[QualifiedName::new(12, "Shared")]
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::Empty
+        );
+        let empty = NamespaceMap::try_default().expect("test namespace root admission");
+        assert_eq!(
+            ExactEvent::event_type_id(&empty)
+                .err()
+                .ok_or("unknown URI accepted")?
+                .status(),
+            StatusCode::BadNodeIdUnknown
+        );
+        assert_eq!(
+            ExactEvent::new_event(
+                NodeId::new(0, 500),
+                ByteString::null(),
+                "event",
+                &empty,
+                opcua_types::DateTime::now()
+            )
+            .err()
+            .ok_or("unknown constructor URI accepted")?
+            .status(),
+            StatusCode::BadNodeIdUnknown
+        );
+        Ok(())
+    }
+    #[test]
+    fn placeholder_keys_are_qualified_and_ambiguous_local_fields_return_null(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let map = exact_map(&["urn:events", "urn:A", "urn:B"])?;
+        let mut event = exact_event(&map)?;
+        let tree = type_tree(&map, event.event_type_id());
+        let a = QualifiedName::new(index(&map, "urn:A"), "Dynamic");
+        let b = QualifiedName::new(index(&map, "urn:B"), "Dynamic");
+        event.first.insert_field(a.clone(), 15);
+        event.second.insert_field(b.clone(), 25);
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &ObjectTypeId::BaseEventType.into(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    std::slice::from_ref(&a)
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::from(15i32)
+        );
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &ObjectTypeId::BaseEventType.into(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &[b]
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::from(25i32)
+        );
+        event.second.insert_field(a.clone(), 99);
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &ObjectTypeId::BaseEventType.into(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &[a]
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::Empty
+        );
+        let invalid = QualifiedName::new(index(&map, "urn:A"), "");
+        event.first.insert_field(invalid.clone(), 1);
+        assert_eq!(
+            event
+                .select_field(
+                    &tree,
+                    &ObjectTypeId::BaseEventType.into(),
+                    AttributeId::Value,
+                    &NumericRange::default(),
+                    &[invalid]
+                )
+                .expect("admitted native event selection")
+                .as_ref(),
+            &Variant::Empty
+        );
+        Ok(())
+    }
+    #[derive(opcua_macros::Event)]
+    #[opcua(identifier="g=09087e75-8e5e-499b-954f-f2a9603db28a",nodes=crate)]
+    struct GuidIdentityEvent {
+        base: BaseEventType,
+    }
+    #[derive(opcua_macros::Event)]
+    #[opcua(identifier="b=AQID",nodes=crate)]
+    struct OpaqueIdentityEvent {
+        base: BaseEventType,
+    }
+    #[test]
+    fn actual_guid_and_opaque_metadata_constructors_preserve_the_identifier_kind() {
+        assert!(GuidIdentityEvent::event_type_id().is_guid());
+        let opaque = OpaqueIdentityEvent::event_type_id();
+        assert!(opaque.is_byte_string());
+        assert_eq!(opaque, NodeId::new(0, ByteString::from(&[1u8, 2, 3][..])));
+    }
+    #[test]
+    fn where_and_select_share_the_original_namespace_table_and_unknown_events_are_not_published(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let map = exact_map(&["urn:B", "urn:events", "urn:A"])?;
+        let event = exact_event(&map)?;
+        let tree = type_tree(&map, event.event_type_id());
+        let encoding = context(&tree);
+        let selector = |namespace| opcua_types::SimpleAttributeOperand {
+            type_definition_id: ObjectTypeId::BaseEventType.into(),
+            browse_path: Some(vec![QualifiedName::new(namespace, "Shared")]),
+            attribute_id: AttributeId::Value as u32,
+            index_range: UAString::null(),
+        };
+        let a = selector(index(&map, "urn:A"));
+        let b = selector(index(&map, "urn:B"));
+        let build = |condition: opcua_types::SimpleAttributeOperand| {
+            let operand = attribute(&tree, condition);
+            let literal = literal(&tree, 10i32);
+            let raw = opcua_types::EventFilter {
+                select_clauses: Some(vec![a.clone(), b.clone()]),
+                where_clause: opcua_types::ContentFilter {
+                    elements: Some(vec![opcua_types::ContentFilterElement {
+                        filter_operator: opcua_types::FilterOperator::Equals,
+                        filter_operands: Some(vec![(&operand).into(), (&literal).into()]),
+                    }]),
+                },
+            };
+            crate::events::validation::ParsedEventFilter::new(body(&tree, raw), &tree)
+                .expect("admitted original event filter body")
+                .1
+                .expect("valid raw namespace event filter fixture")
+        };
+        let selected = build(a.clone())
+            .evaluate(&event, 77, &tree, &encoding.context())
+            .expect("admitted original namespace evaluation")
+            .ok_or("valid exact namespace condition rejected")?;
+        assert_eq!(selected.client_handle, 77);
+        assert_eq!(
+            selected.event_fields,
+            Some(vec![Variant::from(10i32), Variant::from(20i32)])
+        );
+        assert!(build(selector(0))
+            .evaluate(&event, 77, &tree, &encoding.context())
+            .expect("admitted original namespace evaluation")
+            .is_none());
+        let unknown = BaseEventType::new(
+            NodeId::new(99, 500),
+            ByteString::from(vec![1u8]),
+            "event",
+            opcua_types::DateTime::now(),
+        );
+        assert!(build(selector(0))
+            .evaluate(&unknown, 77, &tree, &encoding.context())
+            .expect("admitted original namespace evaluation")
+            .is_none());
+        Ok(())
+    }
+    #[test]
+    fn cyclic_runtime_type_graph_terminates_without_an_extra_visited_allocation() {
+        let map = NamespaceMap::try_default().expect("test namespace root admission");
+        let mut tree = type_tree(&map, &NodeId::new(0, 3000));
+        tree.add_type_node(
+            &NodeId::new(0, 3000),
+            &NodeId::new(0, 3001),
+            NodeClass::ObjectType,
+        );
+        tree.add_type_node(
+            &NodeId::new(0, 3001),
+            &NodeId::new(0, 3000),
+            NodeClass::ObjectType,
+        );
+        assert!(!crate::TypeTree::is_subtype_of(
+            &tree,
+            &NodeId::new(0, 3000),
+            &NodeId::new(0, 9999)
+        ));
     }
 }

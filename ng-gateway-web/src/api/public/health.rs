@@ -8,7 +8,11 @@ use actix_web::{web, HttpResponse};
 
 /// Configure health check routes.
 pub fn configure_health_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("/health", web::get().to(health));
+    cfg.service(
+        web::resource("/health")
+            .wrap(actix_web::middleware::Compress::default())
+            .route(web::get().to(health)),
+    );
 }
 
 /// Simple health check handler.

@@ -1,9 +1,13 @@
 //! System-level metrics updated at scrape time.
 
+use chrono::Utc;
 #[cfg(target_os = "macos")]
 use libc;
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::core::metrics::SystemInfoSnapshot;
+use ng_gateway_models::{
+    core::metrics::SystemInfoSnapshot,
+    domain::resource_quota::{ProcessRssObservation, QuotaAmount},
+};
 use prometheus::{Gauge, IntCounter, Registry};
 #[cfg(target_os = "macos")]
 use std::{ffi::CString, mem, sync::Mutex};
@@ -36,6 +40,7 @@ pub(crate) struct SystemMetrics {
     disk_usage_ratio: Gauge,
     process_cpu_usage_ratio: Gauge,
     process_memory_rss_bytes: Gauge,
+    process_rss: parking_lot::Mutex<Option<ProcessRssObservation>>,
     network_bytes_sent_total: IntCounter,
     network_bytes_received_total: IntCounter,
 }
@@ -74,6 +79,7 @@ impl SystemMetrics {
                 "process_memory_rss_bytes",
                 "Gateway process memory RSS in bytes (best-effort).",
             )?,
+            process_rss: parking_lot::Mutex::new(None),
             network_bytes_sent_total: register_int_counter(
                 registry,
                 "network_bytes_sent_total",
@@ -113,19 +119,7 @@ impl SystemMetrics {
             self.disk_usage_ratio.set(ratio);
         }
 
-        // Process metrics (best-effort; sysinfo APIs vary by platform).
-        if let Ok(pid) = get_current_pid() {
-            state
-                .sys
-                .refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-            if let Some(proc_) = state.sys.process(pid) {
-                // sysinfo returns percentage in [0,100] for process cpu_usage.
-                self.process_cpu_usage_ratio
-                    .set((proc_.cpu_usage() as f64) / 100.0);
-                // sysinfo process memory is reported in bytes.
-                self.process_memory_rss_bytes.set(proc_.memory() as f64);
-            }
-        }
+        self.refresh_process_metrics(&mut state);
 
         // Network bytes counters (best-effort).
         Self::update_network_counters(
@@ -226,21 +220,37 @@ impl SystemMetrics {
             }
         };
 
-        if let Ok(pid) = get_current_pid() {
-            state
-                .sys
-                .refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-            if let Some(proc_) = state.sys.process(pid) {
-                // Keep Prometheus gauge in sync with snapshot reads.
-                self.process_cpu_usage_ratio
-                    .set((proc_.cpu_usage() as f64) / 100.0);
-                let bytes = proc_.memory();
-                self.process_memory_rss_bytes.set(bytes as f64);
-                return bytes;
-            }
-        }
+        self.refresh_process_metrics(&mut state)
+            .map_or(0, |sample| sample.bytes.0)
+    }
 
-        0
+    /// Read the last sampled RSS without acquiring the system probe lock.
+    pub(crate) fn process_rss_observation(&self) -> Option<ProcessRssObservation> {
+        *self.process_rss.lock()
+    }
+
+    fn refresh_process_metrics(&self, state: &mut SystemState) -> Option<ProcessRssObservation> {
+        let reading = (|| {
+            let pid = get_current_pid().ok()?;
+            if state
+                .sys
+                .refresh_processes(ProcessesToUpdate::Some(&[pid]), true)
+                == 0
+            {
+                return None;
+            }
+            let process = state.sys.process(pid)?;
+            self.process_cpu_usage_ratio
+                .set(f64::from(process.cpu_usage()) / 100.0);
+            let bytes = process.memory();
+            self.process_memory_rss_bytes.set(bytes as f64);
+            (bytes > 0).then(|| ProcessRssObservation {
+                bytes: QuotaAmount(bytes),
+                sampled_at: Utc::now(),
+            })
+        })();
+        *self.process_rss.lock() = reading;
+        reading
     }
 
     /// Snapshot network bytes counters (best-effort).
@@ -398,4 +408,31 @@ fn disk_total_used_bytes_macos() -> Option<(u64, u64)> {
     let available = bavail.saturating_mul(bsize);
     let used = total.saturating_sub(available);
     Some((total, used))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resident_memory_becomes_available_only_after_the_original_process_probe() -> NGResult<()> {
+        let registry = Registry::new();
+        let metrics = SystemMetrics::new(&registry)?;
+        assert!(metrics.process_rss_observation().is_none());
+
+        let legacy_read = metrics.snapshot_process_rss_bytes();
+        let observed = metrics.process_rss_observation().ok_or_else(|| {
+            NGError::InvalidStateError("The local process RSS probe did not return data".into())
+        })?;
+        assert!(observed.bytes.0 > 0);
+        assert_eq!(observed.bytes.0, legacy_read);
+        assert_eq!(metrics.process_memory_rss_bytes.get(), legacy_read as f64);
+        assert_eq!(
+            metrics
+                .process_rss_observation()
+                .map(|sample| sample.sampled_at),
+            Some(observed.sampled_at)
+        );
+        Ok(())
+    }
 }

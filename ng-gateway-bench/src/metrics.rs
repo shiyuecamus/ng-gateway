@@ -133,7 +133,7 @@ pub async fn sample_for(duration: Duration, interval: Duration) -> anyhow::Resul
 fn total_net_bytes(networks: &Networks) -> (u64, u64) {
     let mut rx: u64 = 0;
     let mut tx: u64 = 0;
-    for (_name, data) in networks.iter() {
+    for data in networks.values() {
         rx = rx.saturating_add(data.received());
         tx = tx.saturating_add(data.transmitted());
     }

@@ -1,7 +1,14 @@
 //! Real files, SQLite and signed tokens exercise one authority across its lifetimes.
 use super::*;
 use ng_gateway_models::constants::SYSTEM_ADMIN_ROLE_CODE;
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
+use ng_gateway_runtime::admission::native::NativeJoinScope;
+use sea_orm::{
+    sqlx::{
+        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+        ConnectOptions,
+    },
+    ConnectionTrait, DatabaseBackend, SqlxSqliteConnector, Statement,
+};
 use std::error::Error;
 use tempfile::TempDir;
 
@@ -10,6 +17,7 @@ pub(crate) struct Fixture {
     settings: Settings,
     pub(crate) db: DatabaseConnection,
     pub(crate) service: Arc<AuthenticationService>,
+    pub(crate) original_runtime: ByteBudget,
 }
 impl Fixture {
     pub(crate) async fn new() -> Result<Self, Box<dyn Error>> {
@@ -18,24 +26,57 @@ impl Fixture {
         let config = directory.path().join("gateway.toml");
         std::fs::write(&config, format!("[db.sqlite]\npath = {:?}\n[web.authentication]\nrequest_timeout_ms = 15000\nlogin_account_burst = 32\n", path.to_string_lossy()))?;
         let settings = Settings::new(config.to_string_lossy().into_owned())?;
-        let mut options = ConnectOptions::new(format!("sqlite:{}?mode=rwc", path.display()));
-        options.max_connections(1).sqlx_logging(false);
-        let db = Database::connect(options).await?;
+        let original_runtime = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let native = NativeJoinScope::new(&Handle::current(), &original_runtime, 1)?;
+        let options = format!("sqlite:{}?mode=rwc", path.display())
+            .parse::<SqliteConnectOptions>()?
+            .disable_statement_logging()
+            .admitted_on(&native);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
         ng_gateway_storage::boot::initialize(&db).await?;
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE user SET username='operator',password=? WHERE id=1",
             [bcrypt::hash("system_admin", 4)?.into()],
         ))
         .await?;
-        let service = AuthenticationService::new(db.clone(), &settings, Handle::current()).await?;
+        let service = AuthenticationService::new(
+            db.clone(),
+            &settings,
+            Handle::current(),
+            original_runtime.clone(),
+        )
+        .await?;
         Ok(Self {
             directory,
             settings,
             db,
             service,
+            original_runtime,
         })
     }
+    fn admit_control(
+        &self,
+    ) -> ng_gateway_error::NGResult<crate::control::admission::ControlAdmission> {
+        crate::control::ControlCoordinator::new(
+            self.db.clone(),
+            self.settings.general.control.clone(),
+            self.original_runtime.clone(),
+        )?
+        .admit()
+    }
+
     fn bootstrap_password(&self) -> Result<String, Box<dyn Error>> {
         if !self.directory.path().join("authority.db").is_file() {
             return Err("authentication fixture database disappeared".into());
@@ -47,9 +88,9 @@ impl Fixture {
             .ok_or("missing bootstrap password")?
             .into())
     }
-    async fn login(&self, password: &str) -> Result<LoginResponse, AuthError> {
+    async fn login_fixture(&self, password: &str) -> Result<LoginResponse, AuthError> {
         self.service
-            .login(LoginRequest {
+            .login_fixture(LoginRequest {
                 request_id: Uuid::new_v4(),
                 username: Some("operator".into()),
                 password: Some(password.into()),
@@ -58,18 +99,91 @@ impl Fixture {
     }
     pub(crate) async fn ready(&self) -> Result<AuthenticatedPrincipal, Box<dyn Error>> {
         let password = self.bootstrap_password()?;
-        let response = self.login(&password).await?;
+        let response = self.login_fixture(&password).await?;
         assert!(response.must_change_password);
         let principal = self.service.authenticate(&response.token).await?;
         self.service
-            .change_password(&principal, password, "Changed private password 456".into())
+            .change_password_fixture(&principal, password, "Changed private password 456".into())
             .await?;
         assert!(self.service.authenticate(&response.token).await.is_err());
-        let response = self.login("Changed private password 456").await?;
+        let response = self.login_fixture("Changed private password 456").await?;
         assert!(!response.must_change_password);
         assert!(self.service.control_ready());
         Ok(self.service.authenticate(&response.token).await?)
     }
+}
+
+#[tokio::test]
+async fn original_auth_slots_count_real_admission_and_timed_crypto_waits(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    fixture.ready().await?;
+    let initial = fixture.service.quota_snapshot();
+    assert_eq!(initial.requests.used.0, 0);
+    assert!(initial.crypto.peak.0 >= 1);
+    assert_eq!(initial.crypto.used.0, 0);
+
+    let pending = fixture.settings.web.authentication.max_pending;
+    let registered = Arc::new(tokio::sync::Barrier::new(pending + 1));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut observers = Vec::with_capacity(pending);
+    for _ in 0..pending {
+        let service = Arc::clone(&fixture.service);
+        let registered = Arc::clone(&registered);
+        let release = Arc::clone(&release);
+        observers.push(tokio::spawn(async move {
+            service
+                .owned(async move {
+                    registered.wait().await;
+                    let permit = release.acquire().await.map_err(|_| unavailable())?;
+                    drop(permit);
+                    Ok(())
+                })
+                .await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), registered.wait()).await?;
+    assert!(matches!(
+        fixture.service.owned(async { Ok(()) }).await,
+        Err(AuthError::Capacity)
+    ));
+    let pressured = fixture.service.quota_snapshot();
+    assert_eq!(
+        (pressured.requests.used, pressured.requests.peak),
+        (pressured.requests.limit, pressured.requests.limit)
+    );
+    assert_eq!(pressured.refused_requests.0, 1);
+    release.add_permits(pending);
+    for observer in observers {
+        observer.await??;
+    }
+    assert_eq!(fixture.service.quota_snapshot().requests.used.0, 0);
+
+    let mut native = Vec::new();
+    for _ in 0..fixture.settings.web.authentication.max_crypto_workers {
+        native.push(
+            fixture
+                .service
+                .crypto_slot(Instant::now() + Duration::from_secs(1))
+                .await?,
+        );
+    }
+    let overloaded = fixture
+        .service
+        .crypto_slot(Instant::now() + Duration::from_millis(10))
+        .await;
+    assert!(matches!(overloaded, Err(AuthError::Capacity)));
+    let actual = fixture.service.quota_snapshot();
+    assert_eq!(
+        (actual.crypto.used, actual.crypto.peak),
+        (actual.crypto.limit, actual.crypto.limit)
+    );
+    assert_eq!(actual.refused_crypto_waits.0, 1);
+    drop(native);
+    assert_eq!(fixture.service.quota_snapshot().crypto.used.0, 0);
+    fixture.service.stop().await?;
+    fixture.db.close().await?;
+    Ok(())
 }
 
 fn admin_permission() -> Permission {
@@ -82,14 +196,18 @@ async fn bootstrap_logout_and_control_authority_have_distinct_lifetimes(
     let fixture = Fixture::new().await?;
     assert!(!fixture.service.control_ready());
     assert!(matches!(
-        fixture.login("system_admin").await,
+        fixture.login_fixture("system_admin").await,
         Err(AuthError::InvalidCredentials)
     ));
     let principal = fixture.ready().await?;
     let stream = fixture.service.session_lease(&principal).await?;
     let control = fixture
         .service
-        .control_lease(&principal, admin_permission())
+        .control_lease(
+            &principal,
+            admin_permission(),
+            Box::new(fixture.admit_control()?),
+        )
         .await?;
     fixture.service.logout(&principal).await?;
     assert!(stream.cancellation.is_cancelled());
@@ -98,7 +216,7 @@ async fn bootstrap_logout_and_control_authority_have_distinct_lifetimes(
     assert!(fixture.service.session_lease(&principal).await.is_err());
     fixture
         .db
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "DELETE FROM relation WHERE id=1",
         ))
@@ -123,11 +241,15 @@ async fn permission_removal_cancels_registered_control_and_password_change_cance
     let lease = fixture.service.session_lease(&principal).await?;
     let control = fixture
         .service
-        .control_lease(&principal, admin_permission())
+        .control_lease(
+            &principal,
+            admin_permission(),
+            Box::new(fixture.admit_control()?),
+        )
         .await?;
     fixture
         .service
-        .change_password(
+        .change_password_fixture(
             &principal,
             "Changed private password 456".into(),
             "Another private password 789".into(),
@@ -151,16 +273,22 @@ async fn database_failure_cancels_every_live_lease_and_recovery_does_not_resurre
     let fixture = Fixture::new().await?;
     let principal = fixture.ready().await?;
     let a = fixture.service.session_lease(&principal).await?;
-    let second = fixture.login("Changed private password 456").await?;
+    let second = fixture
+        .login_fixture("Changed private password 456")
+        .await?;
     let principal2 = fixture.service.authenticate(&second.token).await?;
     let b = fixture.service.session_lease(&principal2).await?;
     let control = fixture
         .service
-        .control_lease(&principal, admin_permission())
+        .control_lease(
+            &principal,
+            admin_permission(),
+            Box::new(fixture.admit_control()?),
+        )
         .await?;
     fixture
         .db
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "ALTER TABLE auth_policy_state RENAME TO faulted_policy_state",
         ))
@@ -171,7 +299,7 @@ async fn database_failure_cancels_every_live_lease_and_recovery_does_not_resurre
     assert!(!fixture.service.control_ready());
     fixture
         .db
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "ALTER TABLE faulted_policy_state RENAME TO auth_policy_state",
         ))
@@ -192,14 +320,35 @@ async fn revoked_signed_session_stays_revoked_after_database_and_authority_reope
 ) -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new().await?;
     fixture.ready().await?;
-    let login = fixture.login("Changed private password 456").await?;
+    let login = fixture
+        .login_fixture("Changed private password 456")
+        .await?;
     let principal = fixture.service.authenticate(&login.token).await?;
     fixture.service.logout(&principal).await?;
     fixture.service.stop().await?;
     fixture.db.close().await?;
     drop(fixture.service);
-    let db = Database::connect(fixture.settings.db.sqlite.to_url()).await?;
-    let next = AuthenticationService::new(db.clone(), &fixture.settings, Handle::current()).await?;
+    let native = NativeJoinScope::new(&Handle::current(), &fixture.original_runtime, 1)?;
+    let options = fixture
+        .settings
+        .db
+        .sqlite
+        .to_url()
+        .parse::<SqliteConnectOptions>()?
+        .disable_statement_logging()
+        .admitted_on(&native);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+    let next = AuthenticationService::new(
+        db.clone(),
+        &fixture.settings,
+        Handle::current(),
+        fixture.original_runtime.clone(),
+    )
+    .await?;
     assert!(matches!(
         next.authenticate(&login.token).await,
         Err(AuthError::InvalidSession)
@@ -275,20 +424,77 @@ async fn a_second_gateway_cannot_share_installation_authority_while_the_first_ow
 ) -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new().await?;
     assert!(matches!(
-        AuthenticationService::new(fixture.db.clone(), &fixture.settings, Handle::current()).await,
+        AuthenticationService::new(
+            fixture.db.clone(),
+            &fixture.settings,
+            Handle::current(),
+            fixture.original_runtime.clone(),
+        )
+        .await,
         Err(AuthError::Unavailable(_))
     ));
     fixture.service.stop().await?;
     // Authentication stops before native completion; the installation lock still protects it.
-    assert!(
-        AuthenticationService::new(fixture.db.clone(), &fixture.settings, Handle::current())
-            .await
-            .is_err()
-    );
+    assert!(AuthenticationService::new(
+        fixture.db.clone(),
+        &fixture.settings,
+        Handle::current(),
+        fixture.original_runtime.clone(),
+    )
+    .await
+    .is_err());
     drop(fixture.service);
-    let next = AuthenticationService::new(fixture.db.clone(), &fixture.settings, Handle::current())
-        .await?;
+    let next = AuthenticationService::new(
+        fixture.db.clone(),
+        &fixture.settings,
+        Handle::current(),
+        fixture.original_runtime.clone(),
+    )
+    .await?;
     next.stop().await?;
     fixture.db.close().await?;
     Ok(())
+}
+
+impl AuthenticationService {
+    /// Exercise the production owned-input login through this fixture's original domain.
+    pub(crate) async fn login_fixture(
+        &self,
+        request: LoginRequest,
+    ) -> Result<LoginResponse, AuthError> {
+        let input = crate::request_input_fixture::input(&self.inner.original_runtime, || request)
+            .map_err(|_| AuthError::Capacity)?;
+        AuthenticationAuthority::login(self, input)
+            .await
+            .into_parts()
+            .value
+    }
+    /// Exercise the production identity mutation receiver with retained fixture input.
+    pub(crate) async fn mutate_fixture(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        mutation: IdentityMutation,
+    ) -> Result<(), AuthError> {
+        let input = crate::request_input_fixture::input(&self.inner.original_runtime, || mutation)
+            .map_err(|_| AuthError::Capacity)?;
+        AuthenticationAuthority::mutate(self, principal, input)
+            .await
+            .into_parts()
+            .value
+    }
+    /// Exercise password verification and hashing under the actual owned-input receiver.
+    pub(crate) async fn change_password_fixture(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        old: String,
+        new: String,
+    ) -> Result<(), AuthError> {
+        let input =
+            crate::request_input_fixture::input(&self.inner.original_runtime, || (old, new))
+                .map_err(|_| AuthError::Capacity)?;
+        AuthenticationAuthority::change_password(self, principal, input)
+            .await
+            .into_parts()
+            .value
+    }
 }

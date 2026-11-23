@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock
 
+use opcua_types::extension_object::{body::ExtensionBody, ExtensionObject};
 use opcua_types::{
-    match_extension_object_owned, AnonymousIdentityToken, ExtensionObject, IssuedIdentityToken,
-    UAString, UserNameIdentityToken, X509IdentityToken,
+    AnonymousIdentityToken, IssuedIdentityToken, UserNameIdentityToken, X509IdentityToken,
 };
 
 pub(crate) const POLICY_ID_ANONYMOUS: &str = "anonymous";
@@ -22,35 +22,41 @@ pub(crate) const POLICY_ID_X509: &str = "x509";
 pub enum IdentityToken {
     /// No identity token specified at all.
     None,
+    /// A null wire token retains the specified implicit anonymous semantics without allocation.
+    ImplicitAnonymous,
     /// Identity token for anonymous access.
-    Anonymous(AnonymousIdentityToken),
+    Anonymous(ExtensionBody<AnonymousIdentityToken>),
     /// Identity token for user name and password.
-    UserName(UserNameIdentityToken),
+    UserName(ExtensionBody<UserNameIdentityToken>),
     /// Identity token for X.509 certificate.
-    X509(X509IdentityToken),
+    X509(ExtensionBody<X509IdentityToken>),
     /// Identity token for an issued identity token, i.e. OAuth.
-    IssuedToken(IssuedIdentityToken),
+    IssuedToken(ExtensionBody<IssuedIdentityToken>),
     /// Invalid identity token with some unknown structure.
     Invalid(ExtensionObject),
 }
 
-impl IdentityToken {
-    /// Decode an identity token from an extension object received from the client.
-    /// Returns `Invalid` if decoding failed.
-    pub fn new(o: ExtensionObject) -> Self {
-        if o.is_null() {
-            // Treat as anonymous
-            IdentityToken::Anonymous(AnonymousIdentityToken {
-                policy_id: UAString::from(POLICY_ID_ANONYMOUS),
-            })
-        } else {
-            match_extension_object_owned!(o,
-                v: AnonymousIdentityToken => Self::Anonymous(v),
-                v: UserNameIdentityToken => Self::UserName(v),
-                v: X509IdentityToken => Self::X509(v),
-                v: IssuedIdentityToken => Self::IssuedToken(v),
-                _ => Self::Invalid(o)
-            )
+impl From<ExtensionObject> for IdentityToken {
+    fn from(object: ExtensionObject) -> Self {
+        if object.is_null() {
+            return Self::ImplicitAnonymous;
         }
+        let object = match ExtensionBody::<AnonymousIdentityToken>::try_from(object) {
+            Ok(body) => return Self::Anonymous(body),
+            Err(object) => object,
+        };
+        let object = match ExtensionBody::<UserNameIdentityToken>::try_from(object) {
+            Ok(body) => return Self::UserName(body),
+            Err(object) => object,
+        };
+        let object = match ExtensionBody::<X509IdentityToken>::try_from(object) {
+            Ok(body) => return Self::X509(body),
+            Err(object) => object,
+        };
+        let object = match ExtensionBody::<IssuedIdentityToken>::try_from(object) {
+            Ok(body) => return Self::IssuedToken(body),
+            Err(object) => object,
+        };
+        Self::Invalid(object)
     }
 }

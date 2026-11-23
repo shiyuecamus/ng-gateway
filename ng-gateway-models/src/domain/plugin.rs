@@ -5,9 +5,7 @@ use crate::{
     initializer::SeedableTrait,
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, IntoActiveModel, ModelTrait,
-};
+use sea_orm::{DeriveIntoActiveModel, IntoActiveModel};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -31,9 +29,8 @@ pub struct PluginPageParams {
 }
 
 /// Info view for northward plugin
-#[derive(Debug, Serialize, Deserialize, DerivePartialModel, FromQueryResult)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[sea_orm(entity = "<crate::entities::prelude::PluginModel as ModelTrait>::Entity")]
 pub struct PluginInfo {
     pub id: i32,
     pub name: String,
@@ -89,8 +86,8 @@ impl SeedableTrait for NewPlugin {
     type ActiveModel = ActiveModel;
     type Entity = NorthwardPluginEntity;
 
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+        Ok(self.clone().into_active_model())
     }
 }
 

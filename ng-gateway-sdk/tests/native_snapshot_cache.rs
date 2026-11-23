@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/native_budget.rs"]
+mod native_budget;
+
 #[path = "support/identity_fixture.rs"]
 mod identity_fixture;
 
@@ -82,12 +85,16 @@ fn stale_snapshot_cleanup_never_removes_another_live_process_lease() -> TestResu
 async fn snapshot_cache_child() -> TestResult {
     let source =
         std::env::var_os("NG_TEST_NATIVE_CACHE_SOURCE").ok_or("test source was not provided")?;
-    let images = NativeImageRegistry::process(NativeImageLimits {
-        max_images: 1,
-        max_total_bytes: 64 * 1024 * 1024,
-        max_image_bytes: 64 * 1024 * 1024,
-        max_concurrent_loads: 1,
-    })?;
+    let images = NativeImageRegistry::process(
+        NativeImageLimits {
+            max_images: 1,
+            max_total_bytes: 64 * 1024 * 1024,
+            max_image_bytes: 64 * 1024 * 1024,
+            max_concurrent_loads: 1,
+        },
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     images
         .with_image(Path::new(&source), None, |_| Ok(()))
         .await?;

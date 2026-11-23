@@ -4,7 +4,7 @@
 
 //! Certain aliases for OPC-UA data types.
 
-use crate::{date_time::DateTime, ByteString, NodeId, UAString};
+use crate::{date_time::DateTime, ByteString, UAString};
 
 /// This primitive data type is a UInt32 that is used as an identifier, such as a handle.
 /// All values, except for 0, are valid. IntegerId = 288,
@@ -41,6 +41,3 @@ pub type VersionTime = u32;
 
 /// OPC-UA application instance certificate, alias for ByteString.
 pub type ApplicationInstanceCertificate = ByteString;
-
-/// OPC-UA SessionAuthenticationToken, alias for NodeId.
-pub type SessionAuthenticationToken = NodeId;

@@ -1,3 +1,6 @@
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_core::comms::url::EndpointUrl;
+use opcua_types::admission::{shared::SharedDecoded, DecodeScope, Decoded};
 use std::{net::SocketAddr, sync::Arc};
 
 use crate::transport::{
@@ -6,7 +9,8 @@ use crate::transport::{
     StreamConnector, StreamTransport,
 };
 
-use super::{connect::Connector, core::OutgoingMessage};
+use super::connect::Connector;
+use opcua_core::comms::frame_reader::FrameReader;
 use opcua_core::comms::{
     tcp_codec::{FrameSizeLimit, TcpCodec},
     url::{hostname_port_from_url, is_opc_ua_binary_url},
@@ -16,7 +20,6 @@ use tokio::{
     io::{ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
 };
-use tokio_util::codec::FramedRead;
 use tracing::{debug, error, warn};
 
 /// Type alias for a stream transport over TCP streams.
@@ -41,15 +44,15 @@ pub struct TransportConfiguration {
 }
 /// Connector for `opc.tcp` transport.
 pub struct TcpConnector {
-    endpoint_url: String,
+    endpoint_url: EndpointUrl,
 }
 
 impl TcpConnector {
     /// Create a new `TcpConnector` with the given endpoint URL.
-    pub fn new(endpoint_url: &str) -> Result<Self, Error> {
+    pub fn new(endpoint_url: &str, scope: DecodeScope) -> Result<Self, Error> {
         if is_opc_ua_binary_url(endpoint_url) {
             Ok(Self {
-                endpoint_url: endpoint_url.to_string(),
+                endpoint_url: EndpointUrl::new(endpoint_url, scope)?,
             })
         } else {
             Err(Error::new(
@@ -60,12 +63,13 @@ impl TcpConnector {
     }
 
     async fn connect_tcp(
-        endpoint_url: String,
-        decoding_options: DecodingOptions,
+        endpoint_url: EndpointUrl,
+        decoding_options: DecodingOptions<'static>,
         frame_limit: FrameSizeLimit,
+        budget: ByteBudget,
     ) -> Result<StreamConnection<ReadHalf<TcpStream>, WriteHalf<TcpStream>>, Error> {
         let (host, port) = hostname_port_from_url(
-            &endpoint_url,
+            endpoint_url.as_ref(),
             opcua_core::constants::DEFAULT_OPC_UA_SERVER_PORT,
         )
         .map_err(|e| Error::new(e, "Failed to resolve URL to hostname and port"))?;
@@ -112,10 +116,22 @@ impl TcpConnector {
 
         let (reader, writer) = tokio::io::split(socket);
         Ok(StreamConnection::new(
-            FramedRead::new(reader, TcpCodec::new(decoding_options, frame_limit)),
+            FrameReader::new(reader, TcpCodec::new(decoding_options, frame_limit, budget)),
             writer,
             endpoint_url,
         ))
+    }
+}
+
+impl TryFrom<SharedDecoded<EndpointDescription>> for TcpConnector {
+    type Error = Error;
+    fn try_from(endpoint: SharedDecoded<EndpointDescription>) -> Result<Self, Error> {
+        if !is_opc_ua_binary_url(endpoint.endpoint_url.as_ref()) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
+        Ok(Self {
+            endpoint_url: EndpointUrl::from(endpoint),
+        })
     }
 }
 
@@ -125,15 +141,18 @@ impl Connector for TcpConnector {
     async fn connect(
         &self,
         channel: Arc<SecureChannelState>,
-        outgoing_recv: tokio::sync::mpsc::Receiver<OutgoingMessage>,
+        outgoing_recv: crate::transport::admission::RequestRecv,
         config: TransportConfiguration,
-    ) -> Result<TcpTransport, StatusCode> {
+    ) -> Result<TcpTransport, Error> {
         let inner = StreamConnector::new(Self::connect_tcp, self.endpoint_url.clone());
         inner.connect(channel, outgoing_recv, config).await
     }
 
-    fn default_endpoint(&self) -> opcua_types::EndpointDescription {
-        opcua_types::EndpointDescription::from(self.endpoint_url.as_str())
+    fn default_endpoint(&self, budget: &ByteBudget) -> Result<Decoded<EndpointDescription>, Error> {
+        if !self.endpoint_url.is_admitted_by(budget) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
+        EndpointDescription::unsecured(self.endpoint_url.as_ref(), DecodeScope::new(budget))
     }
 }
 
@@ -167,8 +186,8 @@ where
 /// direct connector.
 pub struct ReverseTcpConnector {
     listener: TcpConnectorReceiver,
-    verifier: Arc<dyn ReverseHelloVerifier + Send + Sync>,
-    target_endpoint: EndpointDescription,
+    verifier: Option<Arc<dyn ReverseHelloVerifier + Send + Sync>>,
+    target_endpoint: SharedDecoded<EndpointDescription>,
 }
 
 impl ReverseTcpConnector {
@@ -176,11 +195,11 @@ impl ReverseTcpConnector {
     pub fn new(
         listener: TcpConnectorReceiver,
         verifier: Arc<dyn ReverseHelloVerifier + Send + Sync>,
-        target_endpoint: EndpointDescription,
+        target_endpoint: SharedDecoded<EndpointDescription>,
     ) -> Self {
         Self {
             listener,
-            verifier,
+            verifier: Some(verifier),
             target_endpoint,
         }
     }
@@ -188,12 +207,12 @@ impl ReverseTcpConnector {
     /// Create a new `ReverseTcpConnector` with the given listener and verifier.
     pub fn new_listener(
         listener: tokio::net::TcpListener,
-        verifier: impl ReverseHelloVerifier + Send + Sync + 'static,
-        target_endpoint: EndpointDescription,
+        verifier: Arc<dyn ReverseHelloVerifier + Send + Sync>,
+        target_endpoint: SharedDecoded<EndpointDescription>,
     ) -> Self {
         Self {
             listener: TcpConnectorReceiver::Listener(Arc::new(listener)),
-            verifier: Arc::new(verifier),
+            verifier: Some(verifier),
             target_endpoint,
         }
     }
@@ -204,12 +223,12 @@ impl ReverseTcpConnector {
     /// The provided endpoint is the expected endpoint for the
     pub fn new_address(
         address: SocketAddr,
-        verifier: impl ReverseHelloVerifier + Send + Sync + 'static,
-        target_endpoint: EndpointDescription,
+        verifier: Arc<dyn ReverseHelloVerifier + Send + Sync>,
+        target_endpoint: SharedDecoded<EndpointDescription>,
     ) -> Self {
         Self {
             listener: TcpConnectorReceiver::Address(address),
-            verifier: Arc::new(verifier),
+            verifier: Some(verifier),
             target_endpoint,
         }
     }
@@ -217,23 +236,11 @@ impl ReverseTcpConnector {
     /// Create a new `ReverseConnectionBuilder` with a default verifier that just compares the
     /// endpoint URL with the target endpoint.
     pub fn new_default(
-        target_endpoint: EndpointDescription,
+        target_endpoint: SharedDecoded<EndpointDescription>,
         listener: TcpConnectorReceiver,
     ) -> Self {
-        let ep = target_endpoint.clone();
         Self {
-            verifier: Arc::new(move |endpoint_url: &str, _: &str| {
-                let expected_url = ep.endpoint_url.as_ref().trim_end_matches("/");
-                if expected_url == endpoint_url.trim_end_matches("/") {
-                    Ok(())
-                } else {
-                    warn!(
-                        "Rejected reverse connection to endpoint URL: {}, expected {}",
-                        endpoint_url, expected_url
-                    );
-                    Err(StatusCode::BadTcpEndpointUrlInvalid)
-                }
-            }),
+            verifier: None,
             target_endpoint,
             listener,
         }
@@ -241,10 +248,12 @@ impl ReverseTcpConnector {
 
     async fn reverse_connect_tcp(
         listener: &TcpListener,
-        verifier: &(dyn ReverseHelloVerifier + Send + Sync),
-        endpoint_url: String,
-        decoding_options: DecodingOptions,
+        verifier: Option<&(dyn ReverseHelloVerifier + Send + Sync)>,
+        target_endpoint: &EndpointDescription,
+        endpoint_url: EndpointUrl,
+        decoding_options: DecodingOptions<'static>,
         frame_limit: FrameSizeLimit,
+        budget: ByteBudget,
     ) -> Result<StreamConnection<ReadHalf<TcpStream>, WriteHalf<TcpStream>>, Error> {
         let (stream, addr) = listener.accept().await.map_err(|err| {
             error!(
@@ -263,23 +272,34 @@ impl ReverseTcpConnector {
         debug!("Accepted connection from {} for url {}", addr, endpoint_url);
 
         let (reader, writer) = tokio::io::split(stream);
-        let mut framed_read = FramedRead::new(reader, TcpCodec::new(decoding_options, frame_limit));
+        let mut framed_read =
+            FrameReader::new(reader, TcpCodec::new(decoding_options, frame_limit, budget));
         // Wait for a ReverseHello message from the server
         let reverse_hello = wait_for_reverse_hello(&mut framed_read).await?;
 
-        // Verify the server URI
-        verifier
-            .verify(
-                reverse_hello.endpoint_url.as_ref(),
-                reverse_hello.server_uri.as_ref(),
-            )
-            .map_err(|e| Error::new(e, "Failed to verify URIs in reverse hello message"))?;
+        // Preserve custom acceptance and the exact existing default trailing-slash comparison.
+        if let Some(verifier) = verifier {
+            verifier
+                .verify(
+                    reverse_hello.endpoint_url.as_ref(),
+                    reverse_hello.server_uri.as_ref(),
+                )
+                .map_err(|error| {
+                    Error::new(error, "Failed to verify URIs in reverse hello message")
+                })?;
+        } else {
+            let expected = target_endpoint.endpoint_url.as_ref().trim_end_matches('/');
+            if expected != reverse_hello.endpoint_url.as_ref().trim_end_matches('/') {
+                warn!(
+                    "Rejected reverse connection to endpoint URL: {}, expected {}",
+                    reverse_hello.endpoint_url, expected
+                );
+                return Err(StatusCode::BadTcpEndpointUrlInvalid.into());
+            }
+        }
+        let connected_url = EndpointUrl::from(reverse_hello.map(|message| message.endpoint_url));
 
-        Ok(StreamConnection::new(
-            framed_read,
-            writer,
-            reverse_hello.endpoint_url.to_string(),
-        ))
+        Ok(StreamConnection::new(framed_read, writer, connected_url))
     }
 }
 
@@ -289,54 +309,66 @@ impl Connector for ReverseTcpConnector {
     async fn connect(
         &self,
         channel: Arc<SecureChannelState>,
-        outgoing_recv: tokio::sync::mpsc::Receiver<OutgoingMessage>,
+        outgoing_recv: crate::transport::admission::RequestRecv,
         config: TransportConfiguration,
-    ) -> Result<TcpTransport, StatusCode> {
+    ) -> Result<TcpTransport, Error> {
         match &self.listener {
             TcpConnectorReceiver::Listener(listener) => {
-                let verifier = self.verifier.as_ref();
+                let verifier = self.verifier.as_deref();
                 let inner = StreamConnector::new(
-                    |endpoint_url: String,
-                     decoding_options: DecodingOptions,
-                     frame_limit: FrameSizeLimit| {
+                    |endpoint_url: EndpointUrl,
+                     decoding_options: DecodingOptions<'static>,
+                     frame_limit: FrameSizeLimit,
+                     budget: ByteBudget| {
                         Self::reverse_connect_tcp(
                             listener,
                             verifier,
+                            &self.target_endpoint,
                             endpoint_url,
                             decoding_options,
                             frame_limit,
+                            budget,
                         )
                     },
-                    self.target_endpoint.endpoint_url.to_string(),
+                    EndpointUrl::from(self.target_endpoint.clone()),
                 );
                 inner.connect(channel, outgoing_recv, config).await
             }
             TcpConnectorReceiver::Address(addr) => {
                 let listener = TcpListener::bind(addr).await.map_err(|err| {
                     error!("Could not bind to address {}, {:?}", addr, err);
-                    StatusCode::BadCommunicationError
+                    Error::new(
+                        StatusCode::BadCommunicationError,
+                        format!("Could not bind to address {}, {:?}", addr, err),
+                    )
                 })?;
-                let verifier = self.verifier.as_ref();
+                let verifier = self.verifier.as_deref();
                 let inner = StreamConnector::new(
-                    |endpoint_url: String,
-                     decoding_options: DecodingOptions,
-                     frame_limit: FrameSizeLimit| {
+                    |endpoint_url: EndpointUrl,
+                     decoding_options: DecodingOptions<'static>,
+                     frame_limit: FrameSizeLimit,
+                     budget: ByteBudget| {
                         Self::reverse_connect_tcp(
                             &listener,
                             verifier,
+                            &self.target_endpoint,
                             endpoint_url,
                             decoding_options,
                             frame_limit,
+                            budget,
                         )
                     },
-                    self.target_endpoint.endpoint_url.to_string(),
+                    EndpointUrl::from(self.target_endpoint.clone()),
                 );
                 inner.connect(channel, outgoing_recv, config).await
             }
         }
     }
 
-    fn default_endpoint(&self) -> opcua_types::EndpointDescription {
-        self.target_endpoint.clone()
+    fn default_endpoint(&self, budget: &ByteBudget) -> Result<Decoded<EndpointDescription>, Error> {
+        if !self.target_endpoint.is_admitted_by(budget) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
+        Decoded::cloned(self.target_endpoint.as_ref(), DecodeScope::new(budget))
     }
 }

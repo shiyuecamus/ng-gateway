@@ -86,6 +86,13 @@ impl ModbusChannelConfig {
             ));
         }
         match &self.connection {
+            ModbusConnection::Rtu { port, .. }
+                if port.is_empty() || port.as_bytes().contains(&0) =>
+            {
+                return Err(DriverError::ConfigurationError(
+                    "Modbus RTU port must be nonempty and contain no NUL bytes".into(),
+                ));
+            }
             ModbusConnection::Rtu {
                 parity, stop_bits, ..
             } if (*parity == Parity::None && *stop_bits != StopBits::Two)
@@ -112,6 +119,10 @@ impl ModbusChannelConfig {
                 ))
             }
             _ => {}
+        }
+        if let ModbusConnection::Tcp { host, port } = &self.connection {
+            ng_gateway_sdk::southward::transport::tcp::Endpoint::try_from((host.as_str(), *port))
+                .map_err(DriverError::from)?;
         }
         crate::planner::Limits {
             registers: self.max_batch_registers,

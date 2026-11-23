@@ -45,7 +45,9 @@ fn fixture(name: &str) -> Result<Vec<u8>> {
         .find_map(|line| line.strip_prefix(&format!("{name}=")))
         .ok_or("missing peer fixture")?;
     row.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|hex| Ok(u8::from_str_radix(std::str::from_utf8(hex)?, 16)?))
         .collect()
 }

@@ -1,8 +1,44 @@
 use crate::comms::message_chunk::MessageChunkType;
 
-use super::{Message, MessageType};
+use super::{Message, OutboundMessage};
 use opcua_types::*;
 use std::io::{Read, Write};
+
+/// A typed or decoded response supplies immutable wire content and scalar diagnostic facts.
+/// Server producers encode this before handing work to an asynchronous queue.
+pub trait ServiceResponse: OutboundMessage {
+    /// Operation-independent service result carried by the actual response header.
+    fn service_result(&self) -> StatusCode;
+    /// Stable response kind for diagnostics without formatting its payload.
+    fn response_name(&self) -> &'static str;
+}
+
+macro_rules! response_kind {
+    (OpenSecureChannel) => {
+        MessageChunkType::OpenSecureChannel
+    };
+    (CloseSecureChannel) => {
+        MessageChunkType::CloseSecureChannel
+    };
+    ($other:ident) => {
+        MessageChunkType::Message
+    };
+}
+
+macro_rules! validate_response_domain {
+    (CreateSession, $value:ident, $context:ident) => {
+        if !$value
+            .authentication_token
+            .is_admitted_by($context.allocation_budget())
+        {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Outgoing session credential belongs to another aggregate domain",
+            ));
+        }
+    };
+    ($other:ident, $value:ident, $context:ident) => {};
+}
 
 macro_rules! response_enum {
     ($($name:ident: $value:ident; $enc:ident),*,) => {
@@ -21,6 +57,29 @@ macro_rules! response_enum {
                 }
             }
         )*
+        $(
+            impl OutboundMessage for $value {
+                fn request_handle(&self) -> u32 { self.response_header.request_handle }
+                fn type_id(&self) -> NodeId { ObjectId::$enc.into() }
+                fn message_type(&self) -> MessageChunkType { response_kind!($name) }
+                fn validate_for(&self, context: &ContextOwned) -> EncodingResult<()> {
+                    // The context is intentionally available even for fixed-size response kinds.
+                    let _ = context;
+                    validate_response_domain!($name, self, context);
+                    Ok(())
+                }
+            }
+            impl ServiceResponse for $value {
+                fn service_result(&self) -> StatusCode { self.response_header.service_result }
+                fn response_name(&self) -> &'static str { stringify!($name) }
+            }
+        )*
+
+        impl ServiceResponse for ResponseMessage {
+            fn service_result(&self) -> StatusCode { self.response_header().service_result }
+            fn response_name(&self) -> &'static str { self.type_name() }
+        }
+
         impl BinaryEncodable for ResponseMessage {
             fn byte_len(&self, ctx: &opcua_types::Context<'_>) -> usize {
                 match self {
@@ -51,11 +110,33 @@ macro_rules! response_enum {
             }
         }
 
-        impl Message for ResponseMessage {
+        impl OutboundMessage for ResponseMessage {
             fn request_handle(&self) -> u32 {
                 self.response_header().request_handle
             }
+            fn type_id(&self) -> NodeId {
+                match self {
+                    $( Self::$name(_) => ObjectId::$enc.into(), )*
+                }
+            }
+            fn message_type(&self) -> MessageChunkType {
+                match self {
+                    Self::OpenSecureChannel(_) => MessageChunkType::OpenSecureChannel,
+                    Self::CloseSecureChannel(_) => MessageChunkType::CloseSecureChannel,
+                    _ => MessageChunkType::Message,
+                }
+            }
+            fn validate_for(&self, context: &ContextOwned) -> EncodingResult<()> {
+                if let Self::CreateSession(value) = self {
+                    if !value.authentication_token.is_admitted_by(context.allocation_budget()) {
+                        return Err(Error::new(StatusCode::BadInvalidArgument, "outgoing session credential belongs to another aggregate domain"));
+                    }
+                }
+                Ok(())
+            }
+        }
 
+        impl Message for ResponseMessage {
             fn decode_by_object_id<S: Read>(
                 stream: &mut S,
                 object_id: ObjectId,
@@ -63,6 +144,7 @@ macro_rules! response_enum {
             ) -> EncodingResult<Self> {
                 match object_id {
                     $( ObjectId::$enc => {
+                        ctx.options().admit_array::<$value>(1)?;
                         Ok($value::decode(stream, ctx)?.into())
                     }, )*
                     _ => {
@@ -70,65 +152,49 @@ macro_rules! response_enum {
                     }
                 }
             }
-
-            fn type_id(&self) -> NodeId {
-                match self {
-                    $( Self::$name(v) => v.type_id().into(), )*
-                }
-            }
         }
     };
 }
 
-impl MessageType for ResponseMessage {
-    fn message_type(&self) -> MessageChunkType {
-        match self {
-            Self::OpenSecureChannel(_) => MessageChunkType::OpenSecureChannel,
-            Self::CloseSecureChannel(_) => MessageChunkType::CloseSecureChannel,
-            _ => MessageChunkType::Message,
-        }
-    }
-}
-
 response_enum! {
-    OpenSecureChannel: OpenSecureChannelResponse; OpenSecureChannelResponse_Encoding_DefaultBinary,
-    CloseSecureChannel: CloseSecureChannelResponse; CloseSecureChannelResponse_Encoding_DefaultBinary,
-    GetEndpoints: GetEndpointsResponse; GetEndpointsResponse_Encoding_DefaultBinary,
-    FindServers: FindServersResponse; FindServersResponse_Encoding_DefaultBinary,
-    FindServersOnNetwork: FindServersOnNetworkResponse; FindServersOnNetworkResponse_Encoding_DefaultBinary,
-    RegisterServer: RegisterServerResponse; RegisterServerResponse_Encoding_DefaultBinary,
-    RegisterServer2: RegisterServer2Response; RegisterServer2Response_Encoding_DefaultBinary,
-    CreateSession: CreateSessionResponse; CreateSessionResponse_Encoding_DefaultBinary,
-    CloseSession: CloseSessionResponse; CloseSessionResponse_Encoding_DefaultBinary,
-    Cancel: CancelResponse; CancelResponse_Encoding_DefaultBinary,
-    ActivateSession: ActivateSessionResponse; ActivateSessionResponse_Encoding_DefaultBinary,
-    AddNodes: AddNodesResponse; AddNodesResponse_Encoding_DefaultBinary,
-    AddReferences: AddReferencesResponse; AddReferencesResponse_Encoding_DefaultBinary,
-    DeleteNodes: DeleteNodesResponse; DeleteNodesResponse_Encoding_DefaultBinary,
-    DeleteReferences: DeleteReferencesResponse; DeleteReferencesResponse_Encoding_DefaultBinary,
-    CreateMonitoredItems: CreateMonitoredItemsResponse; CreateMonitoredItemsResponse_Encoding_DefaultBinary,
-    ModifyMonitoredItems: ModifyMonitoredItemsResponse; ModifyMonitoredItemsResponse_Encoding_DefaultBinary,
-    DeleteMonitoredItems: DeleteMonitoredItemsResponse; DeleteMonitoredItemsResponse_Encoding_DefaultBinary,
-    SetMonitoringMode: SetMonitoringModeResponse; SetMonitoringModeResponse_Encoding_DefaultBinary,
-    SetTriggering: SetTriggeringResponse; SetTriggeringResponse_Encoding_DefaultBinary,
-    CreateSubscription: CreateSubscriptionResponse; CreateSubscriptionResponse_Encoding_DefaultBinary,
-    ModifySubscription: ModifySubscriptionResponse; ModifySubscriptionResponse_Encoding_DefaultBinary,
-    DeleteSubscriptions: DeleteSubscriptionsResponse; DeleteSubscriptionsResponse_Encoding_DefaultBinary,
-    TransferSubscriptions: TransferSubscriptionsResponse; TransferSubscriptionsResponse_Encoding_DefaultBinary,
-    SetPublishingMode: SetPublishingModeResponse; SetPublishingModeResponse_Encoding_DefaultBinary,
-    QueryFirst: QueryFirstResponse; QueryFirstResponse_Encoding_DefaultBinary,
-    QueryNext: QueryNextResponse; QueryNextResponse_Encoding_DefaultBinary,
-    Browse: BrowseResponse; BrowseResponse_Encoding_DefaultBinary,
-    BrowseNext: BrowseNextResponse; BrowseNextResponse_Encoding_DefaultBinary,
-    Publish: PublishResponse; PublishResponse_Encoding_DefaultBinary,
-    Republish: RepublishResponse; RepublishResponse_Encoding_DefaultBinary,
-    TranslateBrowsePathsToNodeIds: TranslateBrowsePathsToNodeIdsResponse; TranslateBrowsePathsToNodeIdsResponse_Encoding_DefaultBinary,
-    RegisterNodes: RegisterNodesResponse; RegisterNodesResponse_Encoding_DefaultBinary,
-    UnregisterNodes: UnregisterNodesResponse; UnregisterNodesResponse_Encoding_DefaultBinary,
-    Read: ReadResponse; ReadResponse_Encoding_DefaultBinary,
-    HistoryRead: HistoryReadResponse; HistoryReadResponse_Encoding_DefaultBinary,
-    Write: WriteResponse; WriteResponse_Encoding_DefaultBinary,
-    HistoryUpdate: HistoryUpdateResponse; HistoryUpdateResponse_Encoding_DefaultBinary,
-    Call: CallResponse; CallResponse_Encoding_DefaultBinary,
-    ServiceFault: ServiceFault; ServiceFault_Encoding_DefaultBinary,
+    OpenSecureChannel: OpenSecureChannelResponse; OpenSecureChannelResponseEncodingDefaultBinary,
+    CloseSecureChannel: CloseSecureChannelResponse; CloseSecureChannelResponseEncodingDefaultBinary,
+    GetEndpoints: GetEndpointsResponse; GetEndpointsResponseEncodingDefaultBinary,
+    FindServers: FindServersResponse; FindServersResponseEncodingDefaultBinary,
+    FindServersOnNetwork: FindServersOnNetworkResponse; FindServersOnNetworkResponseEncodingDefaultBinary,
+    RegisterServer: RegisterServerResponse; RegisterServerResponseEncodingDefaultBinary,
+    RegisterServer2: RegisterServer2Response; RegisterServer2ResponseEncodingDefaultBinary,
+    CreateSession: CreateSessionResponse; CreateSessionResponseEncodingDefaultBinary,
+    CloseSession: CloseSessionResponse; CloseSessionResponseEncodingDefaultBinary,
+    Cancel: CancelResponse; CancelResponseEncodingDefaultBinary,
+    ActivateSession: ActivateSessionResponse; ActivateSessionResponseEncodingDefaultBinary,
+    AddNodes: AddNodesResponse; AddNodesResponseEncodingDefaultBinary,
+    AddReferences: AddReferencesResponse; AddReferencesResponseEncodingDefaultBinary,
+    DeleteNodes: DeleteNodesResponse; DeleteNodesResponseEncodingDefaultBinary,
+    DeleteReferences: DeleteReferencesResponse; DeleteReferencesResponseEncodingDefaultBinary,
+    CreateMonitoredItems: CreateMonitoredItemsResponse; CreateMonitoredItemsResponseEncodingDefaultBinary,
+    ModifyMonitoredItems: ModifyMonitoredItemsResponse; ModifyMonitoredItemsResponseEncodingDefaultBinary,
+    DeleteMonitoredItems: DeleteMonitoredItemsResponse; DeleteMonitoredItemsResponseEncodingDefaultBinary,
+    SetMonitoringMode: SetMonitoringModeResponse; SetMonitoringModeResponseEncodingDefaultBinary,
+    SetTriggering: SetTriggeringResponse; SetTriggeringResponseEncodingDefaultBinary,
+    CreateSubscription: CreateSubscriptionResponse; CreateSubscriptionResponseEncodingDefaultBinary,
+    ModifySubscription: ModifySubscriptionResponse; ModifySubscriptionResponseEncodingDefaultBinary,
+    DeleteSubscriptions: DeleteSubscriptionsResponse; DeleteSubscriptionsResponseEncodingDefaultBinary,
+    TransferSubscriptions: TransferSubscriptionsResponse; TransferSubscriptionsResponseEncodingDefaultBinary,
+    SetPublishingMode: SetPublishingModeResponse; SetPublishingModeResponseEncodingDefaultBinary,
+    QueryFirst: QueryFirstResponse; QueryFirstResponseEncodingDefaultBinary,
+    QueryNext: QueryNextResponse; QueryNextResponseEncodingDefaultBinary,
+    Browse: BrowseResponse; BrowseResponseEncodingDefaultBinary,
+    BrowseNext: BrowseNextResponse; BrowseNextResponseEncodingDefaultBinary,
+    Publish: PublishResponse; PublishResponseEncodingDefaultBinary,
+    Republish: RepublishResponse; RepublishResponseEncodingDefaultBinary,
+    TranslateBrowsePathsToNodeIds: TranslateBrowsePathsToNodeIdsResponse; TranslateBrowsePathsToNodeIdsResponseEncodingDefaultBinary,
+    RegisterNodes: RegisterNodesResponse; RegisterNodesResponseEncodingDefaultBinary,
+    UnregisterNodes: UnregisterNodesResponse; UnregisterNodesResponseEncodingDefaultBinary,
+    Read: ReadResponse; ReadResponseEncodingDefaultBinary,
+    HistoryRead: HistoryReadResponse; HistoryReadResponseEncodingDefaultBinary,
+    Write: WriteResponse; WriteResponseEncodingDefaultBinary,
+    HistoryUpdate: HistoryUpdateResponse; HistoryUpdateResponseEncodingDefaultBinary,
+    Call: CallResponse; CallResponseEncodingDefaultBinary,
+    ServiceFault: ServiceFault; ServiceFaultEncodingDefaultBinary,
 }

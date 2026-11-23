@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 
 /// OPC UA Server data-plane handle.
 pub struct OpcuaServerHandle {
+    pub(crate) incarnation: uuid::Uuid,
     pub(crate) config: Arc<OpcuaServerPluginConfig>,
     pub(crate) runtime: Arc<dyn NorthwardRuntimeApi>,
     pub(crate) node_cache: Arc<NodeCache>,
@@ -32,6 +33,7 @@ pub struct OpcuaServerHandle {
 
 impl OpcuaServerHandle {
     pub fn new(
+        incarnation: uuid::Uuid,
         config: Arc<OpcuaServerPluginConfig>,
         runtime: Arc<dyn NorthwardRuntimeApi>,
         node_cache: Arc<NodeCache>,
@@ -40,6 +42,7 @@ impl OpcuaServerHandle {
         write_dispatch: Arc<WriteDispatcher>,
     ) -> Self {
         Self {
+            incarnation,
             config,
             runtime,
             node_cache,
@@ -51,7 +54,11 @@ impl OpcuaServerHandle {
 
     pub(crate) fn schedule_point_nodes(&self, values: &[PointSample]) {
         for pv in values {
-            if self.node_cache.get_node_id(pv.point_id).is_some() {
+            if self
+                .node_cache
+                .binding(self.incarnation, pv.point_id)
+                .is_some()
+            {
                 continue;
             }
             // Best-effort: prefer dropping control-plane work over blocking telemetry hot path.
@@ -115,9 +122,9 @@ impl NorthwardHandle for OpcuaServerHandle {
                 })
                 .await?;
             }
-            NorthwardData::WritePointResponse(response) => {
+            NorthwardData::WritePointResponse(_) => {
                 self.write_dispatch
-                    .on_write_point_response(response.clone())?;
+                    .on_write_point_response(Arc::clone(&request.data))?;
                 completion.complete(Ok(DeliveryConfirmation::AppliedLocally));
             }
             _ => completion.complete(Ok(DeliveryConfirmation::NotApplicable)),

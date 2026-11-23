@@ -5,34 +5,32 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.32
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RegisteredServer {
-    pub server_uri: opcua::types::string::UAString,
-    pub product_uri: opcua::types::string::UAString,
-    pub server_names: Option<Vec<opcua::types::localized_text::LocalizedText>>,
+    pub server_uri: crate::string::UAString,
+    pub product_uri: crate::string::UAString,
+    pub server_names: Option<Vec<crate::localized_text::LocalizedText>>,
     pub server_type: super::enums::ApplicationType,
-    pub gateway_server_uri: opcua::types::string::UAString,
-    pub discovery_urls: Option<Vec<opcua::types::string::UAString>>,
-    pub semaphore_file_path: opcua::types::string::UAString,
+    pub gateway_server_uri: crate::string::UAString,
+    pub discovery_urls: Option<Vec<crate::string::UAString>>,
+    pub semaphore_file_path: crate::string::UAString,
     pub is_online: bool,
 }
-impl opcua::types::MessageInfo for RegisteredServer {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisteredServer_Encoding_DefaultBinary
+impl crate::MessageInfo for RegisteredServer {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisteredServerEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisteredServer_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisteredServerEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisteredServer_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisteredServerEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::RegisteredServer
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::RegisteredServer
     }
 }

@@ -1,18 +1,19 @@
+pub mod read;
+
 use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{PageResult, RoleInfo, RolePageParams},
-    entities::prelude::{
-        Relation, RelationColumn, Role, RoleActiveModel, RoleColumn, RoleModel, User, UserModel,
-    },
-    enums::{
-        common::{EntityType, Status},
-        relation::RelationType,
+    domain::role::RolePageParams,
+    entities::{
+        role::{
+            ActiveModel as RoleActiveModel, Column as RoleColumn, Entity as Role,
+            Model as RoleModel,
+        },
+        user::{Entity as User, Model as UserModel},
     },
 };
 use sea_orm::{
-    prelude::Expr, sea_query::Query, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
-    Order, PaginatorTrait, QueryFilter, QueryOrder, QueryTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
 };
 
 pub struct RoleRepository;
@@ -66,78 +67,40 @@ impl RoleRepository {
         Ok(())
     }
 
-    pub async fn find_all() -> StorageResult<Vec<RoleInfo>> {
-        let db = get_db_connection().await?;
-        Ok(Role::find()
-            .into_partial_model::<RoleInfo>()
-            .all(&db)
-            .await?)
+    /// Capture every complete role row, preserving the original lack of ordering.
+    pub async fn list(
+        receiving: &ng_gateway_runtime::allocation::Shared<
+            ng_gateway_runtime::admission::DataLease,
+        >,
+    ) -> Result<read::RoleSnapshot, read::ReadError> {
+        read::RoleSnapshot::list(get_db_connection().await?, receiving).await
     }
-
-    pub async fn page(params: RolePageParams) -> StorageResult<PageResult<RoleInfo>> {
-        let db = get_db_connection().await?;
-        let query = Role::find()
-            .apply_if(params.name.as_ref(), |q, name| {
-                q.filter(RoleColumn::Name.like(format!("%{name}%")))
-            })
-            .apply_if(params.status, |q, status| {
-                q.filter(RoleColumn::Status.eq(status))
-            })
-            .apply_if(params.code.as_ref(), |q, code| {
-                q.filter(RoleColumn::Code.like(format!("%{code}%")))
-            })
-            .apply_if(params.time_range.start_time, |q, start_time| {
-                q.filter(RoleColumn::CreatedAt.gte(start_time.naive_utc()))
-            })
-            .apply_if(params.time_range.end_time, |q, end_time| {
-                q.filter(RoleColumn::CreatedAt.lte(end_time.naive_utc()))
-            })
-            .order_by(RoleColumn::CreatedAt, Order::Desc);
-        let (page, page_size) = (params.page.page.unwrap(), params.page.page_size.unwrap());
-        let total = query.clone().count(&db).await?;
-        let paginator = query
-            .into_partial_model::<RoleInfo>()
-            .paginate(&db, page_size as u64)
-            .fetch_page((page - 1) as u64)
-            .await?;
-
-        Ok(PageResult {
-            records: paginator,
-            total,
-            pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-            page,
-            page_size,
-        })
+    /// Capture a page with the original inclusive time filters and ordering.
+    pub async fn page(
+        params: RolePageParams,
+        receiving: &ng_gateway_runtime::allocation::Shared<
+            ng_gateway_runtime::admission::DataLease,
+        >,
+    ) -> Result<read::RoleSnapshot, read::ReadError> {
+        read::RoleSnapshot::page(get_db_connection().await?, params, receiving).await
     }
-
-    pub async fn find_user_role_infos(user_id: i32) -> StorageResult<Option<Vec<RoleInfo>>> {
-        let db = get_db_connection().await?;
-        let roles = Role::find()
-            .filter(RoleColumn::Status.eq(Status::Enabled))
-            .filter(
-                RoleColumn::Id.in_subquery(
-                    Query::select()
-                        .column(RelationColumn::ToId)
-                        .and_where(Expr::column(RelationColumn::FromId).eq(user_id))
-                        .and_where(Expr::column(RelationColumn::FromType).eq(EntityType::User))
-                        .and_where(Expr::column(RelationColumn::ToType).eq(EntityType::Role))
-                        .and_where(Expr::column(RelationColumn::Type).eq(RelationType::Contains))
-                        .from(Relation)
-                        .to_owned(),
-                ),
-            )
-            .into_partial_model::<RoleInfo>()
-            .all(&db)
-            .await?;
-        Ok(Some(roles))
+    /// Capture one optional complete role row.
+    pub async fn detail(
+        id: i32,
+        receiving: &ng_gateway_runtime::allocation::Shared<
+            ng_gateway_runtime::admission::DataLease,
+        >,
+    ) -> Result<Option<read::RoleSnapshot>, read::ReadError> {
+        read::RoleSnapshot::detail(get_db_connection().await?, id, receiving).await
     }
-
-    pub async fn find_role_info(id: i32) -> StorageResult<Option<RoleInfo>> {
-        let db = get_db_connection().await?;
-        Ok(Role::find_by_id(id)
-            .into_partial_model::<RoleInfo>()
-            .one(&db)
-            .await?)
+    /// Capture every enabled canonical assignment; empty is still a present list.
+    pub async fn assigned(
+        user_id: i32,
+        receiving: &ng_gateway_runtime::allocation::Shared<
+            ng_gateway_runtime::admission::DataLease,
+        >,
+    ) -> Result<read::RoleSnapshot, read::ReadError> {
+        read::RoleSnapshot::assigned(get_db_connection().await?, user_id, receiving).await
     }
 
     pub async fn find_by_id(id: i32) -> StorageResult<Option<RoleModel>> {

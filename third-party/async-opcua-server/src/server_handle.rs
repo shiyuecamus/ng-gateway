@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use opcua_core::sync::RwLock;
-use opcua_types::{AttributeId, DataValue, LocalizedText, ServerState, VariableId};
+use opcua_types::{AttributeId, DataValue, LocalizedText, VariableId};
 
 use crate::{reverse_connect::ReverseConnectHandle, ServerStatusWrapper};
 
@@ -28,7 +28,8 @@ pub struct ServerHandle {
     session_manager: Arc<RwLock<SessionManager>>,
     type_tree: Arc<RwLock<DefaultTypeTree>>,
     token: CancellationToken,
-    status: Arc<ServerStatusWrapper>,
+    /// Actual admitted status authority; mutations and their errors belong to this owner.
+    pub status: opcua_types::admission::shared::SharedDecoded<ServerStatusWrapper>,
     reverse_connect: ReverseConnectHandle,
 }
 
@@ -41,7 +42,7 @@ impl ServerHandle {
         node_managers: NodeManagers,
         session_manager: Arc<RwLock<SessionManager>>,
         type_tree: Arc<RwLock<DefaultTypeTree>>,
-        status: Arc<ServerStatusWrapper>,
+        status: opcua_types::admission::shared::SharedDecoded<ServerStatusWrapper>,
         token: CancellationToken,
         reverse_connect: ReverseConnectHandle,
     ) -> Self {
@@ -69,17 +70,20 @@ impl ServerHandle {
     }
 
     /// Set the service level, properly notifying subscribed clients of the change.
-    pub fn set_service_level(&self, sl: u8) {
+    pub fn set_service_level(&self, sl: u8) -> opcua_types::EncodingResult<()> {
         self.service_level
             .store(sl, std::sync::atomic::Ordering::Relaxed);
-        self.subscriptions.notify_data_change(
-            [(
-                DataValue::new_now(sl),
-                &VariableId::Server_ServiceLevel.into(),
-                AttributeId::Value,
-            )]
-            .into_iter(),
-        );
+        self.subscriptions
+            .notify_data_change(
+                [(
+                    opcua_types::admission::DecodeScope::new(&self.info.allocation_budget)
+                        .finish(DataValue::new_now(sl)),
+                    &VariableId::ServerServiceLevel.into(),
+                    AttributeId::Value,
+                )]
+                .into_iter(),
+            )?
+            .ensure_success()
     }
 
     /// Get a reference to the node managers on the server.
@@ -95,12 +99,6 @@ impl ServerHandle {
     /// Get a reference to the type tree, containing shared information about types in the server.
     pub fn type_tree(&self) -> &RwLock<DefaultTypeTree> {
         &self.type_tree
-    }
-
-    /// Set the server state. Note that this does not do anything beyond just setting
-    /// the state and notifying clients.
-    pub fn set_server_state(&self, state: ServerState) {
-        self.status.set_state(state);
     }
 
     /// Get the cancellation token.
@@ -120,16 +118,25 @@ impl ServerHandle {
 
     /// Tell the server to stop after `time` has elapsed. This will
     /// update the `SecondsTillShutdown` variable on the server as needed.
-    pub fn shutdown_after(&self, time: Duration, reason: impl Into<LocalizedText>) {
-        let deadline = Instant::now() + time;
-        self.status
-            .schedule_shutdown(reason.into(), Instant::now() + time);
+    pub fn shutdown_after(
+        &self,
+        time: Duration,
+        reason: &LocalizedText,
+    ) -> opcua_types::EncodingResult<()> {
+        let deadline = Instant::now().checked_add(time).ok_or_else(|| {
+            opcua_types::Error::new(
+                opcua_types::StatusCode::BadOutOfRange,
+                "Shutdown deadline overflow",
+            )
+        })?;
+        self.status.schedule_shutdown(reason, deadline)?;
         let token = self.token.clone();
         info!("Shutting down server in {time:?}");
         tokio::task::spawn(async move {
             tokio::time::sleep_until(deadline.into()).await;
             token.cancel();
         });
+        Ok(())
     }
 
     /// Add a reverse connect target to the server.

@@ -193,18 +193,27 @@ pub trait Connector: Send + Sync + 'static {
     /// This method is control-plane only and defaults to a stable "not
     /// supported" error so SDK-supervised components can expose optional
     /// runtime introspection without changing the hot-path data contracts.
+    fn plugin_capabilities() -> &'static [crate::capability::Definition]
+    where
+        Self: Sized,
+    {
+        &[]
+    }
+
+    /// Observe through the original host admission, deadline and cancellation.
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        _request: serde_json::Value,
-    ) -> NorthwardResult<serde_json::Value> {
+        _request: bytes::Bytes,
+        _context: crate::capability::Context,
+    ) -> NorthwardResult<crate::capability::Reply> {
         Err(NorthwardError::CapabilityNotSupported {
             capability_id: capability_id.to_string(),
         })
     }
 
     /// Static driver observations, registered without constructing a live connection.
-    fn driver_capabilities() -> &'static [crate::southward::capability::Definition]
+    fn driver_capabilities() -> &'static [crate::capability::Definition]
     where
         Self: Sized,
     {
@@ -216,8 +225,8 @@ pub trait Connector: Send + Sync + 'static {
         &self,
         capability_id: &str,
         _: bytes::Bytes,
-        _: crate::southward::capability::Context,
-    ) -> crate::error::DriverResult<crate::southward::capability::Reply> {
+        _: crate::capability::Context,
+    ) -> crate::error::DriverResult<crate::capability::Reply> {
         Err(crate::error::DriverError::CapabilityNotSupported {
             capability_id: capability_id.to_owned(),
         })

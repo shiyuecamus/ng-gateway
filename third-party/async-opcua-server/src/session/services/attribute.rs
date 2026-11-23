@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use opcua_core::trace_write_lock;
 use tracing::{debug_span, Instrument};
 
 use crate::{
@@ -9,37 +8,88 @@ use crate::{
         HistoryUpdateNode, NodeManagers, ReadNode, RequestContext, WriteNode,
     },
     session::{
-        controller::Response,
         message_handler::Request,
+        response::Response,
         services::{invoke_service_concurrently_mut, ServiceCb},
     },
 };
+use opcua_types::admission::{DecodeScope, Decoded};
+use opcua_types::extension_object::ExtensionObject;
 use opcua_types::{
-    ByteString, DeleteAtTimeDetails, ExtensionObject, HistoryReadRequest, HistoryReadResponse,
-    HistoryReadResult, HistoryUpdateRequest, HistoryUpdateResponse, NodeId, ObjectId, ReadRequest,
-    ReadResponse, ResponseHeader, StatusCode, TimestampsToReturn, WriteRequest, WriteResponse,
+    ByteString, DataValue, DiagnosticBits, DiagnosticInfo, HistoryReadRequest, HistoryReadResponse,
+    HistoryReadResult, HistoryUpdateRequest, HistoryUpdateResponse, ObjectId, ReadRequest,
+    ReadResponse, ReadValueId, ResponseHeader, StatusCode, TimestampsToReturn, WriteRequest,
+    WriteResponse,
 };
-pub(crate) async fn read(node_managers: NodeManagers, request: Request<ReadRequest>) -> Response {
+pub(crate) async fn read(
+    node_managers: NodeManagers,
+    request: Request<ReadRequest>,
+) -> Result<Decoded<ReadResponse>, StatusCode> {
     let context = request.context();
-    let nodes_to_read = take_service_items!(
-        request,
-        request.request.nodes_to_read,
-        request.info.operational_limits.max_nodes_per_read
-    );
-    if request.request.max_age < 0.0 {
-        return service_fault!(request, StatusCode::BadMaxAgeInvalid);
-    }
-    if request.request.timestamps_to_return == TimestampsToReturn::Invalid {
-        return service_fault!(request, StatusCode::BadTimestampsToReturnInvalid);
-    }
+    let settings = ReadSettings {
+        max_age: request.request.max_age,
+        timestamps_to_return: request.request.timestamps_to_return,
+        bits: request.request.request_header.return_diagnostics,
+        handle: request.request_handle,
+    };
+    let items = request
+        .request
+        .nodes_to_read
+        .as_deref()
+        .ok_or(StatusCode::BadNothingToDo)?;
+    read_values(node_managers, context, items, settings).await
+}
 
-    let mut results: Vec<_> = nodes_to_read
-        .into_iter()
-        .map(|n| ReadNode::new(n, request.request.request_header.return_diagnostics))
-        .collect();
+/// Actual read semantics shared by wire requests and internal typed operations.
+pub(crate) struct ReadSettings {
+    pub max_age: f64,
+    pub timestamps_to_return: TimestampsToReturn,
+    pub bits: DiagnosticBits,
+    pub handle: u32,
+}
 
-    let max_age = request.request.max_age;
-    let timestamps_to_return = request.request.timestamps_to_return;
+pub(crate) async fn read_values(
+    node_managers: NodeManagers,
+    context: RequestContext,
+    items: &[ReadValueId],
+    settings: ReadSettings,
+) -> Result<Decoded<ReadResponse>, StatusCode> {
+    let ReadSettings {
+        max_age,
+        timestamps_to_return,
+        bits,
+        handle,
+    } = settings;
+    if context
+        .operation_deadline
+        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    {
+        return Err(StatusCode::BadTimeout);
+    }
+    if max_age < 0.0 || !max_age.is_finite() {
+        return Err(StatusCode::BadMaxAgeInvalid);
+    }
+    if timestamps_to_return == TimestampsToReturn::Invalid {
+        return Err(StatusCode::BadTimestampsToReturnInvalid);
+    }
+    if items.is_empty() {
+        return Err(StatusCode::BadNothingToDo);
+    }
+    if items.len() > context.info.operational_limits.max_nodes_per_read {
+        return Err(StatusCode::BadTooManyOperations);
+    }
+    let budget = &context.info.allocation_budget;
+    let scope = DecodeScope::new(budget);
+    let values = scope
+        .vector::<ReadNode>(items.len())
+        .map_err(StatusCode::from)?;
+    let mut nodes = scope.finish(values);
+    for item in items {
+        nodes.append(
+            ReadNode::new(item, bits, budget).map_err(StatusCode::from)?,
+            |nodes, node| nodes.push(node),
+        )?;
+    }
 
     struct ReadServiceCb {
         max_age: f64,
@@ -52,47 +102,97 @@ pub(crate) async fn read(node_managers: NodeManagers, request: Request<ReadReque
             node_manager: &Arc<DynNodeManager>,
             context: RequestContext,
         ) {
-            if let Err(e) = node_manager
+            if let Err(status) = node_manager
                 .read(&context, self.max_age, self.timestamps_to_return, batch)
                 .instrument(debug_span!("Read", node_manager = %node_manager.name()))
                 .await
             {
                 for node in batch {
-                    node.set_error(e);
+                    node.set_error(status);
                 }
             }
         }
     }
-    invoke_service_concurrently_mut(
-        context,
-        &mut results,
-        &node_managers,
-        ReadServiceCb {
-            max_age,
-            timestamps_to_return,
-        },
-        |node, node_manager| {
-            node_manager.owns_node(&node.node().node_id)
-                && node.status() == StatusCode::BadNodeIdUnknown
-        },
-    )
-    .await;
+    nodes
+        .map_async(move |mut nodes, budget| async move {
+            let original_deadline = context.operation_deadline;
+            let operation = invoke_service_concurrently_mut(
+                context,
+                &mut nodes,
+                &node_managers,
+                ReadServiceCb {
+                    max_age,
+                    timestamps_to_return,
+                },
+                |node, manager| {
+                    manager.owns_node(&node.node().node_id)
+                        && node.status() == StatusCode::BadNodeIdUnknown
+                },
+            );
+            match original_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.into(), operation)
+                    .await
+                    .map_err(|_| {
+                        opcua_types::Error::new(
+                            StatusCode::BadTimeout,
+                            "Original read deadline expired",
+                        )
+                    })?,
+                None => operation.await,
+            }
 
-    let (results, diagnostic_infos) =
-        consume_results(results, request.request.request_header.return_diagnostics);
-
-    Response {
-        message: ReadResponse {
-            response_header: ResponseHeader::new_good(request.request_handle),
-            results,
-            diagnostic_infos,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+            // Admit the complete real response slots before transferring any sampled backing.
+            let scope = DecodeScope::new(&budget);
+            let results = scope.vector::<DataValue>(nodes.len())?;
+            let diagnostic_infos = if bits.is_empty() {
+                None
+            } else {
+                Some(scope.vector::<DiagnosticInfo>(nodes.len())?)
+            };
+            let mut response = scope.finish(ReadResponse {
+                response_header: ResponseHeader::new_good(handle),
+                results: Some(results),
+                diagnostic_infos,
+            });
+            for node in nodes {
+                let (value, diagnostic) = node.into_result();
+                response
+                    .append(value, |response, value| {
+                        if let Some(results) = response.results.as_mut() {
+                            results.push(value);
+                        }
+                    })
+                    .map_err(|status| {
+                        opcua_types::Error::new(
+                            status,
+                            "Cannot transfer admitted read sample into response",
+                        )
+                    })?;
+                if let Some(diagnostic) = diagnostic {
+                    response
+                        .append(diagnostic, |response, diagnostic| {
+                            if let Some(values) = response.diagnostic_infos.as_mut() {
+                                values.push(diagnostic);
+                            }
+                        })
+                        .map_err(|status| {
+                            opcua_types::Error::new(
+                                status,
+                                "Cannot transfer admitted diagnostic into response",
+                            )
+                        })?;
+                }
+            }
+            Ok(response)
+        })
+        .await
+        .map_err(StatusCode::from)
 }
 
-pub(crate) async fn write(node_managers: NodeManagers, request: Request<WriteRequest>) -> Response {
+pub(crate) async fn write(
+    node_managers: NodeManagers,
+    request: Request<WriteRequest>,
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
     let nodes_to_write = take_service_items!(
         request,
@@ -141,21 +241,21 @@ pub(crate) async fn write(node_managers: NodeManagers, request: Request<WriteReq
     let (results, diagnostic_infos) =
         consume_results(results, request.request.request_header.return_diagnostics);
 
-    Response {
-        message: WriteResponse {
+    Response::encode(
+        &(WriteResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results,
             diagnostic_infos,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }
 
 pub(crate) async fn history_read(
     node_managers: NodeManagers,
     request: Request<HistoryReadRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
     let Some(items) = request.request.nodes_to_read else {
         return service_fault!(request, StatusCode::BadNothingToDo);
@@ -163,11 +263,10 @@ pub(crate) async fn history_read(
     if items.is_empty() {
         return service_fault!(request, StatusCode::BadNothingToDo);
     }
-    let details =
-        match HistoryReadDetails::from_extension_object(request.request.history_read_details) {
-            Ok(r) => r,
-            Err(e) => return service_fault!(request, e),
-        };
+    let details = match HistoryReadDetails::try_from(request.request.history_read_details) {
+        Ok(r) => r,
+        Err(e) => return service_fault!(request, e),
+    };
 
     let is_events = matches!(details, HistoryReadDetails::Events(_));
 
@@ -188,67 +287,94 @@ pub(crate) async fn history_read(
     {
         return service_fault!(request, StatusCode::BadTooManyOperations);
     }
-    let mut nodes: Vec<_> = {
-        let mut session = trace_write_lock!(request.session);
-        items
-            .into_iter()
-            .map(|node| {
-                if node.continuation_point.is_null_or_empty() {
-                    let mut node = HistoryNode::new(node, is_events, None);
-                    if request.request.release_continuation_points {
-                        node.set_status(StatusCode::Good);
+    let outcome = async {
+        let budget = request.encoding.allocation_budget().clone();
+        let mut items = items;
+        if request.request.release_continuation_points {
+            for node in &mut items {
+                if !node.continuation_point.is_null_or_empty() {
+                    let point = {
+                        request
+                            .session
+                            .write()
+                            .history_continuation_points
+                            .remove(node.continuation_point.as_ref())
+                    };
+                    if point.is_some() {
+                        node.continuation_point = ByteString::null();
                     }
-                    node
-                } else {
-                    let cp = session.remove_history_continuation_point(&node.continuation_point);
-                    let cp_missing = cp.is_none();
-                    let mut node = HistoryNode::new(node, is_events, cp);
-                    if cp_missing {
-                        node.set_status(StatusCode::BadContinuationPointInvalid);
-                    } else if request.request.release_continuation_points {
-                        node.set_status(StatusCode::Good);
-                    }
-                    node
+                    // No new cleanup allocation is needed before a custom owner can be released.
+                    drop(point);
                 }
-            })
-            .collect()
-    };
-
-    // If we are releasing continuation points we should not return any data.
-    if request.request.release_continuation_points {
-        return Response {
-            message: HistoryReadResponse {
-                response_header: ResponseHeader::new_good(request.request_handle),
-                results: Some(
-                    nodes
-                        .into_iter()
-                        .map(|n| HistoryReadResult {
-                            status_code: n.status(),
-                            continuation_point: ByteString::null(),
-                            history_data: ExtensionObject::null(),
-                        })
-                        .collect(),
-                ),
-                diagnostic_infos: None,
             }
-            .into(),
-            request_id: request.request_id,
-        };
-    }
+            let scope = opcua_types::admission::DecodeScope::new(&budget);
+            let mut results = scope.vector::<HistoryReadResult>(items.len())?;
+            for node in items {
+                results.push(HistoryReadResult {
+                    status_code: if node.continuation_point.is_null_or_empty() {
+                        StatusCode::Good
+                    } else {
+                        StatusCode::BadContinuationPointInvalid
+                    },
+                    continuation_point: ByteString::null(),
+                    history_data: ExtensionObject::null(),
+                });
+            }
+            let message = scope.finish(HistoryReadResponse {
+                response_header: ResponseHeader::new_good(request.request_handle),
+                results: Some(results),
+                diagnostic_infos: None,
+            });
+            return Ok(Response::encode(
+                message.as_ref(),
+                request.request_id,
+                &request.encoding,
+            ));
+        }
+        let count = items.len();
+        let mut rollback = crate::session::continuation_rollback::ContinuationRollback::new(
+            &request.session,
+            &budget,
+            count,
+        )?;
+        let mut nodes = opcua_types::admission::buffer::StagedVec::new(
+            &opcua_types::admission::DecodeScope::new(&budget),
+            count,
+        )?;
+        nodes.reserve(count)?;
+        for input in items {
+            let had_token = !input.continuation_point.is_null_or_empty();
+            let point = if had_token {
+                request
+                    .session
+                    .write()
+                    .history_continuation_points
+                    .remove(input.continuation_point.as_ref())
+            } else {
+                None
+            };
+            let missing = had_token && point.is_none();
+            nodes.push_with(|| {
+                let mut node = HistoryNode::new(input, is_events, point, budget.clone())?;
+                if missing {
+                    node.set_status(StatusCode::BadContinuationPointInvalid);
+                }
+                Ok(node)
+            })?;
+        }
+        struct HistoryReadServiceCb {
+            details: HistoryReadDetails,
+            timestamps_to_return: TimestampsToReturn,
+        }
 
-    struct HistoryReadServiceCb {
-        details: HistoryReadDetails,
-        timestamps_to_return: TimestampsToReturn,
-    }
-
-    impl ServiceCb<HistoryNode> for HistoryReadServiceCb {
-        async fn call(
-            &self,
-            batch: &mut [&mut HistoryNode],
-            node_manager: &Arc<DynNodeManager>,
-            context: RequestContext,
-        ) {
-            let result = match &self.details {
+        impl ServiceCb<HistoryNode> for HistoryReadServiceCb {
+            async fn call(
+                &self,
+                batch: &mut [&mut HistoryNode],
+                node_manager: &Arc<DynNodeManager>,
+                context: RequestContext,
+            ) {
+                let result = match &self.details {
                 HistoryReadDetails::RawModified(d) => node_manager
                     .history_read_raw_modified(&context, d, &mut *batch, self.timestamps_to_return)
                     .instrument(
@@ -285,59 +411,66 @@ pub(crate) async fn history_read(
                     .await,
             };
 
-            if let Err(e) = result {
-                for node in batch {
-                    node.set_status(e);
+                if let Err(e) = result {
+                    for node in batch {
+                        node.set_status(e);
+                    }
                 }
             }
         }
-    }
 
-    let is_events = matches!(details, HistoryReadDetails::Events(_));
-    invoke_service_concurrently_mut(
-        context,
-        &mut nodes,
-        &node_managers,
-        HistoryReadServiceCb {
-            details,
-            timestamps_to_return: request.request.timestamps_to_return,
-        },
-        |node, node_manager| {
-            if node.status() != StatusCode::BadNodeIdUnknown {
-                return false;
-            }
-            if node.node_id() == &ObjectId::Server && is_events {
-                node_manager.owns_server_events()
-            } else {
-                node_manager.owns_node(node.node_id())
-            }
-        },
-    )
-    .await;
+        let is_events = matches!(details, HistoryReadDetails::Events(_));
+        invoke_service_concurrently_mut(
+            context,
+            nodes.as_mut(),
+            &node_managers,
+            HistoryReadServiceCb {
+                details,
+                timestamps_to_return: request.request.timestamps_to_return,
+            },
+            |node, node_manager| {
+                if node.status() != StatusCode::BadNodeIdUnknown {
+                    return false;
+                }
+                if node.node_id() == &ObjectId::Server && is_events {
+                    node_manager.owns_server_events()
+                } else {
+                    node_manager.owns_node(node.node_id())
+                }
+            },
+        )
+        .await;
 
-    let results: Vec<_> = {
-        let mut session = trace_write_lock!(request.session);
-        nodes
-            .into_iter()
-            .map(|n| n.into_result(&mut session))
-            .collect()
-    };
-
-    Response {
-        message: HistoryReadResponse {
-            response_header: ResponseHeader::new_good(&request.request.request_header),
+        let scope = opcua_types::admission::DecodeScope::new(&budget);
+        let mut results = scope.vector::<HistoryReadResult>(count)?;
+        for node in nodes {
+            let result = node
+                .prepare_result()?
+                .register(&request.session, &mut rollback)?;
+            results.push(scope.adopt(result)?);
+        }
+        let message = scope.finish(HistoryReadResponse {
+            response_header: ResponseHeader::new_good(request.request_handle),
             results: Some(results),
             diagnostic_infos: None,
+        });
+        let response = Response::encode(message.as_ref(), request.request_id, &request.encoding);
+        if response.encoding_error().is_none() {
+            rollback.commit();
         }
-        .into(),
-        request_id: request.request_id,
+        Ok::<_, opcua_types::Error>(response)
+    }
+    .await;
+    match outcome {
+        Ok(response) => response,
+        Err(error) => service_fault!(request, error.status()),
     }
 }
 
 pub(crate) async fn history_update(
     node_managers: NodeManagers,
     request: Request<HistoryUpdateRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
     let items = take_service_items!(
         request,
@@ -347,22 +480,9 @@ pub(crate) async fn history_update(
 
     let mut nodes: Vec<_> = items
         .into_iter()
-        .map(|obj| {
-            let details = match HistoryUpdateDetails::from_extension_object(obj) {
-                Ok(h) => h,
-                Err(e) => {
-                    // need some empty history update node here, it won't be passed to node managers.
-                    let mut node = HistoryUpdateNode::new(HistoryUpdateDetails::DeleteAtTime(
-                        DeleteAtTimeDetails {
-                            node_id: NodeId::null(),
-                            req_times: None,
-                        },
-                    ));
-                    node.set_status(e);
-                    return node;
-                }
-            };
-            HistoryUpdateNode::new(details)
+        .map(|obj| match HistoryUpdateDetails::try_from(obj) {
+            Ok(details) => HistoryUpdateNode::new(details),
+            Err(status) => HistoryUpdateNode::rejected(status),
         })
         .collect();
 
@@ -393,17 +513,21 @@ pub(crate) async fn history_update(
         &node_managers,
         HistoryWriteServiceCb,
         |node, node_manager| {
-            // If the node is a server event, we need to check if the manager owns server events.
-            if node.details().node_id() == &ObjectId::Server
+            if node.status() != StatusCode::BadNodeIdUnknown {
+                return false;
+            }
+            let Some(details) = node.details() else {
+                return false;
+            };
+            if details.node_id() == &ObjectId::Server
                 && matches!(
-                    node.details(),
+                    details,
                     HistoryUpdateDetails::UpdateEvent(_) | HistoryUpdateDetails::DeleteEvent(_)
                 )
             {
                 node_manager.owns_server_events()
             } else {
-                node_manager.owns_node(node.details().node_id())
-                    && node.status() == StatusCode::BadNodeIdUnknown
+                node_manager.owns_node(details.node_id())
             }
         },
     )
@@ -411,13 +535,13 @@ pub(crate) async fn history_update(
 
     let results: Vec<_> = nodes.into_iter().map(|n| n.into_result()).collect();
 
-    Response {
-        message: HistoryUpdateResponse {
+    Response::encode(
+        &(HistoryUpdateResponse {
             response_header: ResponseHeader::new_good(&request.request.request_header),
             results: Some(results),
             diagnostic_infos: None,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }

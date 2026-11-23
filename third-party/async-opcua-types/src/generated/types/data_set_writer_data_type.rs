@@ -5,35 +5,33 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.4/#6.2.4.5.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DataSetWriterDataType {
-    pub name: opcua::types::string::UAString,
+    pub name: crate::string::UAString,
     pub enabled: bool,
     pub data_set_writer_id: u16,
     pub data_set_field_content_mask: super::enums::DataSetFieldContentMask,
     pub key_frame_count: u32,
-    pub data_set_name: opcua::types::string::UAString,
+    pub data_set_name: crate::string::UAString,
     pub data_set_writer_properties: Option<Vec<super::key_value_pair::KeyValuePair>>,
-    pub transport_settings: opcua::types::extension_object::ExtensionObject,
-    pub message_settings: opcua::types::extension_object::ExtensionObject,
+    pub transport_settings: crate::extension_object::ExtensionObject,
+    pub message_settings: crate::extension_object::ExtensionObject,
 }
-impl opcua::types::MessageInfo for DataSetWriterDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataSetWriterDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for DataSetWriterDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataSetWriterDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataSetWriterDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataSetWriterDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataSetWriterDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataSetWriterDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DataSetWriterDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DataSetWriterDataType
     }
 }

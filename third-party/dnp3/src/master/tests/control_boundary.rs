@@ -1,7 +1,7 @@
 use super::harness::{create_association, requests::empty_response};
 use crate::{
     app::parse::options::ParseOptions,
-    link::{reader::LinkModes, LinkReadMode},
+    link::reader::LinkModes,
     master::{
         control::OwnedMaster, task::MasterTask, AssociationHandler, AssociationInformation,
         MasterChannel, MasterChannelType, ReadHandler,
@@ -11,7 +11,7 @@ use crate::{
 use crate::{
     app::{
         control::CommandStatus, format::write::start_response, variations::Group41Var1,
-        ConnectStrategy, ControlField, FunctionCode, Iin, NullListener, ResponseFunction, Sequence,
+        ControlField, FunctionCode, Iin, ResponseFunction, Sequence,
     },
     link::{EndpointAddress, LinkErrorMode},
     master::{
@@ -19,7 +19,6 @@ use crate::{
         AssociationConfig, Classes, CommandBuilder, CommandError, CommandHeaders, CommandMode,
         CommandSupport, MasterChannelConfig, ReadRequest, TaskError,
     },
-    tcp::{spawn_master_tcp_client, EndpointList},
 };
 use scursor::WriteCursor;
 use std::{
@@ -35,11 +34,18 @@ use std::{
     io,
     task::{Context, Poll},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpListener, UdpSocket},
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(feature = "unstable")]
+use crate::{
+    app::{ConnectStrategy, NullListener},
+    link::LinkReadMode,
+    master::{MasterBuilder, UdpMasterBuilder},
+    tcp::EndpointList,
+};
+#[cfg(feature = "unstable")]
+use tokio::net::{TcpListener, UdpSocket};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 struct Gate {
@@ -404,16 +410,19 @@ async fn parameter_error_keeps_correlated_command_statuses_and_never_advances_se
     Ok(())
 }
 
+#[cfg(feature = "unstable")]
 #[tokio::test]
 async fn owned_tcp_shutdown_closes_the_actual_socket() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut owner = spawn_master_tcp_client(
+    let (builder, channel) =
+        MasterBuilder::new(MasterChannelConfig::new(EndpointAddress::try_new(1)?));
+    let task = builder.into_tcp(
         LinkErrorMode::Close,
-        MasterChannelConfig::new(EndpointAddress::try_new(1)?),
-        EndpointList::single(listener.local_addr()?.to_string()),
-        ConnectStrategy::default(),
+        EndpointList::single(listener.local_addr()?.to_string())
+            .into_connect_handler(ConnectStrategy::default()),
         NullListener::create(),
     );
+    let mut owner = OwnedMaster::spawn_task(channel, task, tracing::Span::none());
     let mut channel = owner.channel().clone();
     channel.enable().await?;
     let (mut peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
@@ -432,6 +441,35 @@ struct PartialProbe {
     dropped: AtomicBool,
     resume: AtomicBool,
     transmitted: AtomicUsize,
+}
+
+#[tokio::test]
+async fn cancelled_shutdown_waiter_preserves_the_original_join_owner() -> TestResult {
+    let probe = Arc::new(PartialProbe::default());
+    let io = PartialIo(Arc::clone(&probe));
+    let (sender, receiver) = crate::util::channel::request_channel();
+    let channel = MasterChannel::new(sender, MasterChannelType::Stream);
+    let mut owner = OwnedMaster::spawn(channel, async move {
+        let _io = io;
+        let _receiver = receiver;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    {
+        let mut shutdown = std::pin::pin!(owner.shutdown());
+        std::future::poll_fn(|cx| {
+            assert!(shutdown.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // This waiter leaves before the native task can observe cancellation.
+    }
+    assert!(!probe.dropped.load(Ordering::Acquire));
+    owner.shutdown().await?;
+    assert!(probe.dropped.load(Ordering::Acquire));
+    assert!(owner.channel().clone().enable().await.is_err());
+    owner.shutdown().await?;
+    Ok(())
 }
 impl crate::physical::PhysicalObserver for PartialProbe {
     fn received(&self, _: usize) {}
@@ -639,16 +677,16 @@ async fn partial_native_write_deadline_terminates_transport_before_replacement()
     Ok(())
 }
 
+#[cfg(feature = "unstable")]
 #[tokio::test]
 async fn owned_udp_shutdown_releases_the_bound_native_socket() -> TestResult {
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
     let address = socket.local_addr()?;
     drop(socket);
-    let mut owner = crate::udp::spawn_master_udp(
-        address,
-        LinkReadMode::Datagram,
-        MasterChannelConfig::new(EndpointAddress::try_new(1)?),
-    );
+    let (builder, channel) =
+        UdpMasterBuilder::new(MasterChannelConfig::new(EndpointAddress::try_new(1)?));
+    let task = builder.into_udp(address, LinkReadMode::Datagram);
+    let mut owner = OwnedMaster::spawn_task(channel, task, tracing::Span::none());
     let mut channel = owner.channel().clone();
     channel.enable().await?;
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -670,16 +708,19 @@ async fn owned_udp_shutdown_releases_the_bound_native_socket() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "unstable")]
 #[tokio::test]
 async fn one_owner_cannot_silently_reconnect_a_replaced_transport() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut owner = spawn_master_tcp_client(
+    let (builder, channel) =
+        MasterBuilder::new(MasterChannelConfig::new(EndpointAddress::try_new(1)?));
+    let task = builder.into_tcp(
         LinkErrorMode::Close,
-        MasterChannelConfig::new(EndpointAddress::try_new(1)?),
-        EndpointList::single(listener.local_addr()?.to_string()),
-        ConnectStrategy::default(),
+        EndpointList::single(listener.local_addr()?.to_string())
+            .into_connect_handler(ConnectStrategy::default()),
         NullListener::create(),
     );
+    let mut owner = OwnedMaster::spawn_task(channel, task, tracing::Span::none());
     let mut channel = owner.channel().clone();
     channel.enable().await?;
     let (peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
@@ -706,17 +747,20 @@ impl crate::app::Listener<crate::tcp::ClientState> for PanickingListener {
     }
 }
 
+#[cfg(feature = "unstable")]
 #[tokio::test]
 async fn native_owner_failure_stays_failed_on_repeated_shutdown() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let connected = Arc::new(tokio::sync::Notify::new());
-    let mut owner = spawn_master_tcp_client(
+    let (builder, channel) =
+        MasterBuilder::new(MasterChannelConfig::new(EndpointAddress::try_new(1)?));
+    let task = builder.into_tcp(
         LinkErrorMode::Close,
-        MasterChannelConfig::new(EndpointAddress::try_new(1)?),
-        EndpointList::single(listener.local_addr()?.to_string()),
-        ConnectStrategy::default(),
+        EndpointList::single(listener.local_addr()?.to_string())
+            .into_connect_handler(ConnectStrategy::default()),
         Box::new(PanickingListener(Arc::clone(&connected))),
     );
+    let mut owner = OwnedMaster::spawn_task(channel, task, tracing::Span::none());
     let mut channel = owner.channel().clone();
     channel.enable().await?;
     let (mut peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;

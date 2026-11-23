@@ -16,6 +16,8 @@
 
 /// D-Bus interface names for NetworkManager objects.
 pub mod iface {
+    /// Standard D-Bus property interface used by the existing NMProperties proxy.
+    pub const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
     /// Root NetworkManager interface.
     pub const NM: &str = "org.freedesktop.NetworkManager";
     /// Generic device properties.
@@ -41,6 +43,8 @@ pub mod iface {
 /// These are the string keys passed to `Properties.Get(interface, key)` or
 /// looked up from the `HashMap` returned by `Properties.GetAll`.
 pub mod prop {
+    /// Version string on the root NetworkManager interface.
+    pub const VERSION: &str = "Version";
     // ─── Device ───
     pub const INTERFACE: &str = "Interface";
     pub const DEVICE_TYPE: &str = "DeviceType";
@@ -150,12 +154,24 @@ pub mod key_mgmt {
 
 /// NM D-Bus method names used via `call_method`.
 pub mod dbus_method {
+    /// Read one property, matching NMProperties::get.
+    pub const GET: &str = "Get";
+    /// Read a complete property map, matching NMProperties::get_all.
+    pub const GET_ALL: &str = "GetAll";
+    /// Enumerate device paths, matching NetworkManager::get_devices.
+    pub const GET_DEVICES: &str = "GetDevices";
     pub const GET_SETTINGS: &str = "GetSettings";
     pub const DELETE: &str = "Delete";
     pub const UPDATE: &str = "Update";
     pub const REQUEST_SCAN: &str = "RequestScan";
     pub const GET_ALL_ACCESS_POINTS: &str = "GetAllAccessPoints";
     pub const LIST_CONNECTIONS: &str = "ListConnections";
+}
+
+/// Root NetworkManager object path used by the existing root proxy.
+pub mod object_path {
+    /// The actual org.freedesktop.NetworkManager root object.
+    pub const ROOT: &str = "/org/freedesktop/NetworkManager";
 }
 
 /// NM Settings D-Bus path.

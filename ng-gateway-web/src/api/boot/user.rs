@@ -1,5 +1,11 @@
 //! User management API endpoints
+pub(super) mod receiver;
 
+use crate::ingress::RequestArrival;
+use ng_gateway_models::web::input::RequestInput;
+
+use crate::extractors::{ValidatedJson, ValidatedPath, ValidatedQuery};
+use crate::ingress::{ApiJsonLimits, RequestJson};
 use crate::{
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
@@ -9,15 +15,17 @@ use actix_web::{
     http::Method,
     web::{self},
 };
-use actix_web_validator::{Json, Path, Query};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     authentication::IdentityMutation,
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{
-        ChangeUserStatus, NewUser, PageResult, PathId, ResetUserPassword, UpdateUser, UserInfo,
-        UserInfoWithRoles, UserPageParams,
+    domain::{
+        common::{PageResult, PathId},
+        user::{
+            ChangeUserStatus, NewUser, ResetUserPassword, UpdateUser, UserInfo, UserInfoWithRoles,
+            UserPageParams,
+        },
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
@@ -45,7 +53,7 @@ pub(super) const ROUTER_PREFIX: &str = "/user";
 /// - DELETE `/delete/{id}`: Delete user
 /// - GET `/userinfo`: Retrieve user information
 /// - PUT `/change-status`: Change user status
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
     cfg.route("", web::post().to(create))
         .route("", web::put().to(update))
         .route("/list", web::get().to(list))
@@ -54,8 +62,12 @@ pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
         .route("/userinfo", web::get().to(user_info))
         .route("/reset-password", web::put().to(reset_password))
         .route("/change-status", web::put().to(change_status))
-        .route("/{id}/roles", web::put().to(set_roles))
-        .route("/{id}/roles", web::get().to(user_roles))
+        .service(
+            web::resource("/{id}/roles")
+                .app_data(limits.user_roles)
+                .route(web::put().to(set_roles))
+                .route(web::get().to(user_roles)),
+        )
         .route("/{id}", web::delete().to(delete));
 }
 
@@ -177,19 +189,21 @@ pub(crate) async fn init_rbac_rules(
 /// # Errors
 /// - Bad Request (400): When user ID is missing
 /// - Not Found (404): When user is not found
-async fn user_info(ctx: RequestContext) -> WebResult<WebResponse<UserInfoWithRoles>> {
+async fn user_info(
+    ctx: RequestContext,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<UserInfoWithRoles>>>> {
     let principal = ctx.principal.ok_or(WebError::Unauthorized)?;
-    let user_id = principal.user_id;
-    let userinfo = UserRepository::find_user_info(user_id)
-        .await?
-        .ok_or(WebError::NotFound(EntityType::User.to_string()))?;
-    let mut user_with_roles: UserInfoWithRoles = userinfo.into();
-    user_with_roles.must_change_password = principal.bootstrap_required;
-    user_with_roles.roles =
-        ng_gateway_repository::role::RoleRepository::find_user_role_infos(user_id)
-            .await?
-            .map(|roles| roles.into_iter().map(Into::into).collect());
-    Ok(WebResponse::ok(user_with_roles))
+    let input = arrival.fixed(())?;
+    let db = match ng_gateway_repository::get_db_connection().await {
+        Ok(db) => db,
+        Err(error) => return Ok(input.map(|()| Err(error.into()))),
+    };
+    Ok(
+        receiver::current_user(db, principal.user_id, principal.bootstrap_required, input)
+            .await
+            .map(|result| result.map(WebResponse::ok)),
+    )
 }
 
 /// Retrieve a list of all users
@@ -203,10 +217,15 @@ async fn user_info(ctx: RequestContext) -> WebResult<WebResponse<UserInfoWithRol
 /// # Returns
 /// - `WebResult<WebResponse<Vec<UserInfo>>>`: List of all users on success
 ///   or appropriate error response
-async fn list() -> WebResult<WebResponse<Vec<UserInfo>>> {
-    Ok(WebResponse::ok(
-        UserRepository::find_all().await.map_err(WebError::from)?,
-    ))
+async fn list(
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<UserInfo>>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match UserRepository::list(input.storage_credit()).await {
+        Ok(value) => value,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_list(snapshot, input))
 }
 
 /// Retrieve paginated list of users
@@ -230,10 +249,21 @@ async fn list() -> WebResult<WebResponse<Vec<UserInfo>>> {
 /// # Returns
 /// - `WebResult<WebResponse<PageResult<UserInfo>>>`: Paginated user list on success
 ///   or appropriate error response
-async fn page(params: Query<UserPageParams>) -> WebResult<WebResponse<PageResult<UserInfo>>> {
-    Ok(WebResponse::ok(
-        UserRepository::page(params.into_inner()).await?,
-    ))
+async fn page(
+    params: ValidatedQuery<UserPageParams>,
+) -> RequestInput<WebResult<WebResponse<PageResult<UserInfo>>>> {
+    let input = params.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|params| async { UserRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    match result.transpose() {
+        Ok(snapshot) => {
+            let parts = snapshot.into_parts();
+            receiver::receive_page(parts.value, parts.retention.wrap(()))
+        }
+        Err(error) => error.map(|error| Err(receiver::failure(error))),
+    }
 }
 
 /// Retrieve user details by ID
@@ -250,12 +280,19 @@ async fn page(params: Query<UserPageParams>) -> WebResult<WebResponse<PageResult
 ///
 /// # Errors
 /// - Not Found (404): When user is not found
-async fn get_by_id(params: Path<PathId>) -> WebResult<WebResponse<UserInfo>> {
-    Ok(WebResponse::ok(
-        UserRepository::find_user_info(params.id)
-            .await?
-            .ok_or(WebError::NotFound(EntityType::User.to_string()))?,
-    ))
+async fn get_by_id(
+    params: ValidatedPath<PathId>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<UserInfo>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match UserRepository::detail(params.id, input.storage_credit()).await {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return Ok(input.map(|()| Err(WebError::NotFound(EntityType::User.to_string()))))
+        }
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_detail(snapshot, input))
 }
 
 /// Create a new user
@@ -273,24 +310,34 @@ async fn get_by_id(params: Path<PathId>) -> WebResult<WebResponse<UserInfo>> {
 /// # Errors
 /// - Bad Request (400): When user data is invalid
 async fn create(
-    user: Json<NewUser>,
+    user: ValidatedJson<NewUser>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
-    let user = user.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = user.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&user.clone().into_active_model(), Operation::Create)
-        .await?;
+        .validate_input(&input, Operation::Create, |value| {
+            Ok(value.into_active_model())
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::CreateUser(user),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input.map(IdentityMutation::CreateUser))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Update user information
@@ -309,24 +356,34 @@ async fn create(
 /// - Bad Request (400): When user data is invalid
 /// - Not Found (404): When user is not found
 async fn update(
-    user: Json<UpdateUser>,
+    user: ValidatedJson<UpdateUser>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
-    let user = user.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = user.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&user.clone().into_active_model(), Operation::Write)
-        .await?;
+        .validate_input(&input, Operation::Write, |value| {
+            Ok(value.into_active_model())
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::UpdateUser(user),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input.map(IdentityMutation::UpdateUser))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Delete user
@@ -344,19 +401,23 @@ async fn update(
 /// # Errors
 /// - Not Found (404): When user is not found
 async fn delete(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
-    state
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let principal = ctx.principal.ok_or(WebError::Unauthorized)?;
+    let input = arrival.fixed(params.id)?.map(IdentityMutation::DeleteUser);
+    Ok(state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::DeleteUser(params.id),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input)
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        }))
 }
 
 /// Reset user password
@@ -374,25 +435,39 @@ async fn delete(
 /// # Errors
 /// - Not Found (404): When user is not found
 async fn reset_password(
-    req: Json<ResetUserPassword>,
+    req: ValidatedJson<ResetUserPassword>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
-    let req = req.into_inner();
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = req.into_inner();
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
+    let input = match input
+        .map(|req| {
+            req.new_password
+                .map(|password| IdentityMutation::ResetPassword {
+                    user_id: req.id,
+                    password,
+                })
+                .ok_or_else(|| WebError::BadRequest("New password is required".into()))
+        })
+        .transpose()
+    {
+        Ok(input) => input,
+        Err(error) => return error.map(Err),
+    };
     state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::ResetPassword {
-                user_id: req.id,
-                password: req
-                    .new_password
-                    .ok_or(WebError::BadRequest("New password is required".into()))?,
-            },
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input)
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Change user status
@@ -410,51 +485,72 @@ async fn reset_password(
 /// # Errors
 /// - Not Found (404): When user is not found
 async fn change_status(
-    req: Json<ChangeUserStatus>,
+    req: ValidatedJson<ChangeUserStatus>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = req.into_inner();
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::SetUserStatus(req.into_inner()),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input.map(IdentityMutation::SetUserStatus))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Replace the complete explicit role membership, atomically with revocation.
 async fn set_roles(
-    params: Path<PathId>,
-    ids: web::Json<Vec<i32>>,
+    params: ValidatedPath<PathId>,
+    ids: RequestJson<Vec<i32>>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = ids.into_inner();
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
         .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::SetUserRoles {
+            &principal,
+            input.map(|values| IdentityMutation::SetUserRoles {
                 user_id: params.id,
-                role_ids: ids.into_inner(),
-            },
+                role_ids: values,
+            }),
         )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Retrieve the enabled canonical assignments shown by the role selection dialog.
-async fn user_roles(params: Path<PathId>) -> WebResult<WebResponse<Vec<i32>>> {
-    if !UserRepository::exists_by_id(params.id).await? {
-        return Err(WebError::NotFound("User".into()));
-    }
-    let roles = ng_gateway_repository::role::RoleRepository::find_user_role_infos(params.id)
-        .await?
-        .unwrap_or_default();
-    Ok(WebResponse::ok(
-        roles.into_iter().map(|role| role.id).collect(),
-    ))
+async fn user_roles(
+    params: ValidatedPath<PathId>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<i32>>>>> {
+    let input = arrival.fixed(())?;
+    let db = match ng_gateway_repository::get_db_connection().await {
+        Ok(db) => db,
+        Err(error) => return Ok(input.map(|()| Err(error.into()))),
+    };
+    Ok(receiver::assigned_ids(db, params.id, input)
+        .await
+        .map(|result| result.map(WebResponse::ok)))
 }
+
+#[cfg(test)]
+#[path = "user/user_role_tests.rs"]
+mod receiving_tests;

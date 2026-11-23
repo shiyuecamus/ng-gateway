@@ -1,3 +1,4 @@
+use opcua_types::admission::{DecodeScope, Decoded};
 use std::{
     collections::HashMap,
     sync::{
@@ -15,9 +16,9 @@ use tracing::{error, info};
 
 use crate::{identity_token::IdentityToken, info::ServerInfo};
 use opcua_types::{
-    ActivateSessionRequest, ActivateSessionResponse, CloseSessionRequest, CloseSessionResponse,
-    CreateSessionRequest, CreateSessionResponse, Error, NodeId, ResponseHeader, SignatureData,
-    StatusCode,
+    ActivateSessionRequest, ActivateSessionResponse, ByteString, CloseSessionRequest,
+    CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, Error, NodeId,
+    ResponseHeader, SignatureData, StatusCode,
 };
 
 use super::{instance::Session, message_handler::MessageHandler};
@@ -57,7 +58,7 @@ impl SessionManager {
     ) -> Option<Arc<RwLock<Session>>> {
         sessions
             .iter()
-            .find(|(_, s)| &s.read().authentication_token == authentication_token)
+            .find(|(_, s)| s.read().authentication_token.as_ref() == authentication_token)
             .map(|p| p.1.clone())
     }
 
@@ -66,7 +67,8 @@ impl SessionManager {
         channel: &mut SecureChannel,
         certificate_store: &RwLock<CertificateStore>,
         request: &CreateSessionRequest,
-    ) -> Result<CreateSessionResponse, StatusCode> {
+    ) -> Result<Decoded<CreateSessionResponse>, StatusCode> {
+        let scope = DecodeScope::new(&self.info.allocation_budget);
         if self.sessions.len() >= self.info.config.limits.max_sessions {
             return Err(StatusCode::BadTooManySessions);
         }
@@ -74,7 +76,7 @@ impl SessionManager {
         // TODO: Auditing and diagnostics.
         let endpoints = self
             .info
-            .new_endpoint_descriptions(request.endpoint_url.as_ref());
+            .new_endpoint_descriptions(request.endpoint_url.as_ref(), &scope)?;
         // TODO request.endpoint_url should match hostname of server application certificate
         // Find matching end points for this url
         if request.endpoint_url.is_empty() {
@@ -98,13 +100,14 @@ impl SessionManager {
         }
 
         let client_certificate = if security_policy != SecurityPolicy::None {
-            let cert = opcua_crypto::X509::from_byte_string(&request.client_certificate)?;
+            let cert =
+                opcua_crypto::X509::from_byte_string(&request.client_certificate, scope.child()?)?;
             let store = trace_read_lock!(certificate_store);
-            store.validate_or_reject_application_instance_cert(
+            store.validate_application_instance_cert(
                 &cert,
                 security_policy,
                 None,
-                None,
+                Some(request.client_description.application_uri.as_ref()),
             )?;
             Some(cert)
         } else {
@@ -118,27 +121,41 @@ impl SessionManager {
             .min(request.requested_session_timeout.floor() as u64);
         let max_request_message_size = self.info.config.limits.max_message_size as u32;
 
-        let server_signature = if let Some(ref pkey) = self.info.server_pkey {
-            opcua_crypto::create_signature_data(
+        let server_signature = if security_policy != SecurityPolicy::None {
+            let pkey = self
+                .info
+                .server_pkey
+                .as_ref()
+                .ok_or(StatusCode::BadCertificateInvalid)?;
+            scope.adopt(opcua_crypto::create_signature_data(
                 pkey,
+                scope.child()?,
                 security_policy,
-                &request.client_certificate,
-                &request.client_nonce,
-            )
-            .unwrap_or_else(|err| {
-                error!(
-                    "Cannot create signature data from private key, check log and error {:?}",
-                    err
-                );
-                SignatureData::null()
-            })
+                request.client_certificate.as_ref(),
+                request.client_nonce.as_ref(),
+            )?)?
         } else {
             SignatureData::null()
         };
 
-        let authentication_token = NodeId::new(0, random::byte_string(32));
-        let server_nonce = random::byte_string(self.info.config.session_nonce_length);
-        let server_certificate = self.info.server_certificate_as_byte_string();
+        let token_scope = DecodeScope::new(&self.info.allocation_budget);
+        let mut token_bytes = token_scope.vector::<u8>(32)?;
+        token_bytes.resize(32, 0);
+        random::bytes(&mut token_bytes);
+        let authentication_token = opcua_types::session::SessionAuthenticationToken::from(
+            token_scope.finish(NodeId::new(0, ByteString::from(token_bytes))),
+        );
+        let mut nonce_bytes = scope.vector::<u8>(self.info.config.session_nonce_length)?;
+        nonce_bytes.resize(self.info.config.session_nonce_length, 0);
+        random::bytes(&mut nonce_bytes);
+        let server_nonce = ByteString::from(nonce_bytes);
+        let server_certificate = self
+            .info
+            .server_certificate
+            .as_ref()
+            .map(|certificate| ByteString::copy_from(certificate.as_der(), &scope))
+            .transpose()?
+            .unwrap_or_default();
         let server_endpoints = Some(endpoints);
 
         let session = Session::create(
@@ -148,18 +165,32 @@ impl SessionManager {
             session_timeout,
             max_request_message_size,
             request.max_response_message_size,
-            request.endpoint_url.clone(),
-            security_policy.to_uri().to_string(),
+            &request.endpoint_url,
+            security_policy,
             IdentityToken::None,
             client_certificate,
-            server_nonce.clone(),
-            request.session_name.clone(),
-            request.client_description.clone(),
+            &server_nonce,
+            &request.session_name,
+            &request.client_description,
             channel.security_mode(),
-        );
+        )?;
+        let session_id = session.session_id().clone();
+        let response = CreateSessionResponse {
+            response_header: ResponseHeader::new_good(&request.request_header),
+            session_id: session_id.clone(),
+            authentication_token: authentication_token.clone(),
+            revised_session_timeout: session_timeout as f64,
+            server_nonce,
+            server_certificate,
+            server_endpoints,
+            server_software_certificates: None,
+            server_signature,
+            max_request_message_size,
+        };
+        let retained = Decoded::cloned(&response, scope)?;
+        drop(response);
         info!("Created new session with ID {}", session.session_id());
 
-        let session_id = session.session_id().clone();
         self.sessions
             .insert(session_id.clone(), Arc::new(RwLock::new(session)));
 
@@ -171,18 +202,7 @@ impl SessionManager {
 
         self.notify.notify_waiters();
 
-        Ok(CreateSessionResponse {
-            response_header: ResponseHeader::new_good(&request.request_header),
-            session_id,
-            authentication_token,
-            revised_session_timeout: session_timeout as f64,
-            server_nonce,
-            server_certificate,
-            server_endpoints,
-            server_software_certificates: None,
-            server_signature,
-            max_request_message_size,
-        })
+        Ok(retained)
     }
 
     fn verify_client_signature(
@@ -195,6 +215,7 @@ impl SessionManager {
             if let Some(ref server_certificate) = info.server_certificate {
                 opcua_crypto::verify_signature_data(
                     client_signature,
+                    opcua_types::admission::DecodeScope::new(&info.allocation_budget),
                     security_policy,
                     client_certificate,
                     server_certificate,
@@ -215,10 +236,14 @@ impl SessionManager {
         }
     }
 
-    pub(crate) fn expire_session(&mut self, id: &NodeId) {
-        let Some(session) = self.sessions.remove(id) else {
-            return;
-        };
+    pub(crate) fn expire_session(
+        &mut self,
+        id: &NodeId,
+    ) -> Option<(
+        Arc<RwLock<Session>>,
+        super::instance::SessionContinuationRetirement,
+    )> {
+        let session = self.sessions.remove(id)?;
         self.info
             .diagnostics
             .set_current_session_count(self.sessions.len() as u32);
@@ -226,8 +251,8 @@ impl SessionManager {
 
         info!("Session {id} has expired, removing it from the session map. Subscriptions will remain until they individually expire");
 
-        let mut session = trace_write_lock!(session);
-        session.close();
+        let retired = { session.write().close() };
+        Some((session, retired))
     }
 
     pub(crate) fn check_session_expiry(&self) -> (Instant, Vec<NodeId>) {
@@ -255,9 +280,10 @@ pub(crate) async fn close_session(
     handler: &mut MessageHandler,
     request: &CloseSessionRequest,
 ) -> Result<CloseSessionResponse, StatusCode> {
-    let (session, id, token) = {
+    let (session, id, token, retired) = {
         let mut mgr = trace_write_lock!(mgr_lck);
-        let Some(session) = mgr.find_by_token(&request.request_header.authentication_token) else {
+        let Some(session) = mgr.find_by_token(request.request_header.authentication_token.as_ref())
+        else {
             return Err(StatusCode::BadSessionIdInvalid);
         };
         let (id, token, session_id) = {
@@ -275,16 +301,17 @@ pub(crate) async fn close_session(
         };
 
         info!("Closed session with ID {}", session_id);
-        let session = mgr.sessions.remove(&session_id).unwrap();
-        {
-            let mut session_lck = trace_write_lock!(session);
-            session_lck.close();
-        }
+        let session = mgr
+            .sessions
+            .remove(&session_id)
+            .ok_or(StatusCode::BadSessionIdInvalid)?;
+        let retired = { session.write().close() };
         mgr.info
             .diagnostics
             .set_current_session_count(mgr.sessions.len() as u32);
-        (session, id, token)
+        (session, id, token, retired)
     };
+    retired.retire();
 
     if request.delete_subscriptions {
         if let Some(token) = token {
@@ -305,14 +332,14 @@ pub(crate) async fn activate_session(
     channel: &mut SecureChannel,
     request: &ActivateSessionRequest,
     handler: &mut MessageHandler,
-) -> Result<ActivateSessionResponse, StatusCode> {
+) -> Result<Decoded<ActivateSessionResponse>, StatusCode> {
     let security_policy = channel.security_policy();
     let security_mode = channel.security_mode();
     let secure_channel_id = channel.secure_channel_id();
-    let server_nonce = security_policy.random_nonce();
     let (endpoint_url, session_nonce, session_lck, info) = {
         let mgr = trace_read_lock!(mgr_lck);
-        let Some(session_lck) = mgr.find_by_token(&request.request_header.authentication_token)
+        let Some(session_lck) =
+            mgr.find_by_token(request.request_header.authentication_token.as_ref())
         else {
             return Err(StatusCode::BadSessionIdInvalid);
         };
@@ -321,14 +348,18 @@ pub(crate) async fn activate_session(
             let session = trace_read_lock!(session_lck);
             session.validate_timed_out()?;
 
-            let endpoint_url = session.endpoint_url().to_string();
+            let endpoint_url = Decoded::cloned(
+                session.endpoint_url(),
+                DecodeScope::new(&mgr.info.allocation_budget),
+            )?;
 
-            if !mgr
-                .info
-                .endpoint_exists(&endpoint_url, security_policy, security_mode)
-            {
+            if !mgr.info.endpoint_exists(
+                endpoint_url.as_ref().as_ref(),
+                security_policy,
+                security_mode,
+            ) {
                 error!("activate_session, Endpoint dues not exist for requested url & mode {}, {:?} / {:?}",
-                endpoint_url, security_policy, security_mode);
+                endpoint_url.as_ref(), security_policy, security_mode);
                 return Err(StatusCode::BadTcpEndpointUrlInvalid);
             }
 
@@ -340,15 +371,30 @@ pub(crate) async fn activate_session(
                     &request.client_signature,
                 )?;
             }
-            (endpoint_url, session.session_nonce().clone())
+            (
+                endpoint_url,
+                Decoded::cloned(
+                    session.session_nonce(),
+                    DecodeScope::new(&mgr.info.allocation_budget),
+                )?,
+            )
         };
         (endpoint_url, session_nonce, session_lck, mgr.info.clone())
     };
 
+    // Session nonces use the Session profile even when the SecureChannel policy is None.
+    let nonce = opcua_types::session::SessionNonce::generate(
+        info.config.session_nonce_length,
+        random::bytes,
+    )?;
+    let nonce_scope = DecodeScope::new(&info.allocation_budget);
+    nonce_scope.reserve_array::<u8>(nonce.as_ref().len())?;
+    let server_nonce = nonce_scope.finish(ByteString::from(nonce.as_ref()));
+
     let user_token = info
         .authenticate_endpoint(
             request,
-            &endpoint_url,
+            endpoint_url.as_ref().as_ref(),
             security_policy,
             security_mode,
             request.user_identity_token.clone(),
@@ -356,8 +402,19 @@ pub(crate) async fn activate_session(
         )
         .await?;
 
-    let (server_nonce, session_id) = {
+    let session_id = session_lck.read().session_id_numeric();
+    let previous_namespaces = channel.context().namespaces().clone();
+    let namespaces = handler
+        .get_namespaces_for_user(
+            Arc::clone(&session_lck),
+            session_id,
+            user_token.clone(),
+            previous_namespaces,
+        )
+        .map_err(|error| error.status())?;
+    let response = {
         let mut session = trace_write_lock!(session_lck);
+        session.validate_timed_out()?;
 
         if !session.is_activated() && session.secure_channel_id() != secure_channel_id {
             error!("activate session, rejected secure channel id {} for inactive session does not match one used to create session, {}", secure_channel_id, session.secure_channel_id());
@@ -372,30 +429,45 @@ pub(crate) async fn activate_session(
         // The standard also mentions that a server may need to
         // "Tear down connections to an underlying system and re-establish them using the new credentials". We need some way to
         // handle this eventuality, perhaps a dedicated node-manager endpoint that can be called here.
-        session.activate(
-            secure_channel_id,
-            server_nonce,
-            IdentityToken::new(request.user_identity_token.clone()),
-            request.locale_ids.clone(),
-            user_token.clone(),
-        );
-        (
-            session.session_nonce().clone(),
-            session.session_id_numeric(),
-        )
+        // All locale backing is prepared in the original domain before either namespace or activation publication.
+        let locales = Decoded::cloned(
+            &request.locale_ids,
+            DecodeScope::new(&info.allocation_budget),
+        )?;
+        // Prepare output backing before either channel or Session publication can change.
+        let response_scope = DecodeScope::new(&info.allocation_budget);
+        let response = ActivateSessionResponse {
+            response_header: ResponseHeader::new_good(&request.request_header),
+            server_nonce: opcua_types::admission::cloning::AdmittedClone::try_clone(
+                server_nonce.as_ref(),
+                &response_scope,
+            )?,
+            results: None,
+            diagnostic_infos: None,
+        };
+        let response = response_scope.finish(response);
+        // Namespace admission and publication must succeed before marking the session active.
+        channel
+            .set_namespaces(namespaces.clone())
+            .map_err(|error| error.status())?;
+        session
+            .activate(
+                locales,
+                server_nonce,
+                namespaces,
+                secure_channel_id,
+                IdentityToken::from(request.user_identity_token.clone()),
+                user_token.clone(),
+            )
+            .map_err(|error| error.status())?;
+        response
     };
-
-    let namespaces = handler.get_namespaces_for_user(session_lck.clone(), session_id, user_token);
-    {
-        channel.set_namespaces(namespaces);
-    }
 
     // TODO: Audit
 
-    Ok(ActivateSessionResponse {
-        response_header: ResponseHeader::new_good(&request.request_header),
-        server_nonce,
-        results: None,
-        diagnostic_infos: None,
-    })
+    Ok(response)
 }
+
+#[cfg(test)]
+#[path = "manager/namespace_tests.rs"]
+mod namespace_tests;

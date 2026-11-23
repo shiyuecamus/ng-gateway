@@ -8,6 +8,14 @@ passthrough = [
   "RUST_BACKTRACE",
   "RUSTFLAGS",
   "NG_GATEWAY_BUILD_CONTEXT",
+  "NG_UI_ARTIFACT_STORE",
+  "NG_UI_ARTIFACT_TREE",
+  "NG_UI_BUILD_MAX_ENTRIES",
+  "NG_UI_BUILD_MAX_ASSET_BYTES",
+  "NG_UI_BUILD_MAX_CONTENT_BYTES",
+  "NG_UI_BUILD_MAX_PATH_BYTES",
+  "NG_UI_BUILD_MAX_DEPTH",
+  "NG_UI_BUILD_MAX_MANIFEST_BYTES",
   "CARGO_PROFILE_RELEASE_LTO",
   "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
   "CARGO_PROFILE_RELEASE_PANIC",
@@ -43,11 +51,16 @@ image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu@sha256:0008916299d0f46a16aa7
 # - ca-certificates: ensure TLS certs available
 # - tzdata: avoid tz related failures in some builds/tests
 pre-build = [
+  # Cross evaluates the whole list in one shell. Preserve failures from APT.
+  "set -e",
+  # Keep the pinned suites on the official Ubuntu HTTPS endpoints.
+  "sed -i -e 's|http://archive.archive.ubuntu.com/ubuntu/|https://archive.ubuntu.com/ubuntu/|g' -e 's|http://security.archive.ubuntu.com/ubuntu/|https://security.ubuntu.com/ubuntu/|g' /etc/apt/sources.list",
+  "sed -i 's|http://ports.ubuntu.com/ubuntu-ports/|https://ports.ubuntu.com/ubuntu-ports/|g' /etc/apt/sources.list.d/ports.list",
   # Enable multiarch packages so we can install target-arch OpenSSL headers.
   # Without this, `openssl-sys` may fail to find `opensslconf.h` for aarch64.
   "dpkg --add-architecture arm64 || true",
-  "apt-get update",
-  "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config protobuf-compiler libudev-dev libsasl2-dev:arm64 libzstd-dev:arm64 libsqlite3-0 ca-certificates tzdata python3 clang libclang-dev",
+  "apt-get -o APT::Update::Error-Mode=any update",
+  "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config protobuf-compiler libudev-dev libsasl2-dev:arm64 libzstd-dev:arm64 libpcap0.8-dev:arm64 libsqlite3-0 ca-certificates tzdata python3 clang libclang-dev",
   "update-ca-certificates || true",
   "rm -rf /var/lib/apt/lists/*",
 ]

@@ -10,7 +10,7 @@ Once the `Client` is created it can connect to a server by creating a `Session`.
 
 To connect to a session, you can either use one of the `connect_*` methods on the `Client`, or the `SessionBuilder` which is more flexible.
 
-Once connected, you will get a `Session` object, and an `EventLoop`. The event loop must be continuously polled while you use the session, you can do this manually, to monitor the state of the connection, or you can just spawn it on a tokio task using `event_loop.spawn()`.
+Once connected, you will get a `Session` object, and an `EventLoop`. The event loop must be continuously polled while you use the session, you can do this manually, to monitor the state of the connection, or you can just spawn it on a tokio task using `tokio::spawn(event_loop.run())`.
 
 The `Session` object contains methods for each OPC-UA service as of version 1.05 of the standard. Each service may be called directly with its corresponding method, i.e.
 
@@ -31,7 +31,8 @@ By using the request builder, it is also possible to retry requests by using `Se
 ```rust
 #[tokio::main]
 async fn main() {
-    let mut client = ClientBuilder::new()
+    let budget = std::sync::Arc::new(ng_gateway_runtime::admission::ByteBudget::new(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES));
+    let mut client = ClientBuilder::new("pki", budget)
         .application_name("My First Client")
         .application_uri("urn:MyFirstClient")
         .create_sample_keypair(true)
@@ -48,12 +49,12 @@ async fn main() {
     ).into();
     // Create the session and event loop
     let (session, event_loop) = client.connect_to_matching_endpoint(endpoint, IdentityToken::Anonymous).await.unwrap();
-    let handle = event_loop.spawn();
+    let handle = tokio::spawn(event_loop.run());
     session.wait_for_connection().await;
     // From here you can call services on the session...
     // It is good practice to exit the session when you are done, since
     // OPC-UA servers may keep clients that exit uncleanly alive for some time.
-    let _ = session_c.disconnect().await;
+    let _ = session.disconnect().await;
     handle.await.unwrap();
 }
 ```

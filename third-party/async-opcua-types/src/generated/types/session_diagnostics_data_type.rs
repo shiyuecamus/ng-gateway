@@ -5,24 +5,22 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.11
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionDiagnosticsDataType {
-    pub session_id: opcua::types::node_id::NodeId,
-    pub session_name: opcua::types::string::UAString,
+    pub session_id: crate::node_id::NodeId,
+    pub session_name: crate::string::UAString,
     pub client_description: super::application_description::ApplicationDescription,
-    pub server_uri: opcua::types::string::UAString,
-    pub endpoint_url: opcua::types::string::UAString,
-    pub locale_ids: Option<Vec<opcua::types::LocaleId>>,
-    pub actual_session_timeout: opcua::types::data_types::Duration,
+    pub server_uri: crate::string::UAString,
+    pub endpoint_url: crate::string::UAString,
+    pub locale_ids: Option<Vec<crate::LocaleId>>,
+    pub actual_session_timeout: crate::data_types::Duration,
     pub max_response_message_size: u32,
-    pub client_connection_time: opcua::types::data_types::UtcTime,
-    pub client_last_contact_time: opcua::types::data_types::UtcTime,
+    pub client_connection_time: crate::data_types::UtcTime,
+    pub client_last_contact_time: crate::data_types::UtcTime,
     pub current_subscriptions_count: u32,
     pub current_monitored_items_count: u32,
     pub current_publish_requests_in_queue: u32,
@@ -58,17 +56,17 @@ pub struct SessionDiagnosticsDataType {
     pub register_nodes_count: super::service_counter_data_type::ServiceCounterDataType,
     pub unregister_nodes_count: super::service_counter_data_type::ServiceCounterDataType,
 }
-impl opcua::types::MessageInfo for SessionDiagnosticsDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionDiagnosticsDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for SessionDiagnosticsDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionDiagnosticsDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionDiagnosticsDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionDiagnosticsDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionDiagnosticsDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionDiagnosticsDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::SessionDiagnosticsDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::SessionDiagnosticsDataType
     }
 }

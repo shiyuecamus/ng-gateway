@@ -1,6 +1,13 @@
+pub(super) mod receiver;
+
+use super::device::receiver as device_receiver;
+
+use crate::extractors::{ValidatedJson, ValidatedPath, ValidatedQuery};
+use crate::ingress::RequestArrival;
+use crate::ingress::RequestJson;
 use crate::{
     middleware::RequestContext,
-    rbac::{has_any_role, has_resource_operation, has_scope},
+    rbac::{has_any_role, has_permission, has_resource_operation, has_scope},
     AppState,
 };
 use actix_multipart::Multipart;
@@ -8,24 +15,27 @@ use actix_web::{
     http::Method,
     web::{self, ServiceConfig},
 };
-use actix_web_validator::{Json, Path, Query};
-use bytes::BytesMut;
-use futures::StreamExt;
 use ng_gateway_common::{
     log::{control as log_control, control::LogOverrideScope},
     permission::NGPermChecker,
 };
 use ng_gateway_error::{rbac::RBACError, web::WebError, NGResult, WebResult};
+use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
+    authentication::Permission,
     constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
+        channel::{ChangeChannelStatus, ChannelInfo, ChannelPageParams, NewChannel, UpdateChannel},
+        common::{PageResult, PathId, SortParams},
         configuration::ActivateRequest,
-        prelude::{
-            ChangeChannelStatus, ChannelInfo, ChannelLogLevelView, ChannelLogOverrideView,
-            ChannelPageParams, CommitResult, DeviceGroup, DeviceInfo, DeviceRef, ImportPreview,
-            NewChannel, NewDevice, NewPoint, PageResult, PathId, PreparedDeviceCommit,
-            PreparedDevicePointsCommit, SetChannelLogLevelRequest, SortParams, TtlRange,
-            UpdateChannel,
+        device::{DeviceInfo, NewDevice},
+        import::{
+            CommitResult, DeviceGroup, DeviceRef, ImportPreview, PreparedDeviceCommit,
+            PreparedDevicePointsCommit,
+        },
+        point::NewPoint,
+        system_settings::{
+            ChannelLogLevelView, ChannelLogOverrideView, SetChannelLogLevelRequest, TtlRange,
         },
     },
     entities::channel,
@@ -34,15 +44,15 @@ use ng_gateway_models::{
     web::WebResponse,
     PermChecker,
 };
-use ng_gateway_repository::{ChannelRepository, DeviceRepository, DriverRepository};
-use ng_gateway_sdk::ui_schema::{
-    DriverSchemas, FieldError, FlattenEntity, FromValidatedRow, RowMappingContext, ValidatedRow,
-    ValidationCode,
+use ng_gateway_repository::{
+    channel::ChannelRepository, device::DeviceRepository, driver::DriverRepository,
 };
-use sea_orm::IntoActiveModel;
+use ng_gateway_sdk::ui_schema::{
+    FieldError, FlattenEntity, FromValidatedRow, ParsedDriverTemplate, RowMappingContext,
+    ValidatedRow, ValidationCode,
+};
 use std::{
     collections::{HashMap, HashSet},
-    io::Cursor,
     iter,
     sync::Arc,
 };
@@ -50,6 +60,18 @@ use std::{
 use tracing::{info, instrument};
 
 pub(super) const ROUTER_PREFIX: &str = "/channel";
+
+/// The original channel list, detail, and scoped observation permission.
+pub(super) fn read_permission() -> Permission {
+    Permission::Any(vec![
+        Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
+        Permission::Resource {
+            resource: EntityType::Channel.to_string(),
+            operation: Operation::Read.to_string(),
+        },
+        Permission::Scope("channel:read".into()),
+    ])
+}
 
 /// Configure channel routes
 ///
@@ -121,32 +143,17 @@ pub(crate) async fn init_rbac_rules(
         (
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/list"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(
-                    EntityType::Channel,
-                    Operation::Read,
-                )?)
-                .or(has_scope("channel:read")?),
+            Box::new(has_permission(read_permission())),
         ),
         (
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/page"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(
-                    EntityType::Channel,
-                    Operation::Read,
-                )?)
-                .or(has_scope("channel:read")?),
+            Box::new(has_permission(read_permission())),
         ),
         (
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/detail/{{id}}"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(
-                    EntityType::Channel,
-                    Operation::Read,
-                )?)
-                .or(has_scope("channel:read")?),
+            Box::new(has_permission(read_permission())),
         ),
         (
             Method::POST,
@@ -288,28 +295,31 @@ pub(crate) async fn init_rbac_rules(
 /// Channel read permission on the Channel resource type
 ///
 /// # Returns
-/// - `WebResult<WebResponse<Vec<ChannelInfo>>>`: List of all channels on success
-///   or appropriate error response
+/// A channel list or the original error response, with admitted persisted and runtime fields retained through output.
 pub async fn list(
     state: web::Data<Arc<AppState>>,
-    sort: Query<SortParams>,
+    sort: ValidatedQuery<SortParams>,
     context: RequestContext,
-) -> WebResult<WebResponse<Vec<ChannelInfo>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<ChannelInfo>>>>> {
     let can_activate = activation_allowed(context, &state).await?;
-    let mut channels = ChannelRepository::find_all(Some(&sort)).await?;
-
-    // Enrich with connection states from runtime manager
-    // Use trait method to get connection state without depending on concrete type
-    let southward_manager = state.gateway.southward_manager();
-    for channel in channels.iter_mut() {
-        channel.can_activate = can_activate;
-        channel.connection_state = southward_manager
-            .get_channel_connection_state(channel.id)
-            .map(|s| s.as_ref().clone());
-        channel.runtime_driver_type = southward_manager.get_channel_runtime_driver_type(channel.id);
-    }
-
-    Ok(WebResponse::ok(channels))
+    let input = sort.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|sort| async { ChannelRepository::list(sort, receiving.storage_credit()).await })
+        .await;
+    let snapshot = match result.transpose() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(error.map(|error| Err(receiver::failure(error)))),
+    };
+    let parts = snapshot.into_parts();
+    let manager = state.gateway.southward_manager();
+    receiver::receive_list(
+        parts.value,
+        parts.retention.wrap(()),
+        manager.as_ref(),
+        can_activate,
+    )
+    .await
 }
 
 /// Retrieve paginated list of channels
@@ -322,28 +332,31 @@ pub async fn list(
 /// Channel read permission on the Channel resource type
 ///
 /// # Returns
-/// - `WebResult<WebResponse<PageResult<ChannelInfo>>>`: Paginated list of channels on success
-///   or appropriate error response
+/// A page or the original error response, with admitted DTO storage retained through rendering.
 pub async fn page(
-    params: Query<ChannelPageParams>,
+    params: ValidatedQuery<ChannelPageParams>,
     state: web::Data<Arc<AppState>>,
     context: RequestContext,
-) -> WebResult<WebResponse<PageResult<ChannelInfo>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<PageResult<ChannelInfo>>>>> {
     let can_activate = activation_allowed(context, &state).await?;
-    let mut result = ChannelRepository::page(params.into_inner()).await?;
-
-    // Enrich with connection states from runtime manager
-    // Use trait method to get connection state without depending on concrete type
-    let southward_manager = state.gateway.southward_manager();
-    for channel in result.records.iter_mut() {
-        channel.can_activate = can_activate;
-        channel.connection_state = southward_manager
-            .get_channel_connection_state(channel.id)
-            .map(|s| s.as_ref().clone());
-        channel.runtime_driver_type = southward_manager.get_channel_runtime_driver_type(channel.id);
-    }
-
-    Ok(WebResponse::ok(result))
+    let input = params.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|params| async { ChannelRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    let snapshot = match result.transpose() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(error.map(|error| Err(receiver::failure(error)))),
+    };
+    let parts = snapshot.into_parts();
+    let manager = state.gateway.southward_manager();
+    receiver::receive_page(
+        parts.value,
+        parts.retention.wrap(()),
+        manager.as_ref(),
+        can_activate,
+    )
+    .await
 }
 
 /// Retrieve channel details by ID
@@ -356,28 +369,21 @@ pub async fn page(
 /// Channel read permission on the Channel resource type
 ///
 /// # Returns
-/// - `WebResult<WebResponse<ChannelInfo>>`: Channel details on success
-///   or appropriate error response
+/// Channel details or the original error response, retaining admitted persisted and runtime fields through output.
 pub async fn get_by_id(
-    req: Path<PathId>,
+    req: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
     context: RequestContext,
-) -> WebResult<WebResponse<ChannelInfo>> {
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<ChannelInfo>>>> {
     let can_activate = activation_allowed(context, &state).await?;
-    let mut channel = ChannelRepository::find_info_by_id(req.id)
-        .await?
+    let receiving = arrival.fixed(())?;
+    let snapshot = ChannelRepository::detail(req.id, receiving.storage_credit())
+        .await
+        .map_err(receiver::failure)?
         .ok_or(WebError::NotFound(EntityType::Channel.to_string()))?;
-
-    // Enrich with connection state from runtime manager
-    // Use trait method to get connection state without depending on concrete type
-    let southward_manager = state.gateway.southward_manager();
-    channel.can_activate = can_activate;
-    channel.connection_state = southward_manager
-        .get_channel_connection_state(channel.id)
-        .map(|s| s.as_ref().clone());
-    channel.runtime_driver_type = southward_manager.get_channel_runtime_driver_type(channel.id);
-
-    Ok(WebResponse::ok(channel))
+    let manager = state.gateway.southward_manager();
+    receiver::receive_detail(snapshot, receiving, manager.as_ref(), can_activate).await
 }
 
 /// Create a new channel
@@ -396,17 +402,26 @@ pub async fn get_by_id(
 /// - Bad Request (400): When channel data is invalid
 /// - Internal Server Error (500): When channel creation fails
 pub async fn create(
-    channel: Json<NewChannel>,
+    channel: ValidatedJson<NewChannel>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let model = channel.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = channel.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&model.clone().into_active_model(), Operation::Create)
-        .await?;
-
-    state.gateway.create_channel(model).await?;
-    Ok(WebResponse::ok(true))
+        .validate_input(&input, Operation::Create, |value| {
+            channel::ActiveModel::try_from(value)
+                .map_err(|error| WebError::BadRequest(error.to_string()))
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let result = state.gateway.create_channel(input).await;
+    result.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    })
 }
 
 /// Update channel information
@@ -425,20 +440,26 @@ pub async fn create(
 /// - Bad Request (400): When channel data is invalid
 /// - Internal Server Error (500): When channel update fails
 pub async fn update(
-    channel: Json<UpdateChannel>,
+    channel: ValidatedJson<UpdateChannel>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let payload = channel.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = channel.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(
-            &channel::ActiveModel::from(payload.clone()),
-            Operation::Write,
-        )
-        .await?;
-
-    state.gateway.update_channel(payload).await?;
-    Ok(WebResponse::ok(true))
+        .validate_input(&input, Operation::Write, |value| {
+            channel::ActiveModel::try_from(value)
+                .map_err(|error| WebError::BadRequest(error.to_string()))
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let result = state.gateway.update_channel(input).await;
+    result.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    })
 }
 
 /// Delete channel
@@ -457,11 +478,16 @@ pub async fn update(
 /// - Not Found (404): When channel is not found
 /// - Internal Server Error (500): When channel deletion fails
 pub async fn delete(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    state.gateway.delete_channel(params.id).await?;
-    Ok(WebResponse::ok(true))
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let input = arrival.fixed(params.id)?;
+    Ok(state.gateway.delete_channel(input).await.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    }))
 }
 
 /// Change channel status
@@ -480,19 +506,24 @@ pub async fn delete(
 /// - Bad Request (400): When channel data is invalid
 /// - Internal Server Error (500): When channel status change fails
 pub async fn change_status(
-    req: Json<ChangeChannelStatus>,
+    req: ValidatedJson<ChangeChannelStatus>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let req = req.into_inner();
-    let channel = match ChannelRepository::find_by_id(req.id).await? {
-        Some(channel) => channel,
-        None => return Err(WebError::NotFound(EntityType::Channel.to_string())),
-    };
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = req.into_inner();
+    match ChannelRepository::find_by_id(input.id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return input.map(|_| Err(WebError::NotFound(EntityType::Channel.to_string()))),
+        Err(error) => return input.map(|_| Err(error.into())),
+    }
     state
         .gateway
-        .change_channel_status(channel, req.status)
-        .await?;
-    Ok(WebResponse::ok(true))
+        .change_channel_status(input)
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Get sub devices by channel id
@@ -508,11 +539,23 @@ pub async fn change_status(
 /// - `WebResult<WebResponse<Vec<DeviceInfo>>>`: List of sub devices on success
 ///   or appropriate error response
 pub async fn get_sub_devices(
-    params: Path<PathId>,
-    sort: Query<SortParams>,
-) -> WebResult<WebResponse<Vec<DeviceInfo>>> {
-    let devices = DeviceRepository::find_by_channel_id(params.id, Some(&sort)).await?;
-    Ok(WebResponse::ok(devices))
+    params: ValidatedPath<PathId>,
+    sort: ValidatedQuery<SortParams>,
+) -> RequestInput<WebResult<WebResponse<Vec<DeviceInfo>>>> {
+    let input = sort.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|sort| async {
+            DeviceRepository::by_channel(params.id, sort, receiving.storage_credit()).await
+        })
+        .await;
+    match result.transpose() {
+        Ok(snapshot) => {
+            let parts = snapshot.into_parts();
+            device_receiver::receive_by_channel(parts.value, parts.retention.wrap(()))
+        }
+        Err(error) => error.map(|error| Err(device_receiver::failure(error))),
+    }
 }
 
 #[inline]
@@ -548,7 +591,7 @@ async fn build_channel_log_level_view(id: i32) -> Result<ChannelLogLevelView, We
 
 #[instrument(name = "get-channel-log-level", skip_all)]
 pub async fn get_channel_log_level(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
 ) -> WebResult<WebResponse<ChannelLogLevelView>> {
     let id = params.id;
     Ok(WebResponse::ok(build_channel_log_level_view(id).await?))
@@ -556,8 +599,8 @@ pub async fn get_channel_log_level(
 
 #[instrument(name = "set-channel-log-level", skip_all)]
 pub async fn set_channel_log_level(
-    params: Path<PathId>,
-    req: web::Json<SetChannelLogLevelRequest>,
+    params: ValidatedPath<PathId>,
+    req: RequestJson<SetChannelLogLevelRequest>,
 ) -> WebResult<WebResponse<ChannelLogLevelView>> {
     let id = params.id;
     let req = req.into_inner();
@@ -583,7 +626,7 @@ pub async fn set_channel_log_level(
 
 #[instrument(name = "clear-channel-log-level", skip_all)]
 pub async fn clear_channel_log_level(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
 ) -> WebResult<WebResponse<ChannelLogLevelView>> {
     let id = params.id;
 
@@ -612,67 +655,53 @@ pub async fn clear_channel_log_level(
 /// - `WebResult<WebResponse<ImportPreview>>`: Preview of imported devices on success
 ///   or appropriate error response
 pub async fn import_device_preview(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-) -> WebResult<WebResponse<ImportPreview>> {
-    let channel = match ChannelRepository::find_by_id(params.id).await? {
-        Some(channel) => channel,
-        None => return Err(WebError::NotFound(EntityType::Channel.to_string())),
-    };
-
-    // Read first uploaded part fully into memory (Excel file)
-    let mut field = multipart
-        .next()
+    database: Option<web::Data<sea_orm::DatabaseConnection>>,
+    imports: web::Data<crate::api::boot::import::transport::Service>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<ImportPreview>>>> {
+    let database = super::import::read_database(database).await?;
+    let driver = DriverRepository::for_channel(&database, params.id)
         .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-    let mut accumulated_data = BytesMut::new();
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        accumulated_data.extend_from_slice(&data);
-    }
+        .map_err(ng_gateway_error::NGError::from)?;
 
-    // Load driver schemas
-    let driver = DriverRepository::find_by_id(
-        &ng_gateway_repository::get_db_connection().await?,
-        channel.driver_id,
-    )
-    .await?
-    .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?;
-    let schemas: DriverSchemas = serde_json::from_value(driver.metadata)
-        .map_err(|e| WebError::InternalError(format!("Invalid driver schemas: {e}")))?;
-
-    // Excel parsing + row validation is CPU-heavy and uses blocking I/O internally (zip/XML).
-    // Run it on a dedicated blocking thread to avoid starving Actix workers.
-    let buf = accumulated_data.freeze();
+    let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let driver_type = driver.driver_type;
-    let preview = tokio::task::spawn_blocking(move || -> Result<ImportPreview, WebError> {
-        // Read metadata and rows together, then validate meta
-        let template = schemas.build_template(FlattenEntity::Device, "zh-CN");
-        let (metadata, rows) = template
-            .read_with_meta_from_reader(Cursor::new(buf))
-            .map_err(|e| WebError::InternalError(e.to_string()))?;
-        metadata
-            .validate(&driver_type, FlattenEntity::Device)
-            .map_err(|e| WebError::BadRequest(e.to_string()))?;
-        let template = schemas.build_template(FlattenEntity::Device, &metadata.locale);
+    let source_type = driver_type.clone();
+    let prepared = imports
+        .prepare(
+            &arrival,
+            uploaded,
+            driver.metadata,
+            source_type,
+            FlattenEntity::Device,
+            move |parsed, limits, check| -> WebResult<ImportPreview> {
+                let ParsedDriverTemplate {
+                    metadata,
+                    template,
+                    rows,
+                } = parsed;
 
-        // Validate and normalize rows
-        let total = rows.len();
-        let (valids, errors, warn_count) =
-            template.validate_and_normalize_rows(rows, &metadata.locale);
+                // Validate and normalize rows
+                let total = rows.len();
+                let validation = template
+                    .validate_and_normalize_rows(rows, &metadata.locale, limits, &mut *check)
+                    .map_err(crate::api::boot::import::transport::parse_error)?;
+                let (valids, errors, warn_count) =
+                    (validation.rows, validation.errors, validation.summary.warn);
 
-        Ok(ImportPreview {
-            total_rows: total,
-            valid: valids.len(),
-            invalid: total.saturating_sub(valids.len()),
-            warn: warn_count,
-            errors: errors.into_iter().take(50).collect(),
-        })
-    })
-    .await
-    .map_err(|e| WebError::InternalError(format!("Failed to run import preview task: {e}")))??;
-
-    Ok(WebResponse::ok(preview))
+                Ok(ImportPreview {
+                    total_rows: total,
+                    valid: valids.len(),
+                    invalid: total.saturating_sub(valids.len()),
+                    warn: warn_count,
+                    errors: errors.into_iter().take(50).collect(),
+                })
+            },
+        )
+        .await;
+    Ok(prepared.map(|result| result.map(WebResponse::ok)))
 }
 
 /// Import device template and commit
@@ -688,92 +717,95 @@ pub async fn import_device_preview(
 /// - `WebResult<WebResponse<CommitResult>>`: Result of import and commit on success
 ///   or appropriate error response
 pub async fn import_device_commit(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     mut multipart: Multipart,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<CommitResult>> {
+    arrival: RequestArrival,
+    imports: web::Data<crate::api::boot::import::transport::Service>,
+) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
     let channel = match ChannelRepository::find_by_id(params.id).await? {
         Some(channel) => channel,
         None => return Err(WebError::NotFound(EntityType::Channel.to_string())),
     };
 
-    // Read first uploaded part fully into memory (Excel file)
-    let mut field = multipart
-        .next()
-        .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-    let mut accumulated_data = BytesMut::new();
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        accumulated_data.extend_from_slice(&data);
-    }
-
-    // Load driver schemas
     let driver = DriverRepository::find_by_id(
         &ng_gateway_repository::get_db_connection().await?,
         channel.driver_id,
     )
     .await?
     .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?;
-    let schemas: DriverSchemas = serde_json::from_value(driver.metadata)
-        .map_err(|e| WebError::InternalError(format!("Invalid driver schemas: {e}")))?;
-    // Parse + validate + map on blocking pool to avoid starving Actix workers.
-    let buf = accumulated_data.freeze();
+
+    let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let channel_id = channel.id;
-    let driver_type = driver.driver_type.clone();
-    let prepared =
-        tokio::task::spawn_blocking(move || -> Result<PreparedDeviceCommit, WebError> {
-            // Parse workbook once (meta + rows), then validate meta.
-            let template = schemas.build_template(FlattenEntity::Device, "zh-CN");
-            let (metadata, rows) = template
-                .read_with_meta_from_reader(Cursor::new(buf))
-                .map_err(|e| WebError::InternalError(e.to_string()))?;
-            metadata
-                .validate(&driver_type, FlattenEntity::Device)
-                .map_err(|e| WebError::BadRequest(e.to_string()))?;
+    let driver_type = driver.driver_type;
+    let source_type = driver_type.clone();
+    let prepared = imports
+        .prepare(
+            &arrival,
+            uploaded,
+            driver.metadata,
+            source_type,
+            FlattenEntity::Device,
+            move |parsed, limits, check| -> WebResult<PreparedDeviceCommit> {
+                let ParsedDriverTemplate {
+                    metadata,
+                    template,
+                    rows,
+                } = parsed;
 
-            let locale = metadata.locale.clone();
-            let template = schemas.build_template(FlattenEntity::Device, &locale);
+                let locale = metadata.locale.clone();
 
-            let total_rows = rows.len();
-            let (valids, errors, warn_count) = template.validate_and_normalize_rows(rows, &locale);
-            let valid_count = valids.len();
+                let total_rows = rows.len();
+                let (valids, errors, warn_count) =
+                    super::import::validate_for_commit(&template, rows, &locale, limits, check)?;
+                let valid_count = valids.len();
 
-            let devices: Vec<NewDevice> = template
-                .map_to_domain(
-                    valids,
-                    RowMappingContext {
-                        entity_id: channel_id,
-                        driver_type: driver_type.clone(),
-                        locale,
-                    },
-                )
-                .map_err(|e| WebError::InternalError(e.to_string()))?;
+                let devices: Vec<NewDevice> = template
+                    .map_to_domain(
+                        valids,
+                        RowMappingContext {
+                            entity_id: channel_id,
+                            driver_type: driver_type.clone(),
+                            locale,
+                        },
+                    )
+                    .map_err(|e| WebError::UnprocessableEntity(e.to_string()))?;
 
-            Ok(PreparedDeviceCommit {
-                total_rows,
-                warn_count,
-                valid_count,
-                devices,
-                errors,
-            })
-        })
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to run import commit task: {e}")))??;
+                Ok(PreparedDeviceCommit {
+                    total_rows,
+                    warn_count,
+                    valid_count,
+                    devices,
+                    errors,
+                })
+            },
+        )
+        .await;
+    let prepared = match prepared.transpose() {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(error.map(Err)),
+    };
 
     // Commit via gateway
+    let parts = prepared.into_parts();
+    let prepared = parts.value;
     let num_devices = prepared.devices.len();
-    match state.gateway.create_devices(prepared.devices).await {
-        Ok(_) => Ok(WebResponse::ok(CommitResult {
-            total_rows: prepared.total_rows,
-            valid: prepared.valid_count,
-            invalid: prepared.total_rows.saturating_sub(prepared.valid_count),
-            warn: prepared.warn_count,
-            inserted: num_devices,
-            errors: prepared.errors,
-        })),
-        Err(e) => Err(e.into()),
-    }
+    let input = parts.retention.wrap(prepared.devices);
+    let result = state.gateway.create_devices(input).await;
+    Ok(result.map(|result| {
+        result
+            .map(|()| {
+                WebResponse::ok(CommitResult {
+                    total_rows: prepared.total_rows,
+                    valid: prepared.valid_count,
+                    invalid: prepared.total_rows.saturating_sub(prepared.valid_count),
+                    warn: prepared.warn_count,
+                    inserted: num_devices,
+                    errors: prepared.errors,
+                })
+            })
+            .map_err(WebError::from)
+    }))
 }
 
 /// Group validated rows by device name and validate consistency within each group.
@@ -966,88 +998,74 @@ fn validate_device_group_consistency(rows: &[ValidatedRow]) -> Vec<FieldError> {
 /// - `WebResult<WebResponse<ImportPreview>>`: Preview of imported devices and points on success
 ///   or appropriate error response
 pub async fn import_device_points_preview(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-) -> WebResult<WebResponse<ImportPreview>> {
-    let channel = match ChannelRepository::find_by_id(params.id).await? {
-        Some(channel) => channel,
-        None => return Err(WebError::NotFound(EntityType::Channel.to_string())),
-    };
-
-    // Read first uploaded part fully into memory (Excel file)
-    let mut field = multipart
-        .next()
+    database: Option<web::Data<sea_orm::DatabaseConnection>>,
+    imports: web::Data<crate::api::boot::import::transport::Service>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<ImportPreview>>>> {
+    let database = super::import::read_database(database).await?;
+    let driver = DriverRepository::for_channel(&database, params.id)
         .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-    let mut accumulated_data = BytesMut::new();
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        accumulated_data.extend_from_slice(&data);
-    }
+        .map_err(ng_gateway_error::NGError::from)?;
 
-    // Load driver schemas
-    let driver = DriverRepository::find_by_id(
-        &ng_gateway_repository::get_db_connection().await?,
-        channel.driver_id,
-    )
-    .await?
-    .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?;
-    let schemas: DriverSchemas = serde_json::from_value(driver.metadata)
-        .map_err(|e| WebError::InternalError(format!("Invalid driver schemas: {e}")))?;
-
-    // Excel parsing + row validation is CPU-heavy and uses blocking I/O internally (zip/XML).
-    // Run it on a dedicated blocking thread to avoid starving Actix workers.
-    let buf = accumulated_data.freeze();
+    let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let driver_type = driver.driver_type;
-    let preview = tokio::task::spawn_blocking(move || -> Result<ImportPreview, String> {
-        // Read metadata and rows together, then validate meta
-        let template = schemas.build_template(FlattenEntity::DevicePoints, "zh-CN");
-        let (metadata, rows) = template
-            .read_with_meta_from_reader(Cursor::new(buf))
-            .map_err(|e| e.to_string())?;
-        metadata
-            .validate(&driver_type, FlattenEntity::DevicePoints)
-            .map_err(|e| e.to_string())?;
-        let template = schemas.build_template(FlattenEntity::DevicePoints, &metadata.locale);
+    let source_type = driver_type.clone();
+    let prepared = imports
+        .prepare(
+            &arrival,
+            uploaded,
+            driver.metadata,
+            source_type,
+            FlattenEntity::DevicePoints,
+            move |parsed, limits, check| -> WebResult<ImportPreview> {
+                let ParsedDriverTemplate {
+                    metadata,
+                    template,
+                    rows,
+                } = parsed;
 
-        // Validate and normalize rows
-        let total = rows.len();
-        let (valids, errors, warn_count) =
-            template.validate_and_normalize_rows(rows, &metadata.locale);
+                // Validate and normalize rows
+                let total = rows.len();
+                let validation = template
+                    .validate_and_normalize_rows(rows, &metadata.locale, limits, &mut *check)
+                    .map_err(crate::api::boot::import::transport::parse_error)?;
+                let (valids, errors, warn_count) =
+                    (validation.rows, validation.errors, validation.summary.warn);
 
-        // Validate device-level consistency without cloning all rows
-        let group_errors = validate_device_group_consistency(&valids);
+                // Validate device-level consistency without cloning all rows
+                let group_errors = validate_device_group_consistency(&valids);
+                let field_invalid = total.saturating_sub(valids.len());
+                let group_invalid = group_errors
+                    .iter()
+                    .map(|error| error.row)
+                    .collect::<HashSet<_>>()
+                    .len();
 
-        // Combine validation errors and compute row-level statistics.
-        // Note:
-        // - `validate_and_normalize_rows` already filters out rows with field-level errors from `valids`.
-        // - `validate_device_group_consistency` may introduce additional errors for otherwise field-valid rows.
-        // - A single row can have multiple `FieldError`s; we must deduplicate by row index to avoid
-        //   double-counting the same row as multiple invalid entries.
-        let mut all_errors = errors;
-        all_errors.extend(group_errors);
+                // Combine validation errors and compute row-level statistics.
+                // Note:
+                // - `validate_and_normalize_rows` already filters out rows with field-level errors from `valids`.
+                // - `validate_device_group_consistency` may introduce additional errors for otherwise field-valid rows.
+                // - A single row can have multiple `FieldError`s; we must deduplicate by row index to avoid
+                //   double-counting the same row as multiple invalid entries.
+                let mut all_errors = errors;
+                all_errors.extend(group_errors);
 
-        let mut invalid_row_indices: HashSet<usize> = HashSet::with_capacity(all_errors.len());
-        for err in &all_errors {
-            invalid_row_indices.insert(err.row);
-        }
+                let invalid = field_invalid + group_invalid;
+                let valid = total.saturating_sub(invalid);
 
-        let invalid = invalid_row_indices.len();
-        let valid = total.saturating_sub(invalid);
-
-        Ok(ImportPreview {
-            total_rows: total,
-            valid,
-            invalid,
-            warn: warn_count,
-            errors: all_errors.into_iter().take(50).collect(),
-        })
-    })
-    .await
-    .map_err(|e| WebError::InternalError(format!("Failed to run import preview task: {e}")))?
-    .map_err(WebError::BadRequest)?;
-
-    Ok(WebResponse::ok(preview))
+                Ok(ImportPreview {
+                    total_rows: total,
+                    valid,
+                    invalid,
+                    warn: warn_count,
+                    errors: all_errors.into_iter().take(50).collect(),
+                })
+            },
+        )
+        .await;
+    Ok(prepared.map(|result| result.map(WebResponse::ok)))
 }
 
 /// Import device with points template and commit
@@ -1063,237 +1081,233 @@ pub async fn import_device_points_preview(
 /// - `WebResult<WebResponse<CommitResult>>`: Result of import and commit on success
 ///   or appropriate error response
 pub async fn import_device_points_commit(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     mut multipart: Multipart,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<CommitResult>> {
+    arrival: RequestArrival,
+    imports: web::Data<crate::api::boot::import::transport::Service>,
+) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
     let channel = match ChannelRepository::find_by_id(params.id).await? {
         Some(channel) => channel,
         None => return Err(WebError::NotFound(EntityType::Channel.to_string())),
     };
 
-    // Read first uploaded part fully into memory (Excel file)
-    let mut field = multipart
-        .next()
-        .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-    let mut accumulated_data = BytesMut::new();
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        accumulated_data.extend_from_slice(&data);
-    }
-
-    // Load driver schemas
     let driver = DriverRepository::find_by_id(
         &ng_gateway_repository::get_db_connection().await?,
         channel.driver_id,
     )
     .await?
     .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?;
-    let schemas: DriverSchemas = serde_json::from_value(driver.metadata)
-        .map_err(|e| WebError::InternalError(format!("Invalid driver schemas: {e}")))?;
 
-    // Excel parsing + validation + row-to-domain mapping is CPU-heavy and uses blocking I/O
-    // internally (zip/XML). Run it on a dedicated blocking thread to avoid starving Actix workers.
-    let buf = accumulated_data.freeze();
+    let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let channel_id = channel.id;
-    let driver_type = driver.driver_type.clone();
-    let prepared =
-        tokio::task::spawn_blocking(move || -> Result<PreparedDevicePointsCommit, WebError> {
-            // Parse workbook once (meta + rows), then validate meta.
-            let template = schemas.build_template(FlattenEntity::DevicePoints, "zh-CN");
-            let (metadata, rows) = template
-                .read_with_meta_from_reader(Cursor::new(buf))
-                .map_err(|e| WebError::InternalError(e.to_string()))?;
-            metadata
-                .validate(&driver_type, FlattenEntity::DevicePoints)
-                .map_err(|e| WebError::BadRequest(e.to_string()))?;
+    let driver_type = driver.driver_type;
+    let source_type = driver_type.clone();
+    let prepared = imports
+        .prepare(
+            &arrival,
+            uploaded,
+            driver.metadata,
+            source_type,
+            FlattenEntity::DevicePoints,
+            move |parsed, limits, check| -> WebResult<PreparedDevicePointsCommit> {
+                let ParsedDriverTemplate {
+                    metadata,
+                    template,
+                    rows,
+                } = parsed;
 
-            let locale = metadata.locale.clone();
-            let template = schemas.build_template(FlattenEntity::DevicePoints, &locale);
+                let locale = metadata.locale.clone();
 
-            // Validate and normalize
-            let total_rows = rows.len();
-            let (valids, mut errors, warn_count) =
-                template.validate_and_normalize_rows(rows, &locale);
+                // Validate and normalize
+                let total_rows = rows.len();
+                let (valids, errors, warn_count) =
+                    super::import::validate_for_commit(&template, rows, &locale, limits, check)?;
 
-            // Group by device and validate device-level consistency in a single pass
-            let grouped = group_rows_by_device(valids).map_err(|group_errors| {
-                WebError::BadRequest(format!(
-                    "Device grouping errors: {}",
-                    group_errors
-                        .iter()
-                        .map(|e| format!("row {}: {}", e.row, e.message))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ))
-            })?;
+                // Group by device and validate device-level consistency in a single pass
+                let grouped = group_rows_by_device(valids).map_err(|group_errors| {
+                    WebError::UnprocessableEntity(format!(
+                        "Device grouping errors: {}",
+                        group_errors
+                            .iter()
+                            .map(|e| format!("row {}: {}", e.row, e.message))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ))
+                })?;
 
-            let mut devices: Vec<NewDevice> = Vec::new();
-            let mut device_name_to_type: HashMap<String, String> = HashMap::new();
-            let mut points_by_device: HashMap<String, Vec<ValidatedRow>> = HashMap::new();
+                let mut devices: Vec<NewDevice> = Vec::new();
+                let mut device_name_to_type: HashMap<String, String> = HashMap::new();
+                let mut points_by_device: HashMap<String, Vec<(usize, NewPoint)>> = HashMap::new();
 
-            for (device_name, group_rows) in grouped.into_iter() {
-                if group_rows.is_empty() {
-                    continue;
-                }
-
-                // The first row contains device fields; points are in every row.
-                let mut row_iter = group_rows.into_iter();
-                let first_row = match row_iter.next() {
-                    Some(r) => r,
-                    None => continue,
-                };
-
-                let device_context = RowMappingContext {
-                    entity_id: channel_id,
-                    driver_type: driver_type.clone(),
-                    locale: locale.clone(),
-                };
-
-                // Map device fields: move `device_driver_config` to `driver_config` for NewDevice mapping.
-                // Note: cloning once per **device** is acceptable and avoids cloning per **point row**.
-                let mut device_row_values = first_row.values.clone();
-                if let Some(device_config) = device_row_values.remove("device_driver_config") {
-                    device_row_values.insert("driver_config".to_string(), device_config);
-                }
-                let device_row = ValidatedRow {
-                    row_index: first_row.row_index,
-                    values: device_row_values,
-                };
-
-                let new_device = match NewDevice::from_validated_row(&device_row, &device_context) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        errors.push(FieldError {
-                            row: first_row.row_index,
-                            field: "device".to_string(),
-                            code: ValidationCode::Unknown,
-                            message: format!("Failed to create device: {}", e),
-                        });
+                for (device_name, group_rows) in grouped.into_iter() {
+                    if group_rows.is_empty() {
                         continue;
                     }
-                };
 
-                device_name_to_type.insert(device_name.clone(), new_device.device_type.clone());
-                devices.push(new_device);
+                    // The first row contains device fields; points are in every row.
+                    let mut row_iter = group_rows.into_iter();
+                    let first_row = match row_iter.next() {
+                        Some(r) => r,
+                        None => continue,
+                    };
 
-                // Build point rows without cloning: consume owned `ValidatedRow` values and remove keys in-place.
-                let mut point_rows: Vec<ValidatedRow> = Vec::new();
+                    let device_context = RowMappingContext {
+                        entity_id: channel_id,
+                        driver_type: driver_type.clone(),
+                        locale: locale.clone(),
+                    };
 
-                for row in iter::once(first_row).chain(row_iter) {
-                    let mut point_row_values = row.values;
-                    point_row_values.remove("device_name");
-                    point_row_values.remove("device_type");
-                    point_row_values.remove("device_driver_config");
+                    // Map device fields: move `device_driver_config` to `driver_config` for NewDevice mapping.
+                    // Note: cloning once per **device** is acceptable and avoids cloning per **point row**.
+                    let mut device_row_values = first_row.values.clone();
+                    if let Some(device_config) = device_row_values.remove("device_driver_config") {
+                        device_row_values.insert("driver_config".to_string(), device_config);
+                    }
+                    let device_row = ValidatedRow {
+                        row_index: first_row.row_index,
+                        values: device_row_values,
+                    };
 
-                    // Ensure driver_config exists (for point-level driver config)
-                    if !point_row_values.contains_key("driver_config") {
-                        point_row_values.insert(
-                            "driver_config".to_string(),
-                            serde_json::Value::Object(serde_json::Map::new()),
-                        );
+                    let new_device = NewDevice::from_validated_row(&device_row, &device_context)
+                        .map_err(|error| WebError::UnprocessableEntity(error.to_string()))?;
+
+                    device_name_to_type.insert(device_name.clone(), new_device.device_type.clone());
+                    devices.push(new_device);
+
+                    // Build point rows without cloning: consume owned `ValidatedRow` values and remove keys in-place.
+                    let mut point_rows: Vec<(usize, NewPoint)> = Vec::new();
+
+                    for row in iter::once(first_row).chain(row_iter) {
+                        let mut point_row_values = row.values;
+                        point_row_values.remove("device_name");
+                        point_row_values.remove("device_type");
+                        point_row_values.remove("device_driver_config");
+
+                        // Ensure driver_config exists (for point-level driver config)
+                        if !point_row_values.contains_key("driver_config") {
+                            point_row_values.insert(
+                                "driver_config".to_string(),
+                                serde_json::Value::Object(serde_json::Map::new()),
+                            );
+                        }
+
+                        let point_row = ValidatedRow {
+                            row_index: row.row_index,
+                            values: point_row_values,
+                        };
+                        // Convert once before publication. Only the generated device ID is
+                        // attached after persistence; no row conversion can fail at that stage.
+                        let mut point = NewPoint::from_validated_row(&point_row, &device_context)
+                            .map_err(|error| {
+                            WebError::UnprocessableEntity(error.to_string())
+                        })?;
+                        point.device_id = 0;
+                        point_rows.push((point_row.row_index, point));
                     }
 
-                    point_rows.push(ValidatedRow {
-                        row_index: row.row_index,
-                        values: point_row_values,
-                    });
+                    points_by_device.insert(device_name, point_rows);
                 }
 
-                points_by_device.insert(device_name, point_rows);
-            }
+                Ok(PreparedDevicePointsCommit {
+                    total_rows,
+                    warn_count,
+                    devices,
+                    device_name_to_type,
+                    points_by_device,
+                    errors,
+                })
+            },
+        )
+        .await;
+    let prepared = match prepared.transpose() {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(error.map(Err)),
+    };
 
-            Ok(PreparedDevicePointsCommit {
-                total_rows,
-                warn_count,
-                locale,
-                devices,
-                device_name_to_type,
-                points_by_device,
-                errors,
-            })
-        })
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to run import commit task: {e}")))??;
-
+    let parts = prepared.into_parts();
+    let admitted = parts.retention.wrap(());
     let PreparedDevicePointsCommit {
         total_rows,
         warn_count,
-        locale,
         devices,
         device_name_to_type,
         points_by_device,
         errors,
-    } = prepared;
+    } = parts.value;
 
     // Create devices first
     let num_devices = devices.len();
-    match state.gateway.create_devices(devices).await {
-        Ok(_) => {}
-        Err(e) => return Err(e.into()),
-    }
+    let input = admitted.context().map(|()| devices);
+    let context = match state.gateway.create_devices(input).await.transpose() {
+        Ok(context) => context,
+        Err(error) => return Ok(error.map(|error| Err(error.into()))),
+    };
 
-    // Fetch created devices to get their IDs
-    // Note: We query by channel_id and match by device_name and device_type to get the correct IDs
-    let created_devices = DeviceRepository::find_by_channel_id(channel.id, None).await?;
-
-    // Map device names to device IDs
-    // Match by both device_name and device_type to handle potential duplicates
-    let mut device_name_to_id: HashMap<String, i32> = HashMap::new();
-    for created_device in created_devices {
-        if let Some(expected_type) = device_name_to_type.get(&created_device.device_name) {
-            if expected_type == &created_device.device_type {
-                device_name_to_id.insert(created_device.device_name.clone(), created_device.id);
-            }
-        }
-    }
-
-    // Map point rows to NewPoint (CPU-heavy); do it on blocking pool.
-    let driver_type_for_points = driver.driver_type.clone();
-    let locale_for_points = locale.clone();
-    let mut all_errors = errors;
-    let (points_to_create, point_errors) = tokio::task::spawn_blocking(move || {
-        let mut points: Vec<NewPoint> = Vec::new();
-        let mut errors: Vec<FieldError> = Vec::new();
-
-        for (device_name, point_rows) in points_by_device.into_iter() {
-            let Some(&device_id) = device_name_to_id.get(&device_name) else {
-                // Device not found after creation; report once per device to avoid flooding.
-                if let Some(first) = point_rows.first() {
-                    errors.push(FieldError {
-                        row: first.row_index,
-                        field: "device".to_string(),
-                        code: ValidationCode::Unknown,
-                        message: format!("Device not found after creation: {}", device_name),
-                    });
-                }
-                continue;
-            };
-
-            let point_context = RowMappingContext {
-                entity_id: device_id,
-                driver_type: driver_type_for_points.clone(),
-                locale: locale_for_points.clone(),
-            };
-
-            for point_row in point_rows {
-                match NewPoint::from_validated_row(&point_row, &point_context) {
-                    Ok(p) => points.push(p),
-                    Err(e) => errors.push(FieldError {
-                        row: point_row.row_index,
-                        field: "point".to_string(),
-                        code: ValidationCode::Unknown,
-                        message: format!("Failed to create point: {}", e),
-                    }),
-                }
-            }
-        }
-
-        (points, errors)
-    })
+    // Devices are already committed. Read and decode the complete original channel
+    // set under that accepted input's receipt before any point-name matching.
+    let snapshot = match DeviceRepository::by_channel(
+        channel.id,
+        SortParams::default(),
+        context.storage_credit(),
+    )
     .await
-    .map_err(|e| WebError::InternalError(format!("Failed to run point mapping task: {e}")))?;
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(context.map(|()| Err(device_receiver::failure(error)))),
+    };
+    let created_devices =
+        match device_receiver::receive_records(snapshot, context.context()).transpose() {
+            Ok(devices) => devices,
+            Err(error) => return Ok(error.map(Err)),
+        };
+
+    // Move the whole admitted DeviceInfo value into the real blocking work.
+    // Prepared maps and newly produced points/errors remain separate receiving gaps.
+    let mut all_errors = errors;
+    let mapped = arrival
+        .blocking(context.context(), created_devices, move |created_devices| {
+            let mut retained_devices = created_devices.into_parts();
+            let mut points: Vec<NewPoint> = Vec::new();
+            let mut errors: Vec<FieldError> = Vec::new();
+
+            {
+                let matching = device_receiver::MatchingDevices::new(&mut retained_devices.value);
+                for (device_name, point_rows) in points_by_device.into_iter() {
+                    let device_id = device_name_to_type
+                        .get(&device_name)
+                        .and_then(|expected_type| matching.find_id(&device_name, expected_type));
+                    let Some(device_id) = device_id else {
+                        if let Some(first) = point_rows.first() {
+                            errors.push(FieldError {
+                                row: first.0,
+                                field: "device".to_string(),
+                                code: ValidationCode::Unknown,
+                                message: format!(
+                                    "Device not found after creation: {}",
+                                    device_name
+                                ),
+                            });
+                        }
+                        continue;
+                    };
+                    for (_, mut point) in point_rows {
+                        point.device_id = device_id;
+                        points.push(point);
+                    }
+                }
+            }
+            // InputParts retires actual DeviceInfo storage before its receiving receipt.
+            drop(retained_devices);
+            Ok((points, errors))
+        })
+        .await;
+    let (points_to_create, point_errors) = match mapped {
+        Ok(mapped) => mapped,
+        // New host-capacity/cancellation failure is a post-device-commit failure.
+        // It must not recreate devices or pretend their earlier commit rolled back.
+        Err(error) => return Ok(context.map(|()| Err(error))),
+    };
 
     all_errors.extend(point_errors);
     let num_points = points_to_create.len();
@@ -1305,35 +1319,57 @@ pub async fn import_device_points_commit(
         .len();
 
     // Create points
-    match state.gateway.create_points(points_to_create).await {
-        Ok(_) => Ok(WebResponse::ok(CommitResult {
-            total_rows,
-            valid: total_rows.saturating_sub(invalid_row_count),
-            invalid: invalid_row_count,
-            warn: warn_count,
-            inserted: num_devices + num_points,
-            errors: all_errors.into_iter().take(50).collect(),
-        })),
-        Err(e) => Err(e.into()),
-    }
+    let input = match context.derive(|| {
+        let mut scope = crate::ingress::decode::Scope::new(context.origin().allocation_budget());
+        let points = crate::ingress::decode::Decode::copy_value(&points_to_create, &mut scope)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        Ok((points, scope.into_credit()))
+    }) {
+        Ok(input) => input,
+        Err(_) => return Ok(context.map(|()| Err(WebError::TooManyRequests))),
+    };
+    drop(points_to_create);
+    let result = state.gateway.create_points(input).await;
+    Ok(result.map(|result| {
+        result
+            .map(|()| {
+                WebResponse::ok(CommitResult {
+                    total_rows,
+                    valid: total_rows.saturating_sub(invalid_row_count),
+                    invalid: invalid_row_count,
+                    warn: warn_count,
+                    inserted: num_devices + num_points,
+                    errors: all_errors.into_iter().take(50).collect(),
+                })
+            })
+            .map_err(WebError::from)
+    }))
 }
 
 /// Retry a failed/pending configuration without incrementing its desired revision.
 pub async fn activate(
-    params: Path<PathId>,
-    body: Json<ActivateRequest>,
+    params: ValidatedPath<PathId>,
+    body: ValidatedJson<ActivateRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<ng_gateway_models::domain::configuration::ConfigurationView>> {
+) -> WebResult<
+    RequestInput<
+        WebResult<WebResponse<ng_gateway_models::domain::configuration::ConfigurationView>>,
+    >,
+> {
+    let body = body.into_inner();
     let revision = u64::from(body.expected_revision);
+    let receiving = body.map(|_| ());
     state.gateway.activate_channel(params.id, revision).await?;
-    let configuration = ChannelRepository::find_info_by_id(params.id)
-        .await?
-        .ok_or_else(|| WebError::NotFound(EntityType::Channel.to_string()))?
-        .configuration
-        .ok_or_else(|| {
+    let snapshot = ChannelRepository::detail(params.id, receiving.storage_credit())
+        .await
+        .map_err(receiver::failure)?
+        .ok_or_else(|| WebError::NotFound(EntityType::Channel.to_string()))?;
+    let channel = receiver::receive_metadata(snapshot, receiving).await?;
+    Ok(channel.map(|channel| {
+        channel.configuration.map(WebResponse::ok).ok_or_else(|| {
             WebError::InternalError("configuration activation evidence is missing".into())
-        })?;
-    Ok(WebResponse::ok(configuration))
+        })
+    }))
 }
 
 /// Share the exact policy between route enforcement and operator-facing capabilities.
@@ -1361,3 +1397,7 @@ async fn activation_allowed(context: RequestContext, state: &AppState) -> WebRes
         .await
         .map_err(|error| WebError::InternalError(error.to_string()))
 }
+
+#[cfg(test)]
+#[path = "channel/channel_page_tests.rs"]
+mod receiving_tests;

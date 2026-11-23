@@ -1,5 +1,6 @@
 use super::{DriverCall, RuntimeAwareDriver};
 use crate::{
+    collection::output::CollectionOutput,
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
         ControlSendPhase, ControlTarget,
@@ -14,6 +15,10 @@ use crate::{
     supervision::state::{ConnectionState, Phase},
     value::NGValue,
 };
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -26,7 +31,6 @@ use tokio::{
     sync::{mpsc, oneshot, watch, Semaphore},
     time::timeout,
 };
-use tokio_util::sync::CancellationToken;
 
 struct ControlledDriver {
     events: mpsc::UnboundedSender<&'static str>,
@@ -43,8 +47,8 @@ impl Driver for ControlledDriver {
         &self,
         capability_id: &str,
         request: bytes::Bytes,
-        context: crate::southward::capability::Context,
-    ) -> DriverResult<crate::southward::capability::Reply> {
+        context: crate::capability::Context,
+    ) -> DriverResult<crate::capability::Reply> {
         if capability_id != "fixture:identity:boot"
             || serde_json::from_slice::<()>(&request).is_err()
         {
@@ -59,7 +63,9 @@ impl Driver for ControlledDriver {
                 "capability ran outside the native driver runtime".into(),
             ));
         }
-        context.respond(&serde_json::json!({"channel": 1}))
+        context
+            .respond(&serde_json::json!({"channel": 1}))
+            .map_err(Into::into)
     }
 
     fn resolve_control_binding(
@@ -101,10 +107,17 @@ impl Driver for ControlledDriver {
     }
     async fn collect_data(
         &self,
-        _: &[CollectItem],
+        items: &[CollectItem],
         context: crate::collection::CollectionContext,
     ) -> DriverResult<crate::collection::CollectionOutcome> {
-        let data = context
+        let output = CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
+        context
             .run(async {
                 self.events
                     .send("collect")
@@ -114,10 +127,10 @@ impl Driver for ControlledDriver {
                     .await
                     .map_err(|error| DriverError::ExecutionError(error.to_string()))?
                     .forget();
-                Ok(Vec::new())
+                Ok(output)
             })
-            .await?;
-        crate::collection::CollectionOutcome::from_data(&context, data)
+            .await?
+            .finish(chrono::Utc::now())
     }
     async fn execute_action(
         &self,
@@ -170,31 +183,69 @@ fn read_only_capability_uses_native_runtime_before_driver_start(
         .build()?;
     let host = Builder::new_current_thread().enable_all().build()?;
     let (events, received) = mpsc::unbounded_channel();
-    let driver = RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::new(Semaphore::new(0)),
-            stopped: Arc::new(AtomicBool::new(false)),
-            stop_release: None,
-            fail_stop: false,
-            completion_release: None,
-        }),
-        1,
-        4,
-        Some(native.handle().clone()),
-    );
+    let driver = {
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::new(Semaphore::new(0)),
+                stopped: Arc::new(AtomicBool::new(false)),
+                stop_release: None,
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 4, native.handle().clone(), original)
+    };
     host.block_on(async {
-        struct Reservation;
-        impl crate::southward::capability::ResponseReservation for Reservation {
+        struct Reservation(ng_gateway_runtime::admission::ByteBudget);
+        impl crate::capability::ResponseReservation for Reservation {
+            fn reserve_response(
+                &self,
+                bytes: usize,
+            ) -> Result<ng_gateway_runtime::admission::ByteLease, crate::capability::Error>
+            {
+                self.0
+                    .reserve(bytes)
+                    .ok_or(crate::capability::Error::ResourceExhausted {
+                        resource: "fixture runtime response backing",
+                    })
+            }
+
+            fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+                &self.0
+            }
             fn response_limit(&self) -> usize {
                 1024
             }
         }
-        let context = crate::southward::capability::Context::new(
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(4096).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let authority = ng_gateway_runtime::cancellation::Authority::new(budget.clone())
+            .map_err(crate::capability::Error::from)?;
+        let context = crate::capability::Context::new(
             Instant::now() + Duration::from_secs(3),
-            CancellationToken::new(),
-            Arc::new(Reservation),
-        );
+            authority,
+            Arc::new(Reservation(budget)),
+        )?;
         let response = driver
             .invoke_capability(
                 "fixture:identity:boot",
@@ -203,7 +254,7 @@ fn read_only_capability_uses_native_runtime_before_driver_start(
             )
             .await?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&response.body)
+            serde_json::from_slice::<serde_json::Value>(response.as_ref())
                 .map_err(|error| DriverError::ExecutionError(error.to_string()))?,
             serde_json::json!({"channel": 1})
         );
@@ -258,19 +309,32 @@ async fn stop_before_start_keeps_native_driver_cleanup_owned(
     let (events, mut received) = mpsc::unbounded_channel();
     let stopped = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Semaphore::new(0));
-    let driver = Arc::new(RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::new(Semaphore::new(0)),
-            stopped: Arc::clone(&stopped),
-            stop_release: Some(Arc::clone(&release)),
-            fail_stop: false,
-            completion_release: None,
-        }),
-        1,
-        4,
-        Some(Handle::current()),
-    ));
+    let driver = Arc::new({
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::new(Semaphore::new(0)),
+                stopped: Arc::clone(&stopped),
+                stop_release: Some(Arc::clone(&release)),
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 4, Handle::current(), original)
+    });
     let first = tokio::spawn({
         let driver = Arc::clone(&driver);
         async move { driver.stop().await }
@@ -299,19 +363,32 @@ fn control_admission_uses_plugin_timers_when_the_host_has_none(
     let host = Builder::new_current_thread().build()?;
     let (events, received) = mpsc::unbounded_channel();
     let stopped = Arc::new(AtomicBool::new(false));
-    let driver = RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::new(Semaphore::new(0)),
-            stopped: Arc::clone(&stopped),
-            stop_release: None,
-            fail_stop: false,
-            completion_release: None,
-        }),
-        1,
-        4,
-        Some(native.handle().clone()),
-    );
+    let driver = {
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::new(Semaphore::new(0)),
+                stopped: Arc::clone(&stopped),
+                stop_release: None,
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 4, native.handle().clone(), original)
+    };
     host.block_on(async {
         driver.start().await?;
         let outcome = driver
@@ -378,6 +455,13 @@ impl ControlProgress for JournalProbe {
 }
 
 fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
+    // This standalone fixture owns its receiving domain; it is not a host identity witness.
+    let fixture_original =
+        ByteBudget::try_new(1024 * 1024).expect("fixture control receiving root admission");
+    let receiving = Shared::try_new(&fixture_original, || {
+        DataLease::from(ByteLease::new(fixture_original.clone()))
+    })
+    .expect("fixture control receiving receipt admission");
     ControlContext::new(
         ControlIdentity {
             operation_id: uuid::Uuid::new_v4(),
@@ -407,6 +491,7 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
         Instant::now() + duration,
         tokio_util::sync::CancellationToken::new(),
         journal,
+        receiving,
     )
 }
 
@@ -416,19 +501,32 @@ async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let stopped = Arc::new(AtomicBool::new(false));
-    let driver = RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::clone(&release),
-            stopped,
-            stop_release: None,
-            fail_stop: false,
-            completion_release: None,
-        }),
-        1,
-        1,
-        Some(Handle::current()),
-    );
+    let driver = {
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::clone(&release),
+                stopped,
+                stop_release: None,
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 1, Handle::current(), original)
+    };
     driver.start().await?;
     let (reply, collect_result) = oneshot::channel();
     driver
@@ -485,19 +583,32 @@ async fn cancelled_queued_controls_never_reach_the_driver_or_journal(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
-    let driver = RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::clone(&release),
-            stopped: Arc::new(AtomicBool::new(false)),
-            stop_release: None,
-            fail_stop: false,
-            completion_release: None,
-        }),
-        1,
-        1,
-        Some(Handle::current()),
-    );
+    let driver = {
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::clone(&release),
+                stopped: Arc::new(AtomicBool::new(false)),
+                stop_release: None,
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 1, Handle::current(), original)
+    };
     driver.start().await?;
     let (reply, collect_result) = oneshot::channel();
     driver
@@ -541,19 +652,32 @@ async fn cancelled_driver_stop_keeps_the_worker_and_waits_for_cleanup(
     let (events, mut received) = mpsc::unbounded_channel();
     let stopped = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Semaphore::new(0));
-    let driver = Arc::new(RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::new(Semaphore::new(0)),
-            stopped: Arc::clone(&stopped),
-            stop_release: Some(Arc::clone(&release)),
-            fail_stop: false,
-            completion_release: None,
-        }),
-        1,
-        4,
-        Some(Handle::current()),
-    ));
+    let driver = Arc::new({
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::new(Semaphore::new(0)),
+                stopped: Arc::clone(&stopped),
+                stop_release: Some(Arc::clone(&release)),
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 4, Handle::current(), original)
+    });
     driver.start().await?;
     let clone = Arc::clone(&driver);
     let waiter = tokio::spawn(async move { clone.stop().await });
@@ -581,19 +705,32 @@ async fn cancelled_driver_stop_keeps_the_worker_and_waits_for_cleanup(
 async fn driver_cleanup_error_cannot_turn_into_a_noop_success(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (events, received) = mpsc::unbounded_channel();
-    let driver = RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::new(Semaphore::new(0)),
-            stopped: Arc::new(AtomicBool::new(false)),
-            stop_release: None,
-            fail_stop: true,
-            completion_release: None,
-        }),
-        1,
-        4,
-        Some(Handle::current()),
-    );
+    let driver = {
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::new(Semaphore::new(0)),
+                stopped: Arc::new(AtomicBool::new(false)),
+                stop_release: None,
+                fail_stop: true,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 4, Handle::current(), original)
+    };
     driver.start().await?;
     for _ in 0..2 {
         assert!(matches!(
@@ -611,19 +748,32 @@ async fn expired_send_budget_and_stop_preserve_owned_completion_evidence(
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let stopped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::new(Semaphore::new(0)),
-            stopped: Arc::clone(&stopped),
-            stop_release: None,
-            fail_stop: false,
-            completion_release: Some(Arc::clone(&release)),
-        }),
-        1,
-        1,
-        Some(Handle::current()),
-    ));
+    let driver = Arc::new({
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::new(Semaphore::new(0)),
+                stopped: Arc::clone(&stopped),
+                stop_release: None,
+                fail_stop: false,
+                completion_release: Some(Arc::clone(&release)),
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 1, Handle::current(), original)
+    });
     driver.start().await?;
     let context = context(
         Duration::from_millis(100),
@@ -670,10 +820,17 @@ fn collection_context() -> DriverResult<crate::collection::CollectionContext> {
             },
             attempt: 1,
         },
-        Arc::from([]),
+        crate::collection::plan::CollectionPlan::new(std::iter::empty(), {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(10),
         tokio_util::sync::CancellationToken::new(),
-        Arc::new(crate::ingress::PendingIngressBudget::new(16 * 1024 * 1024)),
     )
 }
 
@@ -682,19 +839,32 @@ async fn queued_poll_expiration_never_invokes_the_native_collector(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
-    let driver = RuntimeAwareDriver::new(
-        Box::new(ControlledDriver {
-            events,
-            release: Arc::clone(&release),
-            stopped: Arc::new(AtomicBool::new(false)),
-            stop_release: None,
-            fail_stop: false,
-            completion_release: None,
-        }),
-        1,
-        1,
-        Some(Handle::current()),
-    );
+    let driver = {
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::clone(&release),
+                stopped: Arc::new(AtomicBool::new(false)),
+                stop_release: None,
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 1, Handle::current(), original)
+    };
     driver.start().await?;
     let (reply, first) = oneshot::channel();
     driver
@@ -717,5 +887,133 @@ async fn queued_poll_expiration_never_invokes_the_native_collector(
         .await
         .is_err());
     driver.stop().await?;
+    Ok(())
+}
+
+/// Startup and accepted-message task refusal preserve mailbox, native evidence and retry.
+#[tokio::test]
+async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let original = {
+        let root =
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+        ng_gateway_runtime::admission::ByteBudget::try_new(
+            root.checked_add(65536).expect("test quota total"),
+        )
+        .expect("test budget admission")
+    };
+    let (events, mut received) = mpsc::unbounded_channel();
+    let driver = {
+        let original = original.clone();
+        let inner =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || ControlledDriver {
+                events,
+                release: Arc::new(Semaphore::new(0)),
+                stopped: Arc::new(AtomicBool::new(false)),
+                stop_release: None,
+                fail_stop: false,
+                completion_release: None,
+            })
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture inner driver output admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Driver);
+        RuntimeAwareDriver::new(inner, 1, 1, Handle::current(), original)
+    };
+    let baseline = original.used_bytes();
+    let mut large = Vec::new();
+    let mut small = Vec::new();
+    loop {
+        match ng_gateway_runtime::allocation::Shared::try_new(&original, || [7_u8; 4096]) {
+            Ok(value) => large.push(value),
+            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    loop {
+        match ng_gateway_runtime::allocation::Shared::try_new(&original, || 7_u64) {
+            Ok(value) => small.push(value),
+            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(matches!(
+        driver.start().await,
+        Err(DriverError::ExecutionError(_))
+    ));
+    assert!(driver
+        .rx
+        .lock()
+        .map_err(|_| std::io::Error::other("fixture mailbox lock poisoned"))?
+        .is_some());
+    drop(large);
+    drop(small);
+    assert_eq!(original.used_bytes(), baseline);
+    driver.start().await?;
+    let running = original.used_bytes();
+    assert!(matches!(
+        driver.start().await,
+        Err(DriverError::ExecutionError(_))
+    ));
+    assert_eq!(original.used_bytes(), running);
+
+    let journal = Arc::new(JournalProbe(AtomicUsize::new(0)));
+    let (reply, result) = oneshot::channel();
+    let mut large = Vec::new();
+    let mut small = Vec::new();
+    loop {
+        match ng_gateway_runtime::allocation::Shared::try_new(&original, || [7_u8; 4096]) {
+            Ok(value) => large.push(value),
+            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    loop {
+        match ng_gateway_runtime::allocation::Shared::try_new(&original, || 7_u64) {
+            Ok(value) => small.push(value),
+            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    driver
+        .tx
+        .send(DriverCall::Execute {
+            device: Arc::new(Target),
+            action: Arc::new(Target),
+            parameters: Vec::new(),
+            context: context(Duration::from_secs(2), Arc::clone(&journal)),
+            reply,
+        })
+        .await?;
+    assert!(
+        matches!(result.await?,Err(DriverError::ExecutionError(reason)) if reason.contains("control task admission refused"))
+    );
+    assert_eq!(journal.0.load(Ordering::Acquire), 0);
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    drop(large);
+    drop(small);
+    let outcome = driver
+        .execute_action(
+            Arc::new(Target),
+            Arc::new(Target),
+            Vec::new(),
+            context(Duration::from_secs(2), Arc::clone(&journal)),
+        )
+        .await?;
+    assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
+    assert_eq!(journal.0.load(Ordering::Acquire), 1);
+    assert_eq!(received.recv().await, Some("execute"));
+    driver.stop().await?;
+    assert_eq!(original.used_bytes(), baseline);
+    drop(driver);
+    assert_eq!(
+        original.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
     Ok(())
 }

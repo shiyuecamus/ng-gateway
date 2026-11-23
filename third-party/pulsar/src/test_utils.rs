@@ -2,11 +2,7 @@
 use crate::{client::Pulsar, executor::TokioExecutor};
 
 /// Wrapper for the Tokio executor
-#[cfg(any(
-    feature = "tokio-runtime",
-    feature = "tokio-rustls-runtime-aws-lc-rs",
-    feature = "tokio-rustls-runtime-ring"
-))]
+#[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
 #[cfg(test)]
 pub async fn new_pulsar() -> Pulsar<TokioExecutor> {
     use log::LevelFilter;
@@ -41,5 +37,15 @@ pub(crate) async fn create_partitioned_topic(
         .send()
         .await
         .unwrap();
+    assert!(response.status().is_success());
+}
+
+/// Unloads a topic, which makes the broker close its producers and consumers.
+#[cfg(test)]
+pub(crate) async fn unload_topic(tenant: &str, namespace: &str, topic_name: &str) {
+    let url = format!(
+        "http://127.0.0.1:8080/admin/v2/persistent/{tenant}/{namespace}/{topic_name}/unload"
+    );
+    let response = reqwest::Client::new().put(url).send().await.unwrap();
     assert!(response.status().is_success());
 }

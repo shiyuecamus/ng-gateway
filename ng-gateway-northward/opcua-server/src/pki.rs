@@ -46,30 +46,27 @@
 //! at `WARN` (≤ `warn_days`) or `ERROR` (≤ 3 days, or already expired).
 
 use crate::protocol::EndpointAddr;
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
-    northward::opcua_server::PublicCertificate,
+    northward::opcua_server::{OpcuaServerCertSummary, PublicCertificate},
 };
-use opcua::{
-    crypto::{CertificateStore, X509Data, X509},
-    types::{ApplicationDescription, ApplicationType, LocalizedText, UAString},
+use opcua_crypto::{CertificateStore, X509Data, X509};
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    ApplicationDescription, ApplicationType, LocalizedText, UAString,
 };
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
 };
-use tokio::{
-    io::AsyncReadExt,
-    time::{interval, MissedTickBehavior},
-};
+use tokio::time::{interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
@@ -87,7 +84,6 @@ const CERT_CRITICAL_EXPIRY_DAYS: i64 = 3;
 const EXPIRY_MONITOR_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default validity period of newly minted certificates (matches async-opcua's default).
 const DEFAULT_CERT_DURATION_DAYS: u32 = 365;
-const MAX_DER_BYTES: usize = 64 * 1024;
 
 fn days_until_expiry(not_after: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     (not_after - now).num_seconds().div_euclid(86_400)
@@ -112,43 +108,66 @@ fn health_at(
     (days, health)
 }
 
-/// Read only the certificate currently bound to this connector instance.
-/// A changed file cannot be exported as if it were the running identity.
-pub async fn read_public_certificate(
+/// Read one complete regular certificate synchronously under the caller's actual worker owner.
+/// The returned DTO retains its original byte responsibility through encoding.
+pub fn read_public_certificate(
     pki_dir: &Path,
     active: &CertSummary,
-    intent: &CertIntent,
     warn_days: u32,
-) -> NorthwardResult<PublicCertificate> {
-    let file = tokio::fs::File::open(pki_dir.join(CERT_REL_PATH))
-        .await
-        .map_err(|error| NorthwardError::ConfigurationError {
-            message: format!("server certificate is unavailable: {error}"),
-        })?;
-    let mut der = Vec::new();
-    file.take(MAX_DER_BYTES as u64 + 1)
-        .read_to_end(&mut der)
-        .await
-        .map_err(|error| NorthwardError::ConfigurationError {
-            message: format!("server certificate cannot be read: {error}"),
-        })?;
-    if der.is_empty() || der.len() > MAX_DER_BYTES {
-        return Err(NorthwardError::ConfigurationError {
-            message: "server certificate size is invalid".into(),
-        });
-    }
-    let cert = parse_complete_der(&der)?;
-    if cert.thumbprint().as_hex_string() != active.thumbprint_hex {
+    budget: &ByteBudget,
+) -> NorthwardResult<Decoded<PublicCertificate>> {
+    let scope = DecodeScope::new(budget);
+    let certificate = CertificateStore::read_cert(
+        &pki_dir.join(CERT_REL_PATH),
+        scope.child().map_err(certificate_read_error)?,
+    )
+    .map_err(certificate_read_error)?;
+    let der = certificate.as_der();
+    if <[u8; 32]>::from(Sha256::digest(der)) != active.sha256 {
         return Err(NorthwardError::ConfigurationError {
             message: "server certificate changed outside the active instance".into(),
         });
     }
-    let summary = CertSummary::build(&cert, intent, warn_days)?;
-    Ok(PublicCertificate {
-        der_base64: base64::engine::general_purpose::STANDARD.encode(&der),
-        sha256_hex: hex::encode(Sha256::digest(&der)),
-        summary: summary.into(),
-    })
+    let der_base64 = scope
+        .format(format_args!(
+            "{}",
+            base64::display::Base64Display::new(der, &base64::engine::general_purpose::STANDARD,)
+        ))
+        .map_err(certificate_read_error)?;
+    let mut digest_text = [0u8; 64];
+    hex::encode_to_slice(active.sha256, &mut digest_text).map_err(|error| {
+        NorthwardError::RuntimeError {
+            reason: error.to_string(),
+        }
+    })?;
+    let digest_text =
+        std::str::from_utf8(&digest_text).map_err(|error| NorthwardError::RuntimeError {
+            reason: error.to_string(),
+        })?;
+    let sha256_hex = scope
+        .format(format_args!("{digest_text}"))
+        .map_err(certificate_read_error)?;
+    let summary = active
+        .public_summary(&scope, warn_days)
+        .map_err(certificate_read_error)?;
+    Ok(scope.finish(PublicCertificate {
+        der_base64,
+        sha256_hex,
+        summary,
+    }))
+}
+
+/// Resource failure remains distinct from invalid or unavailable public material.
+fn certificate_read_error(error: opcua_types::Error) -> NorthwardError {
+    match error.status() {
+        opcua_types::StatusCode::BadEncodingLimitsExceeded
+        | opcua_types::StatusCode::BadOutOfMemory => NorthwardError::ResourceExhausted {
+            resource: "OPC UA public certificate work".into(),
+        },
+        _ => NorthwardError::ConfigurationError {
+            message: format!("server certificate cannot be read: {error}"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +250,8 @@ fn push_unique(out: &mut Vec<String>, item: String) {
 /// inspector capability so operators can sanity-check from the UI / API.
 #[derive(Debug, Clone)]
 pub struct CertSummary {
+    /// Exact active DER identity; the legacy display thumbprint never authorizes a file replacement.
+    pub sha256: [u8; 32],
     /// SHA-1 hex thumbprint (matches what KepServer / UaExpert display).
     pub thumbprint_hex: String,
     /// X.500 Common Name (typically the gateway application name).
@@ -252,6 +273,35 @@ pub struct CertSummary {
 }
 
 impl CertSummary {
+    /// Admit every owned metadata string and vector before copying the immutable active summary.
+    pub(crate) fn public_summary(
+        &self,
+        scope: &DecodeScope,
+        warn_days: u32,
+    ) -> opcua_types::EncodingResult<OpcuaServerCertSummary> {
+        let mut san_hostnames = scope.vector::<String>(self.san_hostnames.len())?;
+        for name in &self.san_hostnames {
+            san_hostnames.push(scope.format(format_args!("{name}"))?);
+        }
+        let mut san_ips = scope.vector::<String>(self.san_ips.len())?;
+        for address in &self.san_ips {
+            san_ips.push(scope.format(format_args!("{address}"))?);
+        }
+        let (days_to_expiry, health) =
+            health_at(self.not_before, self.not_after, Utc::now(), warn_days);
+        Ok(OpcuaServerCertSummary {
+            thumbprint_hex: scope.format(format_args!("{}", self.thumbprint_hex))?,
+            common_name: scope.format(format_args!("{}", self.common_name))?,
+            san_uri: scope.format(format_args!("{}", self.san_uri))?,
+            san_hostnames,
+            san_ips,
+            not_before: self.not_before,
+            not_after: self.not_after,
+            days_to_expiry,
+            health: scope.format(format_args!("{health}"))?,
+        })
+    }
+
     /// Re-evaluate wall-clock validity without changing the active identity.
     pub fn refreshed(&self, warn_days: u32) -> Self {
         let mut summary = self.clone();
@@ -266,7 +316,8 @@ impl CertSummary {
             .common_name()
             .map_err(|e| NorthwardError::ConfigurationError {
                 message: format!("certificate common name not readable: {e}"),
-            })?;
+            })?
+            .to_string();
         let not_before = cert
             .not_before()
             .map_err(|e| NorthwardError::ConfigurationError {
@@ -279,13 +330,9 @@ impl CertSummary {
             })?;
         let (days_to_expiry, health) = health_at(not_before, not_after, Utc::now(), warn_days);
 
-        let der = cert
-            .to_der()
-            .map_err(|error| NorthwardError::ConfigurationError {
-                message: format!("certificate DER cannot be encoded: {error}"),
-            })?;
+        let der = cert.as_der();
         let (remainder, parsed) =
-            parse_x509_certificate(&der).map_err(|error| NorthwardError::ConfigurationError {
+            parse_x509_certificate(der).map_err(|error| NorthwardError::ConfigurationError {
                 message: format!("certificate DER cannot be parsed: {error}"),
             })?;
         if !remainder.is_empty() {
@@ -350,7 +397,13 @@ impl CertSummary {
         }
 
         Ok(Self {
-            thumbprint_hex: cert.thumbprint().as_hex_string(),
+            sha256: Sha256::digest(cert.as_der()).into(),
+            thumbprint_hex: cert
+                .thumbprint()
+                .map_err(|error| NorthwardError::ConfigurationError {
+                    message: format!("server certificate cannot be encoded: {error}"),
+                })?
+                .as_hex_string(),
             common_name,
             san_uri: san_uris[0].clone(),
             san_hostnames,
@@ -379,7 +432,8 @@ fn split_hosts_and_ips(addresses: &[String]) -> (Vec<String>, Vec<String>) {
 /// What the reconciliation decided to do with the on-disk certificate.
 #[derive(Debug, Clone)]
 pub enum ReconcileDecision {
-    /// No certificate file present; generate a fresh one.
+    /// No pair or initialization witness exists; initial provisioning may generate.
+    /// Complete loss of all local facts requires an external provisioning witness.
     GenerateFirst,
     /// Cert exists and its identity matches; expiry is reported separately.
     KeepExisting {
@@ -392,13 +446,27 @@ pub enum ReconcileDecision {
 /// the caller should take **before** `ServerBuilder.build()` is invoked.
 ///
 /// This function performs file-system reads only; it never writes.
-pub fn reconcile(pki_dir: &Path, intent: &CertIntent) -> NorthwardResult<ReconcileDecision> {
+pub fn reconcile(
+    pki_dir: &Path,
+    intent: &CertIntent,
+    budget: &ByteBudget,
+) -> NorthwardResult<ReconcileDecision> {
     let cert_path = pki_dir.join(CERT_REL_PATH);
     let pkey_path = pki_dir.join(PKEY_REL_PATH);
     let intent_path = pki_dir.join(INTENT_REL_PATH);
 
     if !cert_path.exists() && !pkey_path.exists() {
-        return Ok(ReconcileDecision::GenerateFirst);
+        return match fs::symlink_metadata(&intent_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ReconcileDecision::GenerateFirst)
+            }
+            Ok(_) => Err(NorthwardError::ConfigurationError {
+                message: "OPC UA server identity material is missing while its initialization witness remains".into(),
+            }),
+            Err(error) => Err(NorthwardError::ConfigurationError {
+                message: format!("cannot inspect OPC UA identity initialization witness: {error}"),
+            }),
+        };
     }
     if !cert_path.exists() || !pkey_path.exists() {
         return Err(NorthwardError::ConfigurationError {
@@ -429,7 +497,7 @@ pub fn reconcile(pki_dir: &Path, intent: &CertIntent) -> NorthwardResult<Reconci
         });
     }
 
-    let cert = load_cert(pki_dir)?.ok_or_else(|| NorthwardError::ConfigurationError {
+    let cert = load_cert(pki_dir, budget)?.ok_or_else(|| NorthwardError::ConfigurationError {
         message: "OPC UA server certificate disappeared during reconciliation".into(),
     })?;
     let not_after = cert
@@ -491,6 +559,7 @@ fn generate_and_persist(
     application_name: &str,
     product_uri: &str,
     intent: &CertIntent,
+    budget: &ByteBudget,
 ) -> NorthwardResult<X509> {
     ensure_pki_dirs(pki_dir)?;
 
@@ -524,8 +593,11 @@ fn generate_and_persist(
     let cert_path = pki_dir.join(CERT_REL_PATH);
     let pkey_path = pki_dir.join(PKEY_REL_PATH);
     let (cert, _) = CertificateStore::create_certificate_and_key(
-        &x509_data, false, // first installation cannot overwrite an existing identity
-        &cert_path, &pkey_path,
+        &x509_data,
+        false, // first installation cannot overwrite an existing identity
+        &cert_path,
+        &pkey_path,
+        DecodeScope::new(budget),
     )
     .map_err(|e| NorthwardError::ConfigurationError {
         message: format!("failed to generate self-signed certificate: {e}"),
@@ -590,10 +662,11 @@ pub fn prepare_for_runtime(
     intent: &CertIntent,
     warn_days: u32,
     app_id: i32,
+    budget: &ByteBudget,
 ) -> NorthwardResult<CertSummary> {
     ensure_pki_dirs(pki_dir)?;
 
-    let decision = reconcile(pki_dir, intent)?;
+    let decision = reconcile(pki_dir, intent, budget)?;
     match &decision {
         ReconcileDecision::GenerateFirst => {
             info!(
@@ -650,15 +723,35 @@ pub fn prepare_for_runtime(
     if matches!(decision, ReconcileDecision::GenerateFirst) {
         // RSA-2048 keypair generation + X509 self-sign happens here. This
         // is the one-time cost we pulled out of the connect-timeout path.
-        generate_and_persist(pki_dir, application_name, product_uri, intent)?;
+        generate_and_persist(pki_dir, application_name, product_uri, intent, budget)?;
     }
 
-    let cert = load_cert(pki_dir)?.ok_or_else(|| NorthwardError::ConfigurationError {
+    let cert = load_cert(pki_dir, budget)?.ok_or_else(|| NorthwardError::ConfigurationError {
         message: format!(
             "expected certificate at {} after reconcile but none was loaded",
             pki_dir.display()
         ),
     })?;
+    {
+        let private_key = CertificateStore::read_private_key(
+            &pki_dir.join(PKEY_REL_PATH),
+            DecodeScope::new(budget),
+        )
+        .map_err(|error| match error.status() {
+            opcua_types::StatusCode::BadEncodingLimitsExceeded
+            | opcua_types::StatusCode::BadOutOfMemory => NorthwardError::ResourceExhausted {
+                resource: "OPC UA server private-key work".into(),
+            },
+            _ => NorthwardError::ConfigurationError {
+                message: format!("server private key cannot be read: {error}"),
+            },
+        })?;
+        if !cert.matches_private_key(&private_key) {
+            return Err(NorthwardError::ConfigurationError {
+                message: "server certificate and private key do not match".into(),
+            });
+        }
+    }
     let summary = CertSummary::build(&cert, intent, warn_days)?;
     log_pki_summary(&summary, app_id);
     Ok(summary)
@@ -703,44 +796,20 @@ fn protect_private_directory(path: &Path) -> NorthwardResult<()> {
 }
 
 /// Read the on-disk certificate (if any) and parse it.
-pub fn load_cert(pki_dir: &Path) -> NorthwardResult<Option<X509>> {
-    let cert_path = pki_dir.join(CERT_REL_PATH);
-    if !cert_path.exists() {
-        return Ok(None);
+pub fn load_cert(pki_dir: &Path, budget: &ByteBudget) -> NorthwardResult<Option<X509>> {
+    let path = pki_dir.join(CERT_REL_PATH);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(NorthwardError::ConfigurationError {
+                message: format!("certificate cannot be inspected: {error}"),
+            })
+        }
+        Ok(_) => {}
     }
-    let file = fs::File::open(&cert_path).map_err(|e| NorthwardError::ConfigurationError {
-        message: format!("failed to read certificate {}: {e}", cert_path.display()),
-    })?;
-    let mut der = Vec::new();
-    file.take(MAX_DER_BYTES as u64 + 1)
-        .read_to_end(&mut der)
-        .map_err(|error| NorthwardError::ConfigurationError {
-            message: format!(
-                "failed to read certificate {}: {error}",
-                cert_path.display()
-            ),
-        })?;
-    Ok(Some(parse_complete_der(&der)?))
-}
-
-fn parse_complete_der(der: &[u8]) -> NorthwardResult<X509> {
-    if der.is_empty() || der.len() > MAX_DER_BYTES {
-        return Err(NorthwardError::ConfigurationError {
-            message: "OPC UA certificate DER size is invalid".into(),
-        });
-    }
-    let (remainder, _) =
-        parse_x509_certificate(der).map_err(|error| NorthwardError::ConfigurationError {
-            message: format!("OPC UA certificate DER is invalid: {error}"),
-        })?;
-    if !remainder.is_empty() {
-        return Err(NorthwardError::ConfigurationError {
-            message: "OPC UA certificate DER has trailing data".into(),
-        });
-    }
-    X509::from_der(der).map_err(|error| NorthwardError::ConfigurationError {
-        message: format!("OPC UA certificate DER is invalid: {error}"),
-    })
+    CertificateStore::read_cert(&path, DecodeScope::new(budget))
+        .map(Some)
+        .map_err(certificate_read_error)
 }
 
 /// Emit a single `INFO`-level log line summarising the live certificate, so
@@ -776,6 +845,7 @@ pub async fn run_expiry_monitor(
     warn_days: u32,
     app_id: i32,
     shutdown: CancellationToken,
+    budget: ByteBudget,
 ) {
     let mut tick = interval(EXPIRY_MONITOR_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -794,14 +864,20 @@ pub async fn run_expiry_monitor(
                 break;
             }
             _ = tick.tick() => {
-                inspect_and_emit(&pki_dir, &application_uri, warn_days, app_id);
+                inspect_and_emit(&pki_dir, &application_uri, warn_days, app_id, &budget);
             }
         }
     }
 }
 
-fn inspect_and_emit(pki_dir: &Path, application_uri: &str, warn_days: u32, app_id: i32) {
-    let cert = match load_cert(pki_dir) {
+fn inspect_and_emit(
+    pki_dir: &Path,
+    application_uri: &str,
+    warn_days: u32,
+    app_id: i32,
+    budget: &ByteBudget,
+) {
+    let cert = match load_cert(pki_dir, budget) {
         Ok(Some(c)) => c,
         Ok(None) => {
             warn!(
@@ -855,7 +931,20 @@ fn inspect_and_emit(pki_dir: &Path, application_uri: &str, warn_days: u32, app_i
     };
     let now = Utc::now();
     let days_to_expiry = days_until_expiry(not_after, now);
-    let thumbprint = cert.thumbprint().as_hex_string();
+    let thumbprint = match cert.thumbprint() {
+        Ok(value) => value.as_hex_string(),
+        Err(error) => {
+            error!(
+                target: log_fields::TARGET_PLUGIN,
+                source = log_fields::SOURCE_PLUGIN,
+                plugin_type = "opcua-server",
+                app_id,
+                %error,
+                "OPC UA Server expiry monitor: certificate cannot be encoded"
+            );
+            return;
+        }
+    };
 
     if now < not_before {
         error!(
@@ -913,10 +1002,25 @@ fn inspect_and_emit(pki_dir: &Path, application_uri: &str, warn_days: u32, app_i
 mod tests {
     use super::*;
     use crate::protocol::parse_advertised_endpoint;
+    use base64::Engine as _;
     use std::{
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    /// Public DER profile limit exercised through the canonical native store reader.
+    const MAX_DER_BYTES: usize = 64 * 1024;
+
+    fn fixture_budget() -> ByteBudget {
+        {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        }
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1025,74 +1129,245 @@ mod tests {
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        let decision = reconcile(&dir, &intent).unwrap();
+        let decision = reconcile(&dir, &intent, &fixture_budget()).unwrap();
         assert!(matches!(decision, ReconcileDecision::GenerateFirst));
     }
 
     #[test]
     fn reconcile_keep_existing_after_generate() {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let dir = temp_dir("keep");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        let _ = generate_and_persist(&dir, "ng-gateway-test", TEST_PRODUCT_URI, &intent).unwrap();
-        let decision = reconcile(&dir, &intent).unwrap();
+        let _ = generate_and_persist(&dir, "ng-gateway-test", TEST_PRODUCT_URI, &intent, &budget)
+            .unwrap();
+        let decision = reconcile(&dir, &intent, &fixture_budget()).unwrap();
         assert!(matches!(decision, ReconcileDecision::KeepExisting { .. }));
     }
 
     #[test]
     fn on_disk_certificate_rejects_trailing_data_and_oversized_files(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let dir = temp_dir("invalid-der");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        generate_and_persist(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent)?;
+        generate_and_persist(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, &budget)?;
         let cert_path = dir.join(CERT_REL_PATH);
         let mut bytes = fs::read(&cert_path)?;
         bytes.extend_from_slice(b"trailing-data");
         fs::write(&cert_path, bytes)?;
-        assert!(load_cert(&dir).is_err());
+        assert!(load_cert(&dir, &fixture_budget()).is_err());
 
         fs::write(&cert_path, vec![0; MAX_DER_BYTES + 1])?;
-        assert!(load_cert(&dir).is_err());
+        assert!(load_cert(&dir, &fixture_budget()).is_err());
         Ok(())
     }
 
     #[test]
     fn reconcile_drift_when_intent_changes() {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let dir = temp_dir("drift");
         let intent_a = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        let _ = generate_and_persist(&dir, "ng-gateway-test", TEST_PRODUCT_URI, &intent_a).unwrap();
+        let _ = generate_and_persist(
+            &dir,
+            "ng-gateway-test",
+            TEST_PRODUCT_URI,
+            &intent_a,
+            &budget,
+        )
+        .unwrap();
         let intent_b = CertIntent::new(
             "urn:ng:opcua-server:v2", // application_uri changed -> drift
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        assert!(reconcile(&dir, &intent_b).is_err());
+        assert!(reconcile(&dir, &intent_b, &fixture_budget()).is_err());
         assert!(dir.join(CERT_REL_PATH).exists());
+    }
+
+    #[test]
+    fn existing_mismatched_key_is_refused_without_rewriting_identity_and_can_recover(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let budget = fixture_budget();
+        let intent = CertIntent::new(
+            "urn:ng:opcua-server:keypair",
+            &[endpoint("opc.tcp://gateway.local:4840/")],
+        );
+        let original = prepare_for_runtime(
+            directory.path(),
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        )?;
+        generate_and_persist(
+            other.path(),
+            "Other Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            &budget,
+        )?;
+        let private = directory.path().join(PKEY_REL_PATH);
+        let saved = directory.path().join("private/original.key");
+        fs::copy(&private, &saved)?;
+        fs::copy(other.path().join(PKEY_REL_PATH), &private)?;
+        let cert_before = fs::read(directory.path().join(CERT_REL_PATH))?;
+        let key_time = fs::metadata(&private)?.modified()?;
+        let baseline = budget.used_bytes();
+        let rejected = prepare_for_runtime(
+            directory.path(),
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        );
+        assert!(
+            matches!(rejected, Err(NorthwardError::ConfigurationError { message })
+            if message == "server certificate and private key do not match")
+        );
+        assert_eq!(budget.used_bytes(), baseline);
+        assert_eq!(fs::read(directory.path().join(CERT_REL_PATH))?, cert_before);
+        assert_eq!(fs::metadata(&private)?.modified()?, key_time);
+        fs::copy(saved, private)?;
+        let restored = prepare_for_runtime(
+            directory.path(),
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        )?;
+        assert_eq!(original.sha256, restored.sha256);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_pair_with_retained_witness_never_generates_a_new_identity(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let budget = fixture_budget();
+        let intent = CertIntent::new(
+            "urn:ng:opcua-server:retained-witness",
+            &[endpoint("opc.tcp://gateway.local:4840/")],
+        );
+        prepare_for_runtime(
+            directory.path(),
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        )?;
+        let witness = fs::read(directory.path().join(INTENT_REL_PATH))?;
+        fs::remove_file(directory.path().join(CERT_REL_PATH))?;
+        fs::remove_file(directory.path().join(PKEY_REL_PATH))?;
+        let baseline = budget.used_bytes();
+        let rejected = prepare_for_runtime(
+            directory.path(),
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        );
+        assert!(
+            matches!(rejected, Err(NorthwardError::ConfigurationError { message })
+            if message.contains("initialization witness remains"))
+        );
+        assert!(!directory.path().join(CERT_REL_PATH).exists());
+        assert!(!directory.path().join(PKEY_REL_PATH).exists());
+        assert_eq!(fs::read(directory.path().join(INTENT_REL_PATH))?, witness);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
     }
 
     #[test]
     fn restart_never_rotates_a_customer_trusted_identity_on_warning_or_partial_disk_state(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let dir = temp_dir("stable-identity");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        let first = prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 366, 1)?;
+        let first = prepare_for_runtime(
+            &dir,
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            366,
+            1,
+            &budget,
+        )?;
         let original = fs::read(dir.join(CERT_REL_PATH))?;
-        let restarted = prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 366, 1)?;
+        let restarted = prepare_for_runtime(
+            &dir,
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            366,
+            1,
+            &budget,
+        )?;
         assert_eq!(first.thumbprint_hex, restarted.thumbprint_hex);
         assert_eq!(original, fs::read(dir.join(CERT_REL_PATH))?);
 
         fs::remove_file(dir.join(PKEY_REL_PATH))?;
-        assert!(prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 30, 1).is_err());
+        assert!(prepare_for_runtime(
+            &dir,
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget
+        )
+        .is_err());
         assert_eq!(original, fs::read(dir.join(CERT_REL_PATH))?);
         Ok(())
     }
@@ -1102,12 +1377,28 @@ mod tests {
     fn generated_private_key_and_store_are_owner_only() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let dir = temp_dir("private-permissions");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 30, 1)?;
+        prepare_for_runtime(
+            &dir,
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        )?;
         assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
         assert_eq!(
             fs::metadata(dir.join("private"))?.permissions().mode() & 0o777,
@@ -1122,6 +1413,14 @@ mod tests {
 
     #[test]
     fn cert_summary_classifies_health() {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let dir = temp_dir("summary");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
@@ -1131,7 +1430,8 @@ mod tests {
             ],
         );
         let cert =
-            generate_and_persist(&dir, "ng-gateway-test", TEST_PRODUCT_URI, &intent).unwrap();
+            generate_and_persist(&dir, "ng-gateway-test", TEST_PRODUCT_URI, &intent, &budget)
+                .unwrap();
         let summary = CertSummary::build(&cert, &intent, 30).unwrap();
         assert_eq!(summary.health, "healthy");
         assert_eq!(summary.san_uri, "urn:ng:opcua-server");
@@ -1178,26 +1478,130 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn public_export_matches_active_certificate_and_rejects_disk_replacement(
+    #[test]
+    fn public_export_matches_active_certificate_and_rejects_disk_replacement(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let dir = temp_dir("public-export");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
         );
-        let summary = prepare_for_runtime(&dir, "NG-Gateway", TEST_PRODUCT_URI, &intent, 30, 1)?;
-        let exported = read_public_certificate(&dir, &summary, &intent, 30).await?;
-        let der = base64::engine::general_purpose::STANDARD.decode(exported.der_base64)?;
+        let summary = prepare_for_runtime(
+            &dir,
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        )?;
+        let exported = read_public_certificate(&dir, &summary, 30, &budget)?;
+        let der = base64::engine::general_purpose::STANDARD.decode(&exported.der_base64)?;
         assert_eq!(der, fs::read(dir.join(CERT_REL_PATH))?);
-        assert_eq!(exported.sha256_hex, hex::encode(Sha256::digest(&der)));
+        assert_eq!(
+            exported.sha256_hex,
+            hex::encode(Sha256::digest(der.as_slice()))
+        );
         assert_eq!(exported.summary.thumbprint_hex, summary.thumbprint_hex);
         assert!(!String::from_utf8_lossy(&der).contains("PRIVATE KEY"));
 
         fs::write(dir.join(CERT_REL_PATH), b"replaced outside the owner")?;
-        assert!(read_public_certificate(&dir, &summary, &intent, 30)
-            .await
-            .is_err());
+        assert!(read_public_certificate(&dir, &summary, 30, &budget).is_err());
+        Ok(())
+    }
+    /// Original-domain refusal and a wrong SHA256 binding preserve the active disk identity.
+    #[test]
+    fn public_certificate_export_keeps_original_quota_and_exact_active_digest(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let budget = fixture_budget();
+        let directory = tempfile::tempdir()?;
+        let intent = CertIntent::new(
+            "urn:ng:opcua-server",
+            &[endpoint("opc.tcp://gateway.local:4840/")],
+        );
+        let active = prepare_for_runtime(
+            directory.path(),
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        )?;
+        let baseline = budget.used_bytes();
+        let exhausted = budget
+            .reserve(budget.limit() - baseline)
+            .ok_or("reserve original certificate domain")?;
+        assert!(matches!(
+            read_public_certificate(directory.path(), &active, 30, &budget),
+            Err(NorthwardError::ResourceExhausted { .. })
+        ));
+        assert_eq!(budget.used_bytes(), budget.limit());
+        drop(exhausted);
+        let response = read_public_certificate(directory.path(), &active, 30, &budget)?;
+        assert!(budget.used_bytes() > baseline + response.der_base64.len());
+        drop(response);
+        assert_eq!(budget.used_bytes(), baseline);
+        let mut wrong = active.clone();
+        wrong.sha256[0] ^= 1;
+        assert_eq!(wrong.thumbprint_hex, active.thumbprint_hex);
+        assert!(matches!(
+            read_public_certificate(directory.path(), &wrong, 30, &budget),
+            Err(NorthwardError::ConfigurationError { .. })
+        ));
+        let recovered = read_public_certificate(directory.path(), &active, 30, &budget)?;
+        assert_eq!(recovered.sha256_hex, hex::encode(active.sha256));
+        drop(recovered);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Public export uses the same nonblocking regular-file gate as native certificate stores.
+    #[cfg(unix)]
+    #[test]
+    fn public_certificate_export_rejects_owned_fifo_without_a_background_reader(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let budget = fixture_budget();
+        let directory = tempfile::tempdir()?;
+        let intent = CertIntent::new(
+            "urn:ng:opcua-server",
+            &[endpoint("opc.tcp://gateway.local:4840/")],
+        );
+        let active = prepare_for_runtime(
+            directory.path(),
+            "NG-Gateway",
+            TEST_PRODUCT_URI,
+            &intent,
+            30,
+            1,
+            &budget,
+        )?;
+        let path = directory.path().join(CERT_REL_PATH);
+        let retained = directory.path().join("retained.der");
+        std::fs::rename(&path, &retained)?;
+        if !std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()?
+            .success()
+        {
+            return Err("owned public certificate FIFO fixture creation failed".into());
+        }
+        assert!(matches!(
+            read_public_certificate(directory.path(), &active, 30, &budget),
+            Err(NorthwardError::ConfigurationError { .. })
+        ));
+        std::fs::remove_file(&path)?;
+        std::fs::rename(&retained, &path)?;
+        let recovered = read_public_certificate(directory.path(), &active, 30, &budget)?;
+        assert_eq!(recovered.sha256_hex, hex::encode(active.sha256));
         Ok(())
     }
 }

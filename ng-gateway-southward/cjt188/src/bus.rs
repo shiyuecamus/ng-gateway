@@ -9,6 +9,7 @@ use crate::{error::Error, framing::Framing};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_proto_cjt188::{
     error::Error as NativeError,
     frame::MAX_FRAME_BYTES,
@@ -72,7 +73,7 @@ pub trait Bus: Send + Sync {
         &self,
         read: Read,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: Cancellation,
     ) -> Result<Observation, Error>;
     /// Cancel owners before withdrawing and closing the only native transport.
     async fn close(&self) -> Result<(), Error>;
@@ -117,7 +118,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         &self,
         read: Read,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: Cancellation,
     ) -> Result<Observation, Error> {
         let _count = Arc::clone(&self.requests)
             .try_acquire_owned()

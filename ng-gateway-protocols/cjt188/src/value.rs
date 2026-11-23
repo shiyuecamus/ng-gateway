@@ -1,6 +1,6 @@
 //! Exact native BCD, whole-field unavailable/error markers, calendar and unit facts.
 
-use crate::error::Error;
+use crate::{error::Error, identity::Profile};
 use std::{fmt, str::FromStr};
 
 /// A complete original field can be present, unsupported or erroneous without invalidating siblings.
@@ -92,6 +92,36 @@ pub enum Dimension {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unit(u8);
 impl Unit {
+    /// Apply the published edition's unit-code allowlist to native data.
+    pub(crate) fn from_wire(profile: Profile, code: u8) -> Result<Self, Error> {
+        if profile == Profile::Standard2004
+            && !matches!(
+                code,
+                0x01 | 0x02
+                    | 0x05
+                    | 0x08
+                    | 0x0a
+                    | 0x0b
+                    | 0x0e
+                    | 0x11
+                    | 0x13
+                    | 0x14
+                    | 0x17
+                    | 0x1a
+                    | 0x29
+                    | 0x2c
+                    | 0x32
+                    | 0x35
+            )
+        {
+            return Err(Error::Field {
+                field: "CJ/T188-2004 Table 13 unit code",
+                value: u64::from(code),
+            });
+        }
+        Self::try_from(code)
+    }
+
     /// Return the native quantity dimension, retaining the original code separately.
     pub fn dimension(self) -> Dimension {
         match self.0 {

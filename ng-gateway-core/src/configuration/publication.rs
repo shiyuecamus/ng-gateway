@@ -1,8 +1,6 @@
 //! Complete engineering publication through the sole desired/activation owner.
 
-use super::{
-    authority_error, configuration_error, stopping, CommittedChange, ConfigurationCoordinator,
-};
+use super::{configuration_error, stopping, CommittedChange, ConfigurationCoordinator};
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, AuthorizationDecision},
@@ -15,18 +13,29 @@ use ng_gateway_models::{
             PublicationMapping, PublicationPreview, PublicationRequest, PublicationTarget,
             RemovedEngineeringEntity,
         },
+        resource_quota::{
+            engineering_publication::{
+                EngineeringPublicationQuotaSnapshot, EngineeringPublicationUsage,
+            },
+            QuotaAmount,
+        },
     },
     entities::{channel, device, point},
     enums::common::{CollectionType, Status},
     settings::EngineeringSettings,
 };
 use ng_gateway_repository::{
-    auth_identity::AuthIdentityRepository, channel_configuration::ChannelConfigurationRepository,
-    configuration_change::ChannelTopology, control_authority::ControlAuthorityRepository,
+    action::ActionRepository,
+    auth_identity::AuthIdentityRepository,
+    channel_configuration::ChannelConfigurationRepository,
+    configuration_change::ChannelTopology,
+    control_authority::ControlAuthorityRepository,
+    device::DeviceRepository,
     engineering_asset::EngineeringAssetRepository,
-    engineering_publication::EngineeringPublicationRepository, ActionRepository, DeviceRepository,
-    PointRepository,
+    engineering_publication::{EngineeringPublicationRepository, PublicationInsert},
+    point::PointRepository,
 };
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::engineering::{declarations::DocumentRole, AssetDigest};
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, Set,
@@ -38,7 +47,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 use tokio::sync::OwnedRwLockWriteGuard;
 
@@ -67,6 +77,19 @@ pub(crate) struct PreparedPublication {
 }
 
 impl PreparedPublication {
+    /// Check only the business names from the validated mapping.
+    pub(crate) async fn check_device_names<C: ConnectionTrait>(&self, db: &C) -> NGResult<()> {
+        let retained_channel = match self.request.target {
+            PublicationTarget::Create => None,
+            PublicationTarget::Replace { channel_id, .. } => Some(channel_id),
+        };
+        let mapping = &self.mapping.page;
+        let names = (0..mapping.devices.len())
+            .map(|index| publication_device_name(mapping, index))
+            .collect::<NGResult<Vec<_>>>()?;
+        EngineeringPublicationRepository::check_device_names(db, &names, retained_channel).await
+    }
+
     pub(crate) fn preview(self) -> EngineeringOutput<PublicationPreview> {
         self.mapping.map(|mapping| PublicationPreview {
             mapping,
@@ -198,19 +221,6 @@ impl ConfigurationCoordinator {
             topology.as_ref().map(|prior| prior.channel.id),
         )
         .await?;
-        if let PublicationAcquisition::Goose { mapping } = &request.acquisition {
-            let retained = topology.as_ref().map(|prior| prior.channel.id).unwrap_or(0);
-            for device in &mapping.devices {
-                let count=db.query_one(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Sqlite,
-                    "SELECT count(*) AS count FROM device WHERE device_name=? AND channel_id<>?",vec![device.name.clone().into(),retained.into()])).await?
-                    .ok_or_else(||invalid("device identity conflict query returned no row"))?.try_get::<i64>("","count")?;
-                if count != 0 {
-                    return Err(conflict(
-                        "reviewed GOOSE business-device name conflicts with another channel",
-                    ));
-                }
-            }
-        }
         // Persisted metadata must still name the factory's actual loaded bytes.
         let driver =
             ng_gateway_models::entities::driver::Entity::find_by_id(request.channel.driver_id)
@@ -331,10 +341,48 @@ impl ConfigurationCoordinator {
         Ok(())
     }
 
+    /// Describe the actual writer's immutable limits and separate denial reasons.
+    pub(crate) fn publication_quota(&self) -> EngineeringPublicationQuotaSnapshot {
+        EngineeringPublicationQuotaSnapshot {
+            owner_id: self.admission.owner_id,
+            policy_revision: QuotaAmount(1),
+            sampled_at: chrono::Utc::now(),
+            accepting: !self.stopping.load(Ordering::Acquire),
+            max_publications: self.publication_limits.max_publications.into(),
+            max_publication_bytes: QuotaAmount(self.publication_limits.max_publication_bytes),
+            storage: None,
+            refused_publication_count: QuotaAmount(
+                self.publication_count_refusals.load(Ordering::Relaxed),
+            ),
+            refused_publication_bytes: QuotaAmount(
+                self.publication_byte_refusals.load(Ordering::Relaxed),
+            ),
+        }
+    }
+
+    /// Sample the actual SQLite count/charge using a bounded, read-only lookup.
+    pub(crate) async fn publication_usage(&self) -> Option<EngineeringPublicationUsage> {
+        let (count, bytes) = tokio::time::timeout(
+            Duration::from_millis(250),
+            EngineeringPublicationRepository::usage(&self.db),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(EngineeringPublicationUsage {
+            sampled_at: chrono::Utc::now(),
+            used_count: QuotaAmount(count),
+            used_bytes: QuotaAmount(bytes),
+        })
+    }
+
     pub(super) async fn commit_publication(
         &self,
         mut proposal: PreparedPublication,
+        context: Option<&ng_gateway_models::web::input::RequestInput<()>>,
     ) -> NGResult<(CommittedChange, EngineeringPublicationRecord)> {
+        super::check_input(context)?;
+        let receiving = context.ok_or(NGError::DataAdmission)?.storage_credit();
         if proposal.published_by.is_empty() {
             return Err(invalid(
                 "engineering publication has no authorized principal",
@@ -356,9 +404,10 @@ impl ConfigurationCoordinator {
             self.before_commit_stop.child_token(),
         )
         .await?;
+        super::check_input(context)?;
         let transaction = self.db.begin().await?;
         let result = self
-            .publication_transaction(&transaction, &proposal, &original, &mut permits)
+            .publication_transaction(&transaction, &proposal, &original, &mut permits, receiving)
             .await;
         let (desired, publication) = match result {
             Ok(result) => result,
@@ -367,6 +416,10 @@ impl ConfigurationCoordinator {
                 return Err(error);
             }
         };
+        if let Err(error) = super::check_input(context) {
+            transaction.rollback().await?;
+            return Err(error);
+        }
         transaction.commit().await?;
         let affected = vec![publication.channel_id];
         let revoke_errors = self.revoke_all(&affected);
@@ -389,12 +442,16 @@ impl ConfigurationCoordinator {
         proposal: &PreparedPublication,
         original: &BTreeSet<i32>,
         permits: &mut Vec<OwnedRwLockWriteGuard<()>>,
+        receiving: &Shared<DataLease>,
     ) -> NGResult<(Vec<super::DesiredActivation>, EngineeringPublicationRecord)> {
         // This first SQL write shares the durable physical-control writer fence.
-        let routes =
-            ControlAuthorityRepository::guard_configuration_channels(transaction, original)
-                .await
-                .map_err(authority_error)?;
+        let routes = ControlAuthorityRepository::guard_configuration_channels(
+            transaction,
+            original,
+            receiving,
+        )
+        .await
+        .map_err(|error| error.into_received_configuration_error(receiving))?;
         let (principal, policy_revision) = proposal
             .authorization
             .as_ref()
@@ -417,6 +474,7 @@ impl ConfigurationCoordinator {
                 "engineering preview is stale in the writer transaction",
             ));
         }
+        proposal.check_device_names(transaction).await?;
         if EngineeringAssetRepository::get(transaction, proposal.mapping.page.digest)
             .await?
             .is_none()
@@ -436,9 +494,10 @@ impl ConfigurationCoordinator {
             &proposal.published_by,
             "Device route removed by reviewed engineering publication",
             &self.control_capacity,
+            receiving,
         )
         .await
-        .map_err(authority_error)?;
+        .map_err(|error| error.into_received_configuration_error(receiving))?;
         let channel_id = if let Some(prior) = snapshot.topology.as_ref() {
             prior.channel.id
         } else {
@@ -544,9 +603,10 @@ impl ConfigurationCoordinator {
             &routes,
             &proposal.published_by,
             &self.control_capacity,
+            receiving,
         )
         .await
-        .map_err(authority_error)?;
+        .map_err(|error| error.into_received_configuration_error(receiving))?;
         let created = if snapshot.topology.is_none() {
             BTreeSet::from([channel_id])
         } else {
@@ -580,15 +640,28 @@ impl ConfigurationCoordinator {
             published_by: proposal.published_by.clone(),
             created_at: chrono::Utc::now(),
         };
-        EngineeringPublicationRepository::insert(
+        let admission = EngineeringPublicationRepository::insert(
             transaction,
             &publication,
             &proposal.request_json,
             proposal.request.acquisition.contract(),
             &publication_dependencies(&proposal.mapping.page),
-            &proposal.settings,
+            &self.publication_limits,
         )
         .await?;
+        let refusal = match admission {
+            PublicationInsert::Inserted => None,
+            PublicationInsert::CountLimit => Some(&self.publication_count_refusals),
+            PublicationInsert::ByteLimit => Some(&self.publication_byte_refusals),
+        };
+        if let Some(counter) = refusal {
+            let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                Some(previous.saturating_add(1))
+            });
+            return Err(NGError::ResourceExhausted(
+                "durable engineering publication count/bytes".into(),
+            ));
+        }
         if self.before_commit_stop.is_cancelled() {
             return Err(stopping());
         }
@@ -860,7 +933,7 @@ fn candidate_channel(
         period: request.channel.period,
         report_type: request.channel.report_type,
         status: request.channel.status,
-        connection_policy: request.channel.connection_policy.clone(),
+        connection_policy: serde_json::to_value(&request.channel.connection_policy)?,
         driver_config: Value::Object(config),
     })
 }

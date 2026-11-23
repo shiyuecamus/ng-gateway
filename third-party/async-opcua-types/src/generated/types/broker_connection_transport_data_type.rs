@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.4.2/#6.4.2.2.3
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrokerConnectionTransportDataType {
-    pub resource_uri: opcua::types::string::UAString,
-    pub authentication_profile_uri: opcua::types::string::UAString,
+    pub resource_uri: crate::string::UAString,
+    pub authentication_profile_uri: crate::string::UAString,
 }
-impl opcua::types::MessageInfo for BrokerConnectionTransportDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerConnectionTransportDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for BrokerConnectionTransportDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerConnectionTransportDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerConnectionTransportDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerConnectionTransportDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerConnectionTransportDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerConnectionTransportDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::BrokerConnectionTransportDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::BrokerConnectionTransportDataType
     }
 }

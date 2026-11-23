@@ -203,3 +203,213 @@ be silently substituted for logical String positions. Interoperability
 qualification must state its applicable text profile.
 
 Native JSON numeric values use decimal strings for Int64/UInt64, including array elements. Numeric tokens for these types and finite numeric strings for Float/Double are rejected. Floating-point special values use only the exact NaN, Infinity and -Infinity strings. Native internal JSON readers admit the full finite Float/Double exponent range; unrepresentable numeric overflow and nonzero underflow fail decoding. This corrects numeric primitives within the documented mixed JSON profile; it does not declare complete OPC UA 1.04 or 1.05 JSON conformance.
+
+### Native request failures
+
+`UARequest::send`, all service builders, Session service/discovery/connection and
+disconnection methods, `Connector::connect`, prepared Writes, and native reply slots
+now return `opcua_types::Error`. Match `error.status()` for protocol decisions and
+retain the error for diagnostics. Native reply failures retain their actual cause
+and original RequestId/RequestHandle; builders retain their original request handle.
+The governed Write caller still rejects native capacity before dispatch and reports
+ambiguous submitted effects as indeterminate without replay. Decoded projections
+retain their Copy-only error constraint so an error cannot detach input backing
+from its original admission. No legacy StatusCode request API is retained.
+
+### Explicit native client authorities
+
+`ClientBuilder::new(pki_dir, allocation_budget)` requires the actual PKI directory
+and original `Arc<ByteBudget>`. `ClientConfig::new` receives its explicit directory,
+and `ClientBuilder::from_config` receives the original allocation domain. Default
+constructors, implicit current-directory discovery and the optional budget setter
+are removed. Existing paths and security/trust policies remain explicit at each
+caller. Native Server discovery registration inherits `ServerInfo`'s domain.
+
+### Admitted subscription request batches
+
+`Publish::acks`, `ModifyMonitoredItems::items_to_modify`,
+`DeleteMonitoredItems::items_to_delete` and `DeleteSubscriptions::subscription_ids`
+consume `Decoded<Vec<T>>` in the actual channel allocation domain. Raw per-item
+push methods and implicit deep Clone paths are removed. Construct backing through
+the original `DecodeScope` before copying values; a caller-supplied absolute
+deadline covers preparation, renewal, queueing and native I/O. The managed Session
+methods perform this admission for their borrowed inputs.
+
+Pending ACKs remain in their original admitted ledger until a corresponding
+definite response commits them. Cancelling a Publish observer cannot forget ACKs.
+Mixed per-item operation results retain rejected cache owners. Accepted deletion
+owners and callback captures retire after the cache mutex is released.
+
+The client `CreateMonitoredItems::items_to_create` input is now
+`Decoded<Vec<MonitoredItemCreateRequest>>` from the session's original allocation
+budget. Reserve the vector and every copied node/filter backing before constructing
+it. The raw `.item()` and `.value()` growth methods and deep `Clone` on the creation
+builder/results have been removed. The original guarded input and decoded response
+are merged before returning `CreatedMonitoredItem` values.
+
+`MonitoredItem` is a resident model created by the managed service, with intrinsic
+shared metadata. The invalid ID-zero constructor and unchecked insertion API have
+been removed. `requested_filter()` preserves the accepted request for recreation;
+`filter_result()` exposes separate returned diagnostics. Accepted modifications
+replace the client-handle index, discard policy, revised interval/queue and metadata
+together. The original immutable owner is captured before sending, so a delayed
+response cannot update an item that reuses its server ID. Preparation or quota
+failure leaves the entire previous cache unchanged; replaced metadata retires after
+releasing the cache mutex.
+
+`Session::install_subscription(subscription)` replaces unchecked
+`add_subscription`. It verifies the original server session, owns the mutex boundary, and admits the actual resident table
+and its growth peak in the original pool before moving the incoming owner. It
+refuses a duplicate server ID instead of replacing a live callback. On refusal,
+application captures retire after releasing that mutex. Call it without already
+holding the session subscription-state mutex. `subscription_ids()` now returns
+`EncodingResult<Decoded<Vec<u32>>>`; an empty cache returns an admitted empty list,
+and callers must propagate admission failures and retain the snapshot guard.
+
+`TransferSubscriptions::subscription_ids` now takes the original
+`Decoded<Vec<u32>>` guard. The raw single-ID growth method is removed. The managed
+service reserves IDs before copying, retains one absolute deadline through the
+native queue and validates the complete returned array before exposing results.
+
+Subscription creation now accepts `client::callback::SubscriptionCallback`.
+Construct it with `SubscriptionCallback::build` in the actual session's original
+`DecodeScope`; the concrete callback and shared block are admitted before the
+factory runs. `SubscriptionCallbacks`, `DataChangeCallback` and `EventCallback`
+constructors take that factory's scope and return `EncodingResult`, reserving each
+concrete closure Box before allocating it. Clones retain the same original callback
+and capture credit, which permits recovery to retain desired callbacks across a
+failed replacement. Bare Box callbacks and the old constructors have no alternate
+entry. Full recovery publication and callback dispatch lifecycle remain separate
+required implementation/verification obligations.
+
+`SetTriggering` accepts original `Decoded<Vec<u32>>` add/remove arrays and an absolute
+deadline; raw push methods and deep Clone are removed. The managed slice API admits
+both arrays before copying, validates the service header and complete result shapes,
+and applies only corresponding accepted operations. Trigger membership uses the
+actual original-domain admitted table with exact unique-growth reservation before
+any accepted removal/addition; duplicate links never create duplicate set entries.
+
+Session retirement now removes old wire ACK eligibility while retaining bounded,
+original-domain delivered/unconfirmed records. A successful corresponding transfer
+reactivates only previously delivered sequence numbers still advertised by that
+subscription; available unread messages are never acknowledged automatically.
+Repeated unconfirmed retransmissions retain one pending ACK and do not repeat the
+application callback. Definitive subscription deletion/recreation clears the reused
+wire ID; old-generation ACK responses cannot commit current records. Complete unread
+Republish and atomic desired-state recovery remain required follow-up work.
+
+Native reconnect recovery now snapshots complete desired models/callbacks under the
+original pool and blocks managed mutation while staging. It validates every
+Transfer/Create/item/trigger result, maps old item IDs to actual returned IDs on
+both ends of triggering links, and explicitly Republishes unread transferred
+sequences. One original deadline and captured server-session authority cover all
+stages. Old resident models remain intact until one complete publication; retired
+owners are destroyed after unlocking. Failure/cancellation retires only that
+attempt's server identity and propagates before the connector reports Connected.
+
+Native notification delivery now prepares an immutable complete metadata index under
+the original pool, releases the mutable subscription cache, and only then dispatches
+application code. The complete callback lookup contract is preserved. Configuration
+changes invalidate that view; steady-state deliveries retain the same shared guard
+without cloning all entries. Old observations keep their exact metadata and backing
+credit until the last in-flight dispatch retires. Snapshot admission precedes ACK
+insertion, so a failed observation allocation cannot acknowledge undelivered data.
+
+Resident monitored-item rows and client-handle bindings now use actual original-domain
+admitted tables. Final and temporary batches stage their own admitted row vectors,
+validate complete uniqueness/identity, and prepare both table transactions before
+publishing either. Accepted handle changes publish the entire new mapping before
+removing only unclaimed old keys, preserving swaps and unchanged bindings. Failure
+retains both previous indexes; payload retirement and immutable observations keep
+their actual original guards. The old HashMap storage paths are removed from the
+native subscription cache and every state/recovery/observer caller is migrated.
+
+Authenticated UASC Abort now reports the actual peer status and original request
+context while preserving the healthy SecureChannel. Bounded diagnostics retain
+original-domain payload and Box credit through the final Error observer. Reasons
+over4096 bytes are ignored without attacker-sized diagnostic allocation; a diagnostic
+allocation refusal still preserves the actual peer status. `Error::admitted` reserves
+concrete context storage before invoking its factory. Existing external Rust source
+contexts remain a distinct broader opaque-error audit obligation; this does not
+claim that every unrelated error source is budgeted.
+
+### Native family 0.19 and canonical crate ownership
+
+The maintained native family is version 0.19.0. Import the actual crates
+`opcua_client`, `opcua_server`, `opcua_core`, `opcua_crypto`, `opcua_nodes`,
+`opcua_types`, and `opcua_macros` directly. The `async-opcua` umbrella dependency
+and its `opcua::{client,server,core,crypto,nodes,types,sync}` re-export paths are
+removed from the Gateway, Driver, northward Server, and test consumers. Encoding
+derive attributes use `opcua_macros` directly. No compatibility facade remains.
+
+RSA private/public material belongs to `opcua_crypto::rsa_key::{PrivateKey,
+PublicKey}`. Generation/import consumes the caller's original `DecodeScope`;
+clones retain the same admitted AWS-LC material instead of copying private integers.
+Certificate issuance and self-signing use that same provider. The previously
+supported signature/encryption policies and explicit legacy key profile retain
+their original behavior; an unknown policy is still rejected. There is no
+RustCrypto RSA runtime path or alternative backend.
+
+`opcua_crypto::create_signature_data` now consumes its `DecodeScope` and returns
+`Decoded<SignatureData>`. A parent request adopts that owner into its own original
+scope before finishing the whole message. Keep the returned owner through final
+encoding; do not pass a temporary scope and retain naked signature bytes. Anonymous,
+username, X.509, and issued-token login construction use the canonical owners.
+
+`EndpointInfo` retains `SharedDecoded<EndpointDescription>`. Connector builders
+and default-endpoint factories receive the original aggregate budget. Transport
+callbacks accept `opcua_core::comms::url::EndpointUrl`, retaining either the
+original shared endpoint or admitted URI backing. ReverseHello transfers its
+decoded URI without detaching that backing. Default verification borrows the
+captured endpoint; it does not clone the complete certificate/description.
+
+Native Session values use `SharedDecoded<Session>`. A drop guard requests the
+existing irreversible close operation with its first absolute deadline.
+`SessionCloseError` distinguishes RPC failure from observed transport retirement;
+close intent, socket stopped, and final owner completion are separate states.
+The pure event-loop spawn method is removed: schedule `event_loop.run()` explicitly
+and retain the actual task handle for cancellation and joined shutdown.
+
+The Server retains session description, activation locale, nonce, and variable
+authentication-token backing in the original aggregate domain. A quota refusal
+precedes namespace/activation publication and preserves the live nonce. Server
+`Limits::max_connections` and `Limits::max_pending_service_calls` are independent
+positive concurrency controls; omitted values default to 64. Sessions and Publish
+retain their distinct existing limits. Zero is rejected while decoding these two
+new controls. Their count limits do not replace payload byte admission.
+
+
+### Retained native continuation owners
+
+Provider `ContinuationPoint` construction consumes `Decoded<T>` through `TryFrom`.
+Construct each concrete value and its variable backing in the supplied original
+`DecodeScope`; a bare `Box<T>` constructor and mutable type-erased escape are removed.
+The actual provider box is admitted before allocation. Typed extraction returns
+`Decoded<T>`, preserving backing credit; a mismatched probe retains the existing point.
+Browse providers pass the original owner to `set_next_continuation_point` and handle
+its admission result. History and Query setters also reject a different domain.
+
+The Server owns continuation token and hash-table backing in the original Session
+domain. A duplicate token cannot overwrite a different live cursor. Positive count
+limits retain their existing meaning; zero removes only the separate count ceiling,
+while aggregate admission still bounds actual retained storage. Refused provider
+owners are retired after releasing the framework's Session lock. Close and expiry
+detach all continuation state without a new cleanup allocation and retire it after
+releasing both Session and manager locks.
+
+Browse/BrowseNext prepare actual DTO and cursor owners outside the Session lock.
+New cursor registration is rolled back if cancellation or encoding prevents response
+publication. An internal external-reference page has its own route and cannot be
+misinterpreted by a provider. Memory and diagnostics retain every remaining page;
+diagnostics resumption reports Good and does not stop processing unrelated inputs.
+The translate-via-browse path keeps each original input identity when multiple paths
+start at the same NodeId, and retains its original deadline and finite work ceiling.
+
+
+### External metadata and namespace owners
+
+NodeMetadata and ExternalReferenceRequest now live in opcua_server::node_manager::metadata. NamespaceMetadata lives in opcua_server::diagnostics::namespace; the previous root/view re-exports and unconstrained opaque NodeId helpers are removed. Namespace providers return original-domain StagedVec rows containing Decoded metadata, and all actual native/host providers accept the caller budget before cloning fields.
+
+External metadata dispatch preadmits actual request/result backing and passes only owned-node inputs through a borrowed iterator. The provider hook constructs the canonical lifetime-parameterized AdmittedFuture before its factory runs; returned metadata retains its actual original owner through lookup, Browse/Translate and response preparation. Existing owned service/connection/session future fields explicitly retain the static lifetime. Foreign input/output owners are rejected before replacement.
+
+Diagnostics preserves the original postcard identity encoding, decodes borrowed complete input, and admits exact encoded backing before serialization. Namespace snapshots retain one indexed original-domain row per URI and preserve last-provider precedence and lexical Browse order. Browse source rows move admitted fields without deep-copy intermediates. The unused Added/Rejected distinction and AddReferenceResult lint suppression are removed; BrowseNode::add returns an optional admitted full-page remainder. All callers use the current APIs directly.

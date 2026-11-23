@@ -1,3 +1,4 @@
+use crate::connection::state::ConnectionConfig;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -10,6 +11,7 @@ use ng_gateway_sdk::{
 use ng_proto_iec104::{
     asdu::{Address, TypeId},
     command::{CounterQualifier, Freeze, InterrogationQualifier},
+    frame::MIN_INFORMATION_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -42,7 +44,7 @@ pub struct Iec104ChannelConfig {
     /// Remote port, default 2404
     #[serde(default = "Iec104ChannelConfig::default_port")]
     pub port: u16,
-    /// t0 TCP connection establishment timeout (ms)
+    /// t0 endpoint establishment timeout shared by DNS and all TCP candidates (ms)
     #[serde(default = "Iec104ChannelConfig::default_t0_ms")]
     pub t0_ms: u32,
     /// t1 I/U-frame confirmation timeout (ms)
@@ -140,6 +142,11 @@ impl Iec104ChannelConfig {
     pub(crate) const MAX_INTERROGATION_PARALLELISM: u16 = 64;
 
     pub fn validate(&self) -> DriverResult<()> {
+        ng_gateway_sdk::southward::transport::tcp::Endpoint::try_from((
+            self.host.as_str(),
+            self.port,
+        ))
+        .map_err(DriverError::from)?;
         InterrogationQualifier::try_from(self.interrogation_qoi)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         let counter = CounterQualifier::try_from(self.counter_group)
@@ -151,6 +158,19 @@ impl Iec104ChannelConfig {
         }
         if let Some(time) = self.source_time {
             time.validate()?;
+        }
+        if self.max_pending_asdu_bytes < MIN_INFORMATION_BYTES {
+            return Err(DriverError::ConfigurationError(format!(
+                "IEC104 maxPendingAsduBytes must be at least the native I-frame envelope {MIN_INFORMATION_BYTES}"
+            )));
+        }
+        if self.send_queue_capacity > ConnectionConfig::MAX_CONTROL_CAPACITY
+            || self.max_pending_asdu_bytes > ConnectionConfig::MAX_CONTROL_CAPACITY
+        {
+            return Err(DriverError::ConfigurationError(format!(
+                "IEC104 queue/byte capacities exceed the native upper bound {}",
+                ConnectionConfig::MAX_CONTROL_CAPACITY
+            )));
         }
         if self.interrogation_parallelism == 0
             || self.interrogation_parallelism > Self::MAX_INTERROGATION_PARALLELISM
@@ -166,7 +186,6 @@ impl Iec104ChannelConfig {
             || self.w_threshold == 0
             || self.w_threshold > self.k_window
             || self.send_queue_capacity == 0
-            || self.max_pending_asdu_bytes == 0
         {
             return Err(DriverError::ConfigurationError(
                 "IEC 104 timers, k/w window, queue and byte budget are invalid".into(),
@@ -459,6 +478,30 @@ impl RuntimeDevice for Iec104Device {
     }
 }
 
+/// Explicit process-control sequence; existing configurations retain direct execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControlMode {
+    #[default]
+    Direct,
+    SelectBeforeOperate,
+}
+
+impl TryFrom<&serde_json::Value> for ControlMode {
+    type Error = DriverError;
+
+    /// Reject unknown or wrongly typed configuration without cloning its payload.
+    fn try_from(value: &serde_json::Value) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            Some("direct") => Ok(Self::Direct),
+            Some("selectBeforeOperate") => Ok(Self::SelectBeforeOperate),
+            _ => Err(DriverError::ConfigurationError(
+                "IEC104 controlMode must be direct or selectBeforeOperate".into(),
+            )),
+        }
+    }
+}
+
 /// IEC104 runtime point
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -480,6 +523,40 @@ pub struct Iec104Point {
     pub ioa: Address,
     /// ASDU Type ID as raw u8 (mapping handled in driver)
     pub type_id: u8,
+    /// Selection is part of the configured native intent, never inferred from a value.
+    #[serde(default)]
+    pub control_mode: ControlMode,
+}
+
+impl Iec104Point {
+    /// Native monitoring identities with an actual configured point projection.
+    pub(crate) const MONITORING_TYPES: [TypeId; 25] = [
+        TypeId::M_SP_NA_1,
+        TypeId::M_SP_TA_1,
+        TypeId::M_DP_NA_1,
+        TypeId::M_DP_TA_1,
+        TypeId::M_ST_NA_1,
+        TypeId::M_ST_TA_1,
+        TypeId::M_BO_NA_1,
+        TypeId::M_BO_TA_1,
+        TypeId::M_ME_NA_1,
+        TypeId::M_ME_TA_1,
+        TypeId::M_ME_NB_1,
+        TypeId::M_ME_TB_1,
+        TypeId::M_ME_NC_1,
+        TypeId::M_ME_TC_1,
+        TypeId::M_IT_NA_1,
+        TypeId::M_IT_TA_1,
+        TypeId::M_ME_ND_1,
+        TypeId::M_SP_TB_1,
+        TypeId::M_DP_TB_1,
+        TypeId::M_ST_TB_1,
+        TypeId::M_BO_TB_1,
+        TypeId::M_ME_TD_1,
+        TypeId::M_ME_TE_1,
+        TypeId::M_ME_TF_1,
+        TypeId::M_IT_TB_1,
+    ];
 }
 
 impl RuntimePoint for Iec104Point {
@@ -526,14 +603,14 @@ impl RuntimePoint for Iec104Point {
     }
 }
 
-/// IEC104 runtime action (placeholder for future commands)
+/// Configured IEC104 process-command Action with typed input parameters.
 #[derive(Debug, Clone)]
 pub struct Iec104Action {
     pub id: i32,
     pub device_id: i32,
     pub name: String,
     pub command: String,
-    /// Optional parameters as opaque JSON for future extension
+    /// Ordered process-command inputs validated before configuration commit.
     pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
 }
 
@@ -555,7 +632,7 @@ impl RuntimeAction for Iec104Action {
     }
 }
 
-/// IEC104 parameter (opaque, mainly for future write commands)
+/// One configured process-command input with a complete IOA and explicit control mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Iec104Parameter {
@@ -571,6 +648,29 @@ pub struct Iec104Parameter {
     #[serde(with = "information_address")]
     pub ioa: Address,
     pub type_id: u8,
+    /// Each action input independently declares direct or select-before-operate semantics.
+    #[serde(default)]
+    pub control_mode: ControlMode,
+}
+
+impl Iec104Parameter {
+    /// Process command identities admitted by the configured Action/control entry.
+    pub(crate) const COMMAND_TYPES: [TypeId; 14] = [
+        TypeId::C_SC_NA_1,
+        TypeId::C_DC_NA_1,
+        TypeId::C_RC_NA_1,
+        TypeId::C_SE_NA_1,
+        TypeId::C_SE_NB_1,
+        TypeId::C_SE_NC_1,
+        TypeId::C_BO_NA_1,
+        TypeId::C_SC_TA_1,
+        TypeId::C_DC_TA_1,
+        TypeId::C_RC_TA_1,
+        TypeId::C_SE_TA_1,
+        TypeId::C_SE_TB_1,
+        TypeId::C_SE_TC_1,
+        TypeId::C_BO_TA_1,
+    ];
 }
 
 impl RuntimeParameter for Iec104Parameter {
@@ -676,6 +776,7 @@ mod information_address_tests {
             transform: Transform::default(),
             ioa: Address::MAX,
             type_id: 1,
+            control_mode: Default::default(),
         };
         let encoded = serde_json::to_value(parameter)?;
         assert_eq!(encoded["ioa"], 16_777_215);

@@ -12,7 +12,13 @@ members = [
   "ng-gateway-core",
   "ng-gateway-bench",
   "ng-gateway-sdk",
+  "ng-gateway-runtime",
+  "ng-gateway-pki",
+  "ng-gateway-ui-artifact",
+  "ng-gateway-ui-manifest",
+  "ng-gateway-compression",
   "ng-gateway-engineering/iec61850",
+  "ng-gateway-engineering/opcua-codegen",
   "ng-gateway-protocols/iec61850",
   "ng-gateway-protocols/iec104",
   "ng-gateway-protocols/s7",
@@ -34,15 +40,38 @@ members = [
   "ng-gateway-northward/pulsar",
   "ng-gateway-northward/kafka",
   "ng-gateway-xtask",
+  "third-party/async-opcua-codegen",
+  "third-party/async-opcua-xml",
   "third-party/async-opcua-types",
   "third-party/async-opcua-macros",
   "third-party/async-opcua-core-namespace",
   "third-party/async-opcua-nodes",
   "third-party/async-opcua-core",
+  "third-party/async-opcua-crypto",
   "third-party/async-opcua-client",
   "third-party/async-opcua-server",
 ]
-exclude = ["third-party/dnp3", "third-party/pulsar", "third-party/rust-ethernet-ip"]
+exclude = [
+  "third-party/dnp3",
+  "third-party/pulsar",
+  "third-party/rust-ethernet-ip",
+  "third-party/rust-ethernet-ip-protocol",
+  "third-party/h2",
+  "third-party/aws-lc-rs",
+  "third-party/jmespath",
+  "third-party/sfio-rustls-config",
+  "third-party/pkcs5",
+  "third-party/scrypt",
+  "third-party/actix-http",
+  "third-party/flate2",
+  "third-party/tokio",
+  "third-party/sqlx-sqlite",
+  "third-party/futures-intrusive",
+  "third-party/triomphe",
+  "third-party/sea-orm",
+  "third-party/actix-server",
+  "third-party/http_02",
+]
 resolver = "2"
 
 [workspace.metadata.ng-plugin-build]
@@ -64,9 +93,41 @@ version = "0.0.0-boot"
 # Declaring this enables Cargo's MSRV-aware dependency resolver (Rust >= 1.84),
 # which automatically avoids picking transitive dependency versions whose
 # `rust-version` exceeds ours — preventing future MSRV-drift breakages.
-rust-version = "1.95"
+rust-version = "1.99.1"
 
 [patch.crates-io]
+
+
+
+
+# HTTP data ownership remains isolated from private container metadata.
+http = { path = "./third-party/http_02" }
+
+sea-orm = { path = "./third-party/sea-orm" }
+# Exactly-one final ownership preserves erased application data backing.
+triomphe = { path = "./third-party/triomphe" }
+# Preserve the documented zero-capacity try_send failure in release builds.
+futures-intrusive = { path = "./third-party/futures-intrusive" }
+# SQLite fixed data-slot capacity is reserved by the existing connection owner.
+# Fallible SQLite row and transport storage preserves typed allocation refusal.
+sqlx-sqlite = { path = "./third-party/sqlx-sqlite" }
+# Typed blocking refusal preserves unqueued work; other Tokio internals follow upstream.
+tokio = { path = "./third-party/tokio" }
+# Explicit native gzip/zlib abort without FINISH during cancellation.
+flate2 = { path = "./third-party/flate2" }
+# Native response-owned admission and authority survive copied output through actual flush.
+actix-http = { path = "./third-party/actix-http" }
+# Propagate available worker runtime, thread and factory initialization errors.
+actix-server = { path = "./third-party/actix-server" }
+# Canonical019 XML owners and checked current quick-xml event callers.
+async-opcua-xml = { path = "./third-party/async-opcua-xml" }
+# Native JSON literals retain numeric and ordinary-object identity under arbitrary precision.
+jmespath = { path = "./third-party/jmespath" }
+# Explicit deprecated OPC RSA capabilities; normal AWS-LC/TLS constructors stay strict.
+aws-lc-rs = { path = "./third-party/aws-lc-rs" }
+# Source-bound cumulative DATA framing/flow-control security for Actix HTTP0.2.
+h2 = { path = "./third-party/h2" }
+async-opcua-crypto = { path = "./third-party/async-opcua-crypto" }
 # Native values own Variant contracts and bounded decoded representations.
 async-opcua-types = { path = "./third-party/async-opcua-types" }
 async-opcua-macros = { path = "./third-party/async-opcua-macros" }
@@ -86,14 +147,14 @@ async-opcua-server = { path = "./third-party/async-opcua-server" }
 pulsar = { path = "./third-party/pulsar" }
 # Control writes use explicit single-attempt CIP transport selection.
 rust-ethernet-ip = { path = "./third-party/rust-ethernet-ip" }
+# Explicit, bounded native PLC text interpretation preserves the channel contract.
+rust-ethernet-ip-protocol = { path = "./third-party/rust-ethernet-ip-protocol" }
 # Native DNP3 control phases and master-task completion are owned in-tree.
 dnp3 = { path = "./third-party/dnp3" }
+# PBES2 imports use the lock-matched backend with erased derived-key and scrypt workspace owners.
+pkcs5 = { path = "./third-party/pkcs5" }
 
 # External NG common api
-[workspace.dependencies.node-grove-common-api]
-version = "0.0.12"
-
-# Local
 [workspace.dependencies.ng-gateway-storage]
 path = "./ng-gateway-storage"
 [workspace.dependencies.ng-gateway-error]
@@ -112,319 +173,307 @@ path = "./ng-gateway-common"
 path = "./ng-gateway-repository"
 [workspace.dependencies.ng-gateway-core]
 path = "./ng-gateway-core"
+[workspace.dependencies.ng-gateway-runtime]
+path = "./ng-gateway-runtime"
+version = "0.0.0-boot"
+[workspace.dependencies.ng-gateway-pki]
+path = "./ng-gateway-pki"
+
+[workspace.dependencies.pem-rfc7468]
+version = "1.0.0"
+default-features = false
+
 [workspace.dependencies.ng-gateway-sdk]
 path = "./ng-gateway-sdk"
 
 # SCL tokenization uses an audited, already resolved XML reader without async/serde.
 [workspace.dependencies.quick-xml]
-version = "=0.39.3"
+version = "0.42.0"
 default-features = false
 
 # Tracing
 [workspace.dependencies.tracing]
-version = "0.1"
+version = "0.1.44"
 [workspace.dependencies.tracing-subscriber]
-version = "0.3"
+version = "0.3.23"
 [workspace.dependencies.tracing-appender]
-version = "0.2"
+version = "0.2.5"
 
 # Command Line Argument Parsing
 [workspace.dependencies.clap]
 features = ["env"]
-version = "4.5"
+version = "4.6.7"
 
 # Asynchronous Runtime
 [workspace.dependencies.tokio]
 features = ["full", "tracing"]
-version = "1.47"
+version = "1.53.3"
 [workspace.dependencies.tokio-util]
 features = ["rt", "io"]
-version = "0.7"
+version = "0.7.20"
 [workspace.dependencies.tokio-test]
-version = "0.4"
+version = "0.4.6"
 [workspace.dependencies.tokio-stream]
-version = "0.1"
+version = "0.1.19"
 [workspace.dependencies.futures]
-version = "0.3"
+version = "=0.3.34"
 [workspace.dependencies.futures-util]
-version = "0.3"
+version = "=0.3.34"
 [workspace.dependencies.dashmap]
-version = "6.1"
+version = "6.2.1"
 
 [workspace.dependencies.moka]
-version = "0.12"
+version = "0.12.16"
 features = ["sync", "future"]
 
 # Lazy Initialization
 [workspace.dependencies.once_cell]
-version = "1.20"
+version = "1.21.4"
 
-# Configuration Management
 [workspace.dependencies.config]
 default-features = false
 features = ["toml"]
-version = "0.15"
+version = "0.15.27"
 
 # Toml
 [workspace.dependencies.toml_edit]
-version = "0.24"
+version = "0.25.17"
 
 # Serialization Support
 [workspace.dependencies.bytes]
 features = ["serde"]
-version = "1.9"
+version = "=1.12.1"
 [workspace.dependencies.bytestring]
 features = ["serde"]
-version = "1.4"
-[workspace.dependencies.bit-struct]
-version = "0.3"
-[workspace.dependencies.nom]
-version = "8"
+version = "1.5.1"
 [workspace.dependencies.byteorder]
-version = "1.5"
+version = "1.5.0"
 [workspace.dependencies.serde]
 features = ["derive"]
-version = "1.0"
+version = "1.0.229"
 [workspace.dependencies.serde-aux]
-version = "4.7"
+version = "4.7.0"
 [workspace.dependencies.serde_with]
-version = "3.15"
+version = "3.24.0"
 [workspace.dependencies.serde_json]
-version = "1.0"
+version = "1.0.154"
 [workspace.dependencies.serde_repr]
-version = "0.1"
-[workspace.dependencies.rmp-serde]
-version = "1.1"
+version = "0.1.21"
 [workspace.dependencies.downcast-rs]
-version = "2.0"
+version = "2.0.2"
 
 # System Information
 [workspace.dependencies.sysinfo]
-version = "0.39"
+version = "0.39.6"
 
 [workspace.dependencies.libc]
-version = "0.2"
+version = "0.2.191"
 
 # Console / Terminal
 [workspace.dependencies.colored]
-version = "3.0"
+version = "3.1.1"
 [workspace.dependencies.sys-locale]
-version = "0.3"
-[workspace.dependencies.term_size]
-version = "0.3"
+version = "0.3.2"
+[workspace.dependencies.terminal_size]
+version = "0.4.4"
 
 # Metrics / Observability
 [workspace.dependencies.prometheus]
-version = "0.14"
+version = "0.14.0"
 
 # Error Handling
 [workspace.dependencies.thiserror]
-version = "2.0"
+version = "2.0.21"
 [workspace.dependencies.anyhow]
-version = "1.0"
+version = "1.0.104"
 
 # Actix
-[workspace.dependencies.actix]
-version = "0.13"
 [workspace.dependencies.actix-web]
 features = ["rustls-0_23"]
-version = "4.1"
+version = "=4.18.2"
 [workspace.dependencies.actix-files]
-version = "0.6"
+version = "=0.7.1"
 [workspace.dependencies.actix-service]
-version = "2.0"
+version = "2.0.3"
 [workspace.dependencies.actix-rt]
-version = "2.10"
-[workspace.dependencies.actix-tls]
-version = "3.4"
+version = "2.15.0"
 [workspace.dependencies.actix-cors]
-version = "0.7"
-[workspace.dependencies.actix-web-actors]
-version = "4.1"
-[workspace.dependencies.actix-web-validator]
-version = "6.0"
+version = "=0.7.2"
 [workspace.dependencies.actix-multipart]
-version = "0.7"
+version = "=0.8.5"
 [workspace.dependencies.actix-multipart-derive]
-version = "0.7"
+version = "0.8.1"
 
 # Validation
 [workspace.dependencies.validator]
 features = ["derive"]
-version = "0.18.1"
+version = "0.21.0"
 
 # URL
 [workspace.dependencies.url]
 features = ["serde"]
-version = "2.5"
+version = "2.5.8"
 
 # JWT
 [workspace.dependencies.jsonwebtoken]
-version = "9.3"
+version = "11.1.0"
+default-features = false
+features = ["aws_lc_rs"]
 
-# Retry backoff
-[workspace.dependencies.backoff]
-version = "0.4"
-features = ["tokio"]
-
-# Casbin
-# WebSockets over Actix (for HTTP upgrade handling in ng-gateway-web)
 [workspace.dependencies.actix-ws]
-version = "0.4"
+version = "=0.4.0"
 
 # WebSockets over Tokio
 [workspace.dependencies.tokio-tungstenite]
-version = "0.29"
+version = "0.30.0"
 
 # gRPC Framework
-[workspace.dependencies.tonic]
-version = "0.14"
 [workspace.dependencies.prost]
-version = "0.14"
+version = "0.14.4"
 
 # Tls
 [workspace.dependencies.rustls]
-features = ["default", "ring"]
-version = "0.23"
+version = "0.23.46"
+default-features = false
+features = ["std", "tls12", "logging", "aws_lc_rs", "prefer-post-quantum"]
+
+[workspace.dependencies.rustls-pki-types]
+version = "1.15.1"
+default-features = false
+
+[workspace.dependencies.aws-lc-rs]
+version = "1.18.2"
+default-features = false
+features = ["prebuilt-nasm"]
+
 [workspace.dependencies.rcgen]
-features = ["default", "pem", "x509-parser"]
-version = "0.14"
-[workspace.dependencies.rustls-pemfile]
-version = "2.2"
+version = "0.14.10"
+default-features = false
+features = ["aws_lc_rs", "pem", "x509-parser"]
+
 [workspace.dependencies.tokio-rustls]
-version = "0.26.4"
+version = "0.26.6"
 [workspace.dependencies.x509-parser]
-version = "0.18"
+version = "0.18.1"
 [workspace.dependencies.zeroize]
-version = "1.8.2"
+version = "1.9.1"
 
 # Database ORM and Migrations
 [workspace.dependencies.sea-orm]
-features = [
-  "runtime-tokio",
-  "sqlx-sqlite",
-  "with-chrono",
-  "with-json",
-  "with-uuid",
-  "debug-print",
-  "serde_json",
-  "sea-orm-internal",
-  "sqlite-use-returning-for-3_35",
-]
-version = "1.1"
-[workspace.dependencies.sea-query]
-version = "0.32"
+version = "2.0.4"
+default-features = false
+features = ["macros", "runtime-tokio", "sqlx-sqlite", "with-chrono", "with-json", "with-uuid", "sqlite-use-returning-for-3_35"]
 
-# UUID
+[workspace.dependencies.sea-query]
+version = "1.0.2"
+default-features = false
+features = ["derive", "backend-sqlite", "itoa"]
+
 [workspace.dependencies.uuid]
 features = ["v4", "serde"]
-version = "1.11"
+version = "1.28.0"
 
 # Dynamic Library Loading
 [workspace.dependencies.libloading]
-version = "0.9"
+version = "0.9.0"
 
 # Asynchronous Traits
 [workspace.dependencies.async-trait]
-version = "0.1"
+version = "0.1.92"
 
 # URL Encoding
 [workspace.dependencies.percent-encoding]
-version = "2.3"
+version = "2.3.2"
 
 # Date and Time
 [workspace.dependencies.chrono]
-version = "0.4"
+version = "0.4.45"
 [workspace.dependencies.time]
-version = "0.3"
+version = "0.3.55"
 
 # macros
 [workspace.dependencies.proc-macro2]
-version = "1.0"
+version = "1.0.107"
 [workspace.dependencies.syn]
 features = ["full"]
-version = "2.0"
+version = "3.0.9"
 [workspace.dependencies.quote]
-version = "1.0"
+version = "1.0.47"
 [workspace.dependencies.darling]
-version = "0.23"
+version = "0.24.1"
 
 # string operations
 [workspace.dependencies.heck]
-version = "0.5"
+version = "0.5.0"
 
 # hashing
 [workspace.dependencies.bcrypt]
-version = "0.19"
-[workspace.dependencies.md-5]
-version = "0.11"
+version = "0.19.3"
 [workspace.dependencies.hex]
-version = "0.4"
+version = "0.4.3"
 
 # Random
 [workspace.dependencies.rand]
-version = "0.10"
+version = "0.10.3"
 
 # Lock
 [workspace.dependencies.parking_lot]
-version = "0.12"
+version = "0.12.5"
+
+[workspace.dependencies.maitake-sync]
+version = "=0.3.0"
+default-features = false
 
 # Encoding and Decoding
 [workspace.dependencies.base64]
-version = "0.22"
-[workspace.dependencies.hmac]
-version = "0.13"
+version = "0.23.1"
 [workspace.dependencies.sha2]
-version = "0.11"
+version = "0.11.1"
 
 # Protocols
-[workspace.dependencies.rumqttc]
+[workspace.dependencies.rumqttc-v4-next]
 features = ["use-rustls"]
-version = "0.25"
+version = "=0.34.0"
 [workspace.dependencies.tokio-modbus]
 default-features = false
 features = ["tcp", "rtu"]
-version = "0.17"
+version = "0.17.0"
 [workspace.dependencies.tokio-serial]
-version = "5.4"
-[workspace.dependencies.async-opcua]
-features = ["client"]
-version = "0.18"
+version = "5.5.0"
+[workspace.dependencies.async-opcua-client]
+version = "=0.19.0"
+[workspace.dependencies.async-opcua-core]
+version = "=0.19.0"
+[workspace.dependencies.async-opcua-crypto]
+version = "=0.19.0"
+[workspace.dependencies.async-opcua-server]
+version = "=0.19.0"
+[workspace.dependencies.async-opcua-types]
+version = "=0.19.0"
 
 # Atomic Arc swapping for lock-free hot-path reads of session handles
 [workspace.dependencies.arc-swap]
-version = "1.7"
+version = "=1.9.3"
+features = ["rwlock-strategy"]
 
 # File System
-[workspace.dependencies.fs2]
-version = "0.4"
 
 # Cron scheduler
-[workspace.dependencies.tokio-cron-scheduler]
-version = "0.15"
-
-# Webpki
-[workspace.dependencies.webpki-roots]
-version = "1.0"
-
-# Tempfile
 [workspace.dependencies.tempfile]
-version = "3.11"
+version = "3.27.0"
 
 # Network
 [workspace.dependencies.reqwest]
-version = "0.13"
-features = ["json", "rustls-native-certs", "stream"]
-[workspace.dependencies.surge-ping]
-version = "0.8"
-[workspace.dependencies.network-interface]
-version = "2"
-[workspace.dependencies.wifi_scan]
-version = "0.7"
+version = "0.13.5"
+default-features = false
+features = ["json", "rustls", "stream", "http2", "charset", "system-proxy"]
 
-# D-Bus (Linux only — used for NetworkManager integration)
+[workspace.dependencies.surge-ping]
+version = "0.9.1"
+[workspace.dependencies.network-interface]
+version = "2.0.5"
 [workspace.dependencies.zbus]
-version = "5"
+version = "6.0.0"
 default-features = false
 features = ["tokio"]
 
@@ -435,7 +484,7 @@ features = ["tokio"]
 # malloc/free as global symbols, ensuring cdylib drivers/plugins loaded via
 # dlopen also benefit from jemalloc through symbol resolution.
 [workspace.dependencies.tikv-jemallocator]
-version = "0.6"
+version = "0.7.0"
 features = ["unprefixed_malloc_on_supported_platforms"]
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -519,3 +568,73 @@ incremental = false
 [profile.release.build-override]
 opt-level = 3
 codegen-units = 16
+
+# Public UI publication is shared only by host tools and build support.
+[workspace.dependencies.ng-gateway-ui-artifact]
+path = "./ng-gateway-ui-artifact"
+[workspace.dependencies.cap-std]
+version = "=4.0.3"
+default-features = false
+
+[workspace.dependencies.rust-embed]
+version = "=8.13.0"
+default-features = false
+features = ["debug-embed", "deterministic-timestamps", "interpolate-folder-path"]
+
+[workspace.dependencies.cap-fs-ext]
+version = "=4.0.3"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.ng-gateway-ui-manifest]
+path = "./ng-gateway-ui-manifest"
+
+[workspace.dependencies.hashbrown]
+version = "=0.17.1"
+default-features = false
+
+[workspace.dependencies.memchr]
+version = "=2.8.0"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.mime_guess]
+version = "=2.0.5"
+default-features = false
+
+[workspace.dependencies.ng-gateway-compression]
+path = "./ng-gateway-compression"
+
+[workspace.dependencies.brotli]
+version = "=9.0.0"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.miniz_oxide]
+version = "=0.8.9"
+default-features = false
+features = ["with-alloc"]
+
+[workspace.dependencies.crc32fast]
+version = "=1.5.0"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.zstd-sys]
+version = "=2.1.2"
+default-features = false
+features = ["experimental", "vendored"]
+
+[workspace.dependencies.pin-project-lite]
+version = "0.2.17"
+
+[workspace.dependencies.async-opcua-nodes]
+version = "0.19.0"
+default-features = false
+
+# Reviewed IEC104 octet declarations and raw-preserving closed enum conversions.
+[workspace.dependencies.bitfield-struct]
+version = "=0.13.0"
+[workspace.dependencies.num_enum]
+version = "=0.7.6"
+default-features = false

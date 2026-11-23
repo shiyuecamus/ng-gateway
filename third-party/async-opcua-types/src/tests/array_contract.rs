@@ -5,7 +5,10 @@ use std::io::Cursor;
 #[test]
 fn a_zero_length_one_dimensional_array_does_not_acquire_matrix_dimensions(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let context = ContextOwned::default();
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = context.context();
     for length in [0_i32, -1] {
         let mut wire = vec![0x81];
@@ -24,7 +27,10 @@ fn a_zero_length_one_dimensional_array_does_not_acquire_matrix_dimensions(
 
 #[test]
 fn a_dimensions_flag_without_its_length_is_not_accepted() {
-    let context = ContextOwned::default();
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = context.context();
     let wire = [0xc1, 0, 0, 0, 0];
     assert!(
@@ -35,7 +41,10 @@ fn a_dimensions_flag_without_its_length_is_not_accepted() {
 
 #[test]
 fn a_variant_containing_a_scalar_variant_is_rejected() {
-    let context = ContextOwned::default();
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = context.context();
     let wire = [24, 6, 42, 0, 0, 0];
     assert!(
@@ -47,7 +56,10 @@ fn a_variant_containing_a_scalar_variant_is_rejected() {
 #[test]
 fn variant_arrays_retain_each_actual_element_without_a_scalar_wrapper(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let context = ContextOwned::default();
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let value = Variant::from(vec![
         Variant::Int32(42),
         Variant::Boolean(false),
@@ -68,7 +80,10 @@ fn semantic_shape_and_variant_wire_presence_have_distinct_empty_rules(
     for dimensions in [vec![], vec![1], vec![u32::MAX; 3]] {
         assert!(Array::try_from((Values::Boolean(Vec::new()), dimensions)).is_err());
     }
-    let context = ContextOwned::default();
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let empty = Variant::from(Array::try_from((Values::Boolean(Vec::new()), vec![0, 2]))?);
     let mut output = Vec::new();
     empty.encode(&mut output, &context.context())?;
@@ -89,9 +104,9 @@ fn semantic_shape_and_variant_wire_presence_have_distinct_empty_rules(
 #[test]
 fn legal_nested_data_values_obey_the_shared_depth_budget() {
     let context = ContextOwned::new_default(
-        crate::NamespaceMap::new(),
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
         crate::DecodingOptions {
-            decoding_depth_gauge: crate::DepthGauge::new(2),
+            decoding_depth_gauge: std::borrow::Cow::Owned(crate::DepthGauge::new(2)),
             ..Default::default()
         },
     );
@@ -109,9 +124,9 @@ fn legal_nested_data_values_obey_the_shared_depth_budget() {
 #[test]
 fn legal_nested_diagnostics_obey_the_shared_depth_budget() {
     let context = ContextOwned::new_default(
-        crate::NamespaceMap::new(),
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
         crate::DecodingOptions {
-            decoding_depth_gauge: crate::DepthGauge::new(2),
+            decoding_depth_gauge: std::borrow::Cow::Owned(crate::DepthGauge::new(2)),
             ..Default::default()
         },
     );

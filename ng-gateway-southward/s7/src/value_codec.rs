@@ -1,13 +1,60 @@
-use bytes::Bytes;
 use chrono::{DateTime, NaiveDateTime, NaiveTime, Utc};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{codec::ValueCodec, types::DataType},
     transform::Transform,
-    value::NGValue,
+    value::{text::BoundedText, NGValue},
 };
 use ng_proto_s7::{scalar::ScalarType, value::Value};
-use std::sync::Arc;
+use std::{alloc::Layout, fmt::Write, mem, sync::Arc};
+
+/// Allocation-free logical material, ready for an admitted host output factory.
+pub struct PreparedValue<'a>(PreparedKind<'a>);
+
+/// Variable text borrows native input or the caller's reusable stack buffer.
+enum PreparedKind<'a> {
+    /// Allocation-free logical scalar.
+    Scalar(NGValue),
+    /// Native or stack-rendered UTF-8, copied only after admission.
+    Text(&'a str),
+    /// Exact one-byte logical binary profile.
+    Byte(u8),
+    /// Existing S7 numeric logical binary profile uses big-endian f64 bytes.
+    DoubleBytes([u8; 8]),
+}
+
+impl PreparedValue<'_> {
+    /// Simultaneous destination layouts; no String or binary owner exists before admission.
+    pub fn heap_bytes(&self) -> DriverResult<usize> {
+        match &self.0 {
+            PreparedKind::Scalar(_) => Ok(0),
+            PreparedKind::Text(text) => Layout::new::<[usize; 2]>()
+                .extend(
+                    Layout::array::<u8>(text.len())
+                        .map_err(|_| DriverError::CodecError("S7 text layout overflow".into()))?,
+                )
+                .map(|(layout, _)| layout.pad_to_align().size())
+                .map_err(|_| DriverError::CodecError("S7 text Arc layout overflow".into())),
+            PreparedKind::Byte(_) => Ok(2 + 4 * mem::size_of::<usize>()),
+            PreparedKind::DoubleBytes(_) => Ok(16 + 4 * mem::size_of::<usize>()),
+        }
+    }
+}
+
+impl From<PreparedValue<'_>> for NGValue {
+    fn from(value: PreparedValue<'_>) -> Self {
+        match value.0 {
+            PreparedKind::Scalar(value) => value,
+            PreparedKind::Text(text) => Self::String(Arc::from(text)),
+            PreparedKind::Byte(value) => {
+                Self::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&[value]))
+            }
+            PreparedKind::DoubleBytes(value) => {
+                Self::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&value))
+            }
+        }
+    }
+}
 
 /// S7 protocol specific codec helpers.
 ///
@@ -18,19 +65,79 @@ use std::sync::Arc;
 pub struct S7Codec;
 
 impl S7Codec {
-    /// Convert an S7 decoded wire value into a strongly-typed `NGValue`.
-    ///
-    /// # Performance
-    /// This is the recommended hot-path conversion API for telemetry/attributes.
-    /// It avoids building `serde_json::Value` intermediates.
-    #[inline]
-    pub fn to_value(value: &Value, logical_dt: DataType, t: &Transform) -> Option<NGValue> {
+    /// Sign, fixed decimal prefix, binary64 subnormal decimal zeros and round-trip digits.
+    /// This also covers expanded chrono years, fractional clocks and i64 millisecond durations.
+    pub const MAX_TEXT_BYTES: usize = 1 + 2 + 324 + (f64::DIGITS as usize + 2);
+
+    /// Prepare text/binary without heap allocation and preserve the existing target-type
+    /// transform policy. The SDK applies numeric transforms only to numeric target types.
+    pub fn prepare<'a>(
+        value: &'a Value,
+        logical_dt: DataType,
+        transform: &Transform,
+        text: &'a mut BoundedText<{ Self::MAX_TEXT_BYTES }>,
+    ) -> Option<PreparedValue<'a>> {
+        if logical_dt == DataType::String {
+            text.clear();
+            match value {
+                Value::Bit(value) => {
+                    return Some(PreparedValue(PreparedKind::Text(if *value {
+                        "true"
+                    } else {
+                        "false"
+                    })))
+                }
+                Value::String(value) | Value::WString(value) => {
+                    return Some(PreparedValue(PreparedKind::Text(value)))
+                }
+                Value::Char(value) => write!(text, "{value}").ok()?,
+                Value::Date(value) => write!(text, "{value}").ok()?,
+                Value::DateTime(value) | Value::DateTimeLong(value) => {
+                    write!(text, "{value}").ok()?
+                }
+                Value::TimeOfDay(value) => write!(text, "{value}").ok()?,
+                Value::Time(value) | Value::S5Time(value) | Value::Timer(value) => {
+                    write!(text, "{}ms", ValueCodec::duration_to_ms(*value)).ok()?
+                }
+                _ => {
+                    let NGValue::Float64(value) =
+                        Self::scalar(value, DataType::Float64, &Transform::default())?
+                    else {
+                        return None;
+                    };
+                    write!(text, "{value}").ok()?;
+                }
+            }
+            return Some(PreparedValue(PreparedKind::Text(
+                <&str>::try_from(&*text).ok()?,
+            )));
+        }
+        if logical_dt == DataType::Binary {
+            let material = match value {
+                Value::Bit(value) => PreparedKind::Byte(u8::from(*value)),
+                Value::Byte(value) => PreparedKind::Byte(*value),
+                Value::Char(value) => PreparedKind::Byte((*value as u32).min(0xff) as u8),
+                Value::Date(_) => return None,
+                _ => {
+                    let NGValue::Float64(value) =
+                        Self::scalar(value, DataType::Float64, &Transform::default())?
+                    else {
+                        return None;
+                    };
+                    PreparedKind::DoubleBytes(value.to_be_bytes())
+                }
+            };
+            return Some(PreparedValue(material));
+        }
+        Self::scalar(value, logical_dt, transform)
+            .map(|value| PreparedValue(PreparedKind::Scalar(value)))
+    }
+
+    /// Prepare a fixed-size logical scalar without allocating a variable representation.
+    fn scalar(value: &Value, logical_dt: DataType, t: &Transform) -> Option<NGValue> {
         match value {
             Value::Bit(b) => ValueCodec::coerce_bool_to_value(*b, logical_dt, t),
-            Value::Byte(v) => match logical_dt {
-                DataType::Binary => Some(NGValue::Binary(Bytes::copy_from_slice(&[*v]))),
-                _ => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            },
+            Value::Byte(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
             Value::Word(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
             Value::Int(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
             Value::DWord(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
@@ -38,15 +145,10 @@ impl S7Codec {
             Value::Real(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
             Value::Counter(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
             Value::Char(c) => match logical_dt {
-                DataType::String => Some(NGValue::String(Arc::<str>::from(c.to_string()))),
                 DataType::Boolean => Some(NGValue::Boolean(*c != '\0')),
-                DataType::Binary => Some(NGValue::Binary(Bytes::copy_from_slice(&[(*c as u32)
-                    .min(0xFF)
-                    as u8]))),
                 _ => ValueCodec::coerce_f64_to_value(((*c as u32).min(0xFF)) as f64, logical_dt, t),
             },
             Value::String(s) | Value::WString(s) => match logical_dt {
-                DataType::String => Some(NGValue::String(Arc::<str>::from(s.as_str()))),
                 DataType::Timestamp => chrono::DateTime::parse_from_rfc3339(s.as_str())
                     .ok()
                     .map(|dt| NGValue::Timestamp(dt.timestamp_millis())),
@@ -58,7 +160,6 @@ impl S7Codec {
             },
             Value::Date(d) => match logical_dt {
                 DataType::Timestamp => ValueCodec::date_to_epoch_ms(*d).map(NGValue::Timestamp),
-                DataType::String => Some(NGValue::String(Arc::<str>::from(d.to_string()))),
                 _ => None,
             },
             Value::DateTime(ndt) | Value::DateTimeLong(ndt) => match logical_dt {
@@ -74,7 +175,6 @@ impl S7Codec {
                     }
                 }
                 DataType::Int64 => Some(NGValue::Int64(ValueCodec::datetime_to_epoch_ms(*ndt))),
-                DataType::String => Some(NGValue::String(Arc::<str>::from(ndt.to_string()))),
                 _ => {
                     let ms = ValueCodec::datetime_to_epoch_ms(*ndt);
                     ValueCodec::coerce_f64_to_value(ms as f64, logical_dt, t)
@@ -84,9 +184,6 @@ impl S7Codec {
                 DataType::Timestamp => Some(NGValue::Timestamp(
                     ValueCodec::time_of_day_to_ms(*tod) as i64,
                 )),
-                DataType::String => Some(NGValue::String(Arc::<str>::from(
-                    tod.format("%H:%M:%S").to_string(),
-                ))),
                 _ => {
                     let ms = ValueCodec::time_of_day_to_ms(*tod) as f64;
                     ValueCodec::coerce_f64_to_value(ms, logical_dt, t)
@@ -94,10 +191,6 @@ impl S7Codec {
             },
             Value::Time(dur) | Value::S5Time(dur) | Value::Timer(dur) => match logical_dt {
                 DataType::Timestamp => Some(NGValue::Timestamp(ValueCodec::duration_to_ms(*dur))),
-                DataType::String => Some(NGValue::String(Arc::<str>::from(format!(
-                    "{}ms",
-                    ValueCodec::duration_to_ms(*dur)
-                )))),
                 _ => {
                     let ms = ValueCodec::duration_to_ms(*dur) as f64;
                     ValueCodec::coerce_f64_to_value(ms, logical_dt, t)
@@ -286,6 +379,99 @@ impl S7Codec {
 mod tests {
     use super::*;
     use bytes::BytesMut;
+
+    #[test]
+    fn prepared_variable_profiles_preserve_target_transform_policy_and_calendar_text(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut text = BoundedText::default();
+        let transform = Transform {
+            transform_scale: Some(5.0),
+            transform_offset: Some(1.0),
+            ..Transform::default()
+        };
+        let input = Value::Real(0.5);
+        let prepared = S7Codec::prepare(&input, DataType::String, &transform, &mut text)
+            .ok_or("text preparation failed")?;
+        assert!(prepared.heap_bytes()? > 0);
+        assert_eq!(NGValue::from(prepared), NGValue::String(Arc::from("0.5")));
+        let prepared = S7Codec::prepare(&input, DataType::Binary, &transform, &mut text)
+            .ok_or("binary preparation failed")?;
+        assert_eq!(
+            NGValue::from(prepared),
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(
+                &0.5_f64.to_be_bytes()
+            ))
+        );
+        let prepared = S7Codec::prepare(&input, DataType::Float64, &transform, &mut text)
+            .ok_or("numeric preparation failed")?;
+        assert_eq!(prepared.heap_bytes()?, 0);
+        assert_eq!(NGValue::from(prepared), NGValue::Float64(3.5));
+        let calendar = chrono::NaiveDate::from_ymd_opt(2026, 1, 8)
+            .and_then(|date| date.and_hms_nano_opt(6, 30, 15, 123_000_000))
+            .ok_or("invalid test calendar")?;
+        let native = Value::DateTime(calendar);
+        let prepared = S7Codec::prepare(&native, DataType::String, &transform, &mut text)
+            .ok_or("calendar preparation failed")?;
+        assert_eq!(
+            NGValue::from(prepared),
+            NGValue::String(Arc::from("2026-01-08 06:30:15.123"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_utf8_and_extreme_real_text_stay_in_the_fixed_buffer(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut text = BoundedText::default();
+        for (native, expected) in [
+            (Value::String("设备".into()), "设备".to_owned()),
+            (Value::Bit(true), "true".to_owned()),
+            (
+                Value::Real(f32::from_bits(1)),
+                f64::from(f32::from_bits(1)).to_string(),
+            ),
+            (Value::Real(f32::MAX), f64::from(f32::MAX).to_string()),
+        ] {
+            let prepared =
+                S7Codec::prepare(&native, DataType::String, &Transform::default(), &mut text)
+                    .ok_or("variable text preparation failed")?;
+            assert_eq!(
+                NGValue::from(prepared),
+                NGValue::String(Arc::from(expected))
+            );
+        }
+        Ok(())
+    }
+
+    /// Reused bounded preparation must retain decoded clock precision and leap seconds.
+    #[test]
+    fn prepared_time_of_day_preserves_fractional_whole_and_leap_second_text(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut text = BoundedText::default();
+        for (hour, minute, second, nanos, expected) in [
+            (12, 34, 56, 789_000_000, "12:34:56.789"),
+            (0, 0, 0, 1_000_000, "00:00:00.001"),
+            (12, 34, 56, 0, "12:34:56"),
+            (23, 59, 59, 999_000_000, "23:59:59.999"),
+            (23, 59, 59, 1_000_000_000, "23:59:60"),
+            (23, 59, 59, 1_123_000_000, "23:59:60.123"),
+        ] {
+            let time = NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)
+                .ok_or("invalid clock fixture")?;
+            let native = Value::TimeOfDay(time);
+            let prepared =
+                S7Codec::prepare(&native, DataType::String, &Transform::default(), &mut text)
+                    .ok_or("time preparation failed")?;
+            assert!(prepared.heap_bytes()? > 0);
+            assert_eq!(
+                NGValue::from(prepared),
+                NGValue::String(Arc::from(expected))
+            );
+            assert_eq!(<&str>::try_from(&text)?, expected);
+            assert_eq!(text.len(), expected.len());
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_control_does_not_inherit_general_integer_rounding_or_boolean_truthiness() {

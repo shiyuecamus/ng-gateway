@@ -1,5 +1,5 @@
 use proc_macro2::TokenStream;
-use syn::{Attribute, DataEnum, Ident, LitInt, Type, Variant};
+use syn::{Attribute, DataEnum, Ident, LitInt, Variant};
 
 use crate::utils::ItemAttr;
 use quote::{quote, ToTokens};
@@ -13,10 +13,9 @@ pub(crate) struct SimpleEnumVariant {
 }
 
 pub(crate) struct SimpleEnum {
-    pub repr: Type,
+    pub repr: Ident,
     pub variants: Vec<SimpleEnumVariant>,
     pub ident: Ident,
-    #[allow(unused)]
     pub attr: EncodingItemAttribute,
 }
 
@@ -68,7 +67,7 @@ impl SimpleEnum {
             .map(SimpleEnumVariant::from_variant)
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut repr: Option<Type> = None;
+        let mut repr: Option<Ident> = None;
         let mut final_attr = EncodingItemAttribute::default();
         for attr in attributes {
             if attr.path().segments.len() != 1 {
@@ -76,7 +75,23 @@ impl SimpleEnum {
             }
             let seg = attr.path().segments.first();
             if seg.is_some_and(|s| s.ident == "repr") {
-                repr = Some(attr.parse_args()?);
+                if repr.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "OPC UA enums require one fixed-width integer repr",
+                    ));
+                }
+                let parsed: Ident = attr.parse_args()?;
+                if !matches!(
+                    parsed.to_string().as_str(),
+                    "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64"
+                ) {
+                    return Err(syn::Error::new_spanned(
+                        parsed,
+                        "OPC UA enum repr must be a fixed-width integer from 8 through 64 bits",
+                    ));
+                }
+                repr = Some(parsed);
             }
             if seg.is_some_and(|s| s.ident == "opcua") {
                 let data: EncodingItemAttribute = attr.parse_args()?;
@@ -101,12 +116,14 @@ impl SimpleEnum {
 }
 
 pub(super) fn derive_ua_enum_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
     let repr = en.repr;
 
     let mut try_from_arms = quote! {};
     let mut as_str_arms = quote! {};
     let mut from_str_arms = quote! {};
+    let mut field_value_arms = quote! {};
     let mut default_ident: Option<Ident> = None;
 
     for variant in en.variants {
@@ -137,6 +154,7 @@ pub(super) fn derive_ua_enum_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
         from_str_arms.extend(quote! {
             #name_str => Self::#name,
         });
+        field_value_arms.extend(quote! { Self::#name => #val, });
     }
 
     let error_msg = format!("Got unexpected value for enum {ident}: {{}}");
@@ -162,19 +180,29 @@ pub(super) fn derive_ua_enum_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
 
         #default_impl
 
-        impl opcua::types::IntoVariant for #ident {
-            fn into_variant(self) -> opcua::types::Variant {
-                (self as #repr).into_variant()
+        impl #types::IntoVariant for #ident {
+            fn into_variant(self) -> #types::Variant {
+                #types::IntoVariant::into_variant(self as #repr)
+            }
+        }
+
+        impl #types::event_field::EventField for #ident {
+            fn select_value(&self, namespaces: &#types::namespaces::NamespaceMap,
+                attribute_id: #types::AttributeId, index_range: &#types::numeric_range::NumericRange,
+                remaining_path: &[#types::qualified_name::QualifiedName],
+            ) -> #types::EncodingResult<#types::admission::Decoded<#types::variant::Variant>> {
+                let value: #repr = match self { #field_value_arms };
+                #types::event_field::EventField::select_value(&value, namespaces, attribute_id, index_range, remaining_path)
             }
         }
 
         impl TryFrom<#repr> for #ident {
-            type Error = opcua::types::Error;
-            fn try_from(value: #repr) -> Result<Self, opcua::types::Error> {
+            type Error = #types::Error;
+            fn try_from(value: #repr) -> Result<Self, #types::Error> {
                 Ok(match value {
                     #try_from_arms
                     r => {
-                        return Err(opcua::types::Error::decoding(format!(
+                        return Err(#types::Error::decoding(format!(
                             #error_msg, r
                         )))
                     }
@@ -182,10 +210,10 @@ pub(super) fn derive_ua_enum_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
             }
         }
 
-        impl opcua::types::UaEnum for #ident {
+        impl #types::UaEnum for #ident {
             type Repr = #repr;
 
-            fn from_repr(repr: Self::Repr) -> Result<Self, opcua::types::Error> {
+            fn from_repr(repr: Self::Repr) -> Result<Self, #types::Error> {
                 Self::try_from(repr)
             }
 
@@ -199,11 +227,11 @@ pub(super) fn derive_ua_enum_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
                 }
             }
 
-            fn from_str(val: &str) -> Result<Self, opcua::types::Error> {
+            fn from_str(val: &str) -> Result<Self, #types::Error> {
                 Ok(match val {
                     #from_str_arms
                     r => {
-                        return Err(opcua::types::Error::decoding(format!(
+                        return Err(#types::Error::decoding(format!(
                             #error_msg, r
                         )))
                     }
@@ -211,4 +239,56 @@ pub(super) fn derive_ua_enum_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod representation_tests {
+    use super::SimpleEnum;
+    use quote::quote;
+
+    #[test]
+    fn non_wire_representations_are_rejected_with_precise_diagnostics() -> syn::Result<()> {
+        for representation in ["C", "usize", "isize", "u128", "i128", "Unknown"] {
+            let representation: syn::Ident = syn::parse_str(representation)?;
+            let input: syn::DeriveInput = syn::parse2(quote! {
+                #[repr(#representation)]
+                enum Contract { Value = 7 }
+            })?;
+            let syn::Data::Enum(data) = input.data else {
+                return Err(syn::Error::new_spanned(input.ident, "enum fixture"));
+            };
+            let error = SimpleEnum::from_input(data, input.attrs, input.ident)
+                .err()
+                .ok_or_else(|| {
+                    syn::Error::new(proc_macro2::Span::call_site(), "invalid wire repr accepted")
+                })?;
+            assert_eq!(
+                error.to_string(),
+                "OPC UA enum repr must be a fixed-width integer from 8 through 64 bits"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_wire_widths_cannot_silently_choose_the_last_attribute() -> syn::Result<()> {
+        let input: syn::DeriveInput = syn::parse2(quote! {
+            #[repr(u16)]
+            #[repr(u32)]
+            enum Contract { Value = 7 }
+        })?;
+        let syn::Data::Enum(data) = input.data else {
+            return Err(syn::Error::new_spanned(input.ident, "enum fixture"));
+        };
+        let error = SimpleEnum::from_input(data, input.attrs, input.ident)
+            .err()
+            .ok_or_else(|| {
+                syn::Error::new(proc_macro2::Span::call_site(), "multiple repr accepted")
+            })?;
+        assert_eq!(
+            error.to_string(),
+            "OPC UA enums require one fixed-width integer repr"
+        );
+        Ok(())
+    }
 }

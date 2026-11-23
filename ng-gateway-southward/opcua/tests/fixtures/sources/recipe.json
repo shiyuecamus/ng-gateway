@@ -1,0 +1,58 @@
+{
+  "targets": [
+    {
+      "type": "nodes",
+      "source": "fixture-nodes",
+      "types_path": "opcua_types",
+      "nodes_path": "opcua_nodes",
+      "output_dir": "ng-gateway-southward/opcua/tests/fixtures/generated_nodeset",
+      "max_nodes_per_file": 8,
+      "types": [],
+      "name": "GeneratedContract"
+    },
+    {
+      "type": "events",
+      "source": "fixture-event",
+      "output_dir": "ng-gateway-southward/opcua/tests/fixtures/generated_qualified_event",
+      "types": [],
+      "dependent_nodesets": [
+        {
+          "source": "standard-core",
+          "import_path": "opcua_core_namespace::events::"
+        }
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "id": "fixture-nodes",
+      "format": "node-set",
+      "path": "nodes.xml",
+      "sha256": "c22718c7d31ee86e41e3d41a786df7438f35c5d9d7dc72ed44a6835726b22e50"
+    },
+    {
+      "id": "fixture-event",
+      "format": "node-set",
+      "path": "model.xml",
+      "sha256": "93e20e291d30630285ae1ea4860770cdf4ab129978fea266701d0a75fc48a5a8"
+    },
+    {
+      "id": "standard-core",
+      "format": "node-set",
+      "path": "standard/Opc.Ua.NodeSet2.xml",
+      "sha256": "d9377ad5e0880528367ed6a7ab6a1d0654ef1e5807323aa3bee286ea2ee26731"
+    },
+    {
+      "id": "standard-xsd",
+      "format": "xml-schema",
+      "path": "standard/Opc.Ua.Types.xsd",
+      "sha256": "70f4d17bfeae8af7f3329b27820a4e20a43dd38180ac4ba15bc1232118bfa635"
+    }
+  ],
+  "model_sources": {
+    "http://opcfoundation.org/UA/": "standard-core"
+  },
+  "xml_schema_sources": {
+    "http://opcfoundation.org/UA/2008/02/Types.xsd": "standard-xsd"
+  }
+}

@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.9.5/#6.9.5.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeleteRawModifiedDetails {
-    pub node_id: opcua::types::node_id::NodeId,
+    pub node_id: crate::node_id::NodeId,
     pub is_delete_modified: bool,
-    pub start_time: opcua::types::data_types::UtcTime,
-    pub end_time: opcua::types::data_types::UtcTime,
+    pub start_time: crate::data_types::UtcTime,
+    pub end_time: crate::data_types::UtcTime,
 }
-impl opcua::types::MessageInfo for DeleteRawModifiedDetails {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteRawModifiedDetails_Encoding_DefaultBinary
+impl crate::MessageInfo for DeleteRawModifiedDetails {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteRawModifiedDetailsEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteRawModifiedDetails_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteRawModifiedDetailsEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteRawModifiedDetails_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteRawModifiedDetailsEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DeleteRawModifiedDetails
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DeleteRawModifiedDetails
     }
 }

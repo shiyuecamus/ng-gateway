@@ -8,4 +8,4 @@ publish = false
 [dependencies]
 bytes.workspace = true
 thiserror.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }

@@ -13,7 +13,7 @@
 edition = "2021"
 name = "async-opcua-nodes"
 publish = false
-version = "0.18.0"
+version = "0.19.0"
 authors = [
     "Adam Lock <locka99@gmail.com>",
     "Einar Omang <einar@omang.com>",
@@ -54,13 +54,13 @@ name = "opcua_nodes"
 path = "src/lib.rs"
 
 [dependencies.async-opcua-macros]
-version = "0.18.0"
+version = "0.19.0"
 
 [dependencies.async-opcua-types]
-version = "0.18.0"
+version = "0.19.0"
 
 [dependencies.async-opcua-xml]
-version = "0.18.0"
+version = "0.19.0"
 optional = true
 
 [dependencies.bitflags]
@@ -93,3 +93,13 @@ check-cfg = ["cfg(coverage)"]
 [package.metadata.ng-plugin-build]
 inputs = ["PROVENANCE.md"]
 env = []
+
+[dependencies.ng-gateway-runtime]
+workspace = true
+
+[dev-dependencies.async-opcua-core-namespace]
+version = "0.19.0"
+
+[[test]]
+name = "resident_state"
+path = "tests/resident_state.rs"

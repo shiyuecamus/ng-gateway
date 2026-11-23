@@ -1,22 +1,99 @@
-#![allow(clippy::missing_safety_doc)]
-
 use crate::EipClient;
 use crate::PlcValue;
 use crate::RUNTIME;
-use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use serde_json;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_short, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard, Once, OnceLock};
 use tracing;
 
 // FFI-specific client manager using synchronous mutex
-lazy_static! {
-    static ref FFI_CLIENTS: Mutex<HashMap<i32, EipClient>> = Mutex::new(HashMap::new());
-    static ref FFI_NEXT_ID: Mutex<i32> = Mutex::new(1);
+const EIP_ERROR_RUNTIME_INIT: c_int = -2;
+
+static FFI_CLIENTS: LazyLock<Mutex<HashMap<i32, EipClient>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static FFI_NEXT_ID: LazyLock<Mutex<i32>> = LazyLock::new(|| Mutex::new(1));
+/// Per-client last error message, set when an FFI operation returns a failure
+/// code so wrappers can retrieve a human-readable reason via `eip_get_last_error`.
+static FFI_LAST_ERRORS: LazyLock<Mutex<HashMap<i32, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static RUNTIME_INIT_LOG: Once = Once::new();
+#[cfg(test)]
+static FORCE_RUNTIME_INIT_ERROR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static FORCE_RUNTIME_INIT_ERROR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[unsafe(no_mangle)]
+/// Returns the stable C ABI contract version.
+pub extern "C" fn eip_abi_version() -> u32 {
+    crate::version::ABI_VERSION
+}
+
+/// Returns a static, null-terminated semver string.
+///
+/// The returned pointer is valid for the process lifetime. Callers must not free it.
+#[unsafe(no_mangle)]
+pub extern "C" fn eip_library_version() -> *const c_char {
+    static VERSION_C: OnceLock<CString> = OnceLock::new();
+    VERSION_C
+        .get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).expect("static version"))
+        .as_ptr()
+}
+
+#[unsafe(no_mangle)]
+/// Returns the feature bitmap supported by this native library.
+pub extern "C" fn eip_capabilities() -> u64 {
+    crate::version::CAPABILITIES
+}
+
+fn runtime_init_error_code(error: &std::io::Error) -> c_int {
+    RUNTIME_INIT_LOG.call_once(|| {
+        tracing::error!("[FFI] Failed to initialize Tokio runtime: {}", error);
+    });
+    EIP_ERROR_RUNTIME_INIT
+}
+
+fn runtime() -> Result<&'static tokio::runtime::Runtime, c_int> {
+    #[cfg(test)]
+    if FORCE_RUNTIME_INIT_ERROR.load(std::sync::atomic::Ordering::SeqCst) {
+        let error = std::io::Error::other("forced runtime initialization failure");
+        return Err(runtime_init_error_code(&error));
+    }
+
+    match &*RUNTIME {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(runtime_init_error_code(error)),
+    }
+}
+
+/// Awaits a future on the FFI Tokio runtime, early-returning
+/// `EIP_ERROR_RUNTIME_INIT` if the runtime is unavailable. Only call
+/// from inside an `extern "C" fn ... -> c_int` body.
+macro_rules! ffi_block_on {
+    ($client_id:expr, $future:expr) => {{
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(code) => {
+                set_last_error(
+                    $client_id,
+                    format!("native runtime initialization failed with code {code}"),
+                );
+                return code;
+            }
+        };
+        match catch_unwind(AssertUnwindSafe(|| runtime.block_on($future))) {
+            Ok(value) => value,
+            Err(payload) => {
+                set_last_error($client_id, internal_panic_message(payload));
+                return -1;
+            }
+        }
+    }};
 }
 
 fn to_c_string_owned(value: &str) -> Result<*mut c_char, ()> {
@@ -24,16 +101,361 @@ fn to_c_string_owned(value: &str) -> Result<*mut c_char, ()> {
 }
 
 fn lock_clients() -> Result<MutexGuard<'static, HashMap<i32, EipClient>>, ()> {
-    FFI_CLIENTS.lock().map_err(|_| ())
+    Ok(FFI_CLIENTS.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("[FFI] Recovering poisoned client registry lock");
+        poisoned.into_inner()
+    }))
 }
 
 fn lock_next_id() -> Result<MutexGuard<'static, i32>, ()> {
-    FFI_NEXT_ID.lock().map_err(|_| ())
+    Ok(FFI_NEXT_ID.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("[FFI] Recovering poisoned client-id allocator lock");
+        poisoned.into_inner()
+    }))
+}
+
+fn get_client(client_id: c_int) -> Result<EipClient, ()> {
+    let clients = lock_clients()?;
+    clients.get(&client_id).cloned().ok_or(())
+}
+
+fn allocate_client_id(clients: &HashMap<i32, EipClient>) -> Result<c_int, &'static str> {
+    let mut next_id = lock_next_id().map_err(|_| "client-id allocator lock unavailable")?;
+    let start = (*next_id).max(1);
+    if *next_id < 1 {
+        *next_id = 1;
+    }
+
+    loop {
+        let candidate = *next_id;
+        *next_id = if candidate == c_int::MAX {
+            1
+        } else {
+            candidate + 1
+        };
+
+        if candidate > 0 && !clients.contains_key(&candidate) {
+            return Ok(candidate);
+        }
+
+        if *next_id == start {
+            return Err("FFI client id space exhausted");
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn client_route_path_snapshot_for_testing(client_id: c_int) -> Option<crate::RoutePath> {
+    get_client(client_id)
+        .ok()
+        .and_then(|client| client.get_route_path())
+}
+
+#[doc(hidden)]
+pub fn client_max_packet_size_for_testing(client_id: c_int) -> Option<u32> {
+    get_client(client_id)
+        .ok()
+        .map(|client| client.max_packet_size())
+}
+
+#[doc(hidden)]
+pub fn client_schema_generation_for_testing(client_id: c_int) -> Option<u64> {
+    get_client(client_id)
+        .ok()
+        .map(|client| client.schema_generation())
+}
+
+/// Records the last error message for a client so wrappers can surface a
+/// human-readable reason after a failure code. Best-effort: a poisoned lock is
+/// ignored rather than panicking across the FFI boundary.
+fn set_last_error(client_id: c_int, message: impl Into<String>) {
+    let mut errors = FFI_LAST_ERRORS.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("[FFI] Recovering poisoned last-error lock");
+        poisoned.into_inner()
+    });
+    errors.insert(client_id, message.into());
+}
+
+fn clear_last_error(client_id: c_int) {
+    let mut errors = FFI_LAST_ERRORS.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("[FFI] Recovering poisoned last-error lock");
+        poisoned.into_inner()
+    });
+    errors.remove(&client_id);
+}
+
+fn remove_last_error(client_id: c_int) {
+    clear_last_error(client_id);
+}
+
+fn fail_with_last_error(client_id: c_int, message: impl Into<String>) -> c_int {
+    set_last_error(client_id, message);
+    -1
+}
+
+fn internal_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        format!("internal panic: {message}")
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        format!("internal panic: {message}")
+    } else {
+        "internal panic: unknown payload".to_string()
+    }
+}
+
+/// Copies the most recent error message for `client_id` into `buffer` as a
+/// NUL-terminated UTF-8 string. Returns the number of bytes written (excluding
+/// the NUL), 0 if there is no recorded error, or -1 on a null buffer / capacity
+/// overflow. Part of capability `CAP_LAST_ERROR`.
+///
+/// # Safety
+///
+/// `buffer` must be a valid, writable pointer to at least `max_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eip_get_last_error(
+    client_id: c_int,
+    buffer: *mut c_char,
+    max_len: c_int,
+) -> c_int {
+    if buffer.is_null() || max_len <= 0 {
+        return -1;
+    }
+    let message = match FFI_LAST_ERRORS.lock() {
+        Ok(errors) => errors.get(&client_id).cloned(),
+        Err(_) => return -1,
+    };
+    let Some(message) = message else {
+        // No recorded error: write an empty string.
+        // SAFETY: The output pointer was checked for null and the caller contract requires writable storage for this layout.
+        unsafe { *buffer = 0 };
+        return 0;
+    };
+    let Ok(c_message) = CString::new(message) else {
+        return -1;
+    };
+    let bytes = c_message.as_bytes_with_nul();
+    if bytes.len() > max_len as usize {
+        return -1;
+    }
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), buffer, bytes.len());
+    }
+    // Bytes written excluding the trailing NUL.
+    (bytes.len() - 1) as c_int
+}
+
+/// Generates an `eip_read_<type>` scalar FFI wrapper. The `|$v| $conv` argument
+/// binds the inner `PlcValue` payload to `$v` and converts it to the C result
+/// type; failures record a last-error message for `eip_get_last_error`.
+macro_rules! ffi_read_scalar {
+    ($name:ident, $ctype:ty, $variant:ident, |$v:ident| $conv:expr) => {
+        /// Reads a scalar tag through the C FFI.
+        ///
+        /// # Safety
+        ///
+        /// `tag_name` must point to a valid NUL-terminated UTF-8 string and
+        /// `result` must point to writable storage for the requested scalar.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            client_id: c_int,
+            tag_name: *const c_char,
+            result: *mut $ctype,
+        ) -> c_int {
+            if tag_name.is_null() || result.is_null() {
+                return -1;
+            }
+            // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
+            let Ok(tag_name_str) = (unsafe { CStr::from_ptr(tag_name) }).to_str() else {
+                return -1;
+            };
+            let mut client = match get_client(client_id) {
+                Ok(client) => client,
+                Err(_) => return -1,
+            };
+            match ffi_block_on!(client_id, client.read_tag(tag_name_str)) {
+                Ok(PlcValue::$variant($v)) => {
+                    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+                    unsafe {
+                        *result = $conv;
+                    }
+                    clear_last_error(client_id);
+                    0
+                }
+                Ok(other) => {
+                    set_last_error(
+                        client_id,
+                        format!(
+                            "tag '{}': expected {} but got {:?}",
+                            tag_name_str,
+                            stringify!($variant),
+                            other
+                        ),
+                    );
+                    -1
+                }
+                Err(e) => {
+                    set_last_error(client_id, e.to_string());
+                    -1
+                }
+            }
+        }
+    };
+}
+
+/// Generates an `eip_write_<type>` scalar FFI wrapper. The `|$v| $conv` argument
+/// binds the C value parameter to `$v` and converts it to the inner `PlcValue`
+/// payload; failures record a last-error message for `eip_get_last_error`.
+macro_rules! ffi_write_scalar {
+    ($name:ident, $ctype:ty, $variant:ident, |$v:ident| $conv:expr) => {
+        /// Writes a scalar tag through the C FFI.
+        ///
+        /// # Safety
+        ///
+        /// `tag_name` must point to a valid NUL-terminated UTF-8 string for
+        /// the duration of the call.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            client_id: c_int,
+            tag_name: *const c_char,
+            $v: $ctype,
+        ) -> c_int {
+            if tag_name.is_null() {
+                return -1;
+            }
+            // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
+            let Ok(tag_name_str) = (unsafe { CStr::from_ptr(tag_name) }).to_str() else {
+                return -1;
+            };
+            let mut client = match get_client(client_id) {
+                Ok(client) => client,
+                Err(_) => return -1,
+            };
+            match ffi_block_on!(
+                client_id,
+                client.write_tag(tag_name_str, PlcValue::$variant($conv))
+            ) {
+                Ok(_) => {
+                    clear_last_error(client_id);
+                    0
+                }
+                Err(e) => {
+                    set_last_error(client_id, e.to_string());
+                    -1
+                }
+            }
+        }
+    };
+}
+
+unsafe fn build_route_path_from_grouped_fields(
+    slots: *const u8,
+    slot_count: c_int,
+    ports: *const u8,
+    port_count: c_int,
+    addresses: *mut *const c_char,
+    address_count: c_int,
+) -> crate::RoutePath {
+    let mut route_path = crate::RoutePath::new();
+
+    if !slots.is_null() && slot_count > 0 {
+        // SAFETY: Caller-provided count and pointer arguments were validated before constructing this slice or offset pointer.
+        let slots_slice = unsafe { std::slice::from_raw_parts(slots, slot_count as usize) };
+        for &slot in slots_slice {
+            route_path = route_path.add_backplane(1, slot);
+        }
+    }
+
+    if !addresses.is_null() && address_count > 0 {
+        let ports_slice = if !ports.is_null() && port_count > 0 {
+            // SAFETY: Caller-provided count and pointer arguments were validated before constructing this slice or offset pointer.
+            Some(unsafe { std::slice::from_raw_parts(ports, port_count as usize) })
+        } else {
+            None
+        };
+        let addresses_slice =
+            // SAFETY: Caller-provided count and pointer arguments were validated before constructing this slice or offset pointer.
+            unsafe { std::slice::from_raw_parts(addresses, address_count as usize) };
+        for (index, &addr_ptr) in addresses_slice.iter().enumerate() {
+            if !addr_ptr.is_null()
+                // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
+                && let Ok(addr_str) = unsafe { CStr::from_ptr(addr_ptr) }.to_str()
+            {
+                let port = ports_slice
+                    .and_then(|slice| slice.get(index))
+                    .copied()
+                    .unwrap_or(2);
+                route_path = route_path.add_ethernet_with_port(port, addr_str);
+            }
+        }
+    }
+
+    route_path
+}
+
+unsafe fn build_route_path_from_ordered_hops(
+    hop_types: *const u8,
+    ports: *const u8,
+    slots: *const u8,
+    addresses: *mut *const c_char,
+    hop_count: c_int,
+) -> Option<crate::RoutePath> {
+    if hop_count < 0 {
+        return None;
+    }
+    if hop_count == 0 {
+        return Some(crate::RoutePath::new());
+    }
+    if hop_types.is_null() || ports.is_null() {
+        return None;
+    }
+
+    // SAFETY: Caller-provided count and pointer arguments were validated before constructing this slice or offset pointer.
+    let hop_types = unsafe { std::slice::from_raw_parts(hop_types, hop_count as usize) };
+    // SAFETY: Caller-provided count and pointer arguments were validated before constructing this slice or offset pointer.
+    let ports = unsafe { std::slice::from_raw_parts(ports, hop_count as usize) };
+    let slots = if slots.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: Caller-provided count and pointer arguments were validated before constructing this slice or offset pointer.
+        unsafe { std::slice::from_raw_parts(slots, hop_count as usize) }
+    };
+    let addresses = if addresses.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: Caller-provided count and pointer arguments were validated before constructing this slice or offset pointer.
+        unsafe { std::slice::from_raw_parts(addresses, hop_count as usize) }
+    };
+
+    let mut route_path = crate::RoutePath::new();
+    for index in 0..hop_count as usize {
+        match hop_types[index] {
+            1 => {
+                let slot = *slots.get(index).unwrap_or(&0);
+                route_path = route_path.add_backplane(ports[index], slot);
+            }
+            2 => {
+                let addr_ptr = *addresses.get(index).unwrap_or(&ptr::null());
+                if addr_ptr.is_null() {
+                    return None;
+                }
+                // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
+                let Ok(addr_str) = (unsafe { CStr::from_ptr(addr_ptr) }).to_str() else {
+                    return None;
+                };
+                route_path = route_path.add_ethernet_with_port(ports[index], addr_str);
+            }
+            _ => return None,
+        }
+    }
+
+    Some(route_path)
 }
 
 unsafe fn free_c_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        let _ = CString::from_raw(ptr);
+        // SAFETY: The pointer being freed was allocated by this library and ownership has returned to Rust.
+        let _ = unsafe { CString::from_raw(ptr) };
     }
 }
 
@@ -47,12 +469,107 @@ fn write_output_buffer(output: *mut c_char, capacity: c_int, payload: &str) -> R
         return Err(());
     }
 
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast::<u8>(), bytes.len());
         *output.add(bytes.len()) = 0;
     }
 
     Ok(())
+}
+
+fn system_time_to_unix_millis(value: Option<std::time::SystemTime>) -> Option<u64> {
+    value.and_then(|time| {
+        time.duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_millis() as u64)
+    })
+}
+
+fn duration_to_seconds(value: std::time::Duration) -> f64 {
+    value.as_secs_f64()
+}
+
+fn diagnostics_snapshot_json(
+    snapshot: &crate::DiagnosticsSnapshot,
+    schema_cache: &crate::SchemaCacheMetrics,
+) -> Result<String, ()> {
+    let payload = serde_json::json!({
+        "captured_at_unix_ms": system_time_to_unix_millis(Some(snapshot.captured_at)),
+        "system_metrics_are_placeholders": snapshot.system_metrics_are_placeholders,
+        "connections": {
+            "active_connections": snapshot.connections.active_connections,
+            "total_connections": snapshot.connections.total_connections,
+            "failed_connections": snapshot.connections.failed_connections,
+            "connection_uptime_avg_seconds": duration_to_seconds(snapshot.connections.connection_uptime_avg),
+            "last_connection_time_unix_ms": system_time_to_unix_millis(snapshot.connections.last_connection_time),
+        },
+        "operations": {
+            "total_reads": snapshot.operations.total_reads,
+            "total_writes": snapshot.operations.total_writes,
+            "successful_reads": snapshot.operations.successful_reads,
+            "successful_writes": snapshot.operations.successful_writes,
+            "failed_reads": snapshot.operations.failed_reads,
+            "failed_writes": snapshot.operations.failed_writes,
+            "batch_operations": snapshot.operations.batch_operations,
+            "subscription_updates": snapshot.operations.subscription_updates,
+            "partial_batch_failures": snapshot.operations.partial_batch_failures,
+            "last_successful_read_time_unix_ms": system_time_to_unix_millis(snapshot.operations.last_successful_read_time),
+            "last_failed_read_time_unix_ms": system_time_to_unix_millis(snapshot.operations.last_failed_read_time),
+            "last_successful_write_time_unix_ms": system_time_to_unix_millis(snapshot.operations.last_successful_write_time),
+            "last_failed_write_time_unix_ms": system_time_to_unix_millis(snapshot.operations.last_failed_write_time),
+        },
+        "performance": {
+            "avg_read_latency_ms": snapshot.performance.avg_read_latency_ms,
+            "avg_write_latency_ms": snapshot.performance.avg_write_latency_ms,
+            "max_read_latency_ms": snapshot.performance.max_read_latency_ms,
+            "max_write_latency_ms": snapshot.performance.max_write_latency_ms,
+            "reads_per_second": snapshot.performance.reads_per_second,
+            "writes_per_second": snapshot.performance.writes_per_second,
+            "memory_usage_mb": snapshot.performance.memory_usage_mb,
+            "cpu_usage_percent": snapshot.performance.cpu_usage_percent,
+        },
+        "errors": {
+            "network_errors": snapshot.errors.network_errors,
+            "protocol_errors": snapshot.errors.protocol_errors,
+            "timeout_errors": snapshot.errors.timeout_errors,
+            "tag_not_found_errors": snapshot.errors.tag_not_found_errors,
+            "data_type_errors": snapshot.errors.data_type_errors,
+            "session_errors": snapshot.errors.session_errors,
+            "route_path_errors": snapshot.errors.route_path_errors,
+            "embedded_service_errors": snapshot.errors.embedded_service_errors,
+            "known_controller_limitation_errors": snapshot.errors.known_controller_limitation_errors,
+            "retriable_errors": snapshot.errors.retriable_errors,
+            "non_retriable_errors": snapshot.errors.non_retriable_errors,
+            "last_error_time_unix_ms": system_time_to_unix_millis(snapshot.errors.last_error_time),
+            "last_error_message": snapshot.errors.last_error_message,
+            "last_error_category": snapshot.errors.last_error_category.map(|value| format!("{value:?}")),
+            "last_retriable_error_time_unix_ms": system_time_to_unix_millis(snapshot.errors.last_retriable_error_time),
+        },
+        "health": {
+            "overall_health": format!("{:?}", snapshot.health.overall_health),
+            "health_mode": format!("{:?}", snapshot.health.health_mode),
+            "last_health_check_unix_ms": system_time_to_unix_millis(Some(snapshot.health.last_health_check)),
+            "last_verified_health_check_unix_ms": system_time_to_unix_millis(snapshot.health.last_verified_health_check),
+            "consecutive_failures": snapshot.health.consecutive_failures,
+            "recovery_attempts": snapshot.health.recovery_attempts,
+            "system_uptime_seconds": duration_to_seconds(snapshot.health.system_uptime),
+            "last_success_time_unix_ms": system_time_to_unix_millis(snapshot.health.last_success_time),
+            "last_failure_time_unix_ms": system_time_to_unix_millis(snapshot.health.last_failure_time),
+        },
+        "schema_cache": {
+            "generation": schema_cache.generation,
+            "refreshes": schema_cache.refreshes,
+            "array_classification_hits": schema_cache.array_classification_hits,
+            "array_classification_misses": schema_cache.array_classification_misses,
+            "array_classification_evictions": schema_cache.array_classification_evictions,
+            "datatype_contradictions": schema_cache.datatype_contradictions,
+            "successful_read_recoveries": schema_cache.successful_read_recoveries,
+            "failed_read_recoveries": schema_cache.failed_read_recoveries,
+        }
+    });
+
+    serde_json::to_string(&payload).map_err(|_| ())
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,31 +686,19 @@ fn parse_plc_value(value_type: &str, value: serde_json::Value) -> Result<PlcValu
 /// - `ip_address` must be a valid null-terminated C string pointer
 /// - The caller must ensure the pointer remains valid for the duration of the call
 /// - The string must contain a valid IP address format
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_connect(ip_address: *const c_char) -> c_int {
     if ip_address.is_null() {
         return -1;
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(ip_str) = unsafe { CStr::from_ptr(ip_address) }.to_str() else {
         return -1;
     };
 
-    let Ok(client) = RUNTIME.block_on(EipClient::new(ip_str)) else {
+    let Ok(client) = ffi_block_on!(0, EipClient::new(ip_str)) else {
         return -1;
-    };
-
-    let client_id = {
-        let mut next_id = match lock_next_id() {
-            Ok(guard) => guard,
-            Err(_) => return -1,
-        };
-        let id = *next_id;
-        *next_id = next_id.wrapping_add(1);
-        if *next_id < 1 {
-            *next_id = 1;
-        }
-        id
     };
 
     {
@@ -201,10 +706,33 @@ pub unsafe extern "C" fn eip_connect(ip_address: *const c_char) -> c_int {
             Ok(guard) => guard,
             Err(_) => return -1,
         };
+        let client_id = match allocate_client_id(&clients) {
+            Ok(client_id) => client_id,
+            Err(message) => return fail_with_last_error(0, message),
+        };
         clients.insert(client_id, client);
+        clear_last_error(client_id);
+        client_id
     }
+}
 
-    client_id
+fn write_output_buffer_or_last_error(
+    client_id: c_int,
+    output: *mut c_char,
+    capacity: c_int,
+    payload: &str,
+    context: &str,
+) -> c_int {
+    match write_output_buffer(output, capacity, payload) {
+        Ok(()) => {
+            clear_last_error(client_id);
+            0
+        }
+        Err(()) => fail_with_last_error(
+            client_id,
+            format!("{context} output does not fit in caller buffer"),
+        ),
+    }
 }
 
 /// Connect to a PLC with route path (for ControlLogix)
@@ -215,7 +743,7 @@ pub unsafe extern "C" fn eip_connect(ip_address: *const c_char) -> c_int {
 /// - `ip_address` must be a valid null-terminated C string pointer
 /// - `slots` must be a valid pointer to an array of `slot_count` bytes
 /// - The caller must ensure all pointers remain valid for the duration of the call
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_connect_with_route(
     ip_address: *const c_char,
     slots: *const u8,
@@ -229,57 +757,25 @@ pub unsafe extern "C" fn eip_connect_with_route(
         return -1;
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(ip_str) = unsafe { CStr::from_ptr(ip_address) }.to_str() else {
         return -1;
     };
 
-    // Build route path
-    let mut route_path = crate::RoutePath::new();
-
-    // Add slots
-    if !slots.is_null() && slot_count > 0 {
-        let slots_slice = unsafe { std::slice::from_raw_parts(slots, slot_count as usize) };
-        for &slot in slots_slice {
-            route_path = route_path.add_slot(slot);
-        }
-    }
-
-    // Add ports
-    if !ports.is_null() && port_count > 0 {
-        let ports_slice = unsafe { std::slice::from_raw_parts(ports, port_count as usize) };
-        for &port in ports_slice {
-            route_path = route_path.add_port(port);
-        }
-    }
-
-    // Add addresses
-    if !addresses.is_null() && address_count > 0 {
-        let addresses_slice =
-            unsafe { std::slice::from_raw_parts(addresses, address_count as usize) };
-        for &addr_ptr in addresses_slice {
-            if !addr_ptr.is_null() {
-                if let Ok(addr_str) = unsafe { CStr::from_ptr(addr_ptr) }.to_str() {
-                    route_path = route_path.add_address(addr_str.to_string());
-                }
-            }
-        }
-    }
-
-    let Ok(client) = RUNTIME.block_on(crate::EipClient::with_route_path(ip_str, route_path)) else {
-        return -1;
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    let route_path = unsafe {
+        build_route_path_from_grouped_fields(
+            slots,
+            slot_count,
+            ports,
+            port_count,
+            addresses,
+            address_count,
+        )
     };
 
-    let client_id = {
-        let mut next_id = match lock_next_id() {
-            Ok(guard) => guard,
-            Err(_) => return -1,
-        };
-        let id = *next_id;
-        *next_id = next_id.wrapping_add(1);
-        if *next_id < 1 {
-            *next_id = 1;
-        }
-        id
+    let Ok(client) = ffi_block_on!(0, crate::EipClient::with_route_path(ip_str, route_path)) else {
+        return -1;
     };
 
     {
@@ -287,10 +783,65 @@ pub unsafe extern "C" fn eip_connect_with_route(
             Ok(guard) => guard,
             Err(_) => return -1,
         };
+        let client_id = match allocate_client_id(&clients) {
+            Ok(client_id) => client_id,
+            Err(message) => return fail_with_last_error(0, message),
+        };
         clients.insert(client_id, client);
+        clear_last_error(client_id);
+        client_id
+    }
+}
+
+/// Connect to a PLC with an ordered route path.
+///
+/// # Safety
+///
+/// `ip_address` must be a valid NUL-terminated UTF-8 string. If `hop_count`
+/// is non-zero, `hop_types`, `ports`, and any non-null `slots`/`addresses`
+/// pointers must reference arrays with at least `hop_count` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eip_connect_with_route_hops(
+    ip_address: *const c_char,
+    hop_types: *const u8,
+    ports: *const u8,
+    slots: *const u8,
+    addresses: *mut *const c_char,
+    hop_count: c_int,
+) -> c_int {
+    if ip_address.is_null() {
+        return -1;
     }
 
-    client_id
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
+    let Ok(ip_str) = unsafe { CStr::from_ptr(ip_address) }.to_str() else {
+        return -1;
+    };
+
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    let Some(route_path) = (unsafe {
+        build_route_path_from_ordered_hops(hop_types, ports, slots, addresses, hop_count)
+    }) else {
+        return -1;
+    };
+
+    let Ok(client) = ffi_block_on!(0, crate::EipClient::with_route_path(ip_str, route_path)) else {
+        return -1;
+    };
+
+    {
+        let mut clients = match lock_clients() {
+            Ok(guard) => guard,
+            Err(_) => return -1,
+        };
+        let client_id = match allocate_client_id(&clients) {
+            Ok(client_id) => client_id,
+            Err(message) => return fail_with_last_error(0, message),
+        };
+        clients.insert(client_id, client);
+        clear_last_error(client_id);
+        client_id
+    }
 }
 
 /// Set route path for an existing client connection
@@ -301,7 +852,7 @@ pub unsafe extern "C" fn eip_connect_with_route(
 /// - `client_id` must be a valid client ID returned from `eip_connect`
 /// - `slots` must be a valid pointer to an array of `slot_count` bytes
 /// - The caller must ensure all pointers remain valid for the duration of the call
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_set_route_path(
     client_id: c_int,
     slots: *const u8,
@@ -311,46 +862,55 @@ pub unsafe extern "C" fn eip_set_route_path(
     addresses: *mut *const c_char,
     address_count: c_int,
 ) -> c_int {
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
         Err(_) => return -1,
     };
-    let client = match clients.get_mut(&client_id) {
-        Some(c) => c,
-        None => return -1,
+
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    let route_path = unsafe {
+        build_route_path_from_grouped_fields(
+            slots,
+            slot_count,
+            ports,
+            port_count,
+            addresses,
+            address_count,
+        )
     };
 
-    // Build route path
-    let mut route_path = crate::RoutePath::new();
+    client.set_route_path(route_path);
+    0
+}
 
-    // Add slots
-    if !slots.is_null() && slot_count > 0 {
-        let slots_slice = unsafe { std::slice::from_raw_parts(slots, slot_count as usize) };
-        for &slot in slots_slice {
-            route_path = route_path.add_slot(slot);
-        }
-    }
+/// Set an ordered route path on an existing client.
+///
+/// # Safety
+///
+/// If `hop_count` is non-zero, `hop_types`, `ports`, and any non-null
+/// `slots`/`addresses` pointers must reference arrays with at least
+/// `hop_count` elements. Address entries must be valid NUL-terminated UTF-8
+/// strings when present.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eip_set_route_path_hops(
+    client_id: c_int,
+    hop_types: *const u8,
+    ports: *const u8,
+    slots: *const u8,
+    addresses: *mut *const c_char,
+    hop_count: c_int,
+) -> c_int {
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return -1,
+    };
 
-    // Add ports
-    if !ports.is_null() && port_count > 0 {
-        let ports_slice = unsafe { std::slice::from_raw_parts(ports, port_count as usize) };
-        for &port in ports_slice {
-            route_path = route_path.add_port(port);
-        }
-    }
-
-    // Add addresses
-    if !addresses.is_null() && address_count > 0 {
-        let addresses_slice =
-            unsafe { std::slice::from_raw_parts(addresses, address_count as usize) };
-        for &addr_ptr in addresses_slice {
-            if !addr_ptr.is_null() {
-                if let Ok(addr_str) = unsafe { CStr::from_ptr(addr_ptr) }.to_str() {
-                    route_path = route_path.add_address(addr_str.to_string());
-                }
-            }
-        }
-    }
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    let Some(route_path) = (unsafe {
+        build_route_path_from_ordered_hops(hop_types, ports, slots, addresses, hop_count)
+    }) else {
+        return -1;
+    };
 
     client.set_route_path(route_path);
     0
@@ -363,767 +923,55 @@ pub unsafe extern "C" fn eip_set_route_path(
 /// This function is unsafe because:
 /// - `client_id` must be a valid client ID returned from `eip_connect`
 /// - The caller must not use the `client_id` after this call
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_disconnect(client_id: c_int) -> c_int {
     let mut clients = match lock_clients() {
         Ok(guard) => guard,
         Err(_) => return -1,
     };
-    match clients.remove(&client_id) {
-        Some(_) => 0,
-        None => -1,
-    }
-}
-
-/// Read a boolean tag
-///
-/// # Safety
-///
-/// This function is unsafe because:
-/// - `tag_name` must be a valid null-terminated C string pointer
-/// - `result` must be a valid mutable pointer to a `c_int`
-/// - The caller must ensure both pointers remain valid for the duration of the call
-/// - `client_id` must be a valid client ID returned from `eip_connect`
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_bool(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut c_int,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Bool(value)) => {
-                unsafe {
-                    *result = i32::from(value);
+    let removed_client = clients.remove(&client_id);
+    drop(clients);
+    match removed_client {
+        Some(mut client) => {
+            if let Ok(runtime) = runtime() {
+                let unregister_result = catch_unwind(AssertUnwindSafe(|| {
+                    runtime.block_on(client.unregister_session())
+                }));
+                if let Err(payload) = unregister_result {
+                    set_last_error(client_id, internal_panic_message(payload));
                 }
-                0
             }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-/// Write a boolean tag
-///
-/// # Safety
-///
-/// This function is unsafe because:
-/// - `tag_name` must be a valid null-terminated C string pointer
-/// - The caller must ensure the pointer remains valid for the duration of the call
-/// - `client_id` must be a valid client ID returned from `eip_connect`
-/// - The tag name must be a valid PLC tag identifier
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_bool(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: c_int,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Bool(value != 0)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// SINT (8-bit signed integer) operations
-/// Read a signed 8-bit integer tag
-///
-/// # Safety
-///
-/// This function is unsafe because:
-/// - `tag_name` must be a valid null-terminated C string pointer
-/// - `result` must be a valid mutable pointer to an i8
-/// - The caller must ensure both pointers remain valid for the duration of the call
-/// - `client_id` must be a valid client ID returned from `eip_connect`
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_sint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut i8,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Sint(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-/// Write a signed 8-bit integer tag
-///
-/// # Safety
-///
-/// This function is unsafe because:
-/// - `tag_name` must be a valid null-terminated C string pointer
-/// - The caller must ensure the pointer remains valid for the duration of the call
-/// - `client_id` must be a valid client ID returned from `eip_connect`
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_sint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: i8,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Sint(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// INT (16-bit signed integer) operations
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_int(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut i16,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Int(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_int(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: i16,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Int(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-/// Read a DINT tag
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_dint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut c_int,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Dint(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            Ok(other_value) => {
-                tracing::error!("[FFI] Expected DINT but got: {:?}", other_value);
-                -1
-            }
-            Err(e) => {
-                tracing::error!("[FFI] Read tag '{}' failed: {}", tag_name_str, e);
-                -1
-            }
-        },
-        None => {
-            tracing::error!("[FFI] Client ID {} not found", client_id);
-            -1
+            remove_last_error(client_id);
+            0
         }
+        None => fail_with_last_error(client_id, "client id not found"),
     }
 }
 
-/// Write a DINT tag
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_dint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: c_int,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Dint(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// LINT (64-bit signed integer) operations
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_lint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut i64,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Lint(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_lint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: i64,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Lint(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// USINT (8-bit unsigned integer) operations
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_usint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut u8,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Usint(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_usint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: u8,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Usint(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// UINT (16-bit unsigned integer) operations
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_uint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut u16,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Uint(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_uint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: u16,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Uint(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// UDINT (32-bit unsigned integer) operations
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_udint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut u32,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Udint(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_udint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: u32,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Udint(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// ULINT (64-bit unsigned integer) operations
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_ulint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut u64,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Ulint(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_ulint(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: u64,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Ulint(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-/// Read a REAL tag
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_real(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut f64,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Real(value)) => {
-                unsafe {
-                    *result = f64::from(value);
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-/// Write a REAL tag
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_real(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: f64,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Real(value as f32)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
-
-// LREAL (64-bit double precision) operations
-#[no_mangle]
-pub unsafe extern "C" fn eip_read_lreal(
-    client_id: c_int,
-    tag_name: *const c_char,
-    result: *mut f64,
-) -> c_int {
-    if tag_name.is_null() || result.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    match clients.get_mut(&client_id) {
-        Some(client) => match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-            Ok(PlcValue::Lreal(value)) => {
-                unsafe {
-                    *result = value;
-                }
-                0
-            }
-            _ => -1,
-        },
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn eip_write_lreal(
-    client_id: c_int,
-    tag_name: *const c_char,
-    value: f64,
-) -> c_int {
-    if tag_name.is_null() {
-        return -1;
-    }
-
-    let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Lreal(value)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
-    }
-}
+// Scalar read/write FFI wrappers. Generated by ffi_read_scalar! / ffi_write_scalar!,
+// which record a last-error message on failure (see eip_get_last_error).
+ffi_read_scalar!(eip_read_bool, c_int, Bool, |v| i32::from(v));
+ffi_write_scalar!(eip_write_bool, c_int, Bool, |v| v != 0);
+ffi_read_scalar!(eip_read_sint, i8, Sint, |v| v);
+ffi_write_scalar!(eip_write_sint, i8, Sint, |v| v);
+ffi_read_scalar!(eip_read_int, i16, Int, |v| v);
+ffi_write_scalar!(eip_write_int, i16, Int, |v| v);
+ffi_read_scalar!(eip_read_dint, c_int, Dint, |v| v);
+ffi_write_scalar!(eip_write_dint, c_int, Dint, |v| v);
+ffi_read_scalar!(eip_read_lint, i64, Lint, |v| v);
+ffi_write_scalar!(eip_write_lint, i64, Lint, |v| v);
+ffi_read_scalar!(eip_read_usint, u8, Usint, |v| v);
+ffi_write_scalar!(eip_write_usint, u8, Usint, |v| v);
+ffi_read_scalar!(eip_read_uint, u16, Uint, |v| v);
+ffi_write_scalar!(eip_write_uint, u16, Uint, |v| v);
+ffi_read_scalar!(eip_read_udint, u32, Udint, |v| v);
+ffi_write_scalar!(eip_write_udint, u32, Udint, |v| v);
+ffi_read_scalar!(eip_read_ulint, u64, Ulint, |v| v);
+ffi_write_scalar!(eip_write_ulint, u64, Ulint, |v| v);
+ffi_read_scalar!(eip_read_real, f64, Real, |v| f64::from(v));
+ffi_write_scalar!(eip_write_real, f64, Real, |v| v as f32);
+ffi_read_scalar!(eip_read_lreal, f64, Lreal, |v| v);
+ffi_write_scalar!(eip_write_lreal, f64, Lreal, |v| v);
 
 /// Read a STRING tag
 ///
@@ -1135,7 +983,7 @@ pub unsafe extern "C" fn eip_write_lreal(
 /// - The caller must ensure both pointers remain valid for the duration of the call
 /// - `client_id` must be a valid client ID returned from `eip_connect`
 /// - `max_length` must be positive and represent the actual buffer size
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_read_string(
     client_id: c_int,
     tag_name: *const c_char,
@@ -1146,20 +994,20 @@ pub unsafe extern "C" fn eip_read_string(
         return -1;
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
         return -1;
     };
 
-    let mut clients = match FFI_CLIENTS.lock() {
-        Ok(guard) => guard,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
         Err(_) => return -1,
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
 
-    let value = match RUNTIME.block_on(client.read_tag(tag_name_str)) {
-        Ok(PlcValue::String(value)) => {
+    // `read_string_tag` decodes both the built-in STRING (0x0FCE) and custom Logix string types
+    // (own name/length, returned as a structure) to text.
+    let value = match ffi_block_on!(client_id, client.read_string_tag(tag_name_str)) {
+        Ok(value) => {
             tracing::info!(
                 "[FFI] Read STRING tag '{}' succeeded: '{}'",
                 tag_name_str,
@@ -1167,208 +1015,75 @@ pub unsafe extern "C" fn eip_read_string(
             );
             value
         }
-        Ok(PlcValue::Udt(udt_data)) => {
-            // Allen-Bradley STRING tags are returned as UDT structures (0x02A0)
-            // STRING UDT format: 4-byte length (DINT) followed by string data (up to 82 bytes)
-            tracing::warn!("[FFI] STRING tag '{}' returned as UDT, attempting to extract string from UDT data ({} bytes): {:02X?}",
-                tag_name_str, udt_data.data.len(),
-                &udt_data.data[..std::cmp::min(20, udt_data.data.len())]);
-
-            // Allen-Bradley STRING UDT format when returned as 0x02A0:
-            // The UDT data might have a header before the actual STRING data
-            // Try multiple formats:
-            // Format 1: Direct STRING format - 4-byte length (DINT) at start
-            // Format 2: UDT wrapper - might have type code (0x0FCE) + length (2 bytes) + data
-            // Format 3: Just find the string data by looking for printable ASCII
-
-            tracing::debug!(
-                "[FFI] Attempting to parse STRING from UDT data ({} bytes)",
-                udt_data.data.len()
-            );
-
-            // Try Format 1: Standard STRING format (4-byte DINT length at start)
-            if udt_data.data.len() >= 4 {
-                let length = u32::from_le_bytes([
-                    udt_data.data[0],
-                    udt_data.data[1],
-                    udt_data.data[2],
-                    udt_data.data[3],
-                ]) as usize;
-
-                // If length is reasonable (<= 82 for STRING), try this format
-                if length <= 82 && udt_data.data.len() >= 4 + length {
-                    let string_data = &udt_data.data[4..4 + length];
-                    let trimmed_data: Vec<u8> = string_data
-                        .iter()
-                        .take_while(|&&b| b != 0)
-                        .copied()
-                        .collect();
-                    if let Ok(s) = String::from_utf8(trimmed_data) {
-                        tracing::info!("[FFI] Extracted STRING (Format 1): '{}'", s);
-                        unsafe {
-                            let Ok(c_string) = CString::new(s) else {
-                                return -1;
-                            };
-                            let bytes = c_string.as_bytes_with_nul();
-                            if bytes.len() > max_length as usize {
-                                return -1;
-                            }
-                            ptr::copy_nonoverlapping(
-                                bytes.as_ptr(),
-                                result.cast::<u8>(),
-                                bytes.len(),
-                            );
-                            return 0;
-                        }
-                    }
-                }
-
-                // Try Format 2: UDT wrapper with type code (bytes 0-1) + length (bytes 2-3) + padding (bytes 4-5) + data (bytes 6+)
-                if udt_data.data.len() >= 6 {
-                    let length = u16::from_le_bytes([udt_data.data[2], udt_data.data[3]]) as usize;
-                    // Check if length is reasonable and we have enough data
-                    if length > 0 && length <= 82 && udt_data.data.len() >= 6 + length {
-                        let string_data = &udt_data.data[6..6 + length];
-                        let trimmed_data: Vec<u8> = string_data
-                            .iter()
-                            .take_while(|&&b| b != 0)
-                            .copied()
-                            .collect();
-                        if let Ok(s) = String::from_utf8(trimmed_data) {
-                            if !s.is_empty() {
-                                tracing::info!(
-                                    "[FFI] Extracted STRING (Format 2): '{}' (length={})",
-                                    s,
-                                    length
-                                );
-                                unsafe {
-                                    let Ok(c_string) = CString::new(s) else {
-                                        return -1;
-                                    };
-                                    let bytes = c_string.as_bytes_with_nul();
-                                    if bytes.len() > max_length as usize {
-                                        return -1;
-                                    }
-                                    ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        result.cast::<u8>(),
-                                        bytes.len(),
-                                    );
-                                    return 0;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Try Format 3: Find string data by scanning for printable ASCII
-                // Look for the first sequence of printable ASCII characters
-                for start in 0..std::cmp::min(udt_data.data.len() - 1, 20) {
-                    if udt_data.data[start].is_ascii() && !udt_data.data[start].is_ascii_control() {
-                        let mut end = start;
-                        while end < udt_data.data.len()
-                            && udt_data.data[end] != 0
-                            && udt_data.data[end].is_ascii()
-                        {
-                            end += 1;
-                        }
-                        if end > start {
-                            let string_data = &udt_data.data[start..end];
-                            if let Ok(s) = String::from_utf8(string_data.to_vec()) {
-                                tracing::info!(
-                                    "[FFI] Extracted STRING (Format 3, scanned): '{}'",
-                                    s
-                                );
-                                unsafe {
-                                    let Ok(c_string) = CString::new(s) else {
-                                        return -1;
-                                    };
-                                    let bytes = c_string.as_bytes_with_nul();
-                                    if bytes.len() > max_length as usize {
-                                        return -1;
-                                    }
-                                    ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        result.cast::<u8>(),
-                                        bytes.len(),
-                                    );
-                                    return 0;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            tracing::error!(
-                "[FFI] Could not extract STRING from UDT data for tag '{}'",
-                tag_name_str
-            );
-            return -1;
-        }
-        Ok(other) => {
-            tracing::error!(
-                "[FFI] Expected STRING for tag '{}' but got: {:?}",
-                tag_name_str,
-                std::mem::discriminant(&other)
-            );
-            return -1; // Wrong data type
-        }
         Err(e) => {
             tracing::error!("[FFI] Read STRING tag '{}' failed: {}", tag_name_str, e);
-            return -1; // Error reading tag
+            return fail_with_last_error(client_id, e.to_string());
         }
     };
 
     let Ok(c_string) = CString::new(value) else {
-        return -1;
+        return fail_with_last_error(client_id, "STRING value contains interior null byte");
     };
 
     let bytes = c_string.as_bytes_with_nul();
     if bytes.len() > max_length as usize {
-        return -1; // String too long
+        return fail_with_last_error(
+            client_id,
+            format!(
+                "STRING result for '{tag_name_str}' too large for buffer ({} > {max_length} bytes)",
+                bytes.len()
+            ),
+        );
     }
 
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast::<u8>(), bytes.len());
     }
+    clear_last_error(client_id);
     0
 }
 
-/// Write a STRING tag
-#[no_mangle]
+/// Write a STRING tag.
+///
+/// # Safety
+///
+/// `tag_name` and `value` must point to valid NUL-terminated UTF-8 strings for
+/// the duration of the call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_write_string(
     client_id: c_int,
     tag_name: *const c_char,
     value: *const c_char,
 ) -> c_int {
     if tag_name.is_null() || value.is_null() {
-        return -1;
+        return fail_with_last_error(client_id, "tag name/value pointer is null");
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
+        return fail_with_last_error(client_id, "tag name is not valid UTF-8");
     };
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(value_str) = unsafe { CStr::from_ptr(value) }.to_str() else {
-        return -1;
+        return fail_with_last_error(client_id, "STRING value is not valid UTF-8");
     };
 
-    let mut clients = match FFI_CLIENTS.lock() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "client id not found"),
     };
 
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::String(value_str.to_string())))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
+    match ffi_block_on!(
+        client_id,
+        client.write_tag(tag_name_str, PlcValue::String(value_str.to_string()))
+    ) {
+        Ok(_) => {
+            clear_last_error(client_id);
+            0
+        }
+        Err(e) => fail_with_last_error(client_id, e.to_string()),
     }
 }
 
@@ -1376,7 +1091,7 @@ pub unsafe extern "C" fn eip_write_string(
 ///
 /// This function reads any tag type and returns it as JSON, allowing the caller
 /// to determine the type dynamically. This is useful for complex paths like
-/// UDT array element members (e.g., "gTestUDT_Array[0].Member1_DINT").
+/// UDT array element members (e.g., `"gTestUDT_Array[0].Member1_DINT"`).
 ///
 /// # Safety
 ///
@@ -1385,7 +1100,7 @@ pub unsafe extern "C" fn eip_write_string(
 /// - `result` must be a valid mutable pointer to a buffer of at least `max_size` bytes
 /// - The caller must ensure both pointers remain valid for the duration of the call
 /// - `client_id` must be a valid client ID returned from `eip_connect`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_read_tag(
     client_id: c_int,
     tag_name: *const c_char,
@@ -1396,20 +1111,19 @@ pub unsafe extern "C" fn eip_read_tag(
         return -1;
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
         return -1;
     };
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => {
+            tracing::error!("[FFI] Client ID {} not found", client_id);
+            return fail_with_last_error(client_id, "client id not found");
+        }
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        tracing::error!("[FFI] Client ID {} not found", client_id);
-        return -1;
-    };
-
-    let value = match RUNTIME.block_on(client.read_tag(tag_name_str)) {
+    let value = match ffi_block_on!(client_id, client.read_tag(tag_name_str)) {
         Ok(value) => {
             tracing::info!(
                 "[FFI] Read tag '{}' succeeded, type: {:?}",
@@ -1420,7 +1134,7 @@ pub unsafe extern "C" fn eip_read_tag(
         }
         Err(e) => {
             tracing::error!("[FFI] Read tag '{}' failed: {}", tag_name_str, e);
-            return -1;
+            return fail_with_last_error(client_id, e.to_string());
         }
     };
 
@@ -1433,13 +1147,13 @@ pub unsafe extern "C" fn eip_read_tag(
                 tag_name_str,
                 e
             );
-            return -1;
+            return fail_with_last_error(client_id, e.to_string());
         }
     };
 
     let Ok(c_string) = CString::new(json_result) else {
         tracing::error!("[FFI] Failed to create C string for tag '{}'", tag_name_str);
-        return -1;
+        return fail_with_last_error(client_id, "serialized tag JSON contains interior null byte");
     };
 
     let bytes = c_string.as_bytes_with_nul();
@@ -1450,12 +1164,20 @@ pub unsafe extern "C" fn eip_read_tag(
             bytes.len(),
             max_size
         );
-        return -1; // JSON too long
+        return fail_with_last_error(
+            client_id,
+            format!(
+                "read result for '{tag_name_str}' too large for buffer ({} > {max_size} bytes)",
+                bytes.len()
+            ),
+        );
     }
 
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast::<u8>(), bytes.len());
     }
+    clear_last_error(client_id);
     0
 }
 
@@ -1470,7 +1192,7 @@ pub unsafe extern "C" fn eip_read_tag(
 /// - `base_array_name` must be a valid null-terminated C string pointer
 /// - `result` must be a valid mutable pointer to a buffer of at least `max_size` bytes
 /// - The caller must ensure both pointers remain valid for the duration of the call
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_read_array_range(
     client_id: c_int,
     base_array_name: *const c_char,
@@ -1485,52 +1207,66 @@ pub unsafe extern "C" fn eip_read_array_range(
         || start_index < 0
         || element_count <= 0
     {
-        return -1;
+        return fail_with_last_error(client_id, "invalid array range arguments");
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(base_array_name_str) = unsafe { CStr::from_ptr(base_array_name) }.to_str() else {
-        return -1;
+        return fail_with_last_error(client_id, "array name is not valid UTF-8");
     };
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "client id not found"),
     };
 
-    let values = match RUNTIME.block_on(client.read_array_range(
-        base_array_name_str,
-        start_index as u32,
-        element_count as u32,
-    )) {
+    let values = match ffi_block_on!(
+        client_id,
+        client.read_array_range(
+            base_array_name_str,
+            start_index as u32,
+            element_count as u32,
+        )
+    ) {
         Ok(values) => values,
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
     let json_result = match serde_json::to_string(&values) {
         Ok(json) => json,
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
     let Ok(c_string) = CString::new(json_result) else {
-        return -1;
+        return fail_with_last_error(client_id, "array range JSON contains interior null byte");
     };
 
     let bytes = c_string.as_bytes_with_nul();
     if bytes.len() > max_size as usize {
-        return -1;
+        return fail_with_last_error(
+            client_id,
+            format!(
+                "array range result for '{base_array_name_str}' too large for buffer ({} > {max_size} bytes)",
+                bytes.len()
+            ),
+        );
     }
 
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast::<u8>(), bytes.len());
     }
+    clear_last_error(client_id);
     0
 }
 
-// UDT operations
-#[no_mangle]
+/// Read a UDT tag into a caller-provided JSON buffer.
+///
+/// # Safety
+///
+/// `tag_name` must point to a valid NUL-terminated UTF-8 string and `result`
+/// must be writable for `max_size` bytes.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_read_udt(
     client_id: c_int,
     tag_name: *const c_char,
@@ -1538,49 +1274,63 @@ pub unsafe extern "C" fn eip_read_udt(
     max_size: c_int,
 ) -> c_int {
     if tag_name.is_null() || result.is_null() || max_size <= 0 {
-        return -1;
+        return fail_with_last_error(client_id, "invalid UDT read arguments");
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
+        return fail_with_last_error(client_id, "tag name is not valid UTF-8");
     };
 
-    let mut clients = match FFI_CLIENTS.lock() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "client id not found"),
     };
 
-    let value = match RUNTIME.block_on(client.read_udt_chunked(tag_name_str)) {
+    let value = match ffi_block_on!(client_id, client.read_udt_chunked(tag_name_str)) {
         Ok(PlcValue::Udt(udt_data)) => udt_data,
-        Ok(_) => return -1,  // Wrong data type
-        Err(_) => return -1, // Error reading tag
+        Ok(other) => {
+            return fail_with_last_error(
+                client_id,
+                format!("tag '{tag_name_str}' is not a UDT: {other:?}"),
+            );
+        }
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
     // Serialize UDT to JSON for C# consumption
     let json_result = match serde_json::to_string(&value) {
         Ok(json) => json,
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
     let Ok(c_string) = CString::new(json_result) else {
-        return -1;
+        return fail_with_last_error(client_id, "UDT JSON contains interior null byte");
     };
 
     let bytes = c_string.as_bytes_with_nul();
     if bytes.len() > max_size as usize {
-        return -1; // JSON too long
+        return fail_with_last_error(
+            client_id,
+            format!("UDT result for '{tag_name_str}' too large for buffer"),
+        );
     }
 
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast::<u8>(), bytes.len());
     }
+    clear_last_error(client_id);
     0
 }
 
-#[no_mangle]
+/// Write a UDT tag from a JSON payload.
+///
+/// # Safety
+///
+/// `tag_name` and `value` must point to valid NUL-terminated UTF-8 strings for
+/// the duration of the call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_write_udt(
     client_id: c_int,
     tag_name: *const c_char,
@@ -1588,34 +1338,61 @@ pub unsafe extern "C" fn eip_write_udt(
     size: c_int,
 ) -> c_int {
     if tag_name.is_null() || value.is_null() || size <= 0 {
-        return -1;
+        return fail_with_last_error(client_id, "tag name/value pointer is null or size <= 0");
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
-        return -1;
+        return fail_with_last_error(client_id, "tag name is not valid UTF-8");
     };
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(value_str) = unsafe { CStr::from_ptr(value) }.to_str() else {
-        return -1;
+        return fail_with_last_error(client_id, "UDT JSON is not valid UTF-8");
     };
+
+    // Generic UdtData format: {"symbol_id":N,"data":[..bytes..]}. This is the
+    // shape the C#/Python wrappers send for raw UDT writes and what the batch
+    // path uses. It is mutually exclusive with the member-dictionary shape
+    // below (the dict has no symbol_id/data fields), so try it first and write
+    // the raw bytes directly. A symbol_id of 0 triggers the read-before-write
+    // path inside write_tag.
+    if let Ok(udt_data) = serde_json::from_str::<crate::UdtData>(value_str) {
+        let mut client = match get_client(client_id) {
+            Ok(client) => client,
+            Err(_) => return fail_with_last_error(client_id, "client id not found"),
+        };
+        return match ffi_block_on!(
+            client_id,
+            client.write_tag(tag_name_str, PlcValue::Udt(udt_data))
+        ) {
+            Ok(_) => {
+                clear_last_error(client_id);
+                0
+            }
+            Err(e) => fail_with_last_error(client_id, e.to_string()),
+        };
+    }
 
     // Deserialize JSON to UDT (HashMap format for backward compatibility)
     let udt_members: HashMap<String, PlcValue> = match serde_json::from_str(value_str) {
         Ok(data) => data,
-        Err(_) => return -1,
+        Err(e) => {
+            return fail_with_last_error(
+                client_id,
+                format!("UDT JSON is neither raw UdtData nor member map: {e}"),
+            );
+        }
     };
 
-    let mut clients = match FFI_CLIENTS.lock() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "client id not found"),
     };
 
     // Convert HashMap to UdtData format
     // First, read the tag to get symbol_id and UDT definition
-    let udt_data = match RUNTIME.block_on(async {
+    let udt_data = match ffi_block_on!(client_id, async {
         // Read tag to get symbol_id
         let read_value = client.read_tag(tag_name_str).await?;
         let existing_udt = if let PlcValue::Udt(data) = read_value {
@@ -1636,37 +1413,48 @@ pub unsafe extern "C" fn eip_write_udt(
         }
 
         // Convert HashMap to UdtData using the definition
-        crate::UdtData::from_hash_map(&udt_members, &user_def, existing_udt.symbol_id)
+        Ok(crate::UdtData::from_hash_map(
+            &udt_members,
+            &user_def,
+            existing_udt.symbol_id,
+        )?)
     }) {
         Ok(data) => data,
-        Err(_) => {
-            // Fallback: create UdtData with symbol_id=0 (will trigger auto-read in write_tag)
-            // Note: This won't work perfectly without UDT definition, but write_tag will try
-            crate::UdtData {
-                symbol_id: 0,
-                data: vec![], // Empty - write_tag will need to handle this
-            }
-        }
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
-    if RUNTIME
-        .block_on(client.write_tag(tag_name_str, PlcValue::Udt(udt_data)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
+    match ffi_block_on!(
+        client_id,
+        client.write_tag(tag_name_str, PlcValue::Udt(udt_data))
+    ) {
+        Ok(_) => {
+            clear_last_error(client_id);
+            0
+        }
+        Err(e) => fail_with_last_error(client_id, e.to_string()),
     }
 }
 
-// Tag discovery and metadata
-#[no_mangle]
+/// Legacy tag-discovery placeholder.
+///
+/// # Safety
+///
+/// This function does not dereference raw pointers. `client_id` should be a
+/// handle returned by a connect function.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_discover_tags(_client_id: c_int) -> c_int {
     // Return success for now - can implement tag discovery later
     0
 }
 
-#[no_mangle]
+/// Legacy tag-metadata placeholder.
+///
+/// # Safety
+///
+/// `tag_name` must be a valid NUL-terminated UTF-8 string when non-null, and
+/// `metadata` must be writable for the layout expected by the caller. The
+/// current implementation returns an unsupported error without dereferencing.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_get_tag_metadata(
     _client_id: c_int,
     _tag_name: *const c_char,
@@ -1676,48 +1464,163 @@ pub unsafe extern "C" fn eip_get_tag_metadata(
     -1
 }
 
-// Configuration
-#[no_mangle]
-pub unsafe extern "C" fn eip_set_max_packet_size(_client_id: c_int, _size: c_int) -> c_int {
-    // Return success for now - packet size configuration can be added later
+/// Set the maximum packet size for a connected client.
+///
+/// # Safety
+///
+/// This function does not dereference raw pointers. `client_id` should be a
+/// handle returned by a connect function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eip_set_max_packet_size(client_id: c_int, size: c_int) -> c_int {
+    if size <= 0 {
+        return -1;
+    }
+
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return -1,
+    };
+    client.set_max_packet_size(size as u32);
     0
 }
 
-// Health checks
-#[no_mangle]
+/// Check client health.
+///
+/// # Safety
+///
+/// `is_healthy` must point to writable storage for one `c_int`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_check_health(client_id: c_int, is_healthy: *mut c_int) -> c_int {
     if is_healthy.is_null() {
         return -1;
     }
 
-    let clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
+    let client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+            unsafe {
+                *is_healthy = 0;
+            }
+            return -1;
+        }
     };
-    if clients.get(&client_id).is_some() {
-        unsafe {
-            *is_healthy = 1;
-        }
-        0
-    } else {
-        unsafe {
-            *is_healthy = 0;
-        }
-        -1
+
+    let is_ok = ffi_block_on!(client_id, client.check_health());
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    unsafe {
+        *is_healthy = if is_ok { 1 } else { 0 };
     }
+    0
 }
 
-#[no_mangle]
+/// Check client health, including an active native health probe.
+///
+/// # Safety
+///
+/// `is_healthy` must point to writable storage for one `c_int`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_check_health_detailed(
     client_id: c_int,
     is_healthy: *mut c_int,
 ) -> c_int {
-    // Use the same logic as basic health check for now
-    eip_check_health(client_id, is_healthy)
+    if is_healthy.is_null() {
+        return -1;
+    }
+
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+            unsafe {
+                *is_healthy = 0;
+            }
+            return -1;
+        }
+    };
+
+    let is_ok = ffi_block_on!(client_id, client.check_health_detailed()).unwrap_or_default();
+
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    unsafe {
+        *is_healthy = if is_ok { 1 } else { 0 };
+    }
+    0
 }
 
-// Batch operations implementation
-#[no_mangle]
+/// Return a diagnostics snapshot as an allocated JSON string.
+///
+/// # Safety
+///
+/// `result_ptr` must point to writable storage for one `*mut c_char`. On
+/// success the caller owns the returned string and must free it with
+/// `eip_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eip_get_diagnostics_json(
+    client_id: c_int,
+    detailed: c_int,
+    result_ptr: *mut *mut c_char,
+) -> c_int {
+    if result_ptr.is_null() {
+        return -1;
+    }
+
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return -1,
+    };
+
+    let snapshot = if detailed != 0 {
+        match ffi_block_on!(client_id, client.get_diagnostics_snapshot_detailed()) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return -1,
+        }
+    } else {
+        ffi_block_on!(client_id, client.get_diagnostics_snapshot())
+    };
+
+    let schema_cache = client.schema_cache_metrics();
+    let json = match diagnostics_snapshot_json(&snapshot, &schema_cache) {
+        Ok(json) => json,
+        Err(_) => return -1,
+    };
+
+    let Ok(owned) = to_c_string_owned(&json) else {
+        return -1;
+    };
+
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    unsafe {
+        *result_ptr = owned;
+    }
+    0
+}
+
+/// Invalidates all controller-schema-derived caches for a client.
+///
+/// Applications should pause writes, complete the controller edit/download,
+/// call this function, optionally rediscover and verify critical tags, and
+/// only then resume writes. Returns `0` on success and `-1` for an invalid
+/// client handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn eip_refresh_schema(client_id: c_int) -> c_int {
+    let client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "invalid client handle"),
+    };
+
+    let _generation = ffi_block_on!(client_id, client.refresh_schema());
+    clear_last_error(client_id);
+    0
+}
+
+/// Read multiple tags and write a JSON result into a caller buffer.
+///
+/// # Safety
+///
+/// `tag_names` must reference `tag_count` valid C string pointers and
+/// `results` must be writable for `results_capacity` bytes.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_read_tags_batch(
     client_id: c_int,
     tag_names: *mut *const c_char,
@@ -1726,34 +1629,34 @@ pub unsafe extern "C" fn eip_read_tags_batch(
     results_capacity: c_int,
 ) -> c_int {
     if tag_names.is_null() || results.is_null() || tag_count <= 0 || results_capacity <= 0 {
-        return -1;
+        return fail_with_last_error(client_id, "invalid batch-read arguments");
     }
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "client id not found"),
     };
 
     // Convert C strings to Rust strings
     let mut tag_name_strs = Vec::new();
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         for i in 0..tag_count {
             let tag_name_ptr = *tag_names.offset(i as isize);
             if tag_name_ptr.is_null() {
-                return -1;
+                return fail_with_last_error(client_id, "batch-read tag pointer is null");
             }
             let Ok(tag_name) = CStr::from_ptr(tag_name_ptr).to_str() else {
-                return -1;
+                return fail_with_last_error(client_id, "batch-read tag name is not valid UTF-8");
             };
             tag_name_strs.push(tag_name);
         }
     }
 
     // Execute batch read
-    let batch_results = RUNTIME.block_on(async { client.read_tags_batch(&tag_name_strs).await });
+    let batch_results = ffi_block_on!(client_id, async {
+        client.read_tags_batch(&tag_name_strs).await
+    });
 
     let results_data = match batch_results {
         Ok(results) => {
@@ -1777,20 +1680,28 @@ pub unsafe extern "C" fn eip_read_tags_batch(
 
             match serde_json::to_string(&response_items) {
                 Ok(json) => json,
-                Err(_) => return -1,
+                Err(e) => return fail_with_last_error(client_id, e.to_string()),
             }
         }
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
-    if write_output_buffer(results, results_capacity, &results_data).is_err() {
-        return -1;
-    }
-
-    0
+    write_output_buffer_or_last_error(
+        client_id,
+        results,
+        results_capacity,
+        &results_data,
+        "batch-read",
+    )
 }
 
-#[no_mangle]
+/// Write multiple tags from a JSON request and write a JSON result buffer.
+///
+/// # Safety
+///
+/// `tag_values` must point to a valid NUL-terminated UTF-8 JSON string and
+/// `results` must be writable for `results_capacity` bytes.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_write_tags_batch(
     client_id: c_int,
     tag_values: *const c_char,
@@ -1799,31 +1710,30 @@ pub unsafe extern "C" fn eip_write_tags_batch(
     results_capacity: c_int,
 ) -> c_int {
     if tag_values.is_null() || results.is_null() || tag_count <= 0 || results_capacity <= 0 {
-        return -1;
+        return fail_with_last_error(client_id, "invalid batch-write arguments");
     }
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "client id not found"),
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     let input_str = unsafe {
         match CStr::from_ptr(tag_values).to_str() {
             Ok(s) => s,
-            Err(_) => return -1,
+            Err(_) => {
+                return fail_with_last_error(client_id, "batch-write JSON is not valid UTF-8");
+            }
         }
     };
 
     let request_items: Vec<FfiWriteRequestItem> = match serde_json::from_str(input_str) {
         Ok(items) => items,
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
     if request_items.len() != tag_count as usize {
-        return -1;
+        return fail_with_last_error(client_id, "batch-write count does not match payload length");
     }
 
     let mut parse_errors: HashMap<String, String> = HashMap::new();
@@ -1844,7 +1754,7 @@ pub unsafe extern "C" fn eip_write_tags_batch(
             .map(|(name, value)| (name.as_str(), value.clone()))
             .collect();
 
-        match RUNTIME.block_on(client.write_tags_batch(&write_refs)) {
+        match ffi_block_on!(client_id, client.write_tags_batch(&write_refs)) {
             Ok(results_vec) => {
                 for (tag_name, result) in results_vec {
                     match result {
@@ -1899,17 +1809,25 @@ pub unsafe extern "C" fn eip_write_tags_batch(
 
     let results_data = match serde_json::to_string(&response_items) {
         Ok(json) => json,
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
-    if write_output_buffer(results, results_capacity, &results_data).is_err() {
-        return -1;
-    }
-
-    0
+    write_output_buffer_or_last_error(
+        client_id,
+        results,
+        results_capacity,
+        &results_data,
+        "batch-write",
+    )
 }
 
-#[no_mangle]
+/// Execute a mixed read/write batch from a JSON request.
+///
+/// # Safety
+///
+/// `operations` must point to a valid NUL-terminated UTF-8 JSON string and
+/// `results` must be writable for `results_capacity` bytes.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_execute_batch(
     client_id: c_int,
     operations: *const c_char,
@@ -1918,31 +1836,33 @@ pub unsafe extern "C" fn eip_execute_batch(
     results_capacity: c_int,
 ) -> c_int {
     if operations.is_null() || results.is_null() || operation_count <= 0 || results_capacity <= 0 {
-        return -1;
+        return fail_with_last_error(client_id, "invalid batch-execute arguments");
     }
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
+        Err(_) => return fail_with_last_error(client_id, "client id not found"),
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     let input_str = unsafe {
         match CStr::from_ptr(operations).to_str() {
             Ok(s) => s,
-            Err(_) => return -1,
+            Err(_) => {
+                return fail_with_last_error(client_id, "batch-execute JSON is not valid UTF-8");
+            }
         }
     };
 
     let request_items: Vec<FfiExecuteRequestItem> = match serde_json::from_str(input_str) {
         Ok(items) => items,
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
     if request_items.len() != operation_count as usize {
-        return -1;
+        return fail_with_last_error(
+            client_id,
+            "batch-execute count does not match payload length",
+        );
     }
 
     let original_batch_cfg = client.get_batch_config().clone();
@@ -1991,7 +1911,7 @@ pub unsafe extern "C" fn eip_execute_batch(
     let batch_exec_result = if valid_operations.is_empty() {
         Ok(Vec::new())
     } else {
-        RUNTIME.block_on(client.execute_batch(&valid_operations))
+        ffi_block_on!(client_id, client.execute_batch(&valid_operations))
     };
 
     // Restore caller's batch config to avoid side effects from this FFI call.
@@ -2017,12 +1937,15 @@ pub unsafe extern "C" fn eip_execute_batch(
 
             let results_data = match serde_json::to_string(&response_items) {
                 Ok(json) => json,
-                Err(_) => return -1,
+                Err(err) => return fail_with_last_error(client_id, err.to_string()),
             };
             if write_output_buffer(results, results_capacity, &results_data).is_err() {
-                return -1;
+                return fail_with_last_error(
+                    client_id,
+                    "batch-execute error output does not fit in caller buffer",
+                );
             }
-            return -1;
+            return fail_with_last_error(client_id, error_message);
         }
     };
 
@@ -2079,17 +2002,26 @@ pub unsafe extern "C" fn eip_execute_batch(
 
     let results_data = match serde_json::to_string(&response_items) {
         Ok(json) => json,
-        Err(_) => return -1,
+        Err(e) => return fail_with_last_error(client_id, e.to_string()),
     };
 
-    if write_output_buffer(results, results_capacity, &results_data).is_err() {
-        return -1;
-    }
-
-    0
+    write_output_buffer_or_last_error(
+        client_id,
+        results,
+        results_capacity,
+        &results_data,
+        "batch-execute",
+    )
 }
 
-#[no_mangle]
+/// Legacy batch-configuration placeholder.
+///
+/// # Safety
+///
+/// `_config` must be valid for the layout expected by the caller if this
+/// placeholder is ever implemented. The current implementation does not
+/// dereference it.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_configure_batch_operations(
     _client_id: c_int,
     _config: *const u8,
@@ -2097,13 +2029,25 @@ pub unsafe extern "C" fn eip_configure_batch_operations(
     -1 // Not implemented yet
 }
 
-#[no_mangle]
+/// Legacy batch-configuration query placeholder.
+///
+/// # Safety
+///
+/// `_config` must be writable for the layout expected by the caller if this
+/// placeholder is ever implemented. The current implementation does not
+/// dereference it.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_get_batch_config(_client_id: c_int, _config: *mut u8) -> c_int {
     -1 // Not implemented yet
 }
 
-// Enhanced UDT operations
-#[no_mangle]
+/// Read a UDT tag through the chunked UDT path into a JSON buffer.
+///
+/// # Safety
+///
+/// `tag_name` must point to a valid NUL-terminated UTF-8 string and `result`
+/// must be writable for `max_size` bytes.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_read_udt_chunked(
     client_id: c_int,
     tag_name: *const c_char,
@@ -2114,22 +2058,20 @@ pub unsafe extern "C" fn eip_read_udt_chunked(
         return -1;
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let Ok(tag_name_str) = unsafe { CStr::from_ptr(tag_name) }.to_str() else {
         return -1;
     };
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
         Err(_) => return -1,
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
 
-    let value = match RUNTIME.block_on(client.read_udt_chunked(tag_name_str)) {
+    let value = match ffi_block_on!(client_id, client.read_udt_chunked(tag_name_str)) {
         Ok(PlcValue::Udt(udt_data)) => udt_data,
-        Ok(_) => return -1,  // Wrong data type
-        Err(_) => return -1, // Error reading tag
+        Ok(_) => return -1,
+        Err(_) => return -1,
     };
 
     // Serialize UDT to JSON for C# consumption
@@ -2147,19 +2089,26 @@ pub unsafe extern "C" fn eip_read_udt_chunked(
         return -1; // JSON too long
     }
 
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast::<u8>(), bytes.len());
     }
     0
 }
 
-#[no_mangle]
+/// Read a UDT member by byte offset into a JSON buffer.
+///
+/// # Safety
+///
+/// `udt_name` and `data_type` must point to valid NUL-terminated UTF-8 strings
+/// and `result` must be writable for `max_size` bytes.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_read_udt_member_by_offset(
     client_id: c_int,
     udt_name: *const c_char,
     member_offset: c_int,
     member_size: c_int,
-    data_type: c_short,
+    _data_type: c_short,
     result: *mut c_char,
     max_size: c_int,
 ) -> c_int {
@@ -2169,164 +2118,144 @@ pub unsafe extern "C" fn eip_read_udt_member_by_offset(
         || member_offset < 0
         || member_size <= 0
     {
-        return -1;
+        return fail_with_last_error(client_id, "invalid UDT offset-read arguments");
     }
 
-    let Ok(udt_name_str) = unsafe { CStr::from_ptr(udt_name) }.to_str() else {
-        return -1;
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-
-    let value = match RUNTIME.block_on(client.read_udt_member_by_offset(
-        udt_name_str,
-        member_offset as usize,
-        member_size as usize,
-        data_type as u16,
-    )) {
-        Ok(value) => value,
-        Err(_) => return -1,
-    };
-
-    // Serialize value to JSON for C# consumption
-    let json_result = match serde_json::to_string(&value) {
-        Ok(json) => json,
-        Err(_) => return -1,
-    };
-
-    let Ok(c_string) = CString::new(json_result) else {
-        return -1;
-    };
-
-    let bytes = c_string.as_bytes_with_nul();
-    if bytes.len() > max_size as usize {
-        return -1; // JSON too long
-    }
-
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), result.cast::<u8>(), bytes.len());
-    }
-    0
+    fail_with_last_error(
+        client_id,
+        "Unsupported API `eip_read_udt_member_by_offset`: offset-based UDT member reads indexed the CIP envelope instead of the UDT payload; use eip_read_udt/eip_read_tag and parse UdtData or direct member tags instead; removal is planned for ABI v3",
+    )
 }
 
-#[no_mangle]
+/// Write a UDT member by byte offset from a string payload.
+///
+/// # Safety
+///
+/// `udt_name`, `data_type`, and `value` must point to valid NUL-terminated
+/// UTF-8 strings for the duration of the call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_write_udt_member_by_offset(
     client_id: c_int,
     udt_name: *const c_char,
     member_offset: c_int,
     member_size: c_int,
-    data_type: c_short,
+    _data_type: c_short,
     value: *const c_char,
     size: c_int,
 ) -> c_int {
     if udt_name.is_null() || value.is_null() || size <= 0 || member_offset < 0 || member_size <= 0 {
-        return -1;
+        return fail_with_last_error(client_id, "invalid UDT offset-write arguments");
     }
 
-    let Ok(udt_name_str) = unsafe { CStr::from_ptr(udt_name) }.to_str() else {
-        return -1;
-    };
-
-    let Ok(value_str) = unsafe { CStr::from_ptr(value) }.to_str() else {
-        return -1;
-    };
-
-    // Parse the value from JSON
-    let plc_value: PlcValue = match serde_json::from_str(value_str) {
-        Ok(value) => value,
-        Err(_) => return -1,
-    };
-
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
-        Err(_) => return -1,
-    };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
-
-    match RUNTIME.block_on(client.write_udt_member_by_offset(
-        udt_name_str,
-        member_offset as usize,
-        member_size as usize,
-        data_type as u16,
-        plc_value,
-    )) {
-        Ok(_) => 0,
-        Err(_) => -1,
-    }
+    fail_with_last_error(
+        client_id,
+        "Unsupported API `eip_write_udt_member_by_offset`: offset-based UDT member writes round-tripped CIP envelope bytes as tag data; use eip_write_udt, service-layer helpers, or direct member tags instead; removal is planned for ABI v3",
+    )
 }
 
 /// C struct for UDT member
 #[repr(C)]
 pub struct UdtMemberC {
+    /// Owned NUL-terminated member name.
     pub name: *mut c_char,
+    /// CIP member data type code.
     pub data_type: c_short,
+    /// Byte offset from the start of the structure.
     pub offset: c_int,
+    /// Encoded member size in bytes.
     pub size: c_int,
 }
 
 /// C struct for UDT definition result
 #[repr(C)]
 pub struct UdtDefinitionResult {
+    /// Whether discovery completed successfully.
     pub success: bool,
+    /// Owned error string, or null on success.
     pub error_message: *mut c_char,
+    /// Owned UDT type name.
     pub name: *mut c_char,
+    /// Owned array of `member_count` members.
     pub members: *mut UdtMemberC,
+    /// Number of elements in `members`.
     pub member_count: c_int,
 }
 
 /// C struct for tag attributes
 #[repr(C)]
 pub struct TagAttributesC {
+    /// Owned fully qualified tag name.
     pub name: *mut c_char,
+    /// Owned human-readable data type name.
     pub data_type_name: *mut c_char,
+    /// CIP tag data type code.
     pub data_type: c_short,
+    /// Encoded tag size in bytes.
     pub size: c_int,
+    /// UDT template instance id, or a negative sentinel when unknown.
     pub template_instance_id: c_int,
 }
 
 /// C struct for tag attributes result
 #[repr(C)]
 pub struct TagAttributesResult {
+    /// Whether the attribute request completed successfully.
     pub success: bool,
+    /// Owned error string, or null on success.
     pub error_message: *mut c_char,
+    /// Owned fully qualified tag name.
     pub name: *mut c_char,
+    /// Owned human-readable data type name.
     pub data_type_name: *mut c_char,
+    /// CIP tag data type code.
     pub data_type: c_short,
+    /// Encoded tag size in bytes.
     pub size: c_int,
+    /// UDT template instance id, or a negative sentinel when unknown.
     pub template_instance_id: c_int,
 }
 
 /// C struct for tag discovery result
 #[repr(C)]
 pub struct TagDiscoveryResult {
+    /// Whether discovery completed successfully.
     pub success: bool,
+    /// Owned error string, or null on success.
     pub error_message: *mut c_char,
+    /// Owned array of `tag_count` tag records.
     pub tags: *mut TagAttributesC,
+    /// Number of elements in `tags`.
     pub tag_count: c_int,
 }
 
 /// Free a C string allocated by this library
-#[no_mangle]
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer previously returned by this library through
+/// `CString::into_raw` and not already freed.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_free_string(ptr: *mut c_char) {
-    free_c_string(ptr);
+    // SAFETY: The pointer being freed was allocated by this library and ownership has returned to Rust.
+    unsafe { free_c_string(ptr) };
 }
 
 /// Free a UDT definition result allocated by `eip_get_udt_definition`
-#[no_mangle]
+///
+/// # Safety
+///
+/// `result_ptr` must be null or point to a result structure previously
+/// initialized by this library. Its owned pointer fields must not have already
+/// been freed.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_free_udt_definition(result_ptr: *mut UdtDefinitionResult) {
     if result_ptr.is_null() {
         return;
     }
 
+    // SAFETY: The output pointer was checked for null and the caller contract requires writable storage for this layout.
     let result = unsafe { &mut *result_ptr };
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         free_c_string(result.error_message);
         free_c_string(result.name);
@@ -2335,12 +2264,14 @@ pub unsafe extern "C" fn eip_free_udt_definition(result_ptr: *mut UdtDefinitionR
     if !result.members.is_null() {
         if result.member_count > 0 {
             for i in 0..result.member_count as usize {
+                // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
                 unsafe {
                     let member = result.members.add(i);
                     free_c_string((*member).name);
                 }
             }
         }
+        // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
         unsafe {
             libc::free(result.members as *mut c_void);
         }
@@ -2353,13 +2284,21 @@ pub unsafe extern "C" fn eip_free_udt_definition(result_ptr: *mut UdtDefinitionR
 }
 
 /// Free a tag attributes result allocated by `eip_get_tag_attributes`
-#[no_mangle]
+///
+/// # Safety
+///
+/// `result_ptr` must be null or point to a result structure previously
+/// initialized by this library. Its owned pointer fields must not have already
+/// been freed.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_free_tag_attributes_result(result_ptr: *mut TagAttributesResult) {
     if result_ptr.is_null() {
         return;
     }
 
+    // SAFETY: The output pointer was checked for null and the caller contract requires writable storage for this layout.
     let result = unsafe { &mut *result_ptr };
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         free_c_string(result.error_message);
         free_c_string(result.name);
@@ -2372,13 +2311,21 @@ pub unsafe extern "C" fn eip_free_tag_attributes_result(result_ptr: *mut TagAttr
 }
 
 /// Free a tag discovery result allocated by `eip_discover_tags_detailed`
-#[no_mangle]
+///
+/// # Safety
+///
+/// `result_ptr` must be null or point to a result structure previously
+/// initialized by this library. Its owned pointer fields must not have already
+/// been freed.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_free_tag_discovery_result(result_ptr: *mut TagDiscoveryResult) {
     if result_ptr.is_null() {
         return;
     }
 
+    // SAFETY: The output pointer was checked for null and the caller contract requires writable storage for this layout.
     let result = unsafe { &mut *result_ptr };
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
     unsafe {
         free_c_string(result.error_message);
     }
@@ -2386,6 +2333,7 @@ pub unsafe extern "C" fn eip_free_tag_discovery_result(result_ptr: *mut TagDisco
     if !result.tags.is_null() {
         if result.tag_count > 0 {
             for i in 0..result.tag_count as usize {
+                // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
                 unsafe {
                     let tag = result.tags.add(i);
                     free_c_string((*tag).name);
@@ -2393,6 +2341,7 @@ pub unsafe extern "C" fn eip_free_tag_discovery_result(result_ptr: *mut TagDisco
                 }
             }
         }
+        // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
         unsafe {
             libc::free(result.tags as *mut c_void);
         }
@@ -2403,30 +2352,26 @@ pub unsafe extern "C" fn eip_free_tag_discovery_result(result_ptr: *mut TagDisco
     result.tag_count = 0;
 }
 
-/// FFI function to get UDT definition from PLC
-///
-/// The caller must free the returned fields using `eip_free_udt_definition`.
-#[no_mangle]
-pub unsafe extern "C" fn eip_get_udt_definition(
-    client_ptr: *mut EipClient,
+unsafe fn eip_get_udt_definition_impl(
+    client: &mut EipClient,
+    client_id: c_int,
     udt_name: *const c_char,
     result_ptr: *mut UdtDefinitionResult,
 ) -> c_int {
-    if client_ptr.is_null() || udt_name.is_null() || result_ptr.is_null() {
+    if udt_name.is_null() || result_ptr.is_null() {
         return -1;
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let udt_name_cstr = unsafe { CStr::from_ptr(udt_name) };
     let udt_name_str = match udt_name_cstr.to_str() {
         Ok(s) => s,
         Err(_) => return -1,
     };
 
-    let client = unsafe { &mut *client_ptr };
-    let rt = RUNTIME.handle().clone();
-
-    match rt.block_on(client.get_udt_definition(udt_name_str)) {
+    match ffi_block_on!(client_id, client.get_udt_definition(udt_name_str)) {
         Ok(definition) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
             unsafe {
                 (*result_ptr).success = true;
                 (*result_ptr).error_message = std::ptr::null_mut();
@@ -2446,12 +2391,16 @@ pub unsafe extern "C" fn eip_get_udt_definition(
                     }
                 };
 
-                // Allocate memory for members
-                let members_ptr =
+                // Allocate memory for members. A zero-member UDT uses a null
+                // members pointer with member_count = 0.
+                let members_ptr = if definition.members.is_empty() {
+                    std::ptr::null_mut()
+                } else {
                     libc::malloc(std::mem::size_of::<UdtMemberC>() * definition.members.len())
-                        as *mut UdtMemberC;
+                        as *mut UdtMemberC
+                };
 
-                if members_ptr.is_null() {
+                if !definition.members.is_empty() && members_ptr.is_null() {
                     free_c_string(name_ptr);
                     (*result_ptr).success = false;
                     (*result_ptr).error_message =
@@ -2499,6 +2448,7 @@ pub unsafe extern "C" fn eip_get_udt_definition(
             0
         }
         Err(e) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
             unsafe {
                 (*result_ptr).success = false;
                 (*result_ptr).error_message =
@@ -2515,7 +2465,12 @@ pub unsafe extern "C" fn eip_get_udt_definition(
 /// FFI function to get UDT definition from PLC using client ID
 ///
 /// The caller must free the returned fields using `eip_free_udt_definition`.
-#[no_mangle]
+///
+/// # Safety
+///
+/// `udt_name` must point to a valid NUL-terminated UTF-8 string and
+/// `result_ptr` must point to writable storage for one `UdtDefinitionResult`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_get_udt_definition_by_id(
     client_id: c_int,
     udt_name: *const c_char,
@@ -2525,42 +2480,63 @@ pub unsafe extern "C" fn eip_get_udt_definition_by_id(
         return -1;
     }
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
         Err(_) => return -1,
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
 
-    let client_ptr = client as *mut EipClient;
-    eip_get_udt_definition(client_ptr, udt_name, result_ptr)
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    unsafe { eip_get_udt_definition_impl(&mut client, client_id, udt_name, result_ptr) }
 }
 
-/// FFI function to get tag attributes from PLC
+/// Legacy raw-`*mut EipClient` entry point, retained for Rust source
+/// compatibility with the 1.1.0 public API.
 ///
-/// The caller must free the returned fields using `eip_free_tag_attributes_result`.
-#[no_mangle]
-pub unsafe extern "C" fn eip_get_tag_attributes(
+/// This function is **not** exported into the C ABI symbol table — ABI v2
+/// removed the raw-pointer exports, and `#[no_mangle]` is deliberately absent.
+/// C, C#, and Python consumers must call [`eip_get_udt_definition_by_id`] with
+/// an integer handle. It survives only so the crate's Rust API stays
+/// SemVer-compatible; last-error state is recorded under the sentinel id `0`.
+///
+/// # Safety
+///
+/// - `client_ptr` must be a valid, uniquely-borrowable `*mut EipClient`.
+/// - `udt_name` must be a valid NUL-terminated C string pointer.
+/// - `result_ptr` must point to writable storage for one `UdtDefinitionResult`.
+pub unsafe extern "C" fn eip_get_udt_definition(
     client_ptr: *mut EipClient,
+    udt_name: *const c_char,
+    result_ptr: *mut UdtDefinitionResult,
+) -> c_int {
+    if client_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: client_ptr is non-null and, per the caller contract above, a valid exclusive EipClient pointer.
+    let client = unsafe { &mut *client_ptr };
+    // SAFETY: udt_name/result_ptr validity is the caller's contract; the helper re-checks both for null.
+    unsafe { eip_get_udt_definition_impl(client, 0, udt_name, result_ptr) }
+}
+
+unsafe fn eip_get_tag_attributes_impl(
+    client: &mut EipClient,
+    client_id: c_int,
     tag_name: *const c_char,
     result_ptr: *mut TagAttributesResult,
 ) -> c_int {
-    if client_ptr.is_null() || tag_name.is_null() || result_ptr.is_null() {
+    if tag_name.is_null() || result_ptr.is_null() {
         return -1;
     }
 
+    // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
     let tag_name_cstr = unsafe { CStr::from_ptr(tag_name) };
     let tag_name_str = match tag_name_cstr.to_str() {
         Ok(s) => s,
         Err(_) => return -1,
     };
 
-    let client = unsafe { &mut *client_ptr };
-    let rt = RUNTIME.handle().clone();
-
-    match rt.block_on(client.get_tag_attributes(tag_name_str)) {
+    match ffi_block_on!(client_id, client.get_tag_attributes(tag_name_str)) {
         Ok(attributes) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
             unsafe {
                 (*result_ptr).success = true;
                 (*result_ptr).error_message = std::ptr::null_mut();
@@ -2602,6 +2578,7 @@ pub unsafe extern "C" fn eip_get_tag_attributes(
             0
         }
         Err(e) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
             unsafe {
                 (*result_ptr).success = false;
                 (*result_ptr).error_message =
@@ -2620,7 +2597,12 @@ pub unsafe extern "C" fn eip_get_tag_attributes(
 /// FFI function to get tag attributes from PLC using client ID
 ///
 /// The caller must free the returned fields using `eip_free_tag_attributes_result`.
-#[no_mangle]
+///
+/// # Safety
+///
+/// `tag_name` must point to a valid NUL-terminated UTF-8 string and
+/// `result_ptr` must point to writable storage for one `TagAttributesResult`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_get_tag_attributes_by_id(
     client_id: c_int,
     tag_name: *const c_char,
@@ -2630,49 +2612,74 @@ pub unsafe extern "C" fn eip_get_tag_attributes_by_id(
         return -1;
     }
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
         Err(_) => return -1,
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
 
-    let client_ptr = client as *mut EipClient;
-    eip_get_tag_attributes(client_ptr, tag_name, result_ptr)
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    unsafe { eip_get_tag_attributes_impl(&mut client, client_id, tag_name, result_ptr) }
 }
 
-/// FFI function to discover tags with detailed attributes
+/// Legacy raw-`*mut EipClient` entry point, retained for Rust source
+/// compatibility with the 1.1.0 public API.
 ///
-/// The caller must free the returned fields using `eip_free_tag_discovery_result`.
-#[no_mangle]
-pub unsafe extern "C" fn eip_discover_tags_detailed(
+/// Not exported into the C ABI symbol table (ABI v2; `#[no_mangle]` deliberately
+/// absent). C/C#/Python consumers must call [`eip_get_tag_attributes_by_id`].
+/// Last-error state is recorded under the sentinel id `0`.
+///
+/// # Safety
+///
+/// - `client_ptr` must be a valid, uniquely-borrowable `*mut EipClient`.
+/// - `tag_name` must be a valid NUL-terminated C string pointer.
+/// - `result_ptr` must point to writable storage for one `TagAttributesResult`.
+pub unsafe extern "C" fn eip_get_tag_attributes(
     client_ptr: *mut EipClient,
+    tag_name: *const c_char,
+    result_ptr: *mut TagAttributesResult,
+) -> c_int {
+    if client_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: client_ptr is non-null and, per the caller contract above, a valid exclusive EipClient pointer.
+    let client = unsafe { &mut *client_ptr };
+    // SAFETY: tag_name/result_ptr validity is the caller's contract; the helper re-checks both for null.
+    unsafe { eip_get_tag_attributes_impl(client, 0, tag_name, result_ptr) }
+}
+
+unsafe fn eip_discover_tags_detailed_impl(
+    client: &mut EipClient,
+    client_id: c_int,
     result_ptr: *mut TagDiscoveryResult,
 ) -> c_int {
-    if client_ptr.is_null() || result_ptr.is_null() {
+    if result_ptr.is_null() {
         return -1;
     }
 
-    let client = unsafe { &mut *client_ptr };
-    let rt = RUNTIME.handle().clone();
-
-    match rt.block_on(client.discover_tags_detailed()) {
+    match ffi_block_on!(client_id, client.discover_tags_detailed()) {
         Ok(tags) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
             unsafe {
                 (*result_ptr).success = true;
                 (*result_ptr).error_message = std::ptr::null_mut();
                 (*result_ptr).tag_count = tags.len() as c_int;
 
-                // Allocate memory for tag attributes
-                let tags_ptr = libc::malloc(std::mem::size_of::<TagAttributesC>() * tags.len())
-                    as *mut TagAttributesC;
+                // Allocate memory for tag attributes. An empty discovery result
+                // uses a null tags pointer with tag_count = 0.
+                let tags_ptr = if tags.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    libc::malloc(std::mem::size_of::<TagAttributesC>() * tags.len())
+                        as *mut TagAttributesC
+                };
 
-                if tags_ptr.is_null() {
+                if !tags.is_empty() && tags_ptr.is_null() {
                     (*result_ptr).success = false;
                     (*result_ptr).error_message =
                         to_c_string_owned("Failed to allocate memory for tag attributes")
                             .unwrap_or(std::ptr::null_mut());
+                    (*result_ptr).tags = std::ptr::null_mut();
+                    (*result_ptr).tag_count = 0;
                     return -1;
                 }
 
@@ -2734,6 +2741,7 @@ pub unsafe extern "C" fn eip_discover_tags_detailed(
             0
         }
         Err(e) => {
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
             unsafe {
                 (*result_ptr).success = false;
                 (*result_ptr).error_message =
@@ -2749,7 +2757,11 @@ pub unsafe extern "C" fn eip_discover_tags_detailed(
 /// FFI function to discover tags with detailed attributes using client ID
 ///
 /// The caller must free the returned fields using `eip_free_tag_discovery_result`.
-#[no_mangle]
+///
+/// # Safety
+///
+/// `result_ptr` must point to writable storage for one `TagDiscoveryResult`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eip_discover_tags_detailed_by_id(
     client_id: c_int,
     result_ptr: *mut TagDiscoveryResult,
@@ -2758,14 +2770,142 @@ pub unsafe extern "C" fn eip_discover_tags_detailed_by_id(
         return -1;
     }
 
-    let mut clients = match lock_clients() {
-        Ok(guard) => guard,
+    let mut client = match get_client(client_id) {
+        Ok(client) => client,
         Err(_) => return -1,
     };
-    let Some(client) = clients.get_mut(&client_id) else {
-        return -1;
-    };
 
-    let client_ptr = client as *mut EipClient;
-    eip_discover_tags_detailed(client_ptr, result_ptr)
+    // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+    unsafe { eip_discover_tags_detailed_impl(&mut client, client_id, result_ptr) }
+}
+
+/// Legacy raw-`*mut EipClient` entry point, retained for Rust source
+/// compatibility with the 1.1.0 public API.
+///
+/// Not exported into the C ABI symbol table (ABI v2; `#[no_mangle]` deliberately
+/// absent). C/C#/Python consumers must call [`eip_discover_tags_detailed_by_id`].
+/// Last-error state is recorded under the sentinel id `0`.
+///
+/// # Safety
+///
+/// - `client_ptr` must be a valid, uniquely-borrowable `*mut EipClient`.
+/// - `result_ptr` must point to writable storage for one `TagDiscoveryResult`.
+pub unsafe extern "C" fn eip_discover_tags_detailed(
+    client_ptr: *mut EipClient,
+    result_ptr: *mut TagDiscoveryResult,
+) -> c_int {
+    if client_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: client_ptr is non-null and, per the caller contract above, a valid exclusive EipClient pointer.
+    let client = unsafe { &mut *client_ptr };
+    // SAFETY: result_ptr validity is the caller's contract; the helper re-checks it for null.
+    unsafe { eip_discover_tags_detailed_impl(client, 0, result_ptr) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    struct ForceRuntimeInitErrorGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ForceRuntimeInitErrorGuard {
+        fn enable() -> Self {
+            let guard = FORCE_RUNTIME_INIT_ERROR_TEST_LOCK
+                .lock()
+                .expect("runtime init test lock should not be poisoned");
+            FORCE_RUNTIME_INIT_ERROR.store(true, std::sync::atomic::Ordering::SeqCst);
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for ForceRuntimeInitErrorGuard {
+        fn drop(&mut self) {
+            FORCE_RUNTIME_INIT_ERROR.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn forced_runtime_init_error_returns_documented_code() {
+        let _guard = ForceRuntimeInitErrorGuard::enable();
+        let address = CString::new("127.0.0.1:44818").expect("test address should be valid");
+        // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+        let rc = unsafe { eip_connect(address.as_ptr()) };
+        // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+        let rc_again = unsafe { eip_connect(address.as_ptr()) };
+
+        assert_eq!(rc, EIP_ERROR_RUNTIME_INIT);
+        assert_eq!(rc_again, EIP_ERROR_RUNTIME_INIT);
+    }
+
+    #[test]
+    fn last_error_roundtrips_through_buffer() {
+        let client_id = -987; // arbitrary id unused by real clients
+        set_last_error(client_id, "boom: tag not found");
+
+        let mut buf = [0_i8; 64];
+        let written =
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+            unsafe { eip_get_last_error(client_id, buf.as_mut_ptr(), buf.len() as c_int) };
+        assert_eq!(written, "boom: tag not found".len() as c_int);
+
+        // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
+        let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .expect("utf-8");
+        assert_eq!(msg, "boom: tag not found");
+    }
+
+    #[test]
+    fn last_error_absent_writes_empty_string() {
+        let mut buf = [0x7f_i8; 8];
+        // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+        let written = unsafe { eip_get_last_error(-12_345, buf.as_mut_ptr(), buf.len() as c_int) };
+        assert_eq!(written, 0);
+        assert_eq!(buf[0], 0, "buffer should be an empty C string");
+    }
+
+    #[test]
+    fn last_error_overflow_returns_error() {
+        let client_id = -988;
+        set_last_error(
+            client_id,
+            "this message is definitely longer than the buffer",
+        );
+        let mut buf = [0_i8; 4];
+        // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+        let rc = unsafe { eip_get_last_error(client_id, buf.as_mut_ptr(), buf.len() as c_int) };
+        assert_eq!(rc, -1);
+    }
+
+    fn panic_probe(client_id: c_int) -> c_int {
+        let _: () = ffi_block_on!(client_id, async {
+            panic!("ffi test panic");
+        });
+        0
+    }
+
+    #[test]
+    fn ffi_block_on_converts_panic_to_last_error() {
+        let _guard = FORCE_RUNTIME_INIT_ERROR_TEST_LOCK
+            .lock()
+            .expect("runtime init test lock should not be poisoned");
+        let client_id = -321;
+        let rc = panic_probe(client_id);
+        assert_eq!(rc, -1);
+
+        let mut buf = [0_i8; 128];
+        let written =
+            // SAFETY: This raw-pointer operation is covered by the enclosing FFI function contract and preceding validation.
+            unsafe { eip_get_last_error(client_id, buf.as_mut_ptr(), buf.len() as c_int) };
+        assert!(written > 0);
+        // SAFETY: The pointer was checked for null where applicable and the FFI caller contract requires a valid NUL-terminated string.
+        let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .expect("utf-8");
+        assert!(msg.contains("internal panic: ffi test panic"));
+    }
 }

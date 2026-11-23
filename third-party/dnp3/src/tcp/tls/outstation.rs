@@ -216,9 +216,7 @@ impl TlsServerConfig {
         let connector = tokio_rustls::TlsAcceptor::from(self.config.clone());
         match connector.accept(socket).await {
             Err(err) => Err(format!("failed to establish TLS session: {err}")),
-            Ok(stream) => Ok(PhysLayer::Tls(
-                Box::new(tokio_rustls::TlsStream::from(stream)).into(),
-            )),
+            Ok(stream) => Ok(PhysLayer::tls(stream.into())),
         }
     }
 }

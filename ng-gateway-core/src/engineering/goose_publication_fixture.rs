@@ -1,23 +1,24 @@
 //! Real native conversion/preparation/session factory for coordinator source-publication tests.
 
+use super::service::EngineeringService;
 use crate::{
     collector::NGCollector,
     configuration::{
         ChannelOperationGates, ConfigurationCoordinator, ConfigurationCoordinatorParams,
     },
-    southward::{NGSouthwardManager, SouthwardDataBus},
+    southward::{bus::SouthwardDataBus, NGSouthwardManager},
 };
 use ng_driver_iec61850::{converter::Iec61850Converter, dispatch::IecConnector};
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_models::{
     domain::control::ControlCapacity,
-    settings::{Collector, ControlSettings, Southward},
+    settings::{Collector, ControlSettings, EngineeringSettings, Southward},
 };
 use ng_gateway_sdk::{
+    capability::Definition,
     engineering::Originals,
     error::DriverResult,
     southward::{
-        capability::Definition,
         model::{ActionModel, ChannelModel, DeviceModel, PointModel, SouthwardInitContext},
         preparation::{Context, Resources},
         supervised::SupervisedDriver,
@@ -50,7 +51,18 @@ impl DriverFactory for Factory {
     ) -> DriverResult<Option<Arc<dyn Resources>>> {
         IecConnector::prepare_configuration(context).await
     }
-    async fn create_driver(&self, context: SouthwardInitContext) -> DriverResult<Box<dyn Driver>> {
+    async fn create_driver(
+        &self,
+        context: SouthwardInitContext,
+    ) -> DriverResult<ng_gateway_runtime::allocation::Shared<dyn Driver>> {
+        let output_storage =
+            ng_gateway_runtime::allocation::PreparedShared::try_new(&context.allocation_budget)
+                .map_err(|error| {
+                    ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+                        "fixture driver output admission refused: {error}"
+                    ))
+                })?;
+
         let observer = context
             .observer_factory
             .create_southward(SouthwardObserverLabels {
@@ -69,7 +81,14 @@ impl DriverFactory for Factory {
             observer,
             Some(ingress),
         );
-        Ok(Box::new(SupervisedDriver::new(supervisor)))
+        Ok(output_storage
+            .initialize(SupervisedDriver::new(supervisor))
+            .map_err(|error| {
+                ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+                    "driver output initialization failed: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn ng_gateway_sdk::southward::Driver))
     }
     fn convert_runtime_channel(
         &self,
@@ -98,19 +117,21 @@ pub(super) struct Fixture {
 
 pub(super) async fn coordinator(
     db: sea_orm::DatabaseConnection,
-    originals: Arc<dyn Originals>,
+    engineering: Arc<EngineeringService>,
 ) -> Result<Fixture, Box<dyn Error>> {
-    db.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+    db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'native IEC fixture','iec61850',0,'0.0.0-boot',?,?,2,1,1,'/fixture/iec61850',?,'{}')",
         vec![ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),ng_gateway_sdk::sdk::SDK_VERSION.into(),"b".repeat(64).into()])).await?;
-    Fixture::attach(db, originals).await
+    Fixture::attach(db, engineering).await
 }
 
 impl Fixture {
     /// Match the application shutdown boundary: stop configuration jobs, then join actual channel sessions.
     pub(super) async fn shutdown(&self) -> Result<(), Box<dyn Error>> {
         self.coordinator.shutdown().await?;
-        self.manager.shutdown().await?;
+        self.manager
+            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await?;
         Ok(())
     }
     /// Verify readiness, independent packets, TAL expiry and retained sample identity in this installed channel.
@@ -222,7 +243,7 @@ impl Fixture {
     /// Recreate fresh runtime owners from the same durable source/driver catalog after confirmed stop.
     pub(super) async fn attach(
         db: sea_orm::DatabaseConnection,
-        originals: Arc<dyn Originals>,
+        engineering: Arc<EngineeringService>,
     ) -> Result<Self, Box<dyn Error>> {
         let driver = ng_gateway_models::entities::driver::Entity::find_by_id(1)
             .one(&db)
@@ -230,10 +251,21 @@ impl Fixture {
             .ok_or("native fixture driver")?;
         let identity =
             ng_gateway_models::domain::driver::DriverArtifactIdentity::try_from(&driver)?;
+        let allocation_budget =
+            ng_gateway_runtime::admission::ByteBudget::try_new(256 * 1024 * 1024)?;
         let registry = Arc::new(dashmap::DashMap::new());
         registry.insert(
             1,
-            crate::southward::loader::SouthwardRegistration::fixture(Arc::new(Factory), identity),
+            crate::southward::loader::SouthwardRegistration::fixture(
+                ng_gateway_runtime::allocation::Shared::try_new(&allocation_budget, || Factory)
+                    .map_err(|error| {
+                        ng_gateway_error::NGError::Error(format!(
+                            "fixture factory admission refused: {error}"
+                        ))
+                    })?
+                    .map(|value| value as &dyn ng_gateway_sdk::southward::DriverFactory),
+                identity,
+            ),
         );
         let metrics = Arc::new(NGMetricsHub::new()?);
         let settings = Arc::new(Southward::default());
@@ -242,7 +274,8 @@ impl Fixture {
             Arc::clone(&metrics),
             Arc::clone(&settings),
             Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            originals,
+            Arc::clone(&engineering) as Arc<dyn Originals>,
+            allocation_budget.clone(),
         )?);
         let collector = Arc::new(NGCollector::new(
             Collector::default(),
@@ -259,9 +292,12 @@ impl Fixture {
             bus: Arc::new(SouthwardDataBus::new()),
             gates: Arc::new(ChannelOperationGates::default()),
             settings,
+            engineering: Some(engineering),
+            publication_limits: (&EngineeringSettings::default()).into(),
             control_capacity: ControlCapacity::from(&ControlSettings::default()),
             host_runtime: tokio::runtime::Handle::current(),
-        });
+            original: allocation_budget.clone(),
+        })?;
         Ok(Self {
             coordinator,
             manager,

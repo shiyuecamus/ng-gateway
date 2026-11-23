@@ -6,15 +6,13 @@ use actix_web::{
     dev::{ServiceRequest, ServiceResponse},
     Error, HttpMessage, HttpResponse,
 };
-use futures::{
-    future::{ok, LocalBoxFuture, Ready},
-    FutureExt,
-};
+use futures_util::{future::LocalBoxFuture, FutureExt};
 use ng_gateway_models::{
     authentication::AuthenticatedPrincipal, rbac::AuthorizationContext, web::WebResponse,
 };
 use std::{
     cell::RefCell,
+    future::{ready, Ready},
     rc::Rc,
     sync::Arc,
     task::{Context, Poll},
@@ -39,9 +37,9 @@ where
     type Future = Ready<Result<Self::Transform, Self::InitError>>;
 
     fn new_transform(&self, service: S) -> Self::Future {
-        ok(AuthorizationMiddleware {
+        ready(Ok(AuthorizationMiddleware {
             service: Rc::new(RefCell::new(service)),
-        })
+        }))
     }
 }
 

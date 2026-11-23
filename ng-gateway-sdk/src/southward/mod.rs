@@ -1,4 +1,4 @@
-pub mod capability;
+use crate::capability;
 pub mod codec;
 pub mod concurrency;
 pub mod log;
@@ -27,6 +27,7 @@ use downcast_rs::{impl_downcast, DowncastSync};
 use model::{
     ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, PointModel, SouthwardInitContext,
 };
+use ng_gateway_runtime::allocation::Shared;
 use std::{fmt, fmt::Debug, sync::Arc};
 use tokio::sync::watch;
 use types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status};
@@ -65,29 +66,17 @@ macro_rules! ng_driver_factory {
             model_convert: $model_convert,
         }
 
-        impl __NgComponentDriverFactory {
-            /// Create a new factory instance.
-            ///
-            /// # Notes
-            /// This MUST be low-frequency and MUST NOT perform any I/O.
-            #[inline]
-            fn new() -> Self {
+        impl ::core::default::Default for __NgComponentDriverFactory {
+            fn default() -> Self {
                 Self {
                     model_convert: <$model_convert as ::core::default::Default>::default(),
                 }
             }
         }
 
-        impl ::core::default::Default for __NgComponentDriverFactory {
-            #[inline]
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
         #[::async_trait::async_trait]
         impl $crate::southward::DriverFactory for __NgComponentDriverFactory {
-            fn capabilities(&self)->&'static [$crate::southward::capability::Definition] {
+            fn capabilities(&self)->&'static [$crate::capability::Definition] {
                 <$component as $crate::supervision::protocol::Connector>::driver_capabilities()
             }
             fn preparation_bytes(&self, channel: &dyn $crate::southward::RuntimeChannel) -> $crate::error::DriverResult<usize> {
@@ -99,7 +88,9 @@ macro_rules! ng_driver_factory {
             async fn create_driver(
                 &self,
                 ctx: $crate::southward::model::SouthwardInitContext,
-            ) -> $crate::error::DriverResult<Box<dyn $crate::southward::Driver>> {
+            ) -> $crate::error::DriverResult<::ng_gateway_runtime::allocation::Shared<dyn $crate::southward::Driver>> {
+                let output = ::ng_gateway_runtime::allocation::PreparedShared::<$crate::southward::supervised::SupervisedDriver<$component>>::try_new(&ctx.allocation_budget)
+                    .map_err(|error| $crate::error::DriverError::ExecutionError(format!("driver output admission refused: {error}")))?;
                 // Compile-time contract checks (clear error messages for implementers).
                 fn __assert_handle_is_southward_handle<H: $crate::southward::supervised::SouthwardHandle>() {}
                 __assert_handle_is_southward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
@@ -134,7 +125,7 @@ macro_rules! ng_driver_factory {
                 // like `maxAttempts` would be ignored and drivers would retry forever.
                 let retry_policy = ctx.runtime_channel.connection_policy().backoff.clone();
 
-                // SAFETY: this future is polled on the driver's own NG_RUNTIME
+                // SAFETY: this future is polled on the driver's already-bound library runtime
                 // (the FFI wrapper guarantees the runtime hop), so the
                 // connector is free to use any tokio primitive during
                 // construction (`tokio::spawn`, `tokio::time`, `tokio::fs`,
@@ -158,7 +149,7 @@ macro_rules! ng_driver_factory {
                 );
 
                 let driver = $crate::southward::supervised::SupervisedDriver::new_with_concurrency_profile(supervisor, concurrency_profile);
-                Ok(Box::new(driver))
+                Ok(output.initialize(driver).map_err(|error| $crate::error::DriverError::ExecutionError(format!("driver output initialization failed: {error}")))?.map(|value| value as &dyn $crate::southward::Driver))
             }
 
             fn convert_runtime_channel(
@@ -219,25 +210,17 @@ macro_rules! ng_driver_factory {
             model_convert: $model_convert,
         }
 
-        impl __NgComponentDriverFactory {
-            #[inline]
-            fn new() -> Self {
+        impl ::core::default::Default for __NgComponentDriverFactory {
+            fn default() -> Self {
                 Self {
                     model_convert: <$model_convert as ::core::default::Default>::default(),
                 }
             }
         }
 
-        impl ::core::default::Default for __NgComponentDriverFactory {
-            #[inline]
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
         #[::async_trait::async_trait]
         impl $crate::southward::DriverFactory for __NgComponentDriverFactory {
-            fn capabilities(&self)->&'static [$crate::southward::capability::Definition] {
+            fn capabilities(&self)->&'static [$crate::capability::Definition] {
                 <$component as $crate::supervision::protocol::Connector>::driver_capabilities()
             }
             fn preparation_bytes(&self, channel: &dyn $crate::southward::RuntimeChannel) -> $crate::error::DriverResult<usize> {
@@ -249,7 +232,9 @@ macro_rules! ng_driver_factory {
             async fn create_driver(
                 &self,
                 ctx: $crate::southward::model::SouthwardInitContext,
-            ) -> $crate::error::DriverResult<Box<dyn $crate::southward::Driver>> {
+            ) -> $crate::error::DriverResult<::ng_gateway_runtime::allocation::Shared<dyn $crate::southward::Driver>> {
+                let output = ::ng_gateway_runtime::allocation::PreparedShared::<$crate::southward::supervised::SupervisedDriver<$component>>::try_new(&ctx.allocation_budget)
+                    .map_err(|error| $crate::error::DriverError::ExecutionError(format!("driver output admission refused: {error}")))?;
                 fn __assert_handle_is_southward_handle<H: $crate::southward::supervised::SouthwardHandle>() {}
                 __assert_handle_is_southward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
 
@@ -278,7 +263,7 @@ macro_rules! ng_driver_factory {
                 // IMPORTANT: honor per-channel retry policy from `ConnectionPolicy`.
                 let retry_policy = ctx.runtime_channel.connection_policy().backoff.clone();
 
-                // SAFETY: this future is polled on the driver's own NG_RUNTIME
+                // SAFETY: this future is polled on the driver's already-bound library runtime
                 // (the FFI wrapper guarantees the runtime hop).
                 let ingress = ::std::sync::Arc::clone(&ctx.ingress);
                 let connector = <$component as $crate::supervision::protocol::Connector>::new(ctx).await?;
@@ -299,7 +284,7 @@ macro_rules! ng_driver_factory {
                 );
 
                 let driver = $crate::southward::supervised::SupervisedDriver::new_with_concurrency_profile(supervisor, concurrency_profile);
-                Ok(Box::new(driver))
+                Ok(output.initialize(driver).map_err(|error| $crate::error::DriverError::ExecutionError(format!("driver output initialization failed: {error}")))?.map(|value| value as &dyn $crate::southward::Driver))
             }
 
             fn convert_runtime_channel(
@@ -424,7 +409,7 @@ macro_rules! ng_driver_factory {
         /// Register the host log sink (FFI callback) for this driver library.
         ///
         /// # Notes
-        /// The host MUST call this before `ng_driver_init_tracing` so the driver can start
+        /// The host MUST call this before `ng_driver_initialize_factory` so the driver can start
         /// flushing bridged logs immediately after initialization.
         #[no_mangle]
         pub extern "C" fn ng_driver_set_log_sink(sink: $crate::log::LogSink) {
@@ -445,38 +430,46 @@ macro_rules! ng_driver_factory {
         pub extern "C" fn ng_driver_get_max_level() -> u8 {
             $crate::southward::log::get_max_level()
         }
-        #[no_mangle]
-        pub extern "C" fn create_driver_factory() -> *mut dyn $crate::southward::DriverFactory {
-            // The runtime-aware wrapper needs to clone its `inner` factory
-            // into the spawned construction task, so we hold the inner as
-            // an `Arc` and pass that into the wrapper.
-            let inner: ::std::sync::Arc<dyn $crate::southward::DriverFactory> =
-                ::std::sync::Arc::new(<$factory as ::core::default::Default>::default());
-            let rt_handle = NG_RUNTIME.as_ref().map(|rt| rt.handle().clone());
-            let wrapper: Box<dyn $crate::southward::DriverFactory> =
-                Box::new($crate::ffi::runtime_aware::RuntimeAwareDriverFactory::new(inner, $cap, rt_handle));
-            Box::into_raw(wrapper)
-        }
-
+        /// One process-resident runtime is bound before any concrete factory storage.
         #[doc(hidden)]
-        pub static NG_RUNTIME: ::std::sync::LazyLock<Option<tokio::runtime::Runtime>> =
-            ::std::sync::LazyLock::new(|| $crate::ffi::util::build_runtime(concat!($driver_type, "-driver")));
+        pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
+            $crate::ffi::runtime::LibraryRuntime::new();
 
-        /// Initialize tracing for this driver library.
+        /// Initialize the runtime and concrete factory in the host's original domain.
         ///
-        /// This installs a lightweight subscriber + bridge layer that captures `tracing`
-        /// (and optionally `log`) records and flushes them to the host via `LogSink`.
-        ///
-        /// # Arguments
-        ///
-        /// * `debug` - When true, the initial max level is set to DEBUG; otherwise INFO.
+        /// # Safety
+        /// After exact SDK/build/export validation, `original` must point to a live
+        /// Bootstrap and `out` to an initialized empty Option<io::Result<Shared<dyn DriverFactory>>>.
+        /// Both peers must use this exact source/toolchain cohort. The result moves
+        /// into the caller's slot; no raw Box or replacement Arc control is created.
         #[no_mangle]
-        pub extern "C" fn ng_driver_init_tracing(debug: bool) {
-            let Some(rt) = NG_RUNTIME.as_ref() else {
-                return;
-            };
-            $crate::southward::log::init_driver_tracing(rt.handle().clone(), debug);
+        pub unsafe extern "C" fn ng_driver_initialize_factory(
+            original: *const ::core::ffi::c_void,
+            debug: bool,
+            out: *mut ::core::ffi::c_void,
+        ) {
+            // SAFETY: The verified host supplies this exact initialized stack slot.
+            let Some(output) = (unsafe {
+                (out as *mut Option<::std::io::Result<::ng_gateway_runtime::allocation::Shared<dyn $crate::southward::DriverFactory>>>).as_mut()
+            }) else { return; };
+            if output.is_some() { return; }
+            let result = (|| {
+                // SAFETY: The host retains its Bootstrap through this synchronous call.
+                let original = unsafe {
+                    (original as *const $crate::ffi::runtime::Bootstrap).as_ref()
+                }.ok_or(::std::io::ErrorKind::InvalidInput)?;
+                let binding = LIBRARY_RUNTIME.initialize(original, concat!($driver_type, "-driver"))?;
+                let handle = binding.handle().clone();
+                let factory = $crate::ffi::runtime_aware::RuntimeAwareDriverFactory::try_new::<$factory>(
+                    binding, $cap, <$factory as ::core::default::Default>::default,
+                )?;
+                // Logging begins only after runtime and concrete factory admission succeed.
+                $crate::southward::log::init_driver_tracing(handle, debug);
+                Ok(factory)
+            })();
+            *output = Some(result);
         }
+
     };
 }
 
@@ -525,11 +518,11 @@ pub enum RuntimeDelta {
 /// # Async runtime semantics
 ///
 /// `create_driver` is asynchronous. When the host loads a `cdylib` driver,
-/// the macro-generated entrypoint (`create_driver_factory`) wraps the
+/// the macro-generated entrypoint (`ng_driver_initialize_factory`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwareDriverFactory`], which:
 ///
 /// - spawns the inner construction future onto the driver's own
-///   `NG_RUNTIME` (so driver authors see driver tokio TLS for the entire
+///   library runtime (so driver authors see driver tokio TLS for the entire
 ///   duration of construction), and
 /// - guards the spawned [`tokio::task::JoinHandle`] with
 ///   [`tokio_util::task::AbortOnDropHandle`] so host-side cancellation
@@ -576,7 +569,7 @@ pub trait DriverFactory: DowncastSync + Send + Sync {
     ///
     /// Returns a driver that is "ready but not connected" (the supervision
     /// loop will start the data plane via [`Driver::start`]).
-    async fn create_driver(&self, ctx: SouthwardInitContext) -> DriverResult<Box<dyn Driver>>;
+    async fn create_driver(&self, ctx: SouthwardInitContext) -> DriverResult<Shared<dyn Driver>>;
 
     /// Convert a channel model to a runtime channel.
     fn convert_runtime_channel(

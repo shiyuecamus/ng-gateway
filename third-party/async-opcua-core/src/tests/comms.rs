@@ -5,7 +5,8 @@ use crate::comms::secure_channel::*;
 
 #[test]
 fn secure_channel_nonce_basic128rsa15() {
-    let mut sc = SecureChannel::new_no_certificate_store();
+    let mut sc =
+        SecureChannel::new_no_certificate_store(crate::comms::secure_channel::Role::Server);
     sc.set_security_mode(MessageSecurityMode::SignAndEncrypt);
     sc.set_security_policy(SecurityPolicy::Basic128Rsa15);
     // Nonce which is not 32 bytes long is an error
@@ -37,7 +38,8 @@ fn secure_channel_nonce_basic128rsa15() {
 
 #[test]
 fn secure_channel_nonce_basic256() {
-    let mut sc = SecureChannel::new_no_certificate_store();
+    let mut sc =
+        SecureChannel::new_no_certificate_store(crate::comms::secure_channel::Role::Server);
     sc.set_security_mode(MessageSecurityMode::SignAndEncrypt);
     sc.set_security_policy(SecurityPolicy::Basic256);
     // Nonce which is not 32 bytes long is an error
@@ -69,7 +71,8 @@ fn secure_channel_nonce_basic256() {
 #[test]
 fn secure_channel_nonce_none() {
     // When the security policy is none, you can set the nonce, but it doesn't care what length it is
-    let mut sc = SecureChannel::new_no_certificate_store();
+    let mut sc =
+        SecureChannel::new_no_certificate_store(crate::comms::secure_channel::Role::Server);
     sc.set_security_mode(MessageSecurityMode::None);
     sc.set_security_policy(SecurityPolicy::None);
     // Nonce which is 32 bytes long is good

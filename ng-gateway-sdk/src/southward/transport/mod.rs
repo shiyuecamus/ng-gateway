@@ -12,6 +12,7 @@
 pub mod ethernet;
 pub mod noop;
 pub mod stream;
+pub mod tcp;
 pub mod udp;
 
 use std::{

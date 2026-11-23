@@ -146,7 +146,9 @@ async fn test_modbus_tcp_actions() {
             Arc::clone(&device_arc),
             Arc::clone(&test_action) as Arc<dyn RuntimeAction>,
             params,
-            control_context::context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
+            control_context::Input::new()
+                .expect("standalone original control input")
+                .context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
         )
         .await
     {

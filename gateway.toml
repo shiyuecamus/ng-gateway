@@ -11,9 +11,7 @@ shutdown_timeout_ms = 60000
 # - NG__GENERAL__RUNTIME_DIR=/var/lib/ng-gateway
 runtime_dir = "."
 # ca cert path
-ca_cert_path = "ca.crt"
 # ca key path
-ca_key_path = "ca.key"
 
 # Southward communication configuration
 # Offline IEC engineering has separate job/model/output and durable-source budgets.
@@ -222,27 +220,19 @@ workers = 0
 [web.ui]
 # Enable/disable UI serving.
 enabled = true
-# Mode: embedded_zip | filesystem | disabled
+# Mode: embedded | filesystem; use ENABLED=false for headless operation
 #
 # - filesystem: serve from local directory (developer mode / Docker all-in-one)
-# - embedded_zip: serve from `ng-gateway-web/ui-dist.zip` compiled into the binary (Homebrew single-binary)
+# - embedded: serve the verified `ng-gateway-web/ui-dist` tree compiled into the binary (Homebrew single-binary)
 mode = "filesystem"
 # Filesystem root directory containing `index.html` and assets (Vite dist output).
-filesystem_root = "./ng-gateway-ui/apps/web-antd/dist"
+filesystem_root = "./ng-gateway-web/ui-dist"
 
-[web.ssl]
-# enabled
-enabled = true
-# port
+[web.tls]
+mode = "provided"
 port = 5679
-# type
-# auto: generate or load from ca_cert_path and ca_key_path
-# local: load from cert and key
-type = "auto"
-# cert path
-cert = "./certs/cert.pem"
-# key path
-key = "./certs/key.pem"
+certificate = "./certs/cert.pem"
+private_key = "./certs/key.pem"
 
 [web.cors]
 # Cros mode

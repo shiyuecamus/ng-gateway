@@ -15,30 +15,30 @@ use crate::{
     diagnostic_info::DiagnosticBits,
     encoding::{BinaryDecodable, BinaryEncodable, EncodingResult},
     extension_object::ExtensionObject,
-    node_id::NodeId,
+    session::SessionAuthenticationToken,
     string::UAString,
     Error,
 };
 
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-
 /// The `RequestHeader` contains information common to every request from a client to the server.
-#[derive(Debug, Clone, PartialEq, crate::UaNullable)]
+#[derive(Debug, Clone, PartialEq, ::opcua_macros::UaNullable)]
 #[cfg_attr(
     feature = "json",
     derive(opcua_macros::JsonEncodable, opcua_macros::JsonDecodable)
 )]
 #[cfg_attr(
     feature = "xml",
-    derive(crate::XmlEncodable, crate::XmlDecodable, crate::XmlType)
+    derive(
+        ::opcua_macros::XmlEncodable,
+        ::opcua_macros::XmlDecodable,
+        ::opcua_macros::XmlType
+    )
 )]
+#[opcua(types = crate)]
 pub struct RequestHeader {
     /// The secret Session identifier used to verify that the request is associated with
     /// the Session. The SessionAuthenticationToken type is defined in 7.31.
-    pub authentication_token: NodeId,
+    pub authentication_token: SessionAuthenticationToken,
     /// The time the Client sent the request. The parameter is only used for diagnostic and logging
     /// purposes in the server.
     pub timestamp: UtcTime,
@@ -110,7 +110,7 @@ pub struct RequestHeader {
 impl Default for RequestHeader {
     fn default() -> Self {
         Self {
-            authentication_token: NodeId::default(),
+            authentication_token: SessionAuthenticationToken::default(),
             timestamp: DateTime::default(),
             request_handle: 0,
             return_diagnostics: DiagnosticBits::empty(),
@@ -122,7 +122,7 @@ impl Default for RequestHeader {
 }
 
 impl BinaryEncodable for RequestHeader {
-    fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
+    fn byte_len(&self, ctx: &crate::Context<'_>) -> usize {
         let mut size: usize = 0;
         size += self.authentication_token.byte_len(ctx);
         size += self.timestamp.byte_len(ctx);
@@ -151,7 +151,7 @@ impl BinaryEncodable for RequestHeader {
 
 impl BinaryDecodable for RequestHeader {
     fn decode<S: Read + ?Sized>(stream: &mut S, ctx: &crate::Context<'_>) -> EncodingResult<Self> {
-        let authentication_token = NodeId::decode(stream, ctx)?;
+        let authentication_token = SessionAuthenticationToken::decode(stream, ctx)?;
         let timestamp = UtcTime::decode(stream, ctx)?;
         let request_handle = IntegerId::decode(stream, ctx)?;
         let (return_diagnostics, audit_entry_id, timeout_hint, additional_header) = (|| {
@@ -183,12 +183,12 @@ impl BinaryDecodable for RequestHeader {
 impl RequestHeader {
     /// Create a new request header.
     pub fn new(
-        authentication_token: &NodeId,
+        authentication_token: SessionAuthenticationToken,
         timestamp: &DateTime,
         request_handle: IntegerId,
     ) -> RequestHeader {
         RequestHeader {
-            authentication_token: authentication_token.clone(),
+            authentication_token,
             timestamp: *timestamp,
             request_handle,
             return_diagnostics: DiagnosticBits::empty(),
@@ -200,6 +200,38 @@ impl RequestHeader {
 
     /// Create a new dummy request header.
     pub fn dummy() -> RequestHeader {
-        RequestHeader::new(&NodeId::null(), &DateTime::now(), 1)
+        RequestHeader::new(SessionAuthenticationToken::default(), &DateTime::now(), 1)
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for RequestHeader {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            authentication_token: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.authentication_token,
+                scope,
+            )?,
+            timestamp: crate::admission::cloning::AdmittedClone::try_clone(&self.timestamp, scope)?,
+            request_handle: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.request_handle,
+                scope,
+            )?,
+            return_diagnostics: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.return_diagnostics,
+                scope,
+            )?,
+            audit_entry_id: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.audit_entry_id,
+                scope,
+            )?,
+            timeout_hint: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.timeout_hint,
+                scope,
+            )?,
+            additional_header: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.additional_header,
+                scope,
+            )?,
+        })
     }
 }

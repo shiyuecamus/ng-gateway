@@ -2,7 +2,9 @@ use super::pk_auto;
 use super::{menu::Menu, role::Role, user::User};
 use crate::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{NewMenuWithId, NewRelation, NewRoleWithId, NewUserWithId},
+    domain::{
+        menu::NewMenuWithId, relation::NewRelation, role::NewRoleWithId, user::NewUserWithId,
+    },
     enums::{common::EntityType, relation::RelationType},
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,

@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.45
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewDescription {
-    pub view_id: opcua::types::node_id::NodeId,
-    pub timestamp: opcua::types::data_types::UtcTime,
+    pub view_id: crate::node_id::NodeId,
+    pub timestamp: crate::data_types::UtcTime,
     pub view_version: u32,
 }
-impl opcua::types::MessageInfo for ViewDescription {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ViewDescription_Encoding_DefaultBinary
+impl crate::MessageInfo for ViewDescription {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ViewDescriptionEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ViewDescription_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ViewDescriptionEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ViewDescription_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ViewDescriptionEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ViewDescription
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ViewDescription
     }
 }

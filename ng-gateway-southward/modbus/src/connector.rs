@@ -16,8 +16,9 @@ use ng_gateway_sdk::{
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
         transport::{
-            connect_serial_metered, connect_tcp_metered_with_timeout, SerialConnectConfig,
-            SouthwardTransportMeter,
+            connect_serial_metered,
+            tcp::{Connector as TcpConnector, Endpoint},
+            SerialConnectConfig, SouthwardTransportMeter,
         },
     },
     supervision::{
@@ -26,7 +27,6 @@ use ng_gateway_sdk::{
     },
 };
 use std::{
-    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -37,6 +37,7 @@ use tokio_serial::{ClearBuffer, SerialPort};
 pub struct ModbusConnector {
     channel: Arc<ModbusChannel>,
     transport_meter: Arc<dyn SouthwardTransportMeter>,
+    tcp: Arc<TcpConnector>,
     handle: Arc<ModbusHandle>,
 }
 
@@ -57,42 +58,13 @@ impl ModbusConnector {
                             "Modbus connect timeout overflows monotonic time".into(),
                         )
                     })?;
-                let addresses = if let Ok(address) = host.parse::<IpAddr>() {
-                    vec![SocketAddr::new(address, *port)]
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = ctx.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                        _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
-                        addresses = tokio::net::lookup_host((host.as_str(), *port)) => addresses.map_err(|error| DriverError::SessionError(format!("Modbus TCP address resolution: {error}")))?.take(16).collect::<Vec<_>>(),
-                    }
-                };
-                let mut connected = None;
-                let mut failure = None;
-                for address in addresses {
-                    let remaining = deadline
-                        .checked_duration_since(Instant::now())
-                        .filter(|duration| !duration.is_zero())
-                        .ok_or(DriverError::Timeout(Duration::ZERO))?;
-                    let stream = tokio::select! {
-                        biased;
-                        _ = ctx.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                        _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
-                        stream = connect_tcp_metered_with_timeout(address, Arc::clone(&self.transport_meter), remaining.as_millis().max(1) as u64) => stream,
-                    };
-                    match stream {
-                        Ok(stream) => {
-                            connected = Some(stream);
-                            break;
-                        }
-                        Err(error) => failure = Some(error),
-                    }
-                }
-                let stream = connected.ok_or_else(|| {
-                    DriverError::SessionError(format!(
-                        "Modbus TCP has no connected endpoint: {failure:?}"
-                    ))
-                })?;
+                let endpoint =
+                    Endpoint::try_from((host.as_str(), *port)).map_err(DriverError::from)?;
+                let stream = self
+                    .tcp
+                    .connect(endpoint, deadline, &ctx.cancel)
+                    .await
+                    .map_err(DriverError::from)?;
                 Ok(Arc::new(Connection::tcp(
                     stream,
                     ctx.cancel.clone(),
@@ -177,9 +149,14 @@ impl Connector for ModbusConnector {
             ));
         }
         let handle = Arc::new(ModbusHandle::new(Arc::clone(&channel)));
+        let tcp = Arc::new(TcpConnector::new(
+            ctx.allocation_budget.clone(),
+            Arc::clone(&ctx.transport_meter),
+        ));
         Ok(Self {
             channel,
             transport_meter: ctx.transport_meter,
+            tcp,
             handle,
         })
     }
@@ -197,6 +174,10 @@ impl Connector for ModbusConnector {
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
         let connection = self.connect_owner(&ctx, &self.channel.config).await?;
         Ok(ModbusSession::new(Arc::clone(&self.handle), connection))
+    }
+
+    async fn shutdown(&self) -> DriverResult<()> {
+        self.tcp.shutdown().await.map_err(DriverError::from)
     }
 
     fn classify_error(

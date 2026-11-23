@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.75"
 name = "dnp3"
-version = "1.7.0-RC1"
+version = "1.7.0"
 authors = ["Step Function I/O LLC <info@stepfunc.io>"]
 build = false
 exclude = ["codegen"]
@@ -54,6 +54,7 @@ tls-aws-lc = [
     "sfio-rustls-config/crypto-aws-lc",
     "tokio-rustls",
 ]
+unstable = []
 
 [lib]
 name = "dnp3"
@@ -73,6 +74,7 @@ default-features = false
 
 [dependencies.sfio-rustls-config]
 version = "0.4.0"
+path = "../sfio-rustls-config"
 optional = true
 
 [dependencies.tokio]
@@ -95,7 +97,7 @@ optional = true
 default-features = false
 
 [dependencies.tokio-serial]
-version = "=5.4.5"
+version = "=5.5.0"
 optional = true
 default-features = false
 
@@ -134,3 +136,6 @@ priority = -1
 [dependencies.tokio-util]
 version = "0.7"
 features = ["rt"]
+
+[patch.crates-io]
+pkcs5 = { path = "../pkcs5" }

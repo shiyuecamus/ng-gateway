@@ -13,7 +13,7 @@
 publish = false
 edition = "2021"
 name = "async-opcua-core-namespace"
-version = "0.18.0"
+version = "0.19.0"
 authors = [
     "Adam Lock <locka99@gmail.com>",
     "Einar Omang <einar@omang.com>",
@@ -45,7 +45,10 @@ name = "opcua_core_namespace"
 path = "src/lib.rs"
 
 [dependencies.async-opcua-nodes]
-version = "0.18.0"
+version = "0.19.0"
 
 [dependencies.async-opcua-types]
-version = "0.18.0"
+version = "0.19.0"
+
+[dependencies.async-opcua-macros]
+version = "=0.19.0"

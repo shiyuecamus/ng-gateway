@@ -1,5 +1,6 @@
 //! Shared authentication and authorization authority for HTTP, streams and controls.
 
+use crate::web::input::RequestInput;
 use crate::{
     domain::auth::{Claims, LoginRequest, LoginResponse},
     enums::common::{EntityType, Operation},
@@ -52,7 +53,8 @@ pub struct AuthenticatedPrincipal {
 #[derive(Debug)]
 pub struct AuthenticatedSessionLease {
     pub principal: AuthenticatedPrincipal,
-    pub cancellation: CancellationToken,
+    /// Original process-domain authority retained by every live session consumer.
+    pub cancellation: ng_gateway_runtime::cancellation::Authority,
 }
 
 /// A registered control retains user authority, independently of login session lifetime.
@@ -66,6 +68,25 @@ pub struct ControlAuthorizationLease {
     pub permission: Permission,
     /// Revokes future native sends; previously submitted effects remain evidence.
     pub cancellation: CancellationToken,
+    // The same execution reservation survives as long as this authority is retained.
+    _execution: Box<dyn std::fmt::Debug + Send + Sync>,
+}
+
+impl ControlAuthorizationLease {
+    /// Retain the already admitted execution while creating its credential lease.
+    pub fn new(
+        principal: &AuthenticatedPrincipal,
+        permission: Permission,
+        execution: Box<dyn std::fmt::Debug + Send + Sync>,
+    ) -> Self {
+        Self {
+            user_id: principal.user_id,
+            credential_generation: principal.credential_generation,
+            permission,
+            cancellation: CancellationToken::new(),
+            _execution: execution,
+        }
+    }
 }
 
 /// The session is required until the operation's first durable registration.
@@ -174,7 +195,10 @@ impl IdentityMutation {
 #[async_trait]
 pub trait AuthenticationAuthority: Send + Sync {
     /// Validate bounded credentials and persist an idempotent login before minting a token.
-    async fn login(&self, request: LoginRequest) -> Result<LoginResponse, AuthError>;
+    async fn login(
+        &self,
+        request: RequestInput<LoginRequest>,
+    ) -> RequestInput<Result<LoginResponse, AuthError>>;
     /// Validate signature and the matching persisted active session.
     async fn authenticate(&self, token: &str) -> Result<AuthenticatedPrincipal, AuthError>;
     /// Revoke an ordinary session without retracting already registered control intent.
@@ -183,15 +207,14 @@ pub trait AuthenticationAuthority: Send + Sync {
     async fn change_password(
         &self,
         principal: &AuthenticatedPrincipal,
-        old_password: String,
-        new_password: String,
-    ) -> Result<(), AuthError>;
+        passwords: RequestInput<(String, String)>,
+    ) -> RequestInput<Result<(), AuthError>>;
     /// Commit a permission/identity change and complete live revocation despite caller cancellation.
     async fn mutate(
         &self,
         principal: &AuthenticatedPrincipal,
-        mutation: IdentityMutation,
-    ) -> Result<(), AuthError>;
+        mutation: RequestInput<IdentityMutation>,
+    ) -> RequestInput<Result<(), AuthError>>;
     /// Evaluate current enabled membership using immutable user identity.
     async fn authorize(
         &self,
@@ -204,11 +227,12 @@ pub trait AuthenticationAuthority: Send + Sync {
         &self,
         principal: &AuthenticatedPrincipal,
     ) -> Result<Arc<AuthenticatedSessionLease>, AuthError>;
-    /// Register a control permission independently from session logout and expiry.
+    /// Retain the original execution reservation and register its control permission independently of the session.
     async fn control_lease(
         &self,
         principal: &AuthenticatedPrincipal,
         permission: Permission,
+        execution: Box<dyn std::fmt::Debug + Send + Sync>,
     ) -> Result<Arc<ControlAuthorizationLease>, AuthError>;
     /// Re-evaluate a registered control before a transactional native-stage grant.
     async fn dispatch_authorization(

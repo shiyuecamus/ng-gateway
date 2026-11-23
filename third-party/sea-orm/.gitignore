@@ -1,0 +1,12 @@
+target
+firedbg
+Cargo.lock
+*.sublime*
+.vscode
+.idea/*
+*/.idea/*
+.env.local
+.DS_Store
+.codex
+.claude
+!/Cargo.lock

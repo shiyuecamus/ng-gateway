@@ -6,12 +6,12 @@
 
 use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
-    AttributeId, AttributesMask, DataEncoding, DataValue, ObjectAttributes, ObjectTypeId,
-    StatusCode, TimestampsToReturn, Variant,
+    admission::{DecodeScope, Decoded},
+    EncodingResult, Error,
 };
-use tracing::error;
-
-use crate::FromAttributesError;
+use opcua_types::{
+    AttributeId, DataEncoding, DataValue, ObjectTypeId, StatusCode, TimestampsToReturn, Variant,
+};
 
 use super::{base::Base, node::Node, node::NodeBase, EventNotifier};
 
@@ -22,58 +22,84 @@ node_builder_impl_property_of!(ObjectBuilder);
 impl ObjectBuilder {
     /// Get whether this is building an object with `FolderType` as the
     /// type definition.
-    pub fn is_folder(self) -> Self {
-        self.has_type_definition(ObjectTypeId::FolderType)
+    pub fn is_folder(self) -> EncodingResult<Self> {
+        self.has_type_definition(&NodeId::from(ObjectTypeId::FolderType))
     }
 
-    /// Set the event notifier of the object.
-    pub fn event_notifier(mut self, event_notifier: EventNotifier) -> Self {
-        self.node.set_event_notifier(event_notifier);
+    /// Set the fixed-size event notifier flags.
+    pub fn event_notifier(mut self, value: EventNotifier) -> Self {
+        self.node.set_event_notifier(value);
         self
     }
-
-    /// Set the write mask of the object.
-    pub fn write_mask(mut self, write_mask: WriteMask) -> Self {
-        self.node.set_write_mask(write_mask);
+    /// Set the fixed-size write mask.
+    pub fn write_mask(mut self, value: WriteMask) -> Self {
+        self.node.set_write_mask(value);
         self
     }
-
-    /// Add a `HasTypeDefinition` reference to the given object type.
-    pub fn has_type_definition(self, type_id: impl Into<NodeId>) -> Self {
+    /// Stage a HasTypeDefinition relationship.
+    pub fn has_type_definition(self, target: &NodeId) -> EncodingResult<Self> {
         self.reference(
-            type_id,
+            target,
             ReferenceTypeId::HasTypeDefinition,
             ReferenceDirection::Forward,
         )
     }
-
-    /// Add a `HasEventSource` reference to the given node.
-    pub fn has_event_source(self, source_id: impl Into<NodeId>) -> Self {
+    /// Stage a HasEventSource relationship.
+    pub fn has_event_source(self, target: &NodeId) -> EncodingResult<Self> {
         self.reference(
-            source_id,
+            target,
             ReferenceTypeId::HasEventSource,
             ReferenceDirection::Forward,
         )
     }
 }
 
-/// An `Object` is a type of node within the `AddressSpace`.
+/// A concrete Object retains guarded common properties and fixed-size class state.
 #[derive(Debug)]
 pub struct Object {
     pub(super) base: Base,
     pub(super) event_notifier: EventNotifier,
 }
 
-impl Default for Object {
-    fn default() -> Self {
-        Self {
-            base: Base::new(NodeClass::Object, &NodeId::null(), "", ""),
-            event_notifier: EventNotifier::empty(),
+node_base_impl!(Object);
+
+impl Object {
+    /// Validate the concrete class before it can become an admitted node.
+    pub fn new(base: Base, event_notifier: EventNotifier) -> EncodingResult<Self> {
+        if base.node_class() != NodeClass::Object {
+            return Err(Error::new(
+                StatusCode::BadNodeClassInvalid,
+                "Common properties have a different concrete node class",
+            ));
         }
+        Ok(Self {
+            base,
+            event_notifier,
+        })
+    }
+
+    /// Check the complete node before publication.
+    pub fn is_valid(&self) -> bool {
+        self.base.is_valid() && self.base.node_class() == NodeClass::Object
+    }
+
+    /// Read the fixed-size event notifier property.
+    pub fn event_notifier(&self) -> EventNotifier {
+        self.event_notifier
+    }
+
+    /// Update the fixed-size event notifier property.
+    pub fn set_event_notifier(&mut self, value: EventNotifier) {
+        self.event_notifier = value;
     }
 }
 
-node_base_impl!(Object);
+impl TryFrom<Base> for Object {
+    type Error = Error;
+    fn try_from(base: Base) -> EncodingResult<Self> {
+        Self::new(base, EventNotifier::empty())
+    }
+}
 
 impl Node for Object {
     fn get_attribute_max_age(
@@ -83,9 +109,14 @@ impl Node for Object {
         index_range: &NumericRange,
         data_encoding: &DataEncoding,
         max_age: f64,
-    ) -> Option<DataValue> {
+    ) -> EncodingResult<Option<Decoded<DataValue>>> {
         match attribute_id {
-            AttributeId::EventNotifier => Some(self.event_notifier().bits().into()),
+            AttributeId::EventNotifier => {
+                let value: Decoded<Variant> = DecodeScope::new(self.allocation_budget())
+                    .finish(self.event_notifier.bits())
+                    .into();
+                Ok(Some(value.into()))
+            }
             _ => self.base.get_attribute_max_age(
                 timestamps_to_return,
                 attribute_id,
@@ -99,91 +130,16 @@ impl Node for Object {
     fn set_attribute(
         &mut self,
         attribute_id: AttributeId,
-        value: Variant,
+        value: &Variant,
     ) -> Result<(), StatusCode> {
-        match attribute_id {
-            AttributeId::EventNotifier => {
-                if let Variant::Byte(v) = value {
-                    self.set_event_notifier(EventNotifier::from_bits_truncate(v));
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+        match (attribute_id, value) {
+            (AttributeId::EventNotifier, Variant::Byte(value)) => {
+                self.event_notifier =
+                    EventNotifier::from_bits(*value).ok_or(StatusCode::BadOutOfRange)?;
+                Ok(())
             }
+            (AttributeId::EventNotifier, _) => Err(StatusCode::BadTypeMismatch),
             _ => self.base.set_attribute(attribute_id, value),
         }
-    }
-}
-
-impl Object {
-    /// Create a new object.
-    pub fn new(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        display_name: impl Into<LocalizedText>,
-        event_notifier: EventNotifier,
-    ) -> Object {
-        Object {
-            base: Base::new(NodeClass::Object, node_id, browse_name, display_name),
-            event_notifier,
-        }
-    }
-
-    /// Create a new object with all attributes, may change if
-    /// new attributes are added to the OPC-UA standard.
-    pub fn new_full(base: Base, event_notifier: EventNotifier) -> Self {
-        Self {
-            base,
-            event_notifier,
-        }
-    }
-
-    /// Create a new object from [ObjectAttributes].
-    pub fn from_attributes(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        attributes: ObjectAttributes,
-    ) -> Result<Self, FromAttributesError> {
-        let mandatory_attributes = AttributesMask::DISPLAY_NAME | AttributesMask::EVENT_NOTIFIER;
-
-        let mask = AttributesMask::from_bits(attributes.specified_attributes)
-            .ok_or(FromAttributesError::InvalidMask)?;
-        if mask.contains(mandatory_attributes) {
-            let event_notifier = EventNotifier::from_bits_truncate(attributes.event_notifier);
-            let mut node = Self::new(
-                node_id,
-                browse_name,
-                attributes.display_name,
-                event_notifier,
-            );
-            if mask.contains(AttributesMask::DESCRIPTION) {
-                node.set_description(attributes.description);
-            }
-            if mask.contains(AttributesMask::WRITE_MASK) {
-                node.set_write_mask(WriteMask::from_bits_truncate(attributes.write_mask));
-            }
-            if mask.contains(AttributesMask::USER_WRITE_MASK) {
-                node.set_user_write_mask(WriteMask::from_bits_truncate(attributes.user_write_mask));
-            }
-            Ok(node)
-        } else {
-            error!("Object cannot be created from attributes - missing mandatory values");
-            Err(FromAttributesError::MissingMandatoryValues)
-        }
-    }
-
-    /// Get whether this object is valid.
-    pub fn is_valid(&self) -> bool {
-        self.base.is_valid()
-    }
-
-    /// Get the event notifier status of this object.
-    pub fn event_notifier(&self) -> EventNotifier {
-        self.event_notifier
-    }
-
-    /// Set the event notifier status of this object.
-    pub fn set_event_notifier(&mut self, event_notifier: EventNotifier) {
-        self.event_notifier = event_notifier;
     }
 }

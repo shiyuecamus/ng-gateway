@@ -10,7 +10,7 @@
 //! Binary assets are stored as BLOBs to simplify deployment and avoid filesystem coupling.
 
 use crate::{
-    entities::branding::{ActiveModel, Entity as BrandingEntity, Model as BrandingModel},
+    entities::branding::{ActiveModel, Entity as BrandingEntity},
     initializer::SeedableTrait,
 };
 use chrono::{DateTime, Utc};
@@ -22,30 +22,18 @@ use validator::Validate;
 ///
 /// This is used by the frontend during bootstrap and by the login page
 /// to render title/logo/favicon before the user is authenticated.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// It borrows metadata through synchronous serialization; binary assets are queried separately.
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BrandingPublicConfig {
+pub struct BrandingPublicConfig<'a> {
     /// Application title to be used for document title.
-    pub title: String,
+    pub title: &'a str,
     /// Absolute (or root-relative) URL to fetch the current logo.
-    pub logo_url: String,
+    pub logo_url: &'a str,
     /// Absolute (or root-relative) URL to fetch the current favicon.
-    pub favicon_url: String,
+    pub favicon_url: &'a str,
     /// Updated timestamp used for cache busting and ETag generation.
     pub updated_at: Option<DateTime<Utc>>,
-}
-
-impl BrandingPublicConfig {
-    /// Convert DB model to a public payload.
-    #[inline]
-    pub fn from_model(model: &BrandingModel, logo_url: String, favicon_url: String) -> Self {
-        Self {
-            title: model.app_title.clone(),
-            logo_url,
-            favicon_url,
-            updated_at: model.updated_at,
-        }
-    }
 }
 
 /// Update payload for changing the application title.
@@ -82,7 +70,7 @@ impl SeedableTrait for NewBrandingWithId {
     type Entity = BrandingEntity;
 
     #[inline]
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+        Ok(self.clone().into_active_model())
     }
 }

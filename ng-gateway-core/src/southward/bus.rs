@@ -44,7 +44,7 @@ impl SouthwardDataBus {
 
     pub(crate) fn next_configuration_epoch(&self) -> Result<u64, IngressError> {
         self.next_configuration
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 value.checked_add(1)
             })
             .map(|previous| previous + 1)

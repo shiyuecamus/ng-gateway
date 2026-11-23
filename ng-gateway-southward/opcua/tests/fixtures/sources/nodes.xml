@@ -1,0 +1,10 @@
+<UANodeSet xmlns="http://opcfoundation.org/UA/2011/03/UANodeSet.xsd" xmlns:uax="http://opcfoundation.org/UA/2008/02/Types.xsd"><NamespaceUris><Uri>urn:ng-gateway:generated-nodeset</Uri></NamespaceUris><Models><Model ModelUri="urn:ng-gateway:generated-nodeset"/></Models>
+      <UAObject NodeId="ns=1;i=1" BrowseName="1:Data"><DisplayName>literal opcua_types::UAString</DisplayName></UAObject>
+      <UAObjectType NodeId="ns=1;i=2" BrowseName="1:ObjectType"><DisplayName>ObjectType</DisplayName></UAObjectType>
+      <UAReferenceType NodeId="ns=1;i=3" BrowseName="1:ReferenceType"><DisplayName>ReferenceType</DisplayName><InverseName>Inverse</InverseName></UAReferenceType>
+      <UADataType NodeId="ns=1;i=4" BrowseName="1:DataType" IsAbstract="true"><DisplayName>DataType</DisplayName></UADataType>
+      <UAMethod NodeId="ns=1;i=5" BrowseName="1:Invoke" Executable="true" UserExecutable="true"><DisplayName>Invoke</DisplayName></UAMethod>
+      <UAView NodeId="ns=1;i=6" BrowseName="1:View" EventNotifier="0"><DisplayName>View</DisplayName></UAView>
+      <UAVariableType NodeId="ns=1;i=7" BrowseName="1:VariableType" DataType="i=7" ValueRank="-1"><DisplayName>VariableType</DisplayName><Value><uax:UInt32>7</uax:UInt32></Value></UAVariableType>
+      <UAVariable NodeId="ns=1;s=sample" BrowseName="1:plain:child" DataType="i=7" ValueRank="-1"><DisplayName>Sample</DisplayName><Value><uax:UInt32>7</uax:UInt32></Value></UAVariable>
+    </UANodeSet>

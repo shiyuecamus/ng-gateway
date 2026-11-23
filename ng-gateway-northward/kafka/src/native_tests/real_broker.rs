@@ -1,13 +1,11 @@
 //! Owned real-broker fault qualification; the native mock omits nontransactional sequence checks.
-use crate::{
-    config::{KafkaConnectionConfig, KafkaProducerConfig},
-    session::{close_kafka_producer, connect_kafka_producer},
-};
+use super::{build_producer_config, request, wait_for_ack, NativeProducer};
+use crate::config::{KafkaConnectionConfig, KafkaProducerConfig};
+use ng_gateway_runtime::admission::ByteBudget;
 use rdkafka::{
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
     client::DefaultClientContext,
     consumer::{Consumer, StreamConsumer},
-    producer::FutureRecord,
     ClientConfig, Message, Offset, TopicPartitionList,
 };
 use std::{
@@ -162,7 +160,7 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
             client_id: Some("owned-order-fault-probe".into()),
             security: Default::default(),
         };
-        let producer = connect_kafka_producer(
+        let mut producer = NativeProducer::new(&build_producer_config(
             1,
             &connection,
             &KafkaProducerConfig {
@@ -170,23 +168,17 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
                 batch_num_messages: 1,
                 ..KafkaProducerConfig::default()
             },
-        )
-        .await?;
-        let old = producer
-            .send_result(
-                FutureRecord::to(&topic)
-                    .key("one-stream")
-                    .payload("old-state"),
-            )
-            .map_err(|(error, _)| error)?;
+        ))?;
+        let original = ByteBudget::try_new(65536)?;
+        let baseline = original.used_bytes();
+        let (old_publish, old) = request(&original, 1, &topic, "one-stream", "old-state")?;
+        let old_credit = old_publish.native.bytes();
+        producer.enqueue(old_publish)?;
         drop(old);
-        let latest = producer
-            .send_result(
-                FutureRecord::to(&topic)
-                    .key("one-stream")
-                    .payload("latest-state"),
-            )
-            .map_err(|(error, _)| error)?;
+        assert_eq!(original.used_bytes(), baseline + old_credit);
+        let (latest_publish, latest) = request(&original, 2, &topic, "one-stream", "latest-state")?;
+        let latest_credit = latest_publish.native.bytes();
+        producer.enqueue(latest_publish)?;
         if matches!(mode, FaultMode::AfterProduceReply) {
             tokio::time::timeout(Duration::from_secs(10), dropped.reply_held.notified()).await?;
             let observer: StreamConsumer = ClientConfig::new()
@@ -199,12 +191,12 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
             let committed=tokio::time::timeout(Duration::from_secs(10),observer.recv()).await??;
             assert_eq!(committed.payload(),Some(b"old-state".as_slice()));
             assert_eq!(committed.offset(),0);
+            assert_eq!(original.used_bytes(), baseline + old_credit + latest_credit);
             eprintln!("real Kafka commit observed before ACK loss: oldOffset={}", committed.offset());
             dropped.release_reply.notify_one();
         }
-        let delivered = tokio::time::timeout(Duration::from_secs(20), latest)
-            .await??
-            .map_err(|(error, _)| error)?;
+        let (partition, offset) = wait_for_ack(&mut producer, latest, Duration::from_secs(20)).await?;
+        assert_eq!(original.used_bytes(), baseline);
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", broker)
             .set("group.id", &topic)
@@ -212,22 +204,22 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
             .set("auto.offset.reset", "earliest")
             .create()?;
         let mut assignment = TopicPartitionList::new();
-        assignment.add_partition_offset(&topic, delivered.partition, Offset::Beginning)?;
+        assignment.add_partition_offset(&topic, partition, Offset::Beginning)?;
         consumer.assign(&assignment)?;
         let first = tokio::time::timeout(Duration::from_secs(10), consumer.recv()).await??;
         let second = tokio::time::timeout(Duration::from_secs(10), consumer.recv()).await??;
         assert_eq!(first.payload(), Some(b"old-state".as_slice()));
         assert_eq!(second.payload(), Some(b"latest-state".as_slice()));
-        assert!(first.offset() < second.offset());
-        assert_eq!(second.offset(), delivered.offset);
+        assert_eq!((first.offset(), second.offset()), (0, 1));
+        assert_eq!(second.offset(), offset);
         assert_eq!(dropped.completed.load(Ordering::Acquire), 1);
         eprintln!(
             "real Kafka retry ordering: mode={mode:?} dropped=1 oldOffset={} latestOffset={} partition={}",
             first.offset(),
             second.offset(),
-            delivered.partition
+            partition
         );
-        close_kafka_producer(producer, Duration::from_secs(2)).await?;
+        producer.close(Duration::from_secs(2))?;
         Ok::<_, Box<dyn Error>>(())
     }
     .await;

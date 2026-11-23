@@ -1,0 +1,4 @@
+Counter,5001,DataType
+Counter_Encoding_DefaultBinary,6001,Object
+Counter_Encoding_DefaultXml,6002,Object
+Counter_Encoding_DefaultJson,6003,Object

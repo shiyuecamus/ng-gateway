@@ -2,6 +2,7 @@
 
 use crate::codec::sample_to_data_value;
 use chrono::{DateTime, Utc};
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     sample::{
         time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus},
@@ -9,15 +10,17 @@ use ng_gateway_sdk::{
     },
     southward::types::DataType,
 };
-use opcua::{
-    nodes::{NodeType, ReferenceDirection},
-    server::address_space::{AccessLevel, AddressSpace, VariableBuilder},
-    types::{
-        DataTypeId, DataValue, Identifier, NodeId, ReferenceTypeId, StatusCode, UAString,
-        VariableTypeId, Variant,
-    },
+use opcua_nodes::{
+    address_space::AddressSpace, import::ImportedItem, AccessLevel, Base, ReferenceDirection,
+    VariableBuilder,
+};
+use opcua_types::{
+    admission::{buffer::ByteBuffer, DecodeScope, Decoded},
+    DataTypeId, DataValue, EncodingResult, Error, Identifier, LocalizedText, NodeClass, NodeId,
+    QualifiedName, ReferenceTypeId, StatusCode, UAString, VariableTypeId, Variant,
 };
 use serde::Serialize;
+use std::io::Write;
 
 /// Metadata exposed through the point's read-only `SampleMetadata` property.
 #[derive(Serialize)]
@@ -37,66 +40,107 @@ struct SampleMetadata<'a> {
     update_kind: SampleUpdateKind,
 }
 
-/// Values committed together and subsequently sent to OPC UA subscriptions.
+/// Actual value and metadata owners retained until the explicit notification commit.
 pub(crate) struct AppliedSample {
-    pub value: DataValue,
-    pub metadata_id: NodeId,
-    pub metadata: DataValue,
+    pub value: Decoded<DataValue>,
+    pub metadata_id: Decoded<NodeId>,
+    pub metadata: Decoded<DataValue>,
 }
 
-/// Derive the property identity without colliding with escaped three-part point paths.
-pub(crate) fn metadata_node_id(point: &NodeId) -> NodeId {
-    let identifier = match &point.identifier {
-        Identifier::String(value) => value.to_string(),
-        identifier => identifier.to_string(),
-    };
-    NodeId::new(point.namespace, format!("{identifier}/SampleMetadata"))
+/// Produce actual admitted common properties inside the concrete node allocation factory.
+pub(crate) fn node_properties(
+    budget: &ByteBudget,
+    id: &NodeId,
+    class: NodeClass,
+    browse: &str,
+    display: &str,
+) -> EncodingResult<Base> {
+    Base::new_full(
+        Decoded::cloned(id, DecodeScope::new(budget))?,
+        class,
+        Decoded::<QualifiedName>::try_from((id.namespace, browse, DecodeScope::new(budget)))?,
+        Decoded::<LocalizedText>::try_from(("", display, DecodeScope::new(budget)))?,
+        None,
+        None,
+        None,
+    )
 }
 
-/// Create a read-only property while the caller owns the address-space write lock.
-pub(crate) fn ensure_metadata_node(
-    space: &mut AddressSpace,
+/// Derive the property identity while retaining actual formatted backing in the original domain.
+pub(crate) fn metadata_node_id(
     point: &NodeId,
-) -> Result<(), StatusCode> {
-    let id = metadata_node_id(point);
-    if space.node_exists(&id) {
-        return Ok(());
-    }
-    if !VariableBuilder::new(&id, "SampleMetadata", "SampleMetadata")
-        .data_type(DataTypeId::String)
-        .access_level(AccessLevel::CURRENT_READ)
-        .user_access_level(AccessLevel::CURRENT_READ)
-        .property_of(point.clone())
-        .reference(
-            VariableTypeId::PropertyType,
-            ReferenceTypeId::HasTypeDefinition,
-            ReferenceDirection::Forward,
-        )
-        .insert(space)
-    {
-        return Err(StatusCode::BadInternalError);
-    }
-    let Some(NodeType::Variable(variable)) = space.find_mut(&id) else {
-        return Err(StatusCode::BadNodeIdUnknown);
+    budget: &ByteBudget,
+) -> EncodingResult<Decoded<NodeId>> {
+    let scope = DecodeScope::new(budget);
+    let mut output = ByteBuffer::new(&scope, budget.limit())?;
+    let result = match &point.identifier {
+        Identifier::String(value) => write!(&mut output, "{value}/SampleMetadata"),
+        identifier => write!(&mut output, "{identifier}/SampleMetadata"),
     };
-    variable.set_data_value(DataValue {
+    if result.is_err() {
+        return Err(Error::new(
+            output.failure().unwrap_or(StatusCode::BadEncodingError),
+            "Cannot format admitted metadata identity",
+        ));
+    }
+    output
+        .finish()?
+        .try_map(|bytes| {
+            String::from_utf8(bytes)
+                .map(|name| NodeId::new(point.namespace, name))
+                .map_err(|_| StatusCode::BadEncodingError)
+        })
+        .map_err(|status| Error::new(status, "Metadata identity is not UTF-8"))
+}
+
+/// Stage a complete read-only property without mutating the resident graph.
+pub(crate) fn metadata_node(
+    point: &NodeId,
+    id: &NodeId,
+    budget: &ByteBudget,
+) -> EncodingResult<ImportedItem> {
+    node_properties(
+        budget,
+        id,
+        NodeClass::Variable,
+        "SampleMetadata",
+        "SampleMetadata",
+    )
+    .and_then(|properties| VariableBuilder::new(properties, 2))?
+    .data_type(DecodeScope::new(budget).finish(DataTypeId::String.into()))?
+    .data_value(DecodeScope::new(budget).finish(DataValue {
         value: Some(Variant::Empty),
         status: Some(StatusCode::BadWaitingForInitialData),
         ..Default::default()
-    });
-    Ok(())
+    }))?
+    .access_level(AccessLevel::CURRENT_READ)
+    .user_access_level(AccessLevel::CURRENT_READ)
+    .property_of(point)?
+    .reference(
+        &VariableTypeId::PropertyType.into(),
+        ReferenceTypeId::HasTypeDefinition,
+        ReferenceDirection::Forward,
+    )?
+    .try_into()
 }
 
-/// Validate both nodes before changing either and commit them under one write lock.
+/// Prepare both complete native fields before either correlated resident target changes.
 pub(crate) fn apply_sample(
     space: &mut AddressSpace,
     point: &NodeId,
     sample: &PointSample,
-) -> Result<AppliedSample, StatusCode> {
-    let metadata_id = metadata_node_id(point);
-    for id in [point, &metadata_id] {
-        if !matches!(space.find(id), Some(NodeType::Variable(_))) {
-            return Err(StatusCode::BadNodeIdUnknown);
+) -> EncodingResult<AppliedSample> {
+    let budget = space.allocation_budget().clone();
+    let metadata_id = metadata_node_id(point, &budget)?;
+    for id in [point, metadata_id.as_ref()] {
+        if !matches!(
+            space.find_node(id),
+            Some(opcua_nodes::NodeType::Variable(_))
+        ) {
+            return Err(Error::new(
+                StatusCode::BadNodeIdUnknown,
+                "Native sample target is missing",
+            ));
         }
     }
     let metadata = SampleMetadata {
@@ -113,22 +157,36 @@ pub(crate) fn apply_sample(
         origin: &sample.origin,
         update_kind: sample.update_kind,
     };
-    let json = serde_json::to_string(&metadata).map_err(|_| StatusCode::BadEncodingError)?;
-    let metadata = DataValue {
-        value: Some(Variant::String(UAString::from(json))),
-        server_timestamp: sample.gateway_time().map(opcua::types::DateTime::from),
-        status: Some(StatusCode::Good),
-        ..Default::default()
-    };
-    let value = sample_to_data_value(sample);
-    let Some(NodeType::Variable(variable)) = space.find_mut(point) else {
-        return Err(StatusCode::BadNodeIdUnknown);
-    };
-    variable.set_data_value(value.clone());
-    let Some(NodeType::Variable(variable)) = space.find_mut(&metadata_id) else {
-        return Err(StatusCode::BadNodeIdUnknown);
-    };
-    variable.set_data_value(metadata.clone());
+    let scope = DecodeScope::new(&budget);
+    let mut output = ByteBuffer::new(&scope, budget.limit())?;
+    if serde_json::to_writer(&mut output, &metadata).is_err() {
+        return Err(Error::new(
+            output.failure().unwrap_or(StatusCode::BadEncodingError),
+            "Native sample metadata serialization refused",
+        ));
+    }
+    let metadata = output
+        .finish()?
+        .try_map(|bytes| {
+            String::from_utf8(bytes)
+                .map(UAString::from)
+                .map_err(|_| StatusCode::BadEncodingError)
+        })
+        .map_err(|status| Error::new(status, "Native sample metadata is not UTF-8"))?
+        .map(|text| DataValue {
+            value: Some(Variant::String(text)),
+            server_timestamp: sample.gateway_time().map(opcua_types::DateTime::from),
+            status: Some(StatusCode::Good),
+            ..Default::default()
+        });
+    let value = sample_to_data_value(sample, &budget)?;
+    let stored_value = Decoded::cloned(value.as_ref(), DecodeScope::new(&budget))?;
+    let stored_metadata = Decoded::cloned(metadata.as_ref(), DecodeScope::new(&budget))?;
+    let [value_target, metadata_target] = space.variables_mut(point, metadata_id.as_ref())?;
+    let value_prepared = value_target.prepare_data_value(stored_value)?;
+    let metadata_prepared = metadata_target.prepare_data_value(stored_metadata)?;
+    value_prepared.commit();
+    metadata_prepared.commit();
     Ok(AppliedSample {
         value,
         metadata_id,
@@ -138,25 +196,29 @@ pub(crate) fn apply_sample(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_sample, ensure_metadata_node, metadata_node_id};
+    use super::{apply_sample, metadata_node, metadata_node_id, node_properties};
     use chrono::{Duration, Utc};
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::sample::time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus};
     use ng_gateway_sdk::{
         sample::{PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality},
         value::NGValue,
     };
-    use opcua::types::numeric_range::NumericRange;
-    use opcua::{
-        nodes::NodeType,
-        server::address_space::{AddressSpace, VariableBuilder},
-        types::{
-            DataEncoding, DataTypeId, DataValue, NodeId, StatusCode, TimestampsToReturn, Variant,
-        },
+    use opcua_nodes::address_space::AddressSpace;
+    use opcua_nodes::NodeType;
+    use opcua_nodes::{NodeInsertTarget, VariableBuilder};
+    use opcua_types::numeric_range::NumericRange;
+    use opcua_types::{
+        admission::{DecodeScope, Decoded},
+        NodeClass,
+    };
+    use opcua_types::{
+        DataEncoding, DataTypeId, DataValue, NodeId, StatusCode, TimestampsToReturn, Variant,
     };
     use std::{error::Error, sync::Arc};
 
-    fn read(space: &AddressSpace, id: &NodeId) -> Result<DataValue, Box<dyn Error>> {
-        let Some(NodeType::Variable(variable)) = space.find(id) else {
+    fn read(space: &AddressSpace, id: &NodeId) -> Result<Decoded<DataValue>, Box<dyn Error>> {
+        let Some(NodeType::Variable(variable)) = space.find_node(id) else {
             return Err("missing variable".into());
         };
         Ok(variable.value(
@@ -164,23 +226,33 @@ mod tests {
             &NumericRange::default(),
             &DataEncoding::Binary,
             0.0,
-        ))
+        )?)
     }
 
     #[test]
     fn property_round_trip_preserves_raw_bit_length_clock_quality_and_times(
     ) -> Result<(), Box<dyn Error>> {
         for bit_len in [13, 14] {
-            let mut space = AddressSpace::new();
-            space.add_namespace("urn:sample-metadata-test", 2);
+            let budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                    .expect("test budget admission")
+            };
+            let mut space = AddressSpace::new(&budget);
+            space.register_namespace("urn:sample-metadata-test", 2)?;
             let id = NodeId::new(2, "channel/device/value");
-            assert!(VariableBuilder::new(&id, "value", "value")
-                .data_type(DataTypeId::Boolean)
-                .value(false)
-                .insert(&mut space));
-            ensure_metadata_node(&mut space, &id)?;
+            let point = node_properties(&budget, &id, NodeClass::Variable, "value", "value")
+                .and_then(|properties| VariableBuilder::new(properties, 0))?
+                .data_type(DecodeScope::new(&budget).finish(DataTypeId::Boolean.into()))?
+                .data_value(
+                    DecodeScope::new(&budget)
+                        .finish(DataValue::value_only(Variant::Boolean(false))),
+                )?;
+            assert!(space.insert(point.try_into()?)?);
+            let metadata_id = metadata_node_id(&id, &budget)?;
+            assert!(space.insert(metadata_node(&id, metadata_id.as_ref(), &budget)?)?);
             assert_eq!(
-                read(&space, &metadata_node_id(&id))?.status,
+                read(&space, metadata_node_id(&id, &budget)?.as_ref())?.status,
                 Some(StatusCode::BadWaitingForInitialData)
             );
             let now = Utc::now();
@@ -213,8 +285,8 @@ mod tests {
                 raw: None,
             });
             apply_sample(&mut space, &id, &sample)?;
-            let metadata = read(&space, &metadata_node_id(&id))?;
-            let Some(Variant::String(json)) = metadata.value else {
+            let metadata = read(&space, metadata_node_id(&id, &budget)?.as_ref())?;
+            let Some(Variant::String(json)) = metadata.value.as_ref() else {
                 return Err("metadata must be JSON string".into());
             };
             let decoded: serde_json::Value = serde_json::from_str(json.as_ref())?;
@@ -247,20 +319,98 @@ mod tests {
 
     #[test]
     fn missing_metadata_rejects_application_before_value_mutation() -> Result<(), Box<dyn Error>> {
-        let mut space = AddressSpace::new();
-        space.add_namespace("urn:sample-metadata-test", 2);
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let mut space = AddressSpace::new(&budget);
+        space.register_namespace("urn:sample-metadata-test", 2)?;
         let id = NodeId::new(2, "channel/device/value");
-        assert!(VariableBuilder::new(&id, "value", "value")
-            .data_type(DataTypeId::Boolean)
-            .value(false)
-            .insert(&mut space));
+        let point = node_properties(&budget, &id, NodeClass::Variable, "value", "value")
+            .and_then(|properties| VariableBuilder::new(properties, 0))?
+            .data_type(DecodeScope::new(&budget).finish(DataTypeId::Boolean.into()))?
+            .data_value(
+                DecodeScope::new(&budget).finish(DataValue::value_only(Variant::Boolean(false))),
+            )?;
+        assert!(space.insert(point.try_into()?)?);
         let sample =
             PointSample::observed(1, Arc::from("value"), NGValue::Boolean(true), Utc::now());
         assert!(matches!(
             apply_sample(&mut space, &id, &sample),
-            Err(StatusCode::BadNodeIdUnknown)
+            Err(error) if error.status() == StatusCode::BadNodeIdUnknown
         ));
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
+        Ok(())
+    }
+    #[test]
+    fn projection_refusal_and_second_target_failure_leave_both_old_fields_and_cleanup_needs_no_quota(
+    ) -> Result<(), Box<dyn Error>> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let mut space = AddressSpace::new(&budget);
+        space.register_namespace("urn:atomic-projection", 2)?;
+        let id = NodeId::new(2, "value");
+        let point = node_properties(&budget, &id, NodeClass::Variable, "value", "value")
+            .and_then(|properties| VariableBuilder::new(properties, 0))?
+            .data_type(DecodeScope::new(&budget).finish(DataTypeId::Boolean.into()))?
+            .data_value(
+                DecodeScope::new(&budget).finish(DataValue::value_only(Variant::Boolean(false))),
+            )?;
+        assert!(space.insert(point.try_into()?)?);
+        let metadata_id = metadata_node_id(&id, &budget)?;
+        assert!(space.insert(metadata_node(&id, metadata_id.as_ref(), &budget)?)?);
+        let sample =
+            PointSample::observed(1, Arc::from("value"), NGValue::Boolean(true), Utc::now());
+        let pressure = budget
+            .reserve(budget.limit() - budget.used_bytes() - 128)
+            .ok_or("quota fill failed")?;
+        assert!(
+            matches!(apply_sample(&mut space, &id, &sample), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+        );
+        assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
+        assert_eq!(
+            read(&space, metadata_id.as_ref())?.status,
+            Some(StatusCode::BadWaitingForInitialData)
+        );
+        drop(pressure);
+        let Some(NodeType::Variable(variable)) = space.find_node_mut(metadata_id.as_ref()) else {
+            return Err("metadata variable missing".into());
+        };
+        variable.set_value_rank(1)?;
+        assert!(
+            matches!(apply_sample(&mut space, &id, &sample), Err(error) if error.status() == StatusCode::BadTypeMismatch)
+        );
+        assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
+        let Some(NodeType::Variable(variable)) = space.find_node_mut(metadata_id.as_ref()) else {
+            return Err("metadata variable missing".into());
+        };
+        variable.set_value_rank(-1)?;
+        let applied = apply_sample(&mut space, &id, &sample)?;
+        assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(true)));
+        assert!(
+            matches!(space.variables_mut(&id, &id), Err(error) if error.status() == StatusCode::BadInvalidArgument)
+        );
+        drop(applied);
+        let pressure = budget
+            .reserve(budget.limit() - budget.used_bytes())
+            .ok_or("full quota fill failed")?;
+        assert!(space
+            .delete_property(&id, id.namespace, "SampleMetadata")
+            .is_some());
+        assert!(space.delete(&id, true).is_some());
+        assert!(!space.node_exists(metadata_id.as_ref()));
+        assert!(!space.node_exists(&id));
+        drop(pressure);
+        drop(metadata_id);
+        drop(space);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
         Ok(())
     }
 }

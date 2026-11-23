@@ -5,7 +5,7 @@
 //! concrete SeaORM column. This module only provides shared primitives;
 //! the mapping itself stays in each repository for type safety.
 
-use ng_gateway_models::domain::prelude::SortParams;
+use ng_gateway_models::domain::common::SortParams;
 use sea_orm::{Order, QueryOrder, Select};
 
 /// Apply a primary sort column and a stable tie-breaker to a SeaORM `Select`.

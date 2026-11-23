@@ -500,18 +500,27 @@ impl Batch {
     }
     /// Include the actual response header and original configured target count limit.
     fn fits(self, limits: Limits) -> Result<bool, Error> {
+        let configured = if self.access == Access::Bits {
+            limits.batch_bits
+        } else {
+            limits.batch_words
+        };
+        let maximum = if limits.format == Format::OneE {
+            configured.min(256)
+        } else {
+            configured
+        };
+        // A valid source can start the next batch when its merged candidate is too large.
+        if self.points > maximum {
+            return Ok(false);
+        }
         self.validate(limits.format, false)?;
         let overhead = match limits.format {
             Format::OneE => 2,
             Format::ThreeE => 11,
             Format::FourE => 15,
         };
-        let maximum = if self.access == Access::Bits {
-            limits.batch_bits
-        } else {
-            limits.batch_words
-        };
-        Ok(self.points <= maximum && self.payload_bytes() + overhead <= limits.frame_bytes)
+        Ok(self.payload_bytes() + overhead <= limits.frame_bytes)
     }
 }
 

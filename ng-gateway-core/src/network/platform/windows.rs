@@ -13,27 +13,27 @@
 //! (DHCP/Static/DNS set), because the Win32 IP Helper write APIs require
 //! elevated privileges and more complex setup.
 
-use crate::network::platform::PlatformNetworkManager;
+use super::settings_data::SavedConnections;
+use crate::network::platform::{self, PlatformNetworkManager};
 use async_trait::async_trait;
 use ng_gateway_error::{network::NetworkError, NGResult};
-use ng_gateway_models::domain::prelude::{
-    ApMode, ApStatus, ConfigureApRequest, ConfigureInterfaceRequest, ForgetWifiRequest,
-    InterfaceKind, IpConfig, IpMethod, Ipv4AddressInfo, Ipv4Config, Ipv6AddressInfo, Ipv6Config,
-    LinkState, NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary,
-    PlatformSupport, SavedWifiConnection, StaApCapability, WifiAccessPoint, WifiBand,
-    WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest, WifiMode, WifiSecurity,
-    WifiStaStatus, WirelessInterfaceCapability,
+use ng_gateway_models::domain::network::{
+    ApMode, ApStatus, ConfigureApRequest, ForgetWifiRequest, InterfaceKind, IpConfig, IpMethod,
+    Ipv4AddressInfo, Ipv4Config, Ipv6AddressInfo, Ipv6Config, LinkState, NetworkCapabilities,
+    NetworkInterfaceDetail, NetworkInterfaceSummary, PlatformSupport, SavedWifiConnection,
+    StaApCapability, WifiAccessPoint, WifiBand, WifiConnectPreflight, WifiConnectRequest,
+    WifiDisconnectRequest, WifiMode, WifiSecurity, WifiStaStatus, WirelessInterfaceCapability,
 };
+use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_runtime::allocation::Shared;
 use std::{
     collections::HashSet,
     env,
     ffi::c_void,
-    iter,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ptr, thread,
     time::{Duration, Instant},
 };
-use tokio::process::Command;
 use tracing::{debug, info, warn};
 use windows::{
     core::PCWSTR,
@@ -145,167 +145,197 @@ struct NativeConnectionInfo {
 impl PlatformNetworkManager for WindowsNetworkManager {
     // ─── Discovery ───
 
-    async fn list_interfaces(&self) -> NGResult<Vec<NetworkInterfaceSummary>> {
-        let adapter_info = tokio::task::spawn_blocking(get_adapters_addresses)
+    async fn list_interfaces(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<NetworkInterfaceSummary>>> {
+        receiving.check().map_err(super::input_failure)?;
+        let value: NGResult<_> = async {
+            let adapter_info = tokio::task::spawn_blocking(get_adapters_addresses)
+                .await
+                .map_err(|e| NetworkError::CommandFailed {
+                    command: "GetAdaptersAddresses".to_string(),
+                    reason: format!("task join failed: {e}"),
+                })?
+                .map_err(|e| NetworkError::CommandFailed {
+                    command: "GetAdaptersAddresses".to_string(),
+                    reason: e,
+                })?;
+
+            let wlan_interfaces = tokio::task::spawn_blocking(enumerate_wlan_interfaces)
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new()))
+                .unwrap_or_default();
+
+            let wlan_guid_set: HashSet<windows::core::GUID> =
+                wlan_interfaces.iter().map(|w| w.guid).collect();
+
+            let wlan_conn = tokio::task::spawn_blocking(|| -> Option<NativeConnectionInfo> {
+                let handle = WlanHandle::open().ok()?;
+                let ifaces = enumerate_wlan_interfaces_with_handle(&handle).ok()?;
+                let first = ifaces.first()?;
+                query_wlan_connection(&handle, &first.guid).ok()?
+            })
             .await
-            .map_err(|e| NetworkError::CommandFailed {
-                command: "GetAdaptersAddresses".to_string(),
-                reason: format!("task join failed: {e}"),
-            })?
-            .map_err(|e| NetworkError::CommandFailed {
-                command: "GetAdaptersAddresses".to_string(),
-                reason: e,
-            })?;
+            .unwrap_or(None);
 
-        let wlan_interfaces = tokio::task::spawn_blocking(enumerate_wlan_interfaces)
-            .await
-            .unwrap_or_else(|_| Ok(Vec::new()))
-            .unwrap_or_default();
+            let mut interfaces: Vec<NetworkInterfaceSummary> = adapter_info
+                .into_iter()
+                .filter(|a| !should_skip_interface(&a.name, &a.description))
+                .map(|a| {
+                    let is_wifi = a.if_type == 71 || wlan_guid_set.contains(&a.guid);
+                    let kind = if is_wifi {
+                        InterfaceKind::Wifi
+                    } else if a.if_type == 6 {
+                        InterfaceKind::Ethernet
+                    } else {
+                        InterfaceKind::Unknown
+                    };
 
-        let wlan_guid_set: HashSet<windows::core::GUID> =
-            wlan_interfaces.iter().map(|w| w.guid).collect();
+                    let link_state = if a.oper_status_up {
+                        LinkState::Up
+                    } else {
+                        LinkState::Down
+                    };
 
-        let wlan_conn = tokio::task::spawn_blocking(|| -> Option<NativeConnectionInfo> {
-            let handle = WlanHandle::open().ok()?;
-            let ifaces = enumerate_wlan_interfaces_with_handle(&handle).ok()?;
-            let first = ifaces.first()?;
-            query_wlan_connection(&handle, &first.guid).ok()?
-        })
-        .await
-        .unwrap_or(None);
-
-        let mut interfaces: Vec<NetworkInterfaceSummary> = adapter_info
-            .into_iter()
-            .filter(|a| !should_skip_interface(&a.name, &a.description))
-            .map(|a| {
-                let is_wifi = a.if_type == 71 || wlan_guid_set.contains(&a.guid);
-                let kind = if is_wifi {
-                    InterfaceKind::Wifi
-                } else if a.if_type == 6 {
-                    InterfaceKind::Ethernet
-                } else {
-                    InterfaceKind::Unknown
-                };
-
-                let link_state = if a.oper_status_up {
-                    LinkState::Up
-                } else {
-                    LinkState::Down
-                };
-
-                let (connected_ssid, signal_dbm, signal_quality, speed_mbps) = if is_wifi {
-                    if let Some(ref conn) = wlan_conn {
-                        (
-                            conn.ssid.clone(),
-                            Some(quality_to_approx_rssi(conn.signal_quality as u8)),
-                            Some(conn.signal_quality.min(100) as u8),
-                            conn.speed_mbps,
-                        )
+                    let (connected_ssid, signal_dbm, signal_quality, speed_mbps) = if is_wifi {
+                        if let Some(ref conn) = wlan_conn {
+                            (
+                                conn.ssid.clone(),
+                                Some(quality_to_approx_rssi(conn.signal_quality as u8)),
+                                Some(conn.signal_quality.min(100) as u8),
+                                conn.speed_mbps,
+                            )
+                        } else {
+                            (None, None, None, None)
+                        }
                     } else {
                         (None, None, None, None)
+                    };
+
+                    NetworkInterfaceSummary {
+                        name: a.name.clone(),
+                        display_name: if a.description.is_empty() {
+                            None
+                        } else {
+                            Some(a.description)
+                        },
+                        kind,
+                        link_state,
+                        mac_address: a.mac_address.clone(),
+                        ipv4: a.ipv4,
+                        ipv6: a.ipv6,
+                        wifi_mode: if is_wifi {
+                            Some(WifiMode::Station)
+                        } else {
+                            None
+                        },
+                        connected_ssid,
+                        ap_ssid: None,
+                        signal_dbm,
+                        signal_quality,
+                        speed_mbps,
+                        rx_bytes: None,
+                        tx_bytes: None,
                     }
-                } else {
-                    (None, None, None, None)
-                };
+                })
+                .collect();
 
-                NetworkInterfaceSummary {
-                    name: a.name.clone(),
-                    display_name: if a.description.is_empty() {
-                        None
-                    } else {
-                        Some(a.description)
-                    },
-                    kind,
-                    link_state,
-                    mac_address: a.mac_address.clone(),
-                    ipv4: a.ipv4,
-                    ipv6: a.ipv6,
-                    wifi_mode: if is_wifi {
-                        Some(WifiMode::Station)
-                    } else {
-                        None
-                    },
-                    connected_ssid,
-                    ap_ssid: None,
-                    signal_dbm,
-                    signal_quality,
-                    speed_mbps,
-                    rx_bytes: None,
-                    tx_bytes: None,
-                }
-            })
-            .collect();
-
-        interfaces.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(interfaces)
+            interfaces.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(interfaces)
+        }
+        .await;
+        let value = value?;
+        Ok(receiving.map(|()| value))
     }
 
-    async fn get_interface(&self, name: &str) -> NGResult<NetworkInterfaceDetail> {
-        let name_owned = name.to_string();
+    async fn get_interface(
+        &self,
+        name: &str,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkInterfaceDetail>> {
+        receiving.check().map_err(super::input_failure)?;
+        let value: NGResult<_> = async {
+            let name_owned = name.to_string();
 
-        let mtu = tokio::task::spawn_blocking(move || -> Option<u32> {
-            let adapters = get_adapters_addresses().ok()?;
-            adapters
+            let mtu = tokio::task::spawn_blocking(move || -> Option<u32> {
+                let adapters = get_adapters_addresses().ok()?;
+                adapters
+                    .into_iter()
+                    .find(|a| a.name == name_owned)
+                    .and_then(|a| a.mtu)
+            })
+            .await
+            .unwrap_or(None);
+
+            let interfaces = self.list_interfaces(receiving.context()).await?;
+            let summary = interfaces
+                .into_parts()
+                .value
                 .into_iter()
-                .find(|a| a.name == name_owned)
-                .and_then(|a| a.mtu)
+                .find(|i| i.name == name)
+                .ok_or(NetworkError::InterfaceNotFound(name.to_string()))?;
+
+            Ok(NetworkInterfaceDetail {
+                summary,
+                nm_connection_uuid: None,
+                mtu,
+                driver: None,
+                firmware_version: None,
+                rx_packets: None,
+                tx_packets: None,
+                rx_errors: None,
+                tx_errors: None,
+            })
+        }
+        .await;
+        let value = value?;
+        Ok(receiving.map(|()| value))
+    }
+
+    async fn detect_capabilities(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkCapabilities>> {
+        let original = receiving.origin().allocation_budget().clone();
+        let request =
+            Shared::try_new(&original, move || receiving).map_err(platform::input_failure)?;
+        platform::native_input(request, |receiving| {
+            let wlan_interfaces = enumerate_wlan_interfaces().unwrap_or_default();
+
+            let has_wifi = !wlan_interfaces.is_empty();
+
+            let wireless_caps: Vec<WirelessInterfaceCapability> = wlan_interfaces
+                .iter()
+                .map(|w| WirelessInterfaceCapability {
+                    name: w.description.clone(),
+                    phy: String::new(),
+                    supported_modes: vec!["managed".to_string()],
+                    supports_sta_ap_concurrent: false,
+                    supported_bands: vec![WifiBand::Band2_4Ghz, WifiBand::Band5Ghz],
+                    current_mode: Some(WifiMode::Station),
+                })
+                .collect();
+
+            let value = NetworkCapabilities {
+                platform: PlatformSupport::Partial,
+                os: "windows".to_string(),
+                arch: env::consts::ARCH.to_string(),
+                network_manager_available: false,
+                network_manager_version: None,
+                can_configure_interfaces: true,
+                can_scan_wifi: has_wifi,
+                can_connect_wifi: has_wifi,
+                can_manage_ap: false,
+                ap_mode: ApMode::Unavailable,
+                sta_ap_capability: StaApCapability::Unknown,
+                wireless_interfaces: wireless_caps,
+            };
+            NetworkCapabilities::receive(receiving, &value)
+                .map(|value| value.into_parts().value)
+                .map_err(platform::input_failure)
         })
         .await
-        .unwrap_or(None);
-
-        let interfaces = self.list_interfaces().await?;
-        let summary = interfaces
-            .into_iter()
-            .find(|i| i.name == name)
-            .ok_or(NetworkError::InterfaceNotFound(name.to_string()))?;
-
-        Ok(NetworkInterfaceDetail {
-            summary,
-            nm_connection_uuid: None,
-            mtu,
-            driver: None,
-            firmware_version: None,
-            rx_packets: None,
-            tx_packets: None,
-            rx_errors: None,
-            tx_errors: None,
-        })
-    }
-
-    async fn detect_capabilities(&self) -> NGResult<NetworkCapabilities> {
-        let wlan_interfaces = tokio::task::spawn_blocking(enumerate_wlan_interfaces)
-            .await
-            .unwrap_or_else(|_| Ok(Vec::new()))
-            .unwrap_or_default();
-
-        let has_wifi = !wlan_interfaces.is_empty();
-
-        let wireless_caps: Vec<WirelessInterfaceCapability> = wlan_interfaces
-            .iter()
-            .map(|w| WirelessInterfaceCapability {
-                name: w.description.clone(),
-                phy: String::new(),
-                supported_modes: vec!["managed".to_string()],
-                supports_sta_ap_concurrent: false,
-                supported_bands: vec![WifiBand::Band2_4Ghz, WifiBand::Band5Ghz],
-                current_mode: Some(WifiMode::Station),
-            })
-            .collect();
-
-        Ok(NetworkCapabilities {
-            platform: PlatformSupport::Partial,
-            os: "windows".to_string(),
-            arch: env::consts::ARCH.to_string(),
-            network_manager_available: false,
-            network_manager_version: None,
-            can_configure_interfaces: true,
-            can_scan_wifi: has_wifi,
-            can_connect_wifi: has_wifi,
-            can_manage_ap: false,
-            ap_mode: ApMode::Unavailable,
-            sta_ap_capability: StaApCapability::Unknown,
-            wireless_interfaces: wireless_caps,
-        })
     }
 
     // ─── Interface Configuration ───
@@ -313,135 +343,14 @@ impl PlatformNetworkManager for WindowsNetworkManager {
     async fn configure_interface(
         &self,
         name: &str,
-        config: &ConfigureInterfaceRequest,
+        ip_config: &IpConfig,
+        context: &RequestInput<()>,
     ) -> NGResult<()> {
-        match &config.ip_config {
-            IpConfig::Dhcp {
-                dns,
-                search_domains: _,
-            } => {
-                run_netsh(&[
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "address",
-                    &format!("name={name}"),
-                    "source=dhcp",
-                ])
-                .await?;
-
-                if let Some(ref servers) = dns {
-                    if servers.is_empty() {
-                        run_netsh(&[
-                            "interface",
-                            "ipv4",
-                            "set",
-                            "dnsservers",
-                            &format!("name={name}"),
-                            "source=dhcp",
-                        ])
-                        .await?;
-                    } else {
-                        run_netsh(&[
-                            "interface",
-                            "ipv4",
-                            "set",
-                            "dnsservers",
-                            &format!("name={name}"),
-                            &format!("static={}", servers[0]),
-                            "primary",
-                        ])
-                        .await?;
-
-                        for dns_addr in servers.iter().skip(1) {
-                            run_netsh(&[
-                                "interface",
-                                "ipv4",
-                                "add",
-                                "dnsservers",
-                                &format!("name={name}"),
-                                &format!("address={dns_addr}"),
-                            ])
-                            .await?;
-                        }
-                    }
-                } else {
-                    run_netsh(&[
-                        "interface",
-                        "ipv4",
-                        "set",
-                        "dnsservers",
-                        &format!("name={name}"),
-                        "source=dhcp",
-                    ])
-                    .await?;
-                }
-            }
-            IpConfig::Static { config: static_cfg } => {
-                let mask = prefix_to_netmask_v4(static_cfg.prefix_length);
-                let mut args = vec![
-                    "interface".to_string(),
-                    "ipv4".to_string(),
-                    "set".to_string(),
-                    "address".to_string(),
-                    format!("name={name}"),
-                    "source=static".to_string(),
-                    format!("address={}", static_cfg.ip_address),
-                    format!("mask={mask}"),
-                ];
-
-                if let Some(gw) = static_cfg.gateway {
-                    args.push(format!("gateway={gw}"));
-                }
-
-                let str_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                run_netsh(&str_refs).await?;
-
-                if let Some(ref servers) = static_cfg.dns {
-                    if !servers.is_empty() {
-                        run_netsh(&[
-                            "interface",
-                            "ipv4",
-                            "set",
-                            "dnsservers",
-                            &format!("name={name}"),
-                            &format!("static={}", servers[0]),
-                            "primary",
-                        ])
-                        .await?;
-
-                        for dns_addr in servers.iter().skip(1) {
-                            run_netsh(&[
-                                "interface",
-                                "ipv4",
-                                "add",
-                                "dnsservers",
-                                &format!("name={name}"),
-                                &format!("address={dns_addr}"),
-                            ])
-                            .await?;
-                        }
-                    }
-                }
-            }
-            IpConfig::Disabled => {
-                // Disable the interface via netsh.
-                // Note: This disables the entire adapter, not just IPv4.
-                run_netsh(&[
-                    "interface",
-                    "set",
-                    "interface",
-                    &format!("name={name}"),
-                    "admin=disabled",
-                ])
-                .await?;
-            }
-        }
-
-        Ok(())
+        let commands =
+            super::interface_commands::InterfaceCommands::windows(context, name, ip_config)
+                .map_err(platform::input_failure)?;
+        super::command_batch::run("netsh", commands).await
     }
-
-    // ─── Wi-Fi ───
 
     async fn scan_wifi(&self, _interface_name: Option<&str>) -> NGResult<Vec<WifiAccessPoint>> {
         let aps = tokio::task::spawn_blocking(|| -> Result<Vec<WifiAccessPoint>, NetworkError> {
@@ -523,25 +432,20 @@ impl PlatformNetworkManager for WindowsNetworkManager {
 
     async fn wifi_connect_preflight(
         &self,
-        request: &WifiConnectRequest,
-    ) -> NGResult<WifiConnectPreflight> {
-        Ok(WifiConnectPreflight {
-            ssid: request.ssid.clone(),
-            ap_will_stop: false,
-            connection_will_be_lost: false,
-            ap_can_restore: false,
-            warnings: Vec::new(),
-        })
+        request: &RequestInput<WifiConnectRequest>,
+    ) -> NGResult<RequestInput<WifiConnectPreflight>> {
+        WifiConnectPreflight::receive(request, false, false, false, &[])
+            .map_err(platform::input_failure)
     }
 
-    async fn connect_wifi(&self, request: &WifiConnectRequest) -> NGResult<WifiStaStatus> {
-        let ssid = request.ssid.clone();
-        let password = request.password.clone();
-        let hidden = request.hidden.unwrap_or(false);
+    async fn connect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiConnectRequest>>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
+        info!(ssid = %request.ssid, "Connecting to Wi-Fi via Native Wifi API");
 
-        info!(ssid = %ssid, "Connecting to Wi-Fi via Native Wifi API");
-
-        let iface_name = tokio::task::spawn_blocking(move || -> Result<String, NetworkError> {
+        let iface_name = platform::native_input(request.clone(), |request| {
+            let ssid = &request.ssid;
             let handle = WlanHandle::open()?;
             let interfaces = enumerate_wlan_interfaces_with_handle(&handle)?;
             let iface = interfaces.first().ok_or(NetworkError::InterfaceNotFound(
@@ -553,15 +457,27 @@ impl PlatformNetworkManager for WindowsNetworkManager {
                 command: "GetAdaptersAddresses".to_string(),
                 reason: e,
             })?;
-            let netsh_name = adapters
+            let name = adapters
                 .iter()
-                .find(|a| a.guid == iface.guid)
-                .map(|a| a.name.clone())
-                .unwrap_or(iface.description.clone());
+                .find(|adapter| adapter.guid == iface.guid)
+                .map(|adapter| adapter.name.as_str())
+                .unwrap_or(&iface.description);
+            let netsh_name = request
+                .derive(|| {
+                    let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                        request.origin().allocation_budget().clone(),
+                    );
+                    let value = super::settings_data::text(&mut credit, name)?;
+                    Ok((value, credit))
+                })
+                .map_err(platform::input_failure)?
+                .into_parts()
+                .value;
 
             // Build and set a WLAN profile XML.
-            let profile_xml = build_wifi_profile_xml(&ssid, password.as_deref(), hidden);
-            let profile_wide: Vec<u16> = profile_xml.encode_utf16().chain(iter::once(0)).collect();
+            let profile_xml = super::wifi_profile::xml(request)?;
+            let profile_wide = super::wifi_profile::utf16(request, &profile_xml)?;
+            let profile_name_wide = super::wifi_profile::utf16(request, ssid)?;
 
             let set_result = unsafe {
                 windows::Win32::NetworkManagement::WiFi::WlanSetProfile(
@@ -579,11 +495,11 @@ impl PlatformNetworkManager for WindowsNetworkManager {
             if set_result != ERROR_SUCCESS.0 {
                 return Err(NetworkError::WifiError(format!(
                     "WlanSetProfile failed with error code {set_result}"
-                )));
+                ))
+                .into());
             }
 
             // Build connection parameters.
-            let profile_name_wide: Vec<u16> = ssid.encode_utf16().chain(iter::once(0)).collect();
             let mut dot11_ssid = DOT11_SSID {
                 uSSIDLength: ssid.len().min(32) as u32,
                 ucSSID: [0u8; 32],
@@ -606,21 +522,18 @@ impl PlatformNetworkManager for WindowsNetworkManager {
             if connect_result != ERROR_SUCCESS.0 {
                 return Err(NetworkError::WifiError(format!(
                     "WlanConnect failed with error code {connect_result}"
-                )));
+                ))
+                .into());
             }
 
             Ok(netsh_name)
         })
-        .await
-        .map_err(|e| NetworkError::CommandFailed {
-            command: "connect_wifi spawn_blocking".to_string(),
-            reason: format!("task join failed: {e}"),
-        })??;
+        .await?;
 
         // Poll until connected.
         let connect_deadline = Instant::now() + Duration::from_secs(15);
         let mut status = loop {
-            let current = self.wifi_sta_status(None).await?;
+            let current = self.wifi_sta_status(None, request.context()).await?;
             if current.connected && current.ssid.as_deref() == Some(request.ssid.as_str()) {
                 break current;
             }
@@ -636,26 +549,23 @@ impl PlatformNetworkManager for WindowsNetworkManager {
 
         // Apply static IP if requested.
         if let Some(ref ip_config) = request.ip_config {
-            let config_iface = iface_name.clone();
-            self.configure_interface(
-                &config_iface,
-                &ConfigureInterfaceRequest {
-                    ip_config: ip_config.clone(),
-                },
-            )
-            .await?;
+            self.configure_interface(&iface_name, ip_config, &request.context())
+                .await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            status = self.wifi_sta_status(None).await?;
+            status = self.wifi_sta_status(None, request.context()).await?;
         }
 
         info!(ssid = %request.ssid, "Wi-Fi connection established via Native Wifi API");
         Ok(status)
     }
 
-    async fn disconnect_wifi(&self, _request: &WifiDisconnectRequest) -> NGResult<()> {
+    async fn disconnect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiDisconnectRequest>>,
+    ) -> NGResult<()> {
         info!("Disconnecting Wi-Fi via Native Wifi API");
 
-        tokio::task::spawn_blocking(move || -> Result<(), NetworkError> {
+        let completed = platform::native_input(request, |_request| {
             let handle = WlanHandle::open()?;
             let interfaces = enumerate_wlan_interfaces_with_handle(&handle)?;
             let iface = interfaces.first().ok_or(NetworkError::InterfaceNotFound(
@@ -667,97 +577,111 @@ impl PlatformNetworkManager for WindowsNetworkManager {
             if result != ERROR_SUCCESS.0 {
                 return Err(NetworkError::WifiError(format!(
                     "WlanDisconnect failed with error code {result}"
-                )));
+                ))
+                .into());
             }
 
             Ok(())
         })
-        .await
-        .map_err(|e| NetworkError::CommandFailed {
-            command: "disconnect_wifi spawn_blocking".to_string(),
-            reason: format!("task join failed: {e}"),
-        })??;
+        .await?;
+        drop(completed);
 
         info!("Wi-Fi disconnected via Native Wifi API");
         Ok(())
     }
 
-    async fn wifi_sta_status(&self, _interface_name: Option<&str>) -> NGResult<WifiStaStatus> {
-        let adapters = tokio::task::spawn_blocking(get_adapters_addresses)
+    async fn wifi_sta_status(
+        &self,
+        _interface_name: Option<&str>,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
+        receiving.check().map_err(super::input_failure)?;
+        let value: NGResult<_> = async {
+            let adapters = tokio::task::spawn_blocking(get_adapters_addresses)
+                .await
+                .map_err(|e| NetworkError::CommandFailed {
+                    command: "GetAdaptersAddresses".to_string(),
+                    reason: format!("task join failed: {e}"),
+                })?
+                .unwrap_or_default();
+
+            let conn = tokio::task::spawn_blocking(|| -> Option<NativeConnectionInfo> {
+                let handle = WlanHandle::open().ok()?;
+                let ifaces = enumerate_wlan_interfaces_with_handle(&handle).ok()?;
+                let first = ifaces.first()?;
+                query_wlan_connection(&handle, &first.guid).ok()?
+            })
             .await
-            .map_err(|e| NetworkError::CommandFailed {
-                command: "GetAdaptersAddresses".to_string(),
-                reason: format!("task join failed: {e}"),
-            })?
-            .unwrap_or_default();
+            .unwrap_or(None);
 
-        let conn = tokio::task::spawn_blocking(|| -> Option<NativeConnectionInfo> {
-            let handle = WlanHandle::open().ok()?;
-            let ifaces = enumerate_wlan_interfaces_with_handle(&handle).ok()?;
-            let first = ifaces.first()?;
-            query_wlan_connection(&handle, &first.guid).ok()?
-        })
-        .await
-        .unwrap_or(None);
+            let wifi_adapter = adapters.iter().find(|a| a.if_type == 71);
 
-        let wifi_adapter = adapters.iter().find(|a| a.if_type == 71);
+            let connected = conn.as_ref().map(|c| c.ssid.is_some()).unwrap_or(false);
 
-        let connected = conn.as_ref().map(|c| c.ssid.is_some()).unwrap_or(false);
-
-        let (ip_address, gateway, dns) = if connected {
-            if let Some(adapter) = wifi_adapter {
-                let ip = adapter
-                    .ipv4
-                    .as_ref()
-                    .and_then(|v4| v4.addresses.first().map(|a| a.address));
-                let gw = adapter.ipv4.as_ref().and_then(|v4| v4.gateway);
-                let d = adapter
-                    .ipv4
-                    .as_ref()
-                    .map(|v4| v4.dns.clone())
-                    .unwrap_or_default();
-                (ip, gw, d)
+            let (ip_address, gateway, dns) = if connected {
+                if let Some(adapter) = wifi_adapter {
+                    let ip = adapter
+                        .ipv4
+                        .as_ref()
+                        .and_then(|v4| v4.addresses.first().map(|a| a.address));
+                    let gw = adapter.ipv4.as_ref().and_then(|v4| v4.gateway);
+                    let d = adapter
+                        .ipv4
+                        .as_ref()
+                        .map(|v4| v4.dns.clone())
+                        .unwrap_or_default();
+                    (ip, gw, d)
+                } else {
+                    (None, None, Vec::new())
+                }
             } else {
                 (None, None, Vec::new())
+            };
+
+            let iface_name = wifi_adapter.map(|a| a.name.clone());
+
+            if let Some(ref c) = conn {
+                Ok(WifiStaStatus {
+                    connected,
+                    interface_name: iface_name,
+                    ssid: c.ssid.clone(),
+                    bssid: c.bssid.clone(),
+                    security: Some(c.security),
+                    band: c.channel.map(|ch| channel_to_band(ch)),
+                    channel: c.channel,
+                    frequency: c
+                        .channel
+                        .map(|ch| channel_to_frequency(ch, channel_to_band(ch))),
+                    signal_dbm: Some(quality_to_approx_rssi(c.signal_quality as u8)),
+                    signal_quality: Some(c.signal_quality as u8),
+                    ip_address,
+                    gateway,
+                    dns,
+                    speed_mbps: c.speed_mbps,
+                    connected_secs: None,
+                })
+            } else {
+                Ok(WifiStaStatus {
+                    connected: false,
+                    interface_name: iface_name,
+                    ..Default::default()
+                })
             }
-        } else {
-            (None, None, Vec::new())
-        };
-
-        let iface_name = wifi_adapter.map(|a| a.name.clone());
-
-        if let Some(ref c) = conn {
-            Ok(WifiStaStatus {
-                connected,
-                interface_name: iface_name,
-                ssid: c.ssid.clone(),
-                bssid: c.bssid.clone(),
-                security: Some(c.security),
-                band: c.channel.map(|ch| channel_to_band(ch)),
-                channel: c.channel,
-                frequency: c
-                    .channel
-                    .map(|ch| channel_to_frequency(ch, channel_to_band(ch))),
-                signal_dbm: Some(quality_to_approx_rssi(c.signal_quality as u8)),
-                signal_quality: Some(c.signal_quality as u8),
-                ip_address,
-                gateway,
-                dns,
-                speed_mbps: c.speed_mbps,
-                connected_secs: None,
-            })
-        } else {
-            Ok(WifiStaStatus {
-                connected: false,
-                interface_name: iface_name,
-                ..Default::default()
-            })
         }
+        .await;
+        let value = value?;
+        Ok(receiving.map(|()| value))
     }
 
-    async fn list_saved_wifi_connections(&self) -> NGResult<Vec<SavedWifiConnection>> {
+    async fn list_saved_wifi_connections(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<SavedWifiConnection>>> {
+        let original = receiving.origin().allocation_budget().clone();
+        let request =
+            Shared::try_new(&original, move || receiving).map_err(platform::input_failure)?;
         let saved =
-            tokio::task::spawn_blocking(|| -> Result<Vec<SavedWifiConnection>, NetworkError> {
+            platform::native_input(request, |request| -> NGResult<Vec<SavedWifiConnection>> {
                 let handle = WlanHandle::open()?;
                 let interfaces = enumerate_wlan_interfaces_with_handle(&handle)?;
                 let iface = interfaces.first().ok_or(NetworkError::InterfaceNotFound(
@@ -773,7 +697,8 @@ impl PlatformNetworkManager for WindowsNetworkManager {
                     return Err(NetworkError::CommandFailed {
                         command: "WlanGetProfileList".to_string(),
                         reason: format!("Failed with error code {result}"),
-                    });
+                    }
+                    .into());
                 }
 
                 let _guard = WlanMemoryGuard(profile_list_ptr as *mut c_void);
@@ -782,17 +707,20 @@ impl PlatformNetworkManager for WindowsNetworkManager {
                 let profiles_ptr = profile_list.ProfileInfo.as_ptr();
 
                 let current_conn = query_wlan_connection(&handle, &iface.guid).ok().flatten();
-                let current_ssid = current_conn.as_ref().and_then(|c| c.ssid.clone());
+                let current_ssid = current_conn.as_ref().and_then(|c| c.ssid.as_deref());
 
-                let mut connections = Vec::with_capacity(count);
+                let mut connections = SavedConnections::new(request.origin().allocation_budget());
                 for i in 0..count {
                     let profile = unsafe { &*profiles_ptr.add(i) };
-                    let ssid = wchar_to_string(&profile.strProfileName);
+                    let ssid = connections
+                        .wide(&profile.strProfileName)
+                        .map_err(platform::input_failure)?;
                     if ssid.is_empty() {
                         continue;
                     }
 
-                    let is_active = current_ssid.as_deref() == Some(&ssid);
+                    connections.reserve_row().map_err(platform::input_failure)?;
+                    let is_active = current_ssid == Some(ssid.as_str());
                     let security = if is_active {
                         current_conn
                             .as_ref()
@@ -802,44 +730,42 @@ impl PlatformNetworkManager for WindowsNetworkManager {
                         WifiSecurity::Unknown
                     };
 
-                    connections.push(SavedWifiConnection {
-                        uuid: ssid.clone(),
-                        ssid,
-                        is_active,
-                        autoconnect: true,
-                        security,
-                        ip_config: IpConfig::Dhcp {
-                            dns: None,
-                            search_domains: None,
-                        },
-                        last_connected: None,
-                    });
+                    let uuid = connections.text(&ssid).map_err(platform::input_failure)?;
+                    connections
+                        .push(SavedWifiConnection {
+                            uuid,
+                            ssid,
+                            is_active,
+                            autoconnect: true,
+                            security,
+                            ip_config: IpConfig::Dhcp {
+                                dns: None,
+                                search_domains: None,
+                            },
+                            last_connected: None,
+                        })
+                        .map_err(platform::input_failure)?;
                 }
 
-                Ok(connections)
+                connections
+                    .finish(request.storage_credit())
+                    .map_err(platform::input_failure)
             })
-            .await
-            .map_err(|e| NetworkError::CommandFailed {
-                command: "list_saved_wifi_connections spawn_blocking".to_string(),
-                reason: format!("task join failed: {e}"),
-            })??;
-
+            .await?;
         Ok(saved)
     }
 
-    async fn forget_wifi(&self, request: &ForgetWifiRequest) -> NGResult<()> {
-        let profile_name = request.uuid.clone();
+    async fn forget_wifi(&self, request: Shared<RequestInput<ForgetWifiRequest>>) -> NGResult<()> {
+        info!(profile = %request.uuid, "Deleting Wi-Fi profile via Native Wifi API");
 
-        info!(profile = %profile_name, "Deleting Wi-Fi profile via Native Wifi API");
-
-        tokio::task::spawn_blocking(move || -> Result<(), NetworkError> {
+        let completed = platform::native_input(request.clone(), |request| {
             let handle = WlanHandle::open()?;
             let interfaces = enumerate_wlan_interfaces_with_handle(&handle)?;
             let iface = interfaces.first().ok_or(NetworkError::InterfaceNotFound(
                 "No Wi-Fi interface available".to_string(),
             ))?;
 
-            let profile_wide: Vec<u16> = profile_name.encode_utf16().chain(iter::once(0)).collect();
+            let profile_wide = super::wifi_profile::utf16(request, &request.uuid)?;
             let result = unsafe {
                 WlanDeleteProfile(
                     handle.as_raw(),
@@ -852,16 +778,14 @@ impl PlatformNetworkManager for WindowsNetworkManager {
             if result != ERROR_SUCCESS.0 {
                 return Err(NetworkError::WifiError(format!(
                     "WlanDeleteProfile failed with error code {result}"
-                )));
+                ))
+                .into());
             }
 
             Ok(())
         })
-        .await
-        .map_err(|e| NetworkError::CommandFailed {
-            command: "forget_wifi spawn_blocking".to_string(),
-            reason: format!("task join failed: {e}"),
-        })??;
+        .await?;
+        drop(completed);
 
         info!(profile = %request.uuid, "Wi-Fi profile deleted via Native Wifi API");
         Ok(())
@@ -869,7 +793,7 @@ impl PlatformNetworkManager for WindowsNetworkManager {
 
     // ─── AP Hotspot (not supported on Windows) ───
 
-    async fn ap_status(&self) -> NGResult<ApStatus> {
+    async fn ap_status(&self, _context: &RequestInput<()>) -> NGResult<ApStatus> {
         Ok(ApStatus {
             active: false,
             interface_name: None,
@@ -887,7 +811,7 @@ impl PlatformNetworkManager for WindowsNetworkManager {
         })
     }
 
-    async fn start_ap(&self) -> NGResult<ApStatus> {
+    async fn start_ap(&self, _context: RequestInput<()>) -> NGResult<ApStatus> {
         Err(NetworkError::PlatformNotSupported(
             "AP mode is not available on Windows (hostednetwork deprecated since Win10)"
                 .to_string(),
@@ -895,14 +819,14 @@ impl PlatformNetworkManager for WindowsNetworkManager {
         .into())
     }
 
-    async fn stop_ap(&self) -> NGResult<ApStatus> {
+    async fn stop_ap(&self, _context: RequestInput<()>) -> NGResult<ApStatus> {
         Err(
             NetworkError::PlatformNotSupported("AP mode is not available on Windows".to_string())
                 .into(),
         )
     }
 
-    async fn configure_ap(&self, _config: &ConfigureApRequest) -> NGResult<ApStatus> {
+    async fn configure_ap(&self, _config: RequestInput<ConfigureApRequest>) -> NGResult<ApStatus> {
         Err(
             NetworkError::PlatformNotSupported("AP mode is not available on Windows".to_string())
                 .into(),
@@ -1376,74 +1300,7 @@ fn frequency_to_channel(freq_mhz: u32) -> u32 {
     }
 }
 
-/// Convert CIDR prefix to dotted-decimal subnet mask string.
-fn prefix_to_netmask_v4(prefix: u8) -> String {
-    let mask = if prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    let octets = mask.to_be_bytes();
-    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
-}
-
 /// Build a WLAN profile XML for WPA2-PSK or Open network.
-fn build_wifi_profile_xml(ssid: &str, password: Option<&str>, hidden: bool) -> String {
-    let connection_mode = if hidden { "manual" } else { "auto" };
-    let non_broadcast = if hidden { "true" } else { "false" };
-
-    if let Some(pw) = password {
-        format!(
-            r#"<?xml version="1.0"?>
-<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>{ssid}</name>
-  <SSIDConfig>
-    <SSID><name>{ssid}</name></SSID>
-    <nonBroadcast>{non_broadcast}</nonBroadcast>
-  </SSIDConfig>
-  <connectionType>ESS</connectionType>
-  <connectionMode>{connection_mode}</connectionMode>
-  <MSM>
-    <security>
-      <authEncryption>
-        <authentication>WPA2PSK</authentication>
-        <encryption>AES</encryption>
-        <useOneX>false</useOneX>
-      </authEncryption>
-      <sharedKey>
-        <keyType>passPhrase</keyType>
-        <protected>false</protected>
-        <keyMaterial>{pw}</keyMaterial>
-      </sharedKey>
-    </security>
-  </MSM>
-</WLANProfile>"#
-        )
-    } else {
-        format!(
-            r#"<?xml version="1.0"?>
-<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>{ssid}</name>
-  <SSIDConfig>
-    <SSID><name>{ssid}</name></SSID>
-    <nonBroadcast>{non_broadcast}</nonBroadcast>
-  </SSIDConfig>
-  <connectionType>ESS</connectionType>
-  <connectionMode>{connection_mode}</connectionMode>
-  <MSM>
-    <security>
-      <authEncryption>
-        <authentication>open</authentication>
-        <encryption>none</encryption>
-        <useOneX>false</useOneX>
-      </authEncryption>
-    </security>
-  </MSM>
-</WLANProfile>"#
-        )
-    }
-}
-
 /// Interfaces to skip during enumeration.
 fn should_skip_interface(name: &str, description: &str) -> bool {
     let lower = name.to_lowercase();
@@ -1463,37 +1320,3 @@ fn should_skip_interface(name: &str, description: &str) -> bool {
 // ═══════════════════════════════════════════════════════════════════════════
 // CLI fallback — minimal use for IP configuration writes only
 // ═══════════════════════════════════════════════════════════════════════════
-
-/// Run a `netsh` command and return stdout on success.
-async fn run_netsh(args: &[&str]) -> Result<String, NetworkError> {
-    debug!(command = %format!("netsh {}", args.join(" ")), "Running netsh");
-
-    let output = Command::new("netsh")
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| NetworkError::CommandFailed {
-            command: format!("netsh {}", args.join(" ")),
-            reason: e.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(NetworkError::CommandFailed {
-            command: format!("netsh {}", args.join(" ")),
-            reason: format!(
-                "exit code {:?}: {}{}",
-                output.status.code(),
-                stderr.trim(),
-                if stdout.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" | stdout: {}", stdout.trim())
-                }
-            ),
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}

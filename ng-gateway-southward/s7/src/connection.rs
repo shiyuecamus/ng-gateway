@@ -11,10 +11,11 @@ use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_proto_s7::{
     address::Address,
     error::Error as NativeError,
-    planner::{PlannerConfig, ReadBatch, ReadItemTyped, ReadPlan, WritePlan},
+    planner::{PlannerConfig, ReadBatch, ReadItemTyped, ReadPlan, ReadResults, WritePlan},
     value::Value,
     variable::{read_request, response, write_request, Variable},
 };
@@ -214,7 +215,7 @@ pub struct SessionRequest {
     pub payload: Bytes,
     /// Absolute deadline retained through queueing and transport send.
     pub deadline: Instant,
-    pub cancel: CancellationToken,
+    pub cancel: Cancellation,
     /// Response channel
     pub response_tx: oneshot::Sender<Result<ReceivedResponse>>,
     /// Concurrency permit carried across the lifetime of this request
@@ -389,20 +390,23 @@ impl Connection {
         &self,
         payload: Bytes,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> Result<ReceivedResponse> {
-        let request_cancel = cancel.child_token();
-        let cancel_guard = request_cancel.clone().drop_guard();
-        let operation = async {
+        let cancel: Cancellation = cancel.into();
+        let request_cancel = cancel.request()?;
+        let cancel_guard = request_cancel.clone().cancel_on_drop();
+        // No native owner can observe this request until the reserved queue slot
+        // is committed synchronously. Every earlier refusal proves zero send.
+        let admission = async {
             if !self.is_active() {
-                return Err(Error::ErrNotActive);
+                return Err(Error::ErrAssociationUnavailableBeforeDispatch);
             }
             let maximum = self
                 .planner_config
                 .load()
                 .as_ref()
                 .map(|config| usize::from(config.s7_pdu_len))
-                .ok_or(Error::ErrNotActive)?;
+                .ok_or(Error::ErrAssociationUnavailableBeforeDispatch)?;
             if payload.len() > maximum {
                 return Err(Error::NotDispatched(NativeError::Capacity {
                     resource: "request PDU",
@@ -412,15 +416,27 @@ impl Connection {
             let semaphore = self
                 .request_semaphore
                 .load_full()
-                .ok_or(Error::ErrUseClosedConnection)?;
+                .ok_or(Error::ErrAssociationUnavailableBeforeDispatch)?;
             let permit = semaphore
                 .acquire_owned()
                 .await
-                .map_err(|_| Error::ErrUseClosedConnection)?;
+                .map_err(|_| Error::ErrAssociationUnavailableBeforeDispatch)?;
             let sender = self
                 .request_tx
                 .load_full()
-                .ok_or(Error::ErrUseClosedConnection)?;
+                .ok_or(Error::ErrAssociationUnavailableBeforeDispatch)?;
+            let queue = sender
+                .reserve()
+                .await
+                .map_err(|_| Error::ErrAssociationUnavailableBeforeDispatch)?;
+            if Instant::now() >= deadline {
+                return Err(Error::NotDispatched(NativeError::Deadline {
+                    operation: "request queue admission",
+                }));
+            }
+            if cancel.is_cancelled() || request_cancel.is_cancelled() {
+                return Err(Error::ErrRequestCancelledBeforeDispatch);
+            }
             let (response_tx, response_rx) = oneshot::channel();
             let request = SessionRequest {
                 payload,
@@ -429,18 +445,28 @@ impl Connection {
                 response_tx,
                 permit,
             };
-            sender
-                .send(request)
-                .await
-                .map_err(|_| Error::ErrUseClosedConnection)?;
-            response_rx
-                .await
-                .map_err(|_| Error::ErrUseClosedConnection)?
+            queue.send(request);
+            Ok(response_rx)
         };
+        let response_rx = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::ErrRequestCancelledBeforeDispatch),
+            result = tokio::time::timeout_at(deadline.into(), admission) => result.map_err(|_| Error::NotDispatched(NativeError::Deadline {
+                operation: "request queue admission",
+            }))?,
+        }?;
+        // After commit, only the native owner can prove that no socket write
+        // was attempted; caller cancellation alone must remain conservative.
         let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(Error::ErrRequestTimeout),
-            result = tokio::time::timeout_at(deadline.into(), operation) => result.map_err(|_| Error::ErrRequestTimeout)?,
+            _ = cancel.cancelled() => Err(if Instant::now() >= deadline {
+                Error::ErrRequestTimeout
+            } else {
+                Error::ErrRequestCancelled
+            }),
+            result = tokio::time::timeout_at(deadline.into(), response_rx) => result
+                .map_err(|_| Error::ErrRequestTimeout)?
+                .map_err(|_| Error::ErrUseClosedConnection)?,
         };
         drop(cancel_guard);
         result
@@ -451,8 +477,9 @@ impl Connection {
         &self,
         plan: &ReadPlan,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> Result<(Vec<ReadBatch>, Vec<Option<(Instant, DateTime<Utc>)>>)> {
+        let cancel: Cancellation = cancel.into();
         let deadline = deadline.min(Instant::now() + self.config.read_timeout);
         let futures = plan.batches.iter().map(|batch| {
             let cancel = cancel.clone();
@@ -486,8 +513,9 @@ impl Connection {
         &self,
         specs: &[Variable],
         deadline: Instant,
-        cancel: CancellationToken,
-    ) -> Result<Vec<ng_proto_s7::planner::ReadItemMerged>> {
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReadResults<ng_proto_s7::planner::ReadItemMerged>> {
+        let cancel: Cancellation = cancel.into();
         let config = self
             .planner_config
             .load()
@@ -495,7 +523,8 @@ impl Connection {
             .map(|config| **config)
             .ok_or(Error::ErrNotActive)?;
         let plan = ReadPlan::new(&config, specs)?;
-        Ok(plan.merge(&self.execute_reads(&plan, deadline, cancel).await?.0))
+        let (responses, _) = self.execute_reads(&plan, deadline, cancel).await?;
+        Ok(plan.merge(&responses))
     }
 
     /// Send each prepared frame at most once and preserve all definite item results.
@@ -503,8 +532,9 @@ impl Connection {
         &self,
         writes: Vec<PreparedWrite>,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> WriteReport {
+        let cancel: Cancellation = cancel.into();
         let mut report = WriteReport {
             batches: writes
                 .iter()
@@ -545,7 +575,12 @@ impl Connection {
                     };
                     break;
                 }
-                Err(Error::NotDispatched(_)) => {
+                Err(
+                    Error::NotDispatched(_)
+                    | Error::ErrRequestCancelledBeforeDispatch
+                    | Error::ErrAssociationUnavailableBeforeDispatch
+                    | Error::Admission(_),
+                ) => {
                     break;
                 }
                 Err(error) => {
@@ -565,8 +600,9 @@ impl Connection {
         &self,
         specs: &[Variable],
         deadline: Instant,
-        cancel: CancellationToken,
-    ) -> Result<Vec<ReadObservation>> {
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReadResults<ReadObservation>> {
+        let cancel: Cancellation = cancel.into();
         let config = self
             .planner_config
             .load()
@@ -575,22 +611,18 @@ impl Connection {
             .ok_or(Error::ErrNotActive)?;
         let plan = ReadPlan::new(&config, specs)?;
         let (responses, received) = self.execute_reads(&plan, deadline, cancel).await?;
-        Ok(plan
-            .merge_typed(&responses)
-            .into_iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let received_at = if item.value.is_some() {
-                    plan.input_batches(index)
-                        .filter_map(|batch| received[batch])
-                        .max_by_key(|(instant, _)| *instant)
-                        .map(|(_, wall)| wall)
-                } else {
-                    None
-                };
-                ReadObservation { item, received_at }
-            })
-            .collect())
+        Ok(plan.merge_typed(&responses, |item, sources| {
+            let received_at = if item.value.is_some() {
+                sources
+                    .batches()
+                    .filter_map(|batch| received[batch])
+                    .max_by_key(|(instant, _)| *instant)
+                    .map(|(_, wall)| wall)
+            } else {
+                None
+            };
+            ReadObservation { item, received_at }
+        }))
     }
 
     /// WriteVar (typed): encode provided typed values per `Variable` and send sequential batches.
@@ -646,10 +678,11 @@ impl Connection {
         &self,
         addresses: &[&Address],
         deadline: Instant,
-        cancel: CancellationToken,
-    ) -> Result<Vec<ReadObservation>> {
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReadResults<ReadObservation>> {
+        let cancel: Cancellation = cancel.into();
         if addresses.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ReadResults::default());
         }
         let specs: Vec<Variable> = addresses
             .iter()

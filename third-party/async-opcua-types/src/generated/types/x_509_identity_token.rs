@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.3.15/#12.3.15.4
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct X509IdentityToken {
-    pub policy_id: opcua::types::string::UAString,
-    pub certificate_data: opcua::types::byte_string::ByteString,
+    pub policy_id: crate::string::UAString,
+    pub certificate_data: crate::byte_string::ByteString,
 }
-impl opcua::types::MessageInfo for X509IdentityToken {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::X509IdentityToken_Encoding_DefaultBinary
+impl crate::MessageInfo for X509IdentityToken {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::X509IdentityTokenEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::X509IdentityToken_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::X509IdentityTokenEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::X509IdentityToken_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::X509IdentityTokenEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::X509IdentityToken
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::X509IdentityToken
     }
 }

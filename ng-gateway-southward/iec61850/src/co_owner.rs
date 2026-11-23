@@ -680,7 +680,24 @@ impl CoWork {
                 self.operation
                     .request_cancel()
                     .map_err(|error| config_error(error.to_string()))?;
-                self.cancel_reason = Some(cause.to_string().chars().take(1024).collect());
+                let prefix = ng_gateway_sdk::value::text::BoundedText::<4096>::prefix(
+                    format_args!("{cause}"),
+                    1024,
+                )
+                .map_err(|_| DriverError::DataAdmission)?;
+                let prefix = <&str>::try_from(&prefix).map_err(|_| DriverError::DataAdmission)?;
+                let diagnostic = self
+                    .context
+                    .receiving()
+                    .format(format_args!("{prefix}"))
+                    .map_err(|_| DriverError::DataAdmission)?;
+                // CancelAccepted's one existing Value projection clones this String.
+                // Reserve that simultaneous copy before retaining the original reason.
+                self.context
+                    .receiving()
+                    .grow(diagnostic.capacity())
+                    .map_err(|_| DriverError::DataAdmission)?;
+                self.cancel_reason = Some(diagnostic);
                 self.start_grant(SendPhase::Cancel);
                 return Ok(None);
             }

@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "NG Gateway explicit TLS identity chart contract",
+  "type": "object",
+  "properties": {
+    "gateway": {
+      "type": "object",
+      "properties": {
+        "config": {
+          "type": "object",
+          "properties": {
+            "web": {
+              "type": "object",
+              "properties": {
+                "tls": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": ["disabled", "provided", "managed"]
+                    },
+                    "port": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
+                    },
+                    "managed": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "existingClaim": {
+                          "type": "string",
+                          "maxLength": 253
+                        },
+                        "store": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "dnsNames": {
+                          "type": "array",
+                          "maxItems": 128,
+                          "uniqueItems": true,
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 255
+                          }
+                        },
+                        "ipAddresses": {
+                          "type": "array",
+                          "maxItems": 128,
+                          "uniqueItems": true,
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 255
+                          }
+                        },
+                        "authorityValidSeconds": {
+                          "type": "integer",
+                          "minimum": 11,
+                          "maximum": 630720000
+                        },
+                        "leafValidSeconds": {
+                          "type": "integer",
+                          "minimum": 10,
+                          "maximum": 31536000
+                        },
+                        "renewBeforeSeconds": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 31535999
+                        },
+                        "checkIntervalMs": {
+                          "type": "integer",
+                          "minimum": 1000,
+                          "maximum": 86400000
+                        },
+                        "operationTimeoutMs": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 300000
+                        }
+                      }
+                    },
+                    "provided": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "certificate": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "privateKey": {
+                          "type": "string",
+                          "maxLength": 4096
+                        }
+                      }
+                    },
+                    "pemLimits": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "maxEncodedBytes": {
+                          "type": "integer",
+                          "minimum": 1024,
+                          "maximum": 1048576
+                        },
+                        "maxDerBlockBytes": {
+                          "type": "integer",
+                          "minimum": 64,
+                          "maximum": 1048576
+                        },
+                        "maxDerTotalBytes": {
+                          "type": "integer",
+                          "minimum": 64,
+                          "maximum": 1048576
+                        },
+                        "maxCertificates": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 64
+                        }
+                      }
+                    },
+                    "workLimits": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "maxWorkBytes": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 1073741824
+                        },
+                        "identityBytes": {
+                          "type": "integer",
+                          "minimum": 262144,
+                          "maximum": 67108864
+                        },
+                        "signerBytes": {
+                          "type": "integer",
+                          "minimum": 4096,
+                          "maximum": 1048576
+                        },
+                        "maxRetainedBytes": {
+                          "type": "integer",
+                          "minimum": 524288,
+                          "maximum": 1073741824
+                        }
+                      }
+                    }
+                  },
+                  "required": ["mode", "port"],
+                  "allOf": [
+                    {
+                      "if": {
+                        "properties": {
+                          "mode": {
+                            "const": "managed"
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": ["managed"],
+                        "properties": {
+                          "managed": {
+                            "required": ["existingClaim", "store"],
+                            "properties": {
+                              "existingClaim": {
+                                "minLength": 1
+                              },
+                              "store": {
+                                "minLength": 1
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "mode": {
+                            "const": "provided"
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": ["provided"],
+                        "properties": {
+                          "provided": {
+                            "required": ["certificate", "privateKey"],
+                            "properties": {
+                              "certificate": {
+                                "minLength": 1
+                              },
+                              "privateKey": {
+                                "minLength": 1
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

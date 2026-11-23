@@ -5,31 +5,29 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.13.5/#5.13.5.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SetTriggeringResponse {
-    pub response_header: opcua::types::response_header::ResponseHeader,
-    pub add_results: Option<Vec<opcua::types::status_code::StatusCode>>,
-    pub add_diagnostic_infos: Option<Vec<opcua::types::diagnostic_info::DiagnosticInfo>>,
-    pub remove_results: Option<Vec<opcua::types::status_code::StatusCode>>,
-    pub remove_diagnostic_infos: Option<Vec<opcua::types::diagnostic_info::DiagnosticInfo>>,
+    pub response_header: crate::response_header::ResponseHeader,
+    pub add_results: Option<Vec<crate::status_code::StatusCode>>,
+    pub add_diagnostic_infos: Option<Vec<crate::diagnostic_info::DiagnosticInfo>>,
+    pub remove_results: Option<Vec<crate::status_code::StatusCode>>,
+    pub remove_diagnostic_infos: Option<Vec<crate::diagnostic_info::DiagnosticInfo>>,
 }
-impl opcua::types::MessageInfo for SetTriggeringResponse {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SetTriggeringResponse_Encoding_DefaultBinary
+impl crate::MessageInfo for SetTriggeringResponse {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SetTriggeringResponseEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SetTriggeringResponse_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SetTriggeringResponseEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SetTriggeringResponse_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SetTriggeringResponseEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::SetTriggeringResponse
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::SetTriggeringResponse
     }
 }

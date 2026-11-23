@@ -3,39 +3,38 @@
 //! This includes types for each node class, some common enums for references,
 //! core event types, and core types for node set import.
 
+/// Native resident nodes, namespace snapshots and atomic graph publication.
+pub mod address_space;
+
 use bitflags::bitflags;
 
-mod events;
-mod generic;
-mod import;
+/// Concrete node allocation owners and their original Box admission.
+pub mod allocation;
+/// Event definitions and filtering at their canonical ownership paths.
+pub mod events;
+/// Fallible NodeSet import values and contracts.
+pub mod import;
 mod references;
 mod type_tree;
+mod value_shape;
+/// XML NodeSet source loading and its fallible import implementation.
 #[cfg(feature = "xml")]
-mod xml;
-#[cfg(feature = "xml")]
-pub use xml::NodeSet2Import;
+pub mod xml;
 
 pub use base::Base;
 pub use data_type::{DataType, DataTypeBuilder};
-pub use events::*;
-pub use generic::new_node_from_attributes;
-pub use import::{ImportedItem, ImportedReference, NodeSetImport, NodeSetNamespaceMapper};
 pub use method::{Method, MethodBuilder};
 pub use node::{HasNodeId, Node, NodeBase, NodeType};
 pub use object::{Object, ObjectBuilder};
 pub use object_type::{ObjectType, ObjectTypeBuilder};
-pub use opcua_types::NamespaceMap;
-use opcua_types::NodeId;
 pub use reference_type::{ReferenceType, ReferenceTypeBuilder};
-pub use references::{Reference, ReferenceRef, References};
+pub use references::{ReferenceRef, References};
 pub use type_tree::{
     DefaultTypeTree, TypeProperty, TypePropertyInverseRef, TypeTree, TypeTreeNode,
 };
 pub use variable::{Variable, VariableBuilder};
 pub use variable_type::{VariableType, VariableTypeBuilder};
 pub use view::{View, ViewBuilder};
-
-pub use opcua_macros::{Event, EventField};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 /// Direction of a reference in the address space.
@@ -46,190 +45,114 @@ pub enum ReferenceDirection {
     Inverse,
 }
 
-#[derive(Debug)]
-/// Error returned when creating a node from attributes.
-pub enum FromAttributesError {
-    /// The provided attribute mask is invalid.
-    InvalidMask,
-    /// The provided attributes are missing mandatory values.
-    MissingMandatoryValues,
-}
-
 /// Something a list of nodes can be inserted into. Implemented for
 /// AddressSpace in the server crate.
 pub trait NodeInsertTarget {
-    /// Insert a node with a list of references into a target.
-    fn insert<'a>(
-        &mut self,
-        node: impl Into<NodeType>,
-        references: Option<&'a [(&'a NodeId, &NodeId, ReferenceDirection)]>,
-    ) -> bool;
+    /// Insert one complete admitted node and its admitted references atomically.
+    fn insert(&mut self, item: import::ImportedItem) -> opcua_types::EncodingResult<bool>;
 }
 
 // A macro for creating builders. Builders can be used for more conveniently creating objects,
 // variables etc.
 macro_rules! node_builder_impl {
-    ( $node_builder_ty:ident, $node_ty:ident ) => {
-        use opcua_types::{LocalizedText, NodeId, QualifiedName, ReferenceTypeId};
-        use tracing::trace;
+    ($builder:ident, $node:ident) => {
+        use opcua_types::{LocalizedText, NodeId, ReferenceTypeId};
         use $crate::ReferenceDirection;
-        // use $crate::{address_space::AddressSpace, ReferenceDirection};
 
-        /// A builder for constructing a node of same name. This can be used as an easy way
-        /// to create a node and the references it has to another node in a simple fashion.
-        pub struct $node_builder_ty {
-            node: $node_ty,
-            references: Vec<(NodeId, NodeId, ReferenceDirection)>,
+        /// A staged concrete node and references; construction never mutates an address space.
+        pub struct $builder {
+            node: $node,
+            references:
+                opcua_types::admission::buffer::StagedVec<$crate::import::ImportedReference>,
         }
 
-        impl $node_builder_ty {
-            /// Creates a builder for a node. All nodes are required to su
-            pub fn new<T, S>(node_id: &NodeId, browse_name: T, display_name: S) -> Self
-            where
-                T: Into<QualifiedName>,
-                S: Into<LocalizedText>,
-            {
-                trace!("Creating a node using a builder, node id {}", node_id);
-                Self {
-                    node: $node_ty::default(),
-                    references: Vec::with_capacity(10),
-                }
-                .node_id(node_id.clone())
-                .browse_name(browse_name)
-                .display_name(display_name)
+        impl $builder {
+            /// Stage complete original-domain properties and an explicit reference count bound.
+            pub fn new(
+                properties: $crate::Base,
+                reference_limit: usize,
+            ) -> opcua_types::EncodingResult<Self> {
+                let node = <$node>::try_from(properties)?;
+                let scope = opcua_types::admission::DecodeScope::new(node.allocation_budget());
+                let references =
+                    opcua_types::admission::buffer::StagedVec::new(&scope, reference_limit)?;
+                Ok(Self { node, references })
             }
 
-            /// Get the node ID of the node being built.
-            pub fn get_node_id(&self) -> &NodeId {
-                self.node.node_id()
-            }
-
-            fn node_id(mut self, node_id: NodeId) -> Self {
-                let _ = self.node.base.set_node_id(node_id);
-                self
-            }
-
-            fn browse_name<V>(mut self, browse_name: V) -> Self
-            where
-                V: Into<QualifiedName>,
-            {
-                let _ = self.node.base.set_browse_name(browse_name);
-                self
-            }
-
-            fn display_name<V>(mut self, display_name: V) -> Self
-            where
-                V: Into<LocalizedText>,
-            {
-                self.node.set_display_name(display_name.into());
-                self
-            }
-
-            /// Tests that the builder is in a valid state to build or insert the node.
-            pub fn is_valid(&self) -> bool {
-                self.node.is_valid()
-            }
-
-            /// Sets the description of the node
-            pub fn description<V>(mut self, description: V) -> Self
-            where
-                V: Into<LocalizedText>,
-            {
-                self.node.set_description(description.into());
-                self
-            }
-
-            /// Adds a reference to the node
-            pub fn reference<T>(
+            /// Replace the actual admitted description without retaining retired backing credit.
+            pub fn description(
                 mut self,
-                node_id: T,
-                reference_type_id: ReferenceTypeId,
-                reference_direction: ReferenceDirection,
-            ) -> Self
-            where
-                T: Into<NodeId>,
-            {
-                self.references.push((
-                    node_id.into(),
-                    reference_type_id.into(),
-                    reference_direction,
-                ));
-                self
+                value: opcua_types::admission::Decoded<LocalizedText>,
+            ) -> opcua_types::EncodingResult<Self> {
+                self.node.set_description(value)?;
+                Ok(self)
             }
 
-            /// Indicates this node organizes another node by its id.
-            pub fn organizes<T>(self, organizes_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+            /// Admit the row slot before cloning either reference identifier.
+            pub fn reference(
+                mut self,
+                target: &NodeId,
+                reference_type: ReferenceTypeId,
+                direction: ReferenceDirection,
+            ) -> opcua_types::EncodingResult<Self> {
+                let budget = self.node.allocation_budget();
+                self.references.push_with(|| {
+                    let target_scope = opcua_types::admission::DecodeScope::new(budget);
+                    let target = target.try_clone(&target_scope)?;
+                    let type_scope = opcua_types::admission::DecodeScope::new(budget);
+                    let type_id = NodeId::from(reference_type);
+                    Ok($crate::import::ImportedReference {
+                        target_id: target_scope.finish(target),
+                        type_id: type_scope.finish(type_id),
+                        is_forward: matches!(direction, ReferenceDirection::Forward),
+                    })
+                })?;
+                Ok(self)
+            }
+
+            /// Stage an Organizes relationship to another node.
+            pub fn organizes(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    organizes_id,
+                    target,
                     ReferenceTypeId::Organizes,
                     ReferenceDirection::Forward,
                 )
             }
 
-            /// Indicates this node is organised by another node by its id
-            pub fn organized_by<T>(self, organized_by_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+            /// Stage an inverse Organizes relationship.
+            pub fn organized_by(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    organized_by_id,
+                    target,
                     ReferenceTypeId::Organizes,
                     ReferenceDirection::Inverse,
                 )
             }
+        }
 
-            /// Yields a built node. This function will panic if the node is invalid. Note that
-            /// calling this function discards any references for the node, so there is no purpose
-            /// in adding references if you intend to call this method.
-            pub fn build(self) -> $node_ty {
-                if self.is_valid() {
-                    self.node
-                } else {
-                    panic!(
-                        "The node is not valid, node id = {:?}",
-                        self.node.base.node_id()
-                    );
-                }
+        impl $crate::HasNodeId for $builder {
+            fn node_id(&self) -> &NodeId {
+                self.node.node_id()
             }
+        }
 
-            /// Inserts the node into the address space, including references. This function
-            /// will panic if the node is in an invalid state.
-            pub fn insert(self, address_space: &mut impl crate::NodeInsertTarget) -> bool {
-                if self.is_valid() {
-                    if !self.references.is_empty() {
-                        let references = self
-                            .references
-                            .iter()
-                            .map(|v| (&v.0, &v.1, v.2))
-                            .collect::<Vec<_>>();
-                        address_space.insert(self.node, Some(references.as_slice()))
-                    } else {
-                        address_space.insert(self.node, None)
-                    }
-                } else {
-                    panic!(
-                        "The node is not valid, node id = {:?}",
-                        self.node.base.node_id()
-                    );
-                }
+        impl TryFrom<$builder> for $crate::import::ImportedItem {
+            type Error = opcua_types::Error;
+            fn try_from(builder: $builder) -> opcua_types::EncodingResult<Self> {
+                let node = $crate::NodeType::try_from(builder.node)?;
+                let references = builder.references.finish()?;
+                Ok(Self { node, references })
             }
         }
     };
 }
 
 macro_rules! node_builder_impl_generates_event {
-    ( $node_builder_ty:ident ) => {
-        impl $node_builder_ty {
-            /// Add a `GeneratesEvent` reference to the given event type.
-            pub fn generates_event<T>(self, event_type: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+    ($builder:ident) => {
+        impl $builder {
+            /// Stage a GeneratesEvent relationship.
+            pub fn generates_event(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    event_type,
+                    target,
                     ReferenceTypeId::GeneratesEvent,
                     ReferenceDirection::Forward,
                 )
@@ -239,28 +162,20 @@ macro_rules! node_builder_impl_generates_event {
 }
 
 macro_rules! node_builder_impl_subtype {
-    ( $node_builder_ty:ident ) => {
-        impl $node_builder_ty {
-            /// Add an inverse `HasSubtype` reference to the given
-            /// type.
-            pub fn subtype_of<T>(self, type_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+    ($builder:ident) => {
+        impl $builder {
+            /// Stage an inverse HasSubtype relationship.
+            pub fn subtype_of(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    type_id,
+                    target,
                     ReferenceTypeId::HasSubtype,
                     ReferenceDirection::Inverse,
                 )
             }
-
-            /// Add a `HasSubtype` reference to the given type.
-            pub fn has_subtype<T>(self, subtype_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+            /// Stage a HasSubtype relationship.
+            pub fn has_subtype(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    subtype_id,
+                    target,
                     ReferenceTypeId::HasSubtype,
                     ReferenceDirection::Forward,
                 )
@@ -270,28 +185,20 @@ macro_rules! node_builder_impl_subtype {
 }
 
 macro_rules! node_builder_impl_component_of {
-    ( $node_builder_ty:ident ) => {
-        impl $node_builder_ty {
-            /// Add an inverse `HasComponent` reference to the
-            /// given node.
-            pub fn component_of<T>(self, component_of_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+    ($builder:ident) => {
+        impl $builder {
+            /// Stage an inverse HasComponent relationship.
+            pub fn component_of(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    component_of_id,
+                    target,
                     ReferenceTypeId::HasComponent,
                     ReferenceDirection::Inverse,
                 )
             }
-            /// Add a `HasComponent` reference to the
-            /// given node.
-            pub fn has_component<T>(self, has_component_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+            /// Stage a HasComponent relationship.
+            pub fn has_component(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    has_component_id,
+                    target,
                     ReferenceTypeId::HasComponent,
                     ReferenceDirection::Forward,
                 )
@@ -301,29 +208,22 @@ macro_rules! node_builder_impl_component_of {
 }
 
 macro_rules! node_builder_impl_property_of {
-    ( $node_builder_ty:ident ) => {
-        impl $node_builder_ty {
-            /// Add a `HasProperty` reference to the given node.
-            pub fn has_property<T>(self, has_component_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
+    ($builder:ident) => {
+        impl $builder {
+            /// Stage an inverse HasProperty relationship.
+            pub fn property_of(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
                 self.reference(
-                    has_component_id,
-                    ReferenceTypeId::HasProperty,
-                    ReferenceDirection::Forward,
-                )
-            }
-
-            /// Add an inverse `HasProperty` reference to the given node.
-            pub fn property_of<T>(self, component_of_id: T) -> Self
-            where
-                T: Into<NodeId>,
-            {
-                self.reference(
-                    component_of_id,
+                    target,
                     ReferenceTypeId::HasProperty,
                     ReferenceDirection::Inverse,
+                )
+            }
+            /// Stage a HasProperty relationship.
+            pub fn has_property(self, target: &NodeId) -> opcua_types::EncodingResult<Self> {
+                self.reference(
+                    target,
+                    ReferenceTypeId::HasProperty,
+                    ReferenceDirection::Forward,
                 )
             }
         }
@@ -337,13 +237,26 @@ macro_rules! node_base_impl {
         use crate::NodeType;
         use opcua_types::{NodeClass, WriteMask};
 
-        impl From<$node_struct> for NodeType {
-            fn from(value: $node_struct) -> Self {
-                Self::$node_struct(Box::new(value))
+        impl TryFrom<$node_struct> for NodeType {
+            type Error = opcua_types::Error;
+
+            fn try_from(value: $node_struct) -> opcua_types::EncodingResult<Self> {
+                if !value.is_valid() || value.node_class() != NodeClass::$node_struct {
+                    return Err(opcua_types::Error::new(
+                        opcua_types::StatusCode::BadNodeAttributesInvalid,
+                        "Concrete node properties are incomplete or have a different class",
+                    ));
+                }
+                Ok(Self::$node_struct($crate::allocation::NodeAllocation::new(
+                    value,
+                )?))
             }
         }
 
         impl crate::NodeBase for $node_struct {
+            fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+                self.base.allocation_budget()
+            }
             fn node_class(&self) -> NodeClass {
                 self.base.node_class()
             }
@@ -352,7 +265,7 @@ macro_rules! node_base_impl {
                 self.base.node_id()
             }
 
-            fn browse_name(&self) -> &QualifiedName {
+            fn browse_name(&self) -> &opcua_types::QualifiedName {
                 self.base.browse_name()
             }
 
@@ -360,16 +273,22 @@ macro_rules! node_base_impl {
                 self.base.display_name()
             }
 
-            fn set_display_name(&mut self, display_name: LocalizedText) {
-                self.base.set_display_name(display_name);
+            fn set_display_name(
+                &mut self,
+                display_name: opcua_types::admission::Decoded<LocalizedText>,
+            ) -> opcua_types::EncodingResult<()> {
+                self.base.set_display_name(display_name)
             }
 
             fn description(&self) -> Option<&LocalizedText> {
                 self.base.description()
             }
 
-            fn set_description(&mut self, description: LocalizedText) {
-                self.base.set_description(description);
+            fn set_description(
+                &mut self,
+                description: opcua_types::admission::Decoded<LocalizedText>,
+            ) -> opcua_types::EncodingResult<()> {
+                self.base.set_description(description)
             }
 
             fn write_mask(&self) -> Option<WriteMask> {
@@ -399,7 +318,8 @@ mod node;
 mod object;
 mod object_type;
 mod reference_type;
-mod variable;
+/// Guarded variable state, initialization and atomic value replacement.
+pub mod variable;
 mod variable_type;
 mod view;
 

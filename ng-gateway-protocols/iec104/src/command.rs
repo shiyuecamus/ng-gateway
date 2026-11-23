@@ -5,6 +5,8 @@ use crate::{
     information::NormalizedValue,
     time::{Elapsed, Full},
 };
+use bitfield_struct::bitfield;
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 
 /// Request errors never rewrite a cause, clamp a state or manufacture time.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -38,8 +40,30 @@ pub enum Error {
     Buffer { required: usize, available: usize },
 }
 
+impl Error {
+    /// Preserve an unestablished output mode as the original QU field.
+    fn output_mode(value: u8) -> Self {
+        Self::Field { field: "QU", value }
+    }
+    /// Monitoring intermediate/indeterminate values are not switch control states.
+    fn switch_state(value: u8) -> Self {
+        Self::Field {
+            field: "DCS",
+            value,
+        }
+    }
+    /// Regulating directions have their own raw RCS error identity.
+    fn step_direction(value: u8) -> Self {
+        Self::Field {
+            field: "RCS",
+            value,
+        }
+    }
+}
+
 /// Established QOC output modes; unknown/private codes remain inspectable only as received facts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
+#[num_enum(error_type(name = Error, constructor = Error::output_mode))]
 #[repr(u8)]
 pub enum OutputMode {
     #[default]
@@ -48,187 +72,137 @@ pub enum OutputMode {
     LongPulse = 2,
     Persistent = 3,
 }
-impl TryFrom<u8> for OutputMode {
-    type Error = Error;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::DeviceDefault),
-            1 => Ok(Self::ShortPulse),
-            2 => Ok(Self::LongPulse),
-            3 => Ok(Self::Persistent),
-            _ => Err(Error::Field { field: "QU", value }),
-        }
-    }
-}
-impl From<OutputMode> for u8 {
-    fn from(value: OutputMode) -> Self {
-        value as u8
-    }
-}
-
 /// Double commands accept OFF/ON; monitor intermediate states are not command states.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
+#[num_enum(error_type(name = Error, constructor = Error::switch_state))]
 #[repr(u8)]
 pub enum SwitchState {
     Off = 1,
     On = 2,
 }
-impl TryFrom<u8> for SwitchState {
-    type Error = Error;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Off),
-            2 => Ok(Self::On),
-            _ => Err(Error::Field {
-                field: "DCS",
-                value,
-            }),
-        }
-    }
-}
-impl From<SwitchState> for u8 {
-    fn from(value: SwitchState) -> Self {
-        value as u8
-    }
-}
-
 /// Regulating directions remain distinct from absolute step positions and switch states.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
+#[num_enum(error_type(name = Error, constructor = Error::step_direction))]
 #[repr(u8)]
 pub enum StepDirection {
     Lower = 1,
     Higher = 2,
 }
-impl TryFrom<u8> for StepDirection {
-    type Error = Error;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Lower),
-            2 => Ok(Self::Higher),
-            _ => Err(Error::Field {
-                field: "RCS",
-                value,
-            }),
-        }
-    }
-}
-impl From<StepDirection> for u8 {
-    fn from(value: StepDirection) -> Self {
-        value as u8
-    }
+/// SCO retains state, reserved bit, QU and SE without authorizing a request.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Single {
+    /// SCS is independent of output mode and selection.
+    #[bits(1, access = RO)]
+    pub state: bool,
+    /// The received reserved bit is observable for outgoing Request denial.
+    #[bits(1, access = RO)]
+    reserved: bool,
+    /// Raw QU remains distinct from validated output mode.
+    #[bits(5, access = RO)]
+    qualifier: u8,
+    /// SE is independent of COT.
+    #[bits(1, access = RO)]
+    pub select: bool,
 }
 
-/// SCO preserves the complete original octet while explicit construction sets its reserved bit to zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Single(u8);
-impl From<u8> for Single {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
-}
-impl From<Single> for u8 {
-    fn from(value: Single) -> Self {
-        value.0
-    }
-}
 impl Single {
-    /// State, output mode and selection are independent input facts.
+    /// Typed construction clears the reserved bit without granting a protocol send.
     pub fn new(state: bool, select: bool, mode: OutputMode) -> Self {
-        Self(u8::from(state) | (u8::from(mode) << 2) | (u8::from(select) << 7))
+        Self(
+            (u8::from(state) << Self::STATE_OFFSET)
+                | (u8::from(mode) << Self::QUALIFIER_OFFSET)
+                | (u8::from(select) << Self::SELECT_OFFSET),
+        )
     }
-    /// The command state occupies bit0.
-    pub fn state(self) -> bool {
-        self.0 & 1 != 0
-    }
-    /// SE occupies bit7, independently of COT.
-    pub fn select(self) -> bool {
-        self.0 & 0x80 != 0
-    }
-    /// Unknown QU codes stay distinguishable from DeviceDefault.
+    /// Unknown/private QU codes retain their exact typed error.
     pub fn output_mode(self) -> Result<OutputMode, Error> {
-        OutputMode::try_from((self.0 >> 2) & 0x1f)
+        OutputMode::try_from(self.qualifier())
     }
 }
 
-/// DCO preserves received reserved states; an outgoing constructor requires OFF/ON.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Double(u8);
-impl From<u8> for Double {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
+/// DCO retains raw state, QU and SE without authorizing a request.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Double {
+    /// Received reserved DCS states remain raw facts.
+    #[bits(2, access = RO)]
+    state_bits: u8,
+    /// QU is independently admitted.
+    #[bits(5, access = RO)]
+    qualifier: u8,
+    /// SE remains independent of command state.
+    #[bits(1, access = RO)]
+    pub select: bool,
 }
-impl From<Double> for u8 {
-    fn from(value: Double) -> Self {
-        value.0
-    }
-}
+
 impl Double {
-    /// A typed state cannot be reduced modulo four.
+    /// Typed construction requires OFF/ON rather than reducing an integer modulo four.
     pub fn new(state: SwitchState, select: bool, mode: OutputMode) -> Self {
-        Self(u8::from(state) | (u8::from(mode) << 2) | (u8::from(select) << 7))
+        Self(
+            (u8::from(state) << Self::STATE_BITS_OFFSET)
+                | (u8::from(mode) << Self::QUALIFIER_OFFSET)
+                | (u8::from(select) << Self::SELECT_OFFSET),
+        )
     }
-    /// Reserved received states are explicit errors, not OFF/ON defaults.
+    /// Reserved received states cannot become an OFF/ON control default.
     pub fn state(self) -> Result<SwitchState, Error> {
-        SwitchState::try_from(self.0 & 3)
+        SwitchState::try_from(self.state_bits())
     }
-    /// SE remains an independent original bit.
-    pub fn select(self) -> bool {
-        self.0 & 0x80 != 0
-    }
-    /// Original QU cannot become another output mode.
+    /// Unknown QU cannot become another output mode.
     pub fn output_mode(self) -> Result<OutputMode, Error> {
-        OutputMode::try_from((self.0 >> 2) & 0x1f)
+        OutputMode::try_from(self.qualifier())
     }
 }
 
-/// RCO retains original facts while explicit construction requires LOWER/HIGHER.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Regulating(u8);
-impl From<u8> for Regulating {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
+/// RCO retains raw direction, QU and SE without authorizing a request.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Regulating {
+    /// RCS does not infer direction from absolute position.
+    #[bits(2, access = RO)]
+    direction_bits: u8,
+    /// Raw QU remains independently observable.
+    #[bits(5, access = RO)]
+    qualifier: u8,
+    /// SE is independent of direction.
+    #[bits(1, access = RO)]
+    pub select: bool,
 }
-impl From<Regulating> for u8 {
-    fn from(value: Regulating) -> Self {
-        value.0
-    }
-}
+
 impl Regulating {
-    /// A direction cannot be inferred from an absolute step position.
+    /// Typed construction requires LOWER/HIGHER without truncating another state.
     pub fn new(direction: StepDirection, select: bool, mode: OutputMode) -> Self {
-        Self(u8::from(direction) | (u8::from(mode) << 2) | (u8::from(select) << 7))
+        Self(
+            (u8::from(direction) << Self::DIRECTION_BITS_OFFSET)
+                | (u8::from(mode) << Self::QUALIFIER_OFFSET)
+                | (u8::from(select) << Self::SELECT_OFFSET),
+        )
     }
-    /// The two reserved states remain unadmitted.
+    /// Both reserved received states remain unadmitted for control.
     pub fn direction(self) -> Result<StepDirection, Error> {
-        StepDirection::try_from(self.0 & 3)
+        StepDirection::try_from(self.direction_bits())
     }
-    /// SE is retained separately from direction.
-    pub fn select(self) -> bool {
-        self.0 & 0x80 != 0
-    }
-    /// QU retains its established or unestablished interpretation.
+    /// Preserve established or unestablished output mode semantics.
     pub fn output_mode(self) -> Result<OutputMode, Error> {
-        OutputMode::try_from((self.0 >> 2) & 0x1f)
+        OutputMode::try_from(self.qualifier())
     }
 }
 
-/// QOS retains all seven qualifier bits and the independent select flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SetpointQualifier(u8);
-impl From<u8> for SetpointQualifier {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
+/// QOS retains raw qualifier and selection without authorizing a request.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct SetpointQualifier {
+    /// Original QL remains a fact until additional Request admission.
+    #[bits(7, access = RO)]
+    pub level: u8,
+    /// Selection does not change QL.
+    #[bits(1, access = RO)]
+    pub select: bool,
 }
-impl From<SetpointQualifier> for u8 {
-    fn from(value: SetpointQualifier) -> Self {
-        value.0
-    }
-}
+
 impl SetpointQualifier {
-    /// Explicit construction denies truncation of the seven-bit qualifier.
+    /// Explicit construction rejects qualifier truncation before creating a raw octet.
     pub fn new(select: bool, level: u8) -> Result<Self, Error> {
         if level > 127 {
             return Err(Error::Field {
@@ -236,15 +210,9 @@ impl SetpointQualifier {
                 value: level,
             });
         }
-        Ok(Self(level | (u8::from(select) << 7)))
-    }
-    /// Selection does not alter the qualifier.
-    pub fn select(self) -> bool {
-        self.0 & 0x80 != 0
-    }
-    /// Reserved/private QL values remain original facts until request admission.
-    pub fn level(self) -> u8 {
-        self.0 & 0x7f
+        Ok(Self(
+            (level << Self::LEVEL_OFFSET) | (u8::from(select) << Self::SELECT_OFFSET),
+        ))
     }
 }
 
@@ -279,34 +247,53 @@ pub enum Freeze {
     CounterReset = 3,
 }
 
-/// Established counter groups1..=5 and all four explicit FRZ operations.
+/// QCC raw fields are private to the validated counter qualifier boundary.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+struct CounterFields {
+    /// RQT remains distinct from the freeze operation.
+    #[bits(6, access = RO)]
+    group: u8,
+    /// All four FRZ operations retain their independent side effects.
+    #[bits(2, access = RO)]
+    freeze: u8,
+}
+
+/// Only established counter groups1..=5 may enter an outgoing counter qualifier.
+///
+/// A raw generated field view must never grant this validated conversion:
+/// ```compile_fail
+/// use ng_proto_iec104::command::CounterQualifier;
+/// let invalid: CounterQualifier = 0u8.into();
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CounterQualifier(u8);
+pub struct CounterQualifier(CounterFields);
 impl TryFrom<u8> for CounterQualifier {
     type Error = Error;
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if !(1..=5).contains(&(value & 0x3f)) {
+        let fields = CounterFields::from(value);
+        if !(1..=5).contains(&fields.group()) {
             return Err(Error::Field {
                 field: "RQT",
-                value: value & 0x3f,
+                value: fields.group(),
             });
         }
-        Ok(Self(value))
+        Ok(Self(fields))
     }
 }
 impl From<CounterQualifier> for u8 {
     fn from(value: CounterQualifier) -> Self {
-        value.0
+        Self::from(value.0)
     }
 }
 impl CounterQualifier {
-    /// RQT chooses an actual group independently of the freeze action.
+    /// The validated group is independent of freeze/reset authority.
     pub fn group(self) -> u8 {
-        self.0 & 0x3f
+        self.0.group()
     }
     /// Both freeze and counter reset remain explicit side effects.
     pub fn freeze(self) -> Freeze {
-        match self.0 >> 6 {
+        match self.0.freeze() {
             0 => Freeze::Read,
             1 => Freeze::WithoutReset,
             2 => Freeze::WithReset,
@@ -315,28 +302,16 @@ impl CounterQualifier {
     }
 }
 
-/// COI preserves the cause in low7bits and changed-local-parameters in bit7.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InitializationCause(u8);
-impl From<u8> for InitializationCause {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
-}
-impl From<InitializationCause> for u8 {
-    fn from(value: InitializationCause) -> Self {
-        value.0
-    }
-}
-impl InitializationCause {
+/// COI retains the numeric cause and independent local-parameter-change fact.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct InitializationCause {
     /// Unestablished causes remain their original numeric identity.
-    pub fn cause(self) -> u8 {
-        self.0 & 0x7f
-    }
-    /// Changing local parameters is an independent source fact.
-    pub fn parameters_changed(self) -> bool {
-        self.0 & 0x80 != 0
-    }
+    #[bits(7, access = RO)]
+    pub cause: u8,
+    /// Changed local parameters do not alter the cause.
+    #[bits(1, access = RO)]
+    pub parameters_changed: bool,
 }
 
 /// Every existing process/system layout has a native value and a single semantic owner.
@@ -696,7 +671,7 @@ impl TryFrom<Message> for Request {
         }
         match object.value {
             Value::Single(v) => {
-                if u8::from(v) & 2 != 0 {
+                if v.reserved() {
                     return Err(Error::Field {
                         field: "SCO reserved bit",
                         value: u8::from(v),

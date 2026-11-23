@@ -1,14 +1,20 @@
 [workspace]
 members = [
     ".",  # Main library (current directory)
+    "crates/protocol",
+    "crates/tag-path",
+    "crates/types",
+    "crates/udt",
     "examples/desktop_app"  # Desktop application
 ]
 
+[workspace.package]
+rust-version = "1.88"
+
 [package]
 name = "rust-ethernet-ip"
-version = "0.7.0"
-edition = "2021"
-authors = ["Sergio Gallegos <sergio@example.com>"]
+version = "1.2.1"
+edition = "2024"
 description = "High-performance EtherNet/IP communication library for Allen-Bradley CompactLogix and ControlLogix PLCs"
 license = "MIT"
 repository = "https://github.com/sergiogallegos/rust-ethernet-ip"
@@ -17,60 +23,85 @@ documentation = "https://docs.rs/rust_ethernet_ip"
 readme = "README.md"
 keywords = ["ethernet-ip", "plc", "industrial", "automation", "allen-bradley"]
 categories = ["network-programming", "embedded", "api-bindings"]
-rust-version = "1.70"
+rust-version.workspace = true
 
 # Publish only the Rust crate payload needed by consumers.
+# Patterns are gitignore-style: anchor with a leading `/` so root-level names
+# don't also match same-named files nested in ignored build caches.
 include = [
-    "src/**",
-    "Cargo.toml",
-    "Cargo.lock",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md",
-    "build.rs",
-    "VERSION",
+    "/src/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/build.rs",
+    "/VERSION",
 ]
 
 [lib]
 name = "rust_ethernet_ip"
 crate-type = ["rlib", "cdylib"]
 
-[[bin]]
-name = "enip-test"
-path = "src/main.rs"
+[package.metadata.cargo-semver-checks.lints]
+# The C FFI ABI surface (`#[no_mangle] extern "C"` exports in src/ffi.rs) is
+# versioned independently of the crate SemVer line via `ABI_VERSION`
+# (src/version.rs / `eip_abi_version()`), the abi-contract.md bump policy, the
+# `ffi_abi.rs` export tests, the C#/Python ABI pins, and the CI objdump symbol
+# scan. Removing or renaming a C export is therefore an ABI-version event, not a
+# crate-SemVer major: CODEX-AS removed three unusable raw-`*mut EipClient`
+# exports (ABI v1 -> v2) while keeping the crate on the 1.2.1 minor line. This
+# override exempts only the export-name lint, which fires solely on `#[no_mangle]`
+# functions; ordinary Rust API removals stay gated by `function_missing`.
+function_export_name_changed = "allow"
+# CODEX-AP intentionally deprecates never-worked STRING/UDT compatibility APIs
+# in the 1.2.1 minor line while retaining their signatures until 2.0. Runtime
+# behavior now returns typed Unsupported errors; removals remain guarded by
+# `function_missing` and are queued in docs/ROADMAP.md.
+type_method_marked_deprecated = "allow"
+# CODEX-AQ intentionally deprecates dead public compatibility structs while
+# keeping their signatures through the 1.x line: ProductionMonitor,
+# ProductionConfig, SubscriptionManager, TagCache, and PlcManager. Removals
+# remain SemVer-major and are queued for 2.0.
+type_marked_deprecated = "allow"
 
 [[bench]]
 name = "performance_benchmark"
 harness = false
 
 [dependencies]
-tokio = { version = "1.0", features = ["full"] }
-libc = "0.2"
+tokio = { version = "1.0", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "io-util",
+    "signal",
+] }
+libc = { version = "0.2", optional = true }
 bytes = "1.0"
-thiserror = "1.0"
-async-trait = "0.1"
-futures = "0.3"
-async-stream = "0.3"
-log = "0.4"
-env_logger = "0.10"
+thiserror = "2.0"
+futures = { version = "0.3", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-lazy_static = "1.4"
-vergen = { version = "8.3", features = ["build", "git", "gitcl"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
 regex = "1.0"
+rust-ethernet-ip-tag-path = { path = "crates/tag-path", version = "1.2.1" }
+rust-ethernet-ip-types = { path = "crates/types", version = "1.2.1" }
+rust-ethernet-ip-protocol = { path = "crates/protocol", version = "1.2.1" }
+rust-ethernet-ip-udt = { path = "crates/udt", version = "1.2.1" }
 
 [dev-dependencies]
 tokio-test = "0.4"
 futures-util = "0.3"
-cargo-tarpaulin = "0.27"
 criterion = "0.5"
 
 [features]
 default = []
-ffi = []  # Enable C FFI exports
+ffi = ["dep:libc"]  # Enable C FFI exports
 
 [build-dependencies]
 vergen = { version = "8.3", features = ["build", "git", "gitcl"] }

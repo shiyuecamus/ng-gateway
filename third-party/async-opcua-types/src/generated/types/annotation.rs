@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.6.6
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Annotation {
-    pub message: opcua::types::string::UAString,
-    pub user_name: opcua::types::string::UAString,
-    pub annotation_time: opcua::types::data_types::UtcTime,
+    pub message: crate::string::UAString,
+    pub user_name: crate::string::UAString,
+    pub annotation_time: crate::data_types::UtcTime,
 }
-impl opcua::types::MessageInfo for Annotation {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::Annotation_Encoding_DefaultBinary
+impl crate::MessageInfo for Annotation {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AnnotationEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::Annotation_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AnnotationEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::Annotation_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AnnotationEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::Annotation
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::Annotation
     }
 }

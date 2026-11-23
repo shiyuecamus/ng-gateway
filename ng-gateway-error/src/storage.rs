@@ -41,6 +41,14 @@ pub enum StorageError {
     #[error("database error: `{0}`")]
     DBError(#[from] sea_orm::DbErr),
 
+    /// A database trigger or unexpected execution path changed the declared mutation footprint.
+    #[error("{entity} mutation expected {expected} rows but affected {affected}")]
+    UnexpectedMutationCount {
+        entity: &'static str,
+        expected: u64,
+        affected: u64,
+    },
+
     #[error("entity not found: {0}")]
     EntityNotFound(String),
 

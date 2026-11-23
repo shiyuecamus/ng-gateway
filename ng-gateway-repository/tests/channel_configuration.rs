@@ -15,7 +15,7 @@ async fn database() -> Result<DatabaseConnection, Box<dyn std::error::Error>> {
     let db = Database::connect(options).await?;
     execute(&db, "PRAGMA foreign_keys = ON").await?;
     ng_gateway_storage::boot::initialize(&db).await?;
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
         [ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(), ng_gateway_sdk::sdk::SDK_VERSION.into(), "a".repeat(64).into()],
@@ -29,7 +29,7 @@ async fn database() -> Result<DatabaseConnection, Box<dyn std::error::Error>> {
 }
 
 async fn execute<C: ConnectionTrait>(db: &C, sql: &str) -> Result<(), DbErr> {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         sql.to_owned(),
     ))
@@ -130,7 +130,7 @@ async fn desired_mutation_and_revision_roll_back_in_the_same_transaction(
     Repository::insert_initial(&transaction, 2).await?;
     transaction.rollback().await?;
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT driver_config FROM channel WHERE id=1",
         ))

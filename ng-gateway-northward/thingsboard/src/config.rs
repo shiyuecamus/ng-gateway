@@ -1,7 +1,70 @@
-use ng_gateway_sdk::northward::PluginConfig;
+use super::tls_transport::{IdentityFiles, TransportInput};
+use ng_gateway_sdk::{
+    error::{NorthwardError, NorthwardResult},
+    northward::PluginConfig,
+};
+use rumqttc::tokio_rustls::rustls::pki_types::ServerName;
 use rumqttc::QoS;
 use serde::{Deserialize, Serialize};
-use std::fmt::Debug;
+use std::{fmt::Debug, io};
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// Runtime values are explicit; there is no insecure certificate-verification mode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransportSettings {
+    /// Enable server-authenticated TLS; X.509 modes always enable it.
+    pub tls: bool,
+    /// Optional local CA PEM file; absent uses the process override or platform trust roots.
+    pub ca_path: Option<String>,
+    /// Verified TLS identity, independent of the dial endpoint when specified.
+    pub server_name: Option<String>,
+    /// Maximum bytes in each local material file and in the platform trust collection.
+    pub max_material_bytes: usize,
+    /// Maximum certificates accepted from one local trust source.
+    pub max_certificates: usize,
+    /// Maximum unique socket candidates retained from system resolution.
+    pub max_resolved_addresses: usize,
+    /// Explicit rustls application-data buffering limit.
+    pub tls_buffer_bytes: usize,
+}
+
+impl Default for TransportSettings {
+    fn default() -> Self {
+        Self {
+            tls: false,
+            ca_path: None,
+            server_name: None,
+            max_material_bytes: 1024 * 1024,
+            max_certificates: 1024,
+            max_resolved_addresses: 16,
+            tls_buffer_bytes: 64 * 1024,
+        }
+    }
+}
+
+impl TransportSettings {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if !(256..=16 * 1024 * 1024).contains(&self.max_material_bytes)
+            || !(1..=8192).contains(&self.max_certificates)
+            || !(1..=64).contains(&self.max_resolved_addresses)
+            || !(16 * 1024..=1024 * 1024).contains(&self.tls_buffer_bytes)
+            || self
+                .ca_path
+                .as_ref()
+                .is_some_and(|path| path.is_empty() || path.len() > 4096)
+        {
+            return Err(invalid("invalid MQTT transport limits"));
+        }
+        if let Some(name) = &self.server_name {
+            ServerName::try_from(name.as_str())
+                .map_err(|_| invalid("invalid MQTT TLS server name"))?;
+        }
+        Ok(())
+    }
+}
 
 /// ThingsBoard plugin configuration
 ///
@@ -87,9 +150,9 @@ pub enum ConnectionConfig {
         port: u16,
         /// Provision server TLS port (for X509 method)
         tls_port: u16,
-        /// Single provision request timeout in milliseconds
+        /// Absolute timeout for transport preparation and all provision retries.
         timeout_ms: u64,
-        /// Maximum provision retry attempts (0 = infinite retries)
+        /// Maximum provision attempts (0 retries until the absolute timeout).
         max_retries: u32,
         /// Delay between provision retries in milliseconds
         retry_delay_ms: u64,
@@ -99,6 +162,11 @@ pub enum ConnectionConfig {
         provision_device_secret: String,
         /// Provision method (determines credential type to request)
         provision_method: ProvisionMethod,
+        /// Local leaf certificate/chain for X.509 registration; private keys never come from responses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_key_path: Option<String>,
     },
 }
 
@@ -122,6 +190,9 @@ pub enum ProvisionMethod {
 /// after connection is established.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommunicationConfig {
+    /// TLS, material, DNS and socket preparation policy. X.509 always requires TLS.
+    #[serde(default)]
+    pub transport: TransportSettings,
     /// Message format for telemetry and attributes
     #[serde(default = "CommunicationConfig::default_message_format")]
     pub message_format: MessageFormat,
@@ -141,23 +212,110 @@ pub struct CommunicationConfig {
     /// bytes sent on the wire (excluding MQTT framing overhead).
     #[serde(default = "CommunicationConfig::default_max_payload_bytes")]
     pub max_payload_bytes: usize,
+    /// MQTT Remaining Length ceiling checked by the native decoder before body reservation.
+    #[serde(default = "CommunicationConfig::default_max_incoming_packet_bytes")]
+    pub max_incoming_packet_bytes: usize,
     /// MQTT keep-alive interval in seconds
     #[serde(default = "CommunicationConfig::default_keep_alive")]
     pub keep_alive: u16,
     /// MQTT clean session flag
     #[serde(default = "CommunicationConfig::default_clean_session")]
     pub clean_session: bool,
-    /// Outbound queue capacity for MQTT publish requests.
+    /// Maximum ordinary deliveries retained from encoding through native confirmation.
     ///
-    /// This controls the rumqttc internal channel size. `submit_delivery` admits bounded work; the session uses
-    /// non-blocking `try_publish` to enqueue messages; the EventLoop drains
-    /// the queue asynchronously. A larger value absorbs short bursts from the
-    /// collector without dropping data.
+    /// Dropping a waiter does not return a slot while its native payload survives.
     #[serde(default = "CommunicationConfig::default_outbound_queue_capacity")]
     pub outbound_queue_capacity: usize,
+    /// Independent maximum retained RPC replies; telemetry cannot borrow these slots.
+    #[serde(default = "CommunicationConfig::default_reply_queue_capacity")]
+    pub reply_queue_capacity: usize,
+    /// Ordinary native publish/notice window; reply slots are added independently.
+    #[serde(default = "CommunicationConfig::default_publish_inflight_capacity")]
+    pub publish_inflight_capacity: u16,
+}
+
+/// Validated host and native capacities for the two actual ThingsBoard publish lanes.
+pub(crate) struct PublishLimits {
+    /// Combined bounded host mailbox; each lane also has lifetime admission slots.
+    pub host_queue: usize,
+    /// Native ordinary publish/notice maximum.
+    pub data_inflight: usize,
+    /// Native reply publish/notice reserve unavailable to ordinary data.
+    pub reply_inflight: usize,
+    /// Full native request-channel/protocol in-flight bound.
+    pub native_inflight: u16,
+}
+
+impl TryFrom<&CommunicationConfig> for PublishLimits {
+    type Error = NorthwardError;
+    fn try_from(config: &CommunicationConfig) -> NorthwardResult<Self> {
+        let host_queue = config
+            .outbound_queue_capacity
+            .checked_add(config.reply_queue_capacity)
+            .filter(|value| *value <= tokio::sync::Semaphore::MAX_PERMITS)
+            .ok_or_else(|| NorthwardError::ConfigurationError {
+                message: "ThingsBoard combined delivery capacity exceeds the supported count bound"
+                    .into(),
+            })?;
+        if config.outbound_queue_capacity == 0
+            || config.reply_queue_capacity == 0
+            || config.publish_inflight_capacity == 0
+            || config.publish_inflight_capacity == u16::MAX
+        {
+            return Err(NorthwardError::ConfigurationError {message: "ThingsBoard data/reply capacities must be positive and ordinary native publish capacity must be between one and 65534".into()});
+        }
+        let data = usize::from(config.publish_inflight_capacity);
+        let replies = config
+            .reply_queue_capacity
+            .min(usize::from(u16::MAX) - data);
+        let native_inflight =
+            u16::try_from(data + replies).map_err(|_| NorthwardError::ConfigurationError {
+                message: "ThingsBoard total native window exceeds MQTT packet identifiers".into(),
+            })?;
+        Ok(Self {
+            host_queue,
+            data_inflight: data,
+            reply_inflight: replies,
+            native_inflight,
+        })
+    }
 }
 
 impl CommunicationConfig {
+    /// Reject malformed count and wire policy before constructing channels or connecting.
+    pub fn validate(&self) -> NorthwardResult<()> {
+        self.transport
+            .validate()
+            .map_err(|error| NorthwardError::ConfigurationError {
+                message: error.to_string(),
+            })?;
+        PublishLimits::try_from(self)?;
+        if self.max_incoming_packet_bytes == 0 || self.max_incoming_packet_bytes > 268_435_455 {
+            return Err(NorthwardError::ConfigurationError {
+                message:
+                    "ThingsBoard incoming MQTT Remaining Length limit must be 1..268435455 bytes"
+                        .into(),
+            });
+        }
+        if self.qos > 2
+            || !(256..=1024 * 1024).contains(&self.max_payload_bytes)
+            || !(5..=3600).contains(&self.keep_alive)
+        {
+            return Err(NorthwardError::ConfigurationError {message: "ThingsBoard requires QoS 0..2, payload 256..1048576 bytes and keep-alive 5..3600 seconds".into()});
+        }
+        Ok(())
+    }
+
+    /// Bound the complete native PUBLISH frame, including its largest legal topic.
+    pub(crate) fn outgoing_packet_bytes(&self) -> NorthwardResult<usize> {
+        self.max_payload_bytes
+            .checked_add(usize::from(u16::MAX) + 9)
+            .ok_or_else(|| NorthwardError::ConfigurationError {
+                message: "ThingsBoard outgoing packet limit overflow".into(),
+            })
+    }
+
+    /// Translate the validated wire QoS policy; all production constructors validate first.
     pub fn qos(&self) -> QoS {
         match self.qos {
             0 => QoS::AtMostOnce,
@@ -197,12 +355,27 @@ impl CommunicationConfig {
         9 * 1024
     }
 
+    /// Preserve the original native 10 KiB incoming frame default as an explicit operator policy.
+    fn default_max_incoming_packet_bytes() -> usize {
+        10 * 1024
+    }
+
     fn default_keep_alive() -> u16 {
         60
     }
 
     fn default_clean_session() -> bool {
         false
+    }
+
+    /// Reserve an independent bounded reply backlog by default.
+    fn default_reply_queue_capacity() -> usize {
+        16
+    }
+
+    /// Preserve the prior native MQTT default window while splitting its ownership.
+    fn default_publish_inflight_capacity() -> u16 {
+        100
     }
 
     fn default_outbound_queue_capacity() -> usize {
@@ -213,18 +386,119 @@ impl CommunicationConfig {
 impl Default for CommunicationConfig {
     fn default() -> Self {
         Self {
+            transport: TransportSettings::default(),
             message_format: CommunicationConfig::default_message_format(),
             qos: CommunicationConfig::default_qos(),
             retain_messages: CommunicationConfig::default_retain_messages(),
             max_payload_bytes: CommunicationConfig::default_max_payload_bytes(),
+            max_incoming_packet_bytes: CommunicationConfig::default_max_incoming_packet_bytes(),
             keep_alive: CommunicationConfig::default_keep_alive(),
             clean_session: CommunicationConfig::default_clean_session(),
             outbound_queue_capacity: CommunicationConfig::default_outbound_queue_capacity(),
+            reply_queue_capacity: CommunicationConfig::default_reply_queue_capacity(),
+            publish_inflight_capacity: CommunicationConfig::default_publish_inflight_capacity(),
         }
     }
 }
 
 impl ThingsBoardPluginConfig {
+    /// Validate the complete credential/transport policy before files, workers or sockets.
+    pub fn validate(&self) -> NorthwardResult<()> {
+        self.communication.validate()?;
+        let error = || NorthwardError::ConfigurationError {
+            message: "invalid ThingsBoard endpoint, credentials or local X.509 identity".into(),
+        };
+        if self.host().is_empty() || self.host().len() > 253 || self.port() == 0 {
+            return Err(error());
+        }
+        let text = |value: &str| {
+            !value.is_empty() && value.len() <= usize::from(u16::MAX) && !value.contains('\0')
+        };
+        match &self.connection {
+            ConnectionConfig::UsernamePassword {
+                username, password, ..
+            } if !text(username) || password.len() > usize::from(u16::MAX) => return Err(error()),
+            ConnectionConfig::Token { access_token, .. } if !text(access_token) => {
+                return Err(error())
+            }
+            ConnectionConfig::Provision {
+                timeout_ms,
+                retry_delay_ms,
+                max_retries,
+                provision_device_key,
+                provision_device_secret,
+                ..
+            } if !(1..=600000).contains(timeout_ms)
+                || *retry_delay_ms > 600000
+                || *max_retries > 1000
+                || !text(provision_device_key)
+                || !text(provision_device_secret) =>
+            {
+                return Err(error())
+            }
+            _ => {}
+        }
+        if !self.uses_tls()
+            && (self.communication.transport.ca_path.is_some()
+                || self.communication.transport.server_name.is_some())
+        {
+            return Err(error());
+        }
+        let _ = self.transport_input(true)?;
+        Ok(())
+    }
+
+    /// Normal X.509 owns a local key; provisioning bootstrap verifies only the server.
+    pub(crate) fn transport_input(&self, client_identity: bool) -> NorthwardResult<TransportInput> {
+        let identity = match &self.connection {
+            ConnectionConfig::X509Certificate {
+                cert_path,
+                private_key_path,
+                ..
+            } => Some((cert_path.as_str(), private_key_path.as_str())),
+            ConnectionConfig::Provision {
+                provision_method: ProvisionMethod::X509Certificate,
+                cert_path,
+                private_key_path,
+                ..
+            } => Some((
+                cert_path
+                    .as_deref()
+                    .ok_or_else(|| NorthwardError::ConfigurationError {
+                        message: "X.509 provisioning requires a local certificate".into(),
+                    })?,
+                private_key_path
+                    .as_deref()
+                    .ok_or_else(|| NorthwardError::ConfigurationError {
+                        message: "X.509 provisioning requires a local private key".into(),
+                    })?,
+            )),
+            _ => None,
+        };
+        if identity.is_some_and(|(certificate, key)| {
+            certificate.is_empty() || key.is_empty() || certificate.len() > 4096 || key.len() > 4096
+        }) {
+            return Err(NorthwardError::ConfigurationError {
+                message: "invalid local X.509 material path".into(),
+            });
+        }
+        let mut settings = self.communication.transport.clone();
+        settings.tls = self.uses_tls();
+        Ok(TransportInput {
+            host: self.host().into(),
+            port: self.port(),
+            settings,
+            identity: if client_identity {
+                identity.map(|(certificate, key)| IdentityFiles {
+                    certificate: certificate.into(),
+                    private_key: key.into(),
+                })
+            } else {
+                None
+            },
+        })
+    }
+
     /// Get the MQTT broker host from connection config
     #[inline]
     pub fn host(&self) -> &str {
@@ -267,6 +541,170 @@ impl ThingsBoardPluginConfig {
     /// Check if this configuration uses TLS
     #[inline]
     pub fn uses_tls(&self) -> bool {
-        matches!(&self.connection, ConnectionConfig::X509Certificate { .. })
+        self.communication.transport.tls
+            || matches!(
+                &self.connection,
+                ConnectionConfig::X509Certificate { .. }
+                    | ConnectionConfig::Provision {
+                        provision_method: ProvisionMethod::X509Certificate,
+                        ..
+                    }
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stored legacy fields receive explicit new defaults and round-trip the actual native policy.
+    #[test]
+    fn communication_capacity_defaults_and_nondefault_wire_values_round_trip(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = serde_json::json!({"qos":2,"clean_session":false,"outbound_queue_capacity":3});
+        let config: CommunicationConfig = serde_json::from_value(legacy)?;
+        config.validate()?;
+        let encoded = serde_json::to_value(&config)?;
+        assert_eq!(encoded["reply_queue_capacity"], config.reply_queue_capacity);
+        assert_eq!(
+            encoded["publish_inflight_capacity"],
+            config.publish_inflight_capacity
+        );
+        let configured: CommunicationConfig = serde_json::from_value(
+            serde_json::json!({"qos":1,"outbound_queue_capacity":23,"reply_queue_capacity":4,"publish_inflight_capacity":7,"clean_session":true}),
+        )?;
+        configured.validate()?;
+        let limits = PublishLimits::try_from(&configured)?;
+        assert_eq!(limits.host_queue, 27);
+        assert_eq!(limits.data_inflight, 7);
+        assert_eq!(limits.reply_inflight, 4);
+        assert_eq!(limits.native_inflight, 11);
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<CommunicationConfig>(
+                serde_json::to_value(&configured)?
+            )?)?,
+            serde_json::to_value(configured)?
+        );
+        Ok(())
+    }
+
+    /// Invalid capacities are rejected before Tokio/native constructors can panic or overflow.
+    #[test]
+    fn malformed_capacities_and_wire_settings_are_configuration_errors() {
+        for config in [
+            CommunicationConfig {
+                max_incoming_packet_bytes: 0,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                max_incoming_packet_bytes: 268_435_456,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                outbound_queue_capacity: 0,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                reply_queue_capacity: 0,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                publish_inflight_capacity: 0,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                outbound_queue_capacity: usize::MAX,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                qos: 3,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                max_payload_bytes: 255,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                max_payload_bytes: 1024 * 1024 + 1,
+                ..CommunicationConfig::default()
+            },
+            CommunicationConfig {
+                keep_alive: 0,
+                ..CommunicationConfig::default()
+            },
+        ] {
+            assert!(matches!(
+                config.validate(),
+                Err(NorthwardError::ConfigurationError { .. })
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod transport_policy_tests {
+    use crate::config::{
+        CommunicationConfig, ConnectionConfig, ThingsBoardPluginConfig, TransportSettings,
+    };
+
+    #[test]
+    fn legacy_transport_defaults_and_explicit_tls_policy_round_trip_and_reject_ambiguity(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let legacy: ThingsBoardPluginConfig = serde_json::from_value(
+            serde_json::json!({"connection":{"mode":"token","host":"localhost","port":8883,"access_token":"token"},"communication":{}}),
+        )?;
+        legacy.validate()?;
+        assert!(!legacy.uses_tls());
+        assert!(legacy.communication.transport.ca_path.is_none());
+        let mut configured = legacy.clone();
+        configured.communication.transport = TransportSettings {
+            tls: true,
+            ca_path: Some("/local/ca.pem".into()),
+            server_name: Some("mqtt.fixture".into()),
+            max_material_bytes: 2048,
+            max_certificates: 3,
+            max_resolved_addresses: 2,
+            tls_buffer_bytes: 32768,
+        };
+        configured.validate()?;
+        let encoded = serde_json::to_value(&configured)?;
+        let decoded: ThingsBoardPluginConfig = serde_json::from_value(encoded.clone())?;
+        decoded.validate()?;
+        assert_eq!(serde_json::to_value(decoded)?, encoded);
+        for invalid in [
+            serde_json::json!({"tls":false,"ca_path":"/local/ca.pem"}),
+            serde_json::json!({"tls":true,"max_material_bytes":255}),
+            serde_json::json!({"tls":true,"max_certificates":0}),
+            serde_json::json!({"tls":true,"max_resolved_addresses":65}),
+            serde_json::json!({"tls":true,"tls_buffer_bytes":16383}),
+            serde_json::json!({"tls":true,"server_name":"bad name"}),
+            serde_json::json!({"tls":true,"ca_path":""}),
+        ] {
+            let mut config = legacy.clone();
+            config.communication.transport = serde_json::from_value(invalid)?;
+            assert!(config.validate().is_err());
+        }
+        let local = ThingsBoardPluginConfig {
+            connection: ConnectionConfig::X509Certificate {
+                host: "127.0.0.1".into(),
+                tls_port: 8883,
+                client_id: None,
+                cert_path: "/local/cert.pem".into(),
+                private_key_path: "/local/key.pem".into(),
+            },
+            communication: CommunicationConfig::default(),
+        };
+        local.validate()?;
+        assert!(local.uses_tls());
+        assert!(local.transport_input(true)?.identity.is_some());
+        assert!(local.transport_input(false)?.identity.is_none());
+        let provision: ThingsBoardPluginConfig = serde_json::from_value(
+            serde_json::json!({"connection":{"mode":"provision","host":"localhost","port":1883,"tls_port":8883,"timeout_ms":1000,"max_retries":1,"retry_delay_ms":0,"provision_device_key":"key","provision_device_secret":"secret","provision_method":"X509_CERTIFICATE"},"communication":{}}),
+        )?;
+        assert!(
+            provision.validate().is_err(),
+            "X509 never accepts a remotely returned private key in place of a local identity"
+        );
+        Ok(())
     }
 }

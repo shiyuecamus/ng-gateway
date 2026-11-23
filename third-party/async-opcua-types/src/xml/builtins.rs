@@ -1,9 +1,9 @@
-use super::{
-    encoding::{XmlDecodable, XmlEncodable, XmlType},
-    XmlReadExt, XmlWriteExt,
-};
 use crate::{Context, Error};
-use opcua_xml::{XmlStreamReader, XmlStreamWriter};
+use {
+    super::encoding::XmlDecodable, super::encoding::XmlEncodable, super::encoding::XmlReadExt,
+    super::encoding::XmlType, super::encoding::XmlWriteExt,
+};
+
 use std::io::{Read, Write};
 
 macro_rules! xml_enc_number {
@@ -15,7 +15,7 @@ macro_rules! xml_enc_number {
         impl XmlEncodable for $t {
             fn encode(
                 &self,
-                writer: &mut XmlStreamWriter<&mut dyn Write>,
+                writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
                 _context: &Context<'_>,
             ) -> Result<(), Error> {
                 writer.write_text(&self.to_string())?;
@@ -25,10 +25,10 @@ macro_rules! xml_enc_number {
 
         impl XmlDecodable for $t {
             fn decode(
-                read: &mut XmlStreamReader<&mut dyn Read>,
+                read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
                 _context: &Context<'_>,
             ) -> Result<Self, Error> {
-                Ok(read.consume_content()?)
+                Ok(read.parse_scalar()?)
             }
         }
     };
@@ -47,7 +47,7 @@ macro_rules! xml_enc_float {
         impl XmlEncodable for $t {
             fn encode(
                 &self,
-                writer: &mut XmlStreamWriter<&mut dyn Write>,
+                writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
                 _context: &Context<'_>,
             ) -> Result<(), Error> {
                 if self.is_infinite() {
@@ -67,15 +67,15 @@ macro_rules! xml_enc_float {
 
         impl XmlDecodable for $t {
             fn decode(
-                read: &mut XmlStreamReader<&mut dyn Read>,
+                read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
                 _context: &Context<'_>,
             ) -> Result<Self, Error> {
-                let val = read.consume_as_text()?;
-                match val.as_str() {
+                let val = read.read_scalar_text()?;
+                match val.trim_matches([' ', '\t', '\r', '\n']) {
                     VALUE_INFINITY => Ok(Self::INFINITY),
                     VALUE_NEG_INFINITY => Ok(Self::NEG_INFINITY),
                     VALUE_NAN => Ok(Self::NAN),
-                    _ => Ok(val.parse()?),
+                    value => Ok(value.parse()?),
                 }
             }
         }
@@ -99,20 +99,39 @@ impl XmlType for String {
 
 impl XmlDecodable for String {
     fn decode(
-        read: &mut XmlStreamReader<&mut dyn Read>,
-        _context: &Context<'_>,
+        read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
+        context: &Context<'_>,
     ) -> Result<Self, Error>
     where
         Self: Sized,
     {
-        Ok(read.consume_as_text()?)
+        if let Some(scope) = context.options().allocation {
+            let mut output = crate::admission::buffer::ByteBuffer::new(
+                scope,
+                context.options().max_string_length,
+            )?;
+            let parsed = read.read_scalar_into(&mut output);
+            if let Some(status) = output.failure() {
+                return Err(Error::new(status, "XML scalar exceeds original admission"));
+            }
+            parsed?;
+            return String::from_utf8(scope.adopt(output.finish()?)?).map_err(Error::decoding);
+        }
+        let value = read.read_scalar_text()?;
+        if value.len() > context.options().max_string_length {
+            return Err(Error::new(
+                crate::StatusCode::BadEncodingLimitsExceeded,
+                "XML scalar exceeds its original string limit",
+            ));
+        }
+        Ok(value)
     }
 }
 
 impl XmlEncodable for String {
     fn encode(
         &self,
-        writer: &mut XmlStreamWriter<&mut dyn Write>,
+        writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         _context: &Context<'_>,
     ) -> Result<(), Error> {
         writer.write_text(self)?;
@@ -127,7 +146,7 @@ impl XmlType for str {
 impl XmlEncodable for str {
     fn encode(
         &self,
-        writer: &mut XmlStreamWriter<&mut dyn Write>,
+        writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         _context: &Context<'_>,
     ) -> Result<(), Error> {
         writer.write_text(self)?;
@@ -141,17 +160,17 @@ impl XmlType for bool {
 
 impl XmlDecodable for bool {
     fn decode(
-        read: &mut XmlStreamReader<&mut dyn Read>,
+        read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
         _context: &Context<'_>,
     ) -> Result<Self, Error>
     where
         Self: Sized,
     {
-        let val = read.consume_as_text()?;
-        match val.as_str() {
+        let val = read.read_scalar_text()?;
+        match val.trim_matches([' ', '\t', '\r', '\n']) {
             "true" | "1" => Ok(true),
             "false" | "0" => Ok(false),
-            _ => Err(Error::decoding(format!("Invalid boolean value: {val}"))),
+            _ => Err(Error::decoding("Invalid XML boolean lexical value")),
         }
     }
 }
@@ -159,7 +178,7 @@ impl XmlDecodable for bool {
 impl XmlEncodable for bool {
     fn encode(
         &self,
-        writer: &mut XmlStreamWriter<&mut dyn Write>,
+        writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         _context: &Context<'_>,
     ) -> Result<(), Error> {
         writer.write_text(if *self { "true" } else { "false" })?;
@@ -182,7 +201,7 @@ where
     T: XmlDecodable,
 {
     fn decode(
-        read: &mut XmlStreamReader<&mut dyn Read>,
+        read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
         context: &Context<'_>,
     ) -> Result<Self, Error> {
         Ok(Box::new(T::decode(read, context)?))
@@ -195,7 +214,7 @@ where
 {
     fn encode(
         &self,
-        writer: &mut XmlStreamWriter<&mut dyn Write>,
+        writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         context: &Context<'_>,
     ) -> Result<(), Error> {
         self.as_ref().encode(writer, context)
@@ -219,7 +238,7 @@ where
     T: XmlDecodable + Default,
 {
     fn decode(
-        read: &mut XmlStreamReader<&mut dyn Read>,
+        read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
         context: &Context<'_>,
     ) -> Result<Self, Error> {
         let mut vec = Vec::new();
@@ -244,7 +263,7 @@ where
 {
     fn encode(
         &self,
-        writer: &mut XmlStreamWriter<&mut dyn Write>,
+        writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         context: &Context<'_>,
     ) -> super::EncodingResult<()> {
         for item in self {
@@ -273,7 +292,7 @@ where
     T: XmlDecodable,
 {
     fn decode(
-        read: &mut XmlStreamReader<&mut dyn Read>,
+        read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
         context: &Context<'_>,
     ) -> Result<Self, Error> {
         // Effectively we treat missing fields as None, so here we just pass along
@@ -288,7 +307,7 @@ where
 {
     fn encode(
         &self,
-        writer: &mut XmlStreamWriter<&mut dyn Write>,
+        writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         context: &Context<'_>,
     ) -> super::EncodingResult<()> {
         if let Some(value) = self {

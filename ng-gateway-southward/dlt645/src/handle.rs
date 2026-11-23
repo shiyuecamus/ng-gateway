@@ -20,16 +20,13 @@ use super::{
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use ng_gateway_sdk::{
+    collection::output::CollectionOutput,
     control::{ControlContext, ControlOutcome, ControlSendPhase},
     error::{DriverError, DriverResult},
-    northward::{
-        model::{AttributeData, TelemetryData},
-        NorthwardData,
-    },
     sample::PointSample,
     southward::{
         supervised::SouthwardHandle,
-        types::{AccessMode, DataPointType, DataType},
+        types::{AccessMode, DataType},
         validation::downcast_parameters,
         CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
@@ -169,7 +166,7 @@ impl Dl645Handle {
                     ));
                 }
                 let mut bytes = [0; 4];
-                for (index, pair) in pattern.as_bytes().chunks_exact(2).enumerate() {
+                for (index, pair) in pattern.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                     bytes[3 - index] = ((pair[0] - b'0') << 4) | (pair[1] - b'0');
                 }
                 Request::freeze(version, address, bytes)
@@ -262,7 +259,14 @@ impl SouthwardHandle for Dl645Handle {
         items: &[CollectItem],
         context: ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let data = context
+        let mut output = CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
+        let output = context
             .run(async {
                 let (device, data_points) = items.first().ok_or(DriverError::ValidationError(
                     "collect_data called with empty items".to_string(),
@@ -281,7 +285,6 @@ impl SouthwardHandle for Dl645Handle {
 
                 let session = self.load_session()?;
                 let device_id = d.id;
-                let device_name = d.device_name.clone();
 
                 let mut concrete_points = data_points
                     .iter()
@@ -294,11 +297,10 @@ impl SouthwardHandle for Dl645Handle {
                     })
                     .collect::<DriverResult<Vec<_>>>()?;
                 if concrete_points.is_empty() {
-                    return Ok(Vec::new());
+                    return Ok(output);
                 }
 
                 concrete_points.sort_by_key(|point| point.di);
-                let mut result = Vec::with_capacity(concrete_points.len());
 
                 for points in concrete_points.chunk_by(|left, right| left.di == right.di) {
                     let timeout_ms = self.inner.connection_policy.read_timeout_ms;
@@ -314,8 +316,12 @@ impl SouthwardHandle for Dl645Handle {
                     match op_res {
                         Ok(resp) => {
                             for point in points {
-                                let value =
-                                    match Dl645ValueCodec::decode_point_value(point, &resp.data) {
+                                let heap_bytes =
+                                    Dl645ValueCodec::projection_heap_bytes(point, resp.data.len())?;
+                                output.project(point.id, heap_bytes, |expected| {
+                                    let value = match Dl645ValueCodec::decode_point_value(
+                                        point, &resp.data,
+                                    ) {
                                         Ok(v) => v,
                                         Err(e) => {
                                             tracing::warn!(
@@ -324,38 +330,17 @@ impl SouthwardHandle for Dl645Handle {
                                                 error = %e,
                                                 "DL/T 645 decode value error"
                                             );
-                                            continue;
+                                            return Ok(None);
                                         }
                                     };
 
-                                match point.r#type {
-                                    DataPointType::Telemetry => {
-                                        let data = TelemetryData::new(
-                                            device_id,
-                                            device_name.clone(),
-                                            vec![PointSample::observed(
-                                                point.id,
-                                                Arc::<str>::from(point.key.as_str()),
-                                                value,
-                                                resp.received_at,
-                                            )],
-                                        );
-                                        result.push(NorthwardData::Telemetry(data));
-                                    }
-                                    DataPointType::Attribute => {
-                                        let data = AttributeData::new_client_attributes(
-                                            device_id,
-                                            device_name.clone(),
-                                            vec![PointSample::observed(
-                                                point.id,
-                                                Arc::<str>::from(point.key.as_str()),
-                                                value,
-                                                resp.received_at,
-                                            )],
-                                        );
-                                        result.push(NorthwardData::Attributes(data));
-                                    }
-                                }
+                                    Ok(Some(PointSample::observed(
+                                        point.id,
+                                        Arc::clone(&expected.point_key),
+                                        value,
+                                        resp.received_at,
+                                    )))
+                                })?;
                             }
                         }
                         Err(e) => {
@@ -370,10 +355,10 @@ impl SouthwardHandle for Dl645Handle {
                     }
                 }
 
-                Ok(result)
+                Ok(output)
             })
             .await?;
-        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+        output.finish(chrono::Utc::now())
     }
 
     async fn execute_action(

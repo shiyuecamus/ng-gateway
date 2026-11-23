@@ -12,7 +12,6 @@
 //! - The host sink callbacks MUST return quickly: copy + enqueue only.
 
 use crate::log::{fields, LogSink};
-use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -20,7 +19,7 @@ use std::{
     error, fmt,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Once, OnceLock,
     },
     time::Duration,
 };
@@ -71,7 +70,8 @@ struct DriverLogState {
     flush_started: AtomicBool,
 }
 
-static DRIVER_LOG_STATE: OnceCell<Arc<DriverLogState>> = OnceCell::new();
+static DRIVER_LOG_STATE: OnceLock<Arc<DriverLogState>> = OnceLock::new();
+static DRIVER_SUBSCRIBER_SETUP: Once = Once::new();
 
 /// Initialize driver-side log bridge state (idempotent).
 fn driver_state(cfg: DriverLogBridgeConfig) -> Arc<DriverLogState> {
@@ -129,15 +129,16 @@ pub fn init_driver_tracing(handle: Handle, debug: bool) {
     st.max_level
         .store(level_to_u8(&init_level), Ordering::Relaxed);
 
-    // Bridge `log` crate into `tracing`.
-    let _ = LogTracer::init();
-
-    // Install a lightweight subscriber that only captures and bridges events.
-    let layer = DriverBridgeLayer {
-        st: Arc::clone(&st),
-    };
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _ = tracing::subscriber::set_global_default(subscriber);
+    DRIVER_SUBSCRIBER_SETUP.call_once(|| {
+        // A repeated factory must not allocate a replacement registry that the
+        // global subscriber will reject and immediately destroy.
+        let _ = LogTracer::init();
+        let layer = DriverBridgeLayer {
+            st: Arc::clone(&st),
+        };
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
 
     // Start the flush task once.
     if !st.flush_started.swap(true, Ordering::SeqCst) {

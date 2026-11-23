@@ -15,6 +15,7 @@ license: "Apache-2.0"
 #
 # We intentionally depend on *library* packages (e.g. sqlite-libs) rather than CLI tools.
 depends:
+  - bash
   - ca-certificates
   - systemd
   - util-linux
@@ -54,7 +55,10 @@ contents:
   # postinstall.sh handles mkdir for /etc/ng-gateway and /var/lib/ng-gateway.
 
 scripts:
-  postinstall: {{POSTINSTALL}}
+  preinstall: {{RPM_PREINSTALL}}
   preremove: {{PREREMOVE}}
   postremove: {{POSTREMOVE}}
 
+rpm:
+  scripts:
+    posttrans: {{POSTINSTALL}}

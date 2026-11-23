@@ -1,26 +1,26 @@
+use ng_gateway_runtime::allocation::Shared;
 pub mod bus;
-pub(crate) mod capability;
 pub mod index;
 pub(crate) mod ingress;
 pub(crate) mod internal;
 mod lifecycle;
 pub mod loader;
 mod manager;
+mod material_quota;
 pub mod observer;
 mod queries;
 pub(crate) mod snapshot_cache;
 mod snapshot_gc;
 pub(crate) mod topology;
 
-pub use bus::SouthwardDataBus;
-pub use index::RuntimeIndex;
-pub use loader::{SouthwardLoader, SouthwardRegistry};
-
+use self::{index::RuntimeIndex, loader::SouthwardRegistry};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
 use ng_gateway_models::{
-    entities::prelude::{ActionModel, DeviceModel, PointModel},
+    entities::{
+        action::Model as ActionModel, device::Model as DeviceModel, point::Model as PointModel,
+    },
     settings::Southward,
 };
 use ng_gateway_sdk::{
@@ -47,7 +47,11 @@ pub type DeviceInitTriple = (DeviceModel, Vec<PointModel>, Vec<ActionModel>);
 /// Device snapshot tuple containing device, driver, and channel id.
 ///
 /// Used when snapshotting device runtime state along with its associated driver and channel.
-pub type DeviceDriverSnapshot = (Arc<dyn RuntimeDevice>, Arc<dyn Driver>, i32);
+pub type DeviceDriverSnapshot = (
+    Arc<dyn RuntimeDevice>,
+    ng_gateway_runtime::allocation::Shared<dyn Driver>,
+    i32,
+);
 
 /// Filter used when resolving connected devices for subscription synchronization.
 #[derive(Debug, Clone)]
@@ -55,7 +59,7 @@ pub enum SubscriptionFilter {
     /// Match all devices that currently belong to connected channels.
     AllDevices,
     /// Match the provided device identifiers.
-    DeviceIds(Vec<i32>),
+    DeviceIds(Shared<[i32]>),
 }
 
 /// Snapshot describing a currently connected device instance.
@@ -141,9 +145,9 @@ pub struct ChannelInstance {
     /// Current host admission binding; replaced together with this instance.
     pub(crate) ingress: Arc<ingress::ChannelSampleIngress>,
     /// Driver instance (direct, aligned with AppActor::plugin).
-    pub driver: Arc<dyn Driver>,
+    pub driver: ng_gateway_runtime::allocation::Shared<dyn Driver>,
     /// Driver factory for this channel.
-    pub driver_factory: Arc<dyn DriverFactory>,
+    pub driver_factory: Shared<dyn DriverFactory>,
     /// Immutable identity witnessed from the exact image that created this runtime.
     pub driver_artifact: ng_gateway_models::domain::driver::DriverArtifactIdentity,
     /// Runtime channel (parsed and cached for driver init and updates).
@@ -207,8 +211,8 @@ impl ChannelInstance {
 
     /// Snapshot the driver handle.
     #[inline]
-    pub fn snapshot_driver(&self) -> Arc<dyn Driver> {
-        Arc::clone(&self.driver)
+    pub fn snapshot_driver(&self) -> ng_gateway_runtime::allocation::Shared<dyn Driver> {
+        self.driver.clone()
     }
 }
 
@@ -222,7 +226,7 @@ pub struct DeviceInstance {
     /// Device status.
     pub status: Status,
     /// Driver instance (direct, aligned with AppActor::plugin).
-    pub driver: Arc<dyn Driver>,
+    pub driver: ng_gateway_runtime::allocation::Shared<dyn Driver>,
     /// Last data collection timestamp.
     pub last_collection: Option<DateTime<Utc>>,
     /// Last data change timestamp.
@@ -240,7 +244,7 @@ impl DeviceInstance {
 
     /// Update the device driver binding.
     #[inline]
-    pub fn set_driver(&mut self, driver: Arc<dyn Driver>) {
+    pub fn set_driver(&mut self, driver: ng_gateway_runtime::allocation::Shared<dyn Driver>) {
         self.driver = driver;
     }
 
@@ -280,10 +284,8 @@ pub(crate) struct SnapshotGcRuntime {
 pub(crate) struct SouthwardRuntime {
     /// Immutable-source reads share the gateway engineering owner and its actual job/byte limits.
     pub(crate) originals: Arc<dyn ng_gateway_sdk::engineering::Originals>,
-    /// Count admission belongs to the full compilation future, including abandoned requests.
-    pub(crate) material_compiling: Arc<tokio::sync::Semaphore>,
-    /// Byte admission follows immutable compiled resources through channel retirement.
-    pub(crate) material_bytes: Arc<tokio::sync::Semaphore>,
+    /// Original worker and byte reservations across preparation and retained resources.
+    pub(crate) material_quota: Arc<material_quota::MaterialQuotaOwner>,
 
     /// The host's durable revocation authority is independent of channel replacement.
     pub(crate) revocations: Arc<dyn ng_gateway_sdk::revocation::Authority>,
@@ -294,8 +296,10 @@ pub(crate) struct SouthwardRuntime {
     pub(crate) candidates: Arc<DashMap<i32, topology::ChannelCandidateState>>,
     /// Retained sample bytes reserved across every channel's authoritative state.
     pub(crate) ingress_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Policy and diagnostics on the same authoritative retained counters.
+    pub(crate) retained_state_quota: Arc<ingress::capacity::RetainedStateQuotaOwner>,
     /// Poll results and report patch staging share this budget until disposition.
-    pub(crate) pending_ingress_budget: Arc<ng_gateway_sdk::ingress::PendingIngressBudget>,
+    pub(crate) pending_ingress_budget: ng_gateway_runtime::admission::ByteBudget,
     /// Aggregated runtime index (channels, devices, points, actions, mappings).
     pub(crate) index: Arc<RuntimeIndex>,
     /// Device data snapshots: device_id -> DeviceDataSnapshot.
@@ -316,6 +320,8 @@ impl SouthwardRuntime {
 /// High-performance southward manager with connection pooling and health monitoring.
 #[derive(Clone)]
 pub struct NGSouthwardManager {
+    /// Exact process original retained for actual driver output construction.
+    pub(crate) allocation_budget: ng_gateway_runtime::admission::ByteBudget,
     /// Aggregated runtime state (index + caches + maintenance runtimes).
     pub(crate) runtime: Arc<SouthwardRuntime>,
     /// Driver registry for creating new drivers.

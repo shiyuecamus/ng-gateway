@@ -1,4 +1,10 @@
-use opcua_types::{DataValue, ServerDiagnosticsSummaryDataType, VariableId};
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    extension_object::ExtensionObject,
+    DataValue, DateTime, EncodingResult, ServerDiagnosticsSummaryDataType, StatusCode, VariableId,
+    Variant,
+};
 
 use super::LocalValue;
 
@@ -17,11 +23,6 @@ impl ServerDiagnostics {
     /// Check if the given variable ID is managed by this object.
     pub fn is_mapped(&self, variable_id: VariableId) -> bool {
         self.enabled && self.summary.is_mapped(variable_id)
-    }
-
-    /// Get the value of a diagnostics element by its ID.
-    pub fn get(&self, variable_id: VariableId) -> Option<DataValue> {
-        self.summary.get(variable_id)
     }
 
     /// Set the current session count.
@@ -136,44 +137,48 @@ impl ServerDiagnosticsSummary {
     /// Check if the given variable ID is managed by this object.
     pub fn is_mapped(&self, variable_id: VariableId) -> bool {
         matches!(variable_id,
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_ServerViewCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CurrentSessionCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CumulatedSessionCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SecurityRejectedSessionCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_RejectedSessionCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SessionTimeoutCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SessionAbortCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CurrentSubscriptionCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CumulatedSubscriptionCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_PublishingIntervalCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SecurityRejectedRequestsCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_RejectedRequestsCount
-            | VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryServerViewCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCurrentSessionCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCumulatedSessionCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySecurityRejectedSessionCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryRejectedSessionCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySessionTimeoutCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySessionAbortCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCurrentSubscriptionCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCumulatedSubscriptionCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryPublishingIntervalCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySecurityRejectedRequestsCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryRejectedRequestsCount
+            | VariableId::ServerServerDiagnosticsServerDiagnosticsSummary
         )
     }
 
     /// Get the value of a variable by its ID.
-    pub fn get(&self, variable_id: VariableId) -> Option<DataValue> {
-        match variable_id {
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_ServerViewCount => Some(self.server_view_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CurrentSessionCount => Some(self.current_session_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CumulatedSessionCount => Some(self.cumulated_session_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SecurityRejectedSessionCount => Some(self.security_rejected_session_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_RejectedSessionCount => Some(self.rejected_session_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SessionTimeoutCount => Some(self.session_timeout_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SessionAbortCount => Some(self.session_abort_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CurrentSubscriptionCount => Some(self.current_subscription_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CumulatedSubscriptionCount => Some(self.cumulated_subscription_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_PublishingIntervalCount => Some(self.publishing_interval_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_SecurityRejectedRequestsCount => Some(self.security_rejected_requests_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_RejectedRequestsCount => Some(self.rejected_requests_count.sample()),
-            VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary => Some(self.sample()),
+    pub fn get(
+        &self,
+        variable_id: VariableId,
+        budget: &ByteBudget,
+    ) -> EncodingResult<Option<Decoded<DataValue>>> {
+        Ok(match variable_id {
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryServerViewCount => Some(self.server_view_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCurrentSessionCount => Some(self.current_session_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCumulatedSessionCount => Some(self.cumulated_session_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySecurityRejectedSessionCount => Some(self.security_rejected_session_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryRejectedSessionCount => Some(self.rejected_session_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySessionTimeoutCount => Some(self.session_timeout_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySessionAbortCount => Some(self.session_abort_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCurrentSubscriptionCount => Some(self.current_subscription_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryCumulatedSubscriptionCount => Some(self.cumulated_subscription_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryPublishingIntervalCount => Some(self.publishing_interval_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummarySecurityRejectedRequestsCount => Some(self.security_rejected_requests_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummaryRejectedRequestsCount => Some(self.rejected_requests_count.sample(budget)),
+            VariableId::ServerServerDiagnosticsServerDiagnosticsSummary => Some(self.sample(budget)?),
             _ => None,
-        }
+        })
     }
 
     /// Get the current value of the server diagnostics summary.
-    pub fn sample(&self) -> DataValue {
+    pub fn sample(&self, budget: &ByteBudget) -> EncodingResult<Decoded<DataValue>> {
         let values = [
             self.server_view_count.get_with_time(),
             self.current_session_count.get_with_time(),
@@ -188,10 +193,11 @@ impl ServerDiagnosticsSummary {
             self.security_rejected_requests_count.get_with_time(),
             self.rejected_requests_count.get_with_time(),
         ];
-        let ts = values.iter().map(|v| v.1).max().unwrap();
-
-        DataValue::new_at(
-            ServerDiagnosticsSummaryDataType {
+        let timestamp = values
+            .iter()
+            .fold(DateTime::null(), |latest, value| latest.max(value.1));
+        let body = ExtensionObject::build(DecodeScope::new(budget), |_| {
+            Ok(ServerDiagnosticsSummaryDataType {
                 server_view_count: values[0].0,
                 current_session_count: values[1].0,
                 cumulated_session_count: values[2].0,
@@ -204,8 +210,14 @@ impl ServerDiagnosticsSummary {
                 publishing_interval_count: values[9].0,
                 security_rejected_requests_count: values[10].0,
                 rejected_requests_count: values[11].0,
-            },
-            ts,
-        )
+            })
+        })?;
+        Ok(DecodeScope::new(budget).finish(DataValue {
+            value: Some(Variant::ExtensionObject(body)),
+            status: Some(StatusCode::Good),
+            source_timestamp: Some(timestamp),
+            server_timestamp: Some(DateTime::now()),
+            ..Default::default()
+        }))
     }
 }

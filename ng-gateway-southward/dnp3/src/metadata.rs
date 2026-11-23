@@ -2,7 +2,7 @@ use crate::types::{Dnp3CommandType, Dnp3PointGroup};
 use ng_gateway_sdk::{
     ui_schema::{
         DriverSchemas, EnumItem, Field, Group, Node, Operator, RuleValue, Rules, UiDataType,
-        UiProps, Union, UnionCase, When, WhenEffect,
+        UiProps, UiText, Union, UnionCase, When, WhenEffect,
     },
     ui_text,
 };
@@ -28,6 +28,10 @@ fn build_channel_nodes() -> Vec<Node> {
                     EnumItem {
                         key: json!("tcp"),
                         label: ui_text!(en = "TCP", zh = "TCP"),
+                    },
+                    EnumItem {
+                        key: json!("tls"),
+                        label: ui_text!(en = "Mutual TLS", zh = "双向 TLS"),
                     },
                     EnumItem {
                         key: json!("udp"),
@@ -116,6 +120,10 @@ fn build_channel_nodes() -> Vec<Node> {
                             when: None,
                         })),
                     ],
+                },
+                UnionCase {
+                    case_value: json!("tls"),
+                    children: build_tls_fields(),
                 },
                 // UDP
                 UnionCase {
@@ -498,6 +506,111 @@ fn build_channel_nodes() -> Vec<Node> {
 }
 
 /// Build device-level configuration nodes for the DNP3 driver.
+fn build_tls_fields() -> Vec<Node> {
+    let field = |path: &str, label: UiText, data_type, mut rules: Rules| {
+        rules.required = Some(RuleValue::Value(true));
+        Node::Field(Box::new(Field {
+            path: path.into(),
+            label,
+            data_type,
+            default_value: None,
+            order: None,
+            ui: None,
+            rules: Some(rules),
+            when: None,
+        }))
+    };
+    let name_rules = Rules {
+        min_length: Some(RuleValue::Value(1)),
+        max_length: Some(RuleValue::Value(255)),
+        ..Default::default()
+    };
+    let mut fields = vec![
+        field(
+            "connection.host",
+            ui_text!(en = "Remote host", zh = "远程主机"),
+            UiDataType::String,
+            name_rules.clone(),
+        ),
+        field(
+            "connection.port",
+            ui_text!(en = "TLS port", zh = "TLS 端口"),
+            UiDataType::Integer,
+            Rules {
+                min: Some(RuleValue::Value(1.0)),
+                max: Some(RuleValue::Value(65535.0)),
+                ..Default::default()
+            },
+        ),
+        field(
+            "connection.security.serverName",
+            ui_text!(en = "Server certificate name", zh = "服务端证书名称"),
+            UiDataType::String,
+            name_rules,
+        ),
+        field(
+            "connection.security.minTlsVersion",
+            ui_text!(en = "Minimum TLS version", zh = "最低 TLS 版本"),
+            UiDataType::Enum {
+                items: vec![
+                    EnumItem {
+                        key: json!("tls12"),
+                        label: ui_text!(en = "TLS 1.2", zh = "TLS 1.2"),
+                    },
+                    EnumItem {
+                        key: json!("tls13"),
+                        label: ui_text!(en = "TLS 1.3", zh = "TLS 1.3"),
+                    },
+                ],
+            },
+            Rules::default(),
+        ),
+    ];
+    for (role, path_label, digest_label) in [
+        (
+            "caCertificate",
+            ui_text!(en = "CA bundle path", zh = "CA 证书包路径"),
+            ui_text!(en = "CA bundle SHA-256", zh = "CA 证书包 SHA-256"),
+        ),
+        (
+            "clientCertificate",
+            ui_text!(
+                en = "Client certificate chain path",
+                zh = "客户端证书链路径"
+            ),
+            ui_text!(en = "Client certificate SHA-256", zh = "客户端证书 SHA-256"),
+        ),
+        (
+            "privateKey",
+            ui_text!(en = "Client private key path", zh = "客户端私钥路径"),
+            ui_text!(en = "Private key file SHA-256", zh = "私钥文件 SHA-256"),
+        ),
+    ] {
+        fields.push(field(
+            &format!("connection.security.{role}.path"),
+            path_label,
+            UiDataType::String,
+            Rules {
+                min_length: Some(RuleValue::Value(1)),
+                max_length: Some(RuleValue::Value(4096)),
+                ..Default::default()
+            },
+        ));
+        fields.push(field(
+            &format!("connection.security.{role}.sha256"),
+            digest_label,
+            UiDataType::String,
+            Rules {
+                min_length: Some(RuleValue::Value(64)),
+                max_length: Some(RuleValue::Value(64)),
+                pattern: Some(RuleValue::Value("^[0-9a-f]{64}$".into())),
+                ..Default::default()
+            },
+        ));
+    }
+    fields
+}
+
 fn build_device_nodes() -> Vec<Node> {
     vec![]
 }

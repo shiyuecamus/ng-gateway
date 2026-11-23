@@ -3,15 +3,15 @@
 use super::{
     application, state::ConnectionConfig, Connection, Error, OutboundI, Priority, TransportWritten,
 };
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_proto_iec104::{asdu::Asdu, frame::Apdu};
 use ng_proto_iec104::{
     command::{Message, Request},
-    frame::Sequence,
+    frame::{Sequence, MIN_INFORMATION_BYTES},
     interrogation::{Conclusion, Kind, Progress, Target, Transaction},
 };
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
-use tokio_util::sync::CancellationToken;
 
 /// Logical query retention is independent from control and APCI in-flight budgets.
 #[derive(Debug)]
@@ -23,11 +23,9 @@ pub(super) struct Budget {
 impl Budget {
     pub(super) fn new(config: &ConnectionConfig) -> Option<Self> {
         if config.send_queue_capacity == 0
-            || config.send_queue_capacity > u32::MAX as usize
-            || config.send_queue_capacity > Semaphore::MAX_PERMITS
-            || config.max_pending_asdu_bytes == 0
-            || config.max_pending_asdu_bytes > u32::MAX as usize
-            || config.max_pending_asdu_bytes > Semaphore::MAX_PERMITS
+            || config.send_queue_capacity > ConnectionConfig::MAX_CONTROL_CAPACITY
+            || config.max_pending_asdu_bytes < MIN_INFORMATION_BYTES
+            || config.max_pending_asdu_bytes > ConnectionConfig::MAX_CONTROL_CAPACITY
         {
             return None;
         }
@@ -106,7 +104,7 @@ impl Connection {
         &self,
         asdu: Asdu,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: Cancellation,
     ) -> Result<Completion, Error> {
         let transaction = Transaction::try_from(Request::try_from(Message::try_from((
             asdu.identifier,
@@ -117,8 +115,8 @@ impl Connection {
             .as_ref()
             .ok_or(Error::ErrInterrogationCapacity)?
             .reserve(&asdu)?;
-        let cancel = cancel.child_token();
-        let _caller = cancel.clone().drop_guard();
+        let cancel = cancel.request()?;
+        let _caller = cancel.clone().cancel_on_drop();
         let (reply, response) = oneshot::channel();
         let mut outbound = OutboundI::new(asdu, Priority::High)?;
         outbound.application = Some(Box::new(application::Pending::Interrogation(Pending {

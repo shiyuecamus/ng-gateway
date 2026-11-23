@@ -1,15 +1,17 @@
-use std::{net::SocketAddr, time::Instant};
+use opcua_core::{comms::frame_buffer::FrameBuffer, sync::RwLock};
+use opcua_types::ContextOwned;
+use std::{net::SocketAddr, sync::Arc, time::Instant};
 
+use opcua_core::comms::frame_reader::FrameReader;
 use opcua_core::comms::{
     tcp_codec::{FrameSizeLimit, TcpCodec},
     tcp_types::ReverseHelloMessage,
 };
-use opcua_types::{DecodingOptions, Error, StatusCode};
+use opcua_types::{Error, StatusCode};
 use tokio::{
     io::{AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
 };
-use tokio_util::codec::FramedRead;
 use tracing::debug;
 use tracing_futures::Instrument;
 
@@ -21,7 +23,7 @@ use crate::transport::{
 pub(crate) struct ReverseTcpConnector {
     deadline: Instant,
     config: TransportConfig,
-    decoding_options: DecodingOptions,
+    encoding_context: Arc<RwLock<ContextOwned>>,
     target: SocketAddr,
     server_uri: String,
     endpoint_url: String,
@@ -30,7 +32,7 @@ pub(crate) struct ReverseTcpConnector {
 impl ReverseTcpConnector {
     pub(crate) fn new(
         config: TransportConfig,
-        decoding_options: DecodingOptions,
+        encoding_context: Arc<RwLock<ContextOwned>>,
         target: SocketAddr,
         server_uri: String,
         endpoint_url: String,
@@ -38,7 +40,7 @@ impl ReverseTcpConnector {
         Self {
             deadline: Instant::now() + config.hello_timeout,
             config,
-            decoding_options,
+            encoding_context,
             target,
             server_uri,
             endpoint_url,
@@ -47,13 +49,7 @@ impl ReverseTcpConnector {
 
     async fn reverse_hello(
         &mut self,
-    ) -> Result<
-        (
-            FramedRead<ReadHalf<TcpStream>, TcpCodec>,
-            WriteHalf<TcpStream>,
-        ),
-        Error,
-    > {
+    ) -> Result<(FrameReader<ReadHalf<TcpStream>>, WriteHalf<TcpStream>), Error> {
         let frame_limit = FrameSizeLimit::try_from(self.config.receive_buffer_size)
             .map_err(|status| Error::new(status, "Invalid local receive-frame size"))?;
         let stream = TcpStream::connect(self.target).await.map_err(|e| {
@@ -64,19 +60,20 @@ impl ReverseTcpConnector {
         })?;
 
         let (read_half, mut write_half) = tokio::io::split(stream);
-        let read = FramedRead::new(
+        let read = FrameReader::new(
             read_half,
-            TcpCodec::new(self.decoding_options.clone(), frame_limit),
+            TcpCodec::new(
+                self.encoding_context.read().options().clone(),
+                frame_limit,
+                self.encoding_context.read().allocation_budget().clone(),
+            ),
         );
 
         let reverse_hello =
             ReverseHelloMessage::new(self.server_uri.as_ref(), self.endpoint_url.as_ref());
-        let mut buf =
-            Vec::with_capacity(opcua_types::SimpleBinaryEncodable::byte_len(&reverse_hello));
-        opcua_types::SimpleBinaryEncodable::encode(&reverse_hello, &mut buf)
-            .map_err(|e| Error::new(e.into(), "Failed to encode reverse hello"))?;
+        let buf = FrameBuffer::encode(&reverse_hello, read.allocation_budget())?;
 
-        write_half.write_all(&buf).await.map_err(|e| {
+        write_half.write_all(buf.as_ref()).await.map_err(|e| {
             Error::new(
                 opcua_types::StatusCode::BadCommunicationError,
                 format!("Failed to send reverse hello: {}", e),
@@ -104,6 +101,7 @@ impl Connector for ReverseTcpConnector {
                             read,
                             write,
                             self.config,
+                            Arc::clone(&self.encoding_context),
                         );
                         inner.connect(info, token).await
                     }

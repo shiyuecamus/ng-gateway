@@ -1,10 +1,16 @@
 //! Implementation of a type loader that simply extracts the raw binary data.
 
 use crate::{
-    BinaryEncodable, ByteString, Error, ExpandedMessageInfo, ExpandedNodeId, NodeId, UaNullable,
+    BinaryEncodable, ByteString, Error, ExpandedMessageInfo, ExpandedNodeId, NodeId, StatusCode,
+    UaNullable,
 };
 
 use super::TypeLoader;
+#[cfg(feature = "xml")]
+use crate::admission::buffer::ByteBuffer;
+#[cfg(feature = "xml")]
+use crate::admission::buffer::StagedVec;
+use crate::extension_object::ExtensionObject;
 
 /// Type loader that accepts any type, and simply returns one of
 /// [ByteStringBody], [JsonBody], or [XmlBody]
@@ -14,58 +20,82 @@ impl TypeLoader for FallbackTypeLoader {
     #[cfg(feature = "xml")]
     fn load_from_xml(
         &self,
-        node_id: &crate::NodeId,
-        stream: &mut crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
-        _ctx: &super::Context<'_>,
+        node_id: &NodeId,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
+        ctx: &super::Context<'_>,
         name: &str,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
-        let raw = match stream.consume_raw() {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e.into())),
-        };
-        Some(Ok(Box::new(XmlBody {
-            raw,
-            encoding_id: node_id.clone(),
-            tag_name: name.to_owned(),
-        })))
+    ) -> Option<crate::EncodingResult<ExtensionObject>> {
+        Some(ctx.allocation_scope().and_then(|scope| {
+            ExtensionObject::build(scope, |scope| {
+                scope.reserve_array::<u8>(name.len())?;
+                let encoding_id = node_id.try_clone(scope)?;
+                let raw = capture_xml(stream, &ctx.with_decode_scope(scope), scope)?;
+                Ok(XmlBody {
+                    raw,
+                    encoding_id,
+                    tag_name: name.to_owned(),
+                })
+            })
+        }))
     }
 
     #[cfg(feature = "json")]
     fn load_from_json(
         &self,
-        node_id: &crate::NodeId,
+        node_id: &NodeId,
         stream: &mut crate::json::JsonStreamReader<&mut dyn std::io::Read>,
-        _ctx: &super::Context<'_>,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
-        use crate::json::consume_raw_value;
-
-        let raw = match consume_raw_value(stream) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        Some(Ok(Box::new(JsonBody {
-            raw,
-            encoding_id: node_id.clone(),
-        })))
+        ctx: &super::Context<'_>,
+    ) -> Option<crate::EncodingResult<ExtensionObject>> {
+        Some(ctx.allocation_scope().and_then(|scope| {
+            ExtensionObject::build(scope, |scope| {
+                let encoding_id = node_id.try_clone(scope)?;
+                let raw = scope.adopt(crate::json::consume_raw_value(
+                    stream,
+                    &ctx.with_decode_scope(scope),
+                )?)?;
+                Ok(JsonBody { raw, encoding_id })
+            })
+        }))
     }
 
     fn load_from_binary(
         &self,
         node_id: &NodeId,
         stream: &mut dyn std::io::Read,
-        _ctx: &super::Context<'_>,
+        ctx: &super::Context<'_>,
         length: Option<usize>,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
-        // If the length is unknown, there really isn't a lot we can do.
+    ) -> Option<crate::EncodingResult<ExtensionObject>> {
         let length = length?;
-        let mut buf = vec![0u8; length];
-        if let Err(e) = stream.read_exact(&mut buf) {
-            return Some(Err(e.into()));
+        if length > ctx.options().max_byte_string_length {
+            return Some(Err(Error::decoding(
+                "opaque ExtensionObject body exceeds byte-string limit",
+            )));
         }
-        Some(Ok(Box::new(ByteStringBody {
-            raw: ByteString::from(buf),
-            encoding_id: node_id.clone(),
-        })))
+        Some(ctx.allocation_scope().and_then(|scope| {
+            ExtensionObject::build(scope, |scope| {
+                scope.reserve_array::<u8>(length)?;
+                let encoding_id = node_id.try_clone(scope)?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(length).map_err(|_| {
+                    Error::new(
+                        StatusCode::BadOutOfMemory,
+                        "Cannot allocate admitted opaque body",
+                    )
+                })?;
+                if bytes.capacity() != length {
+                    return Err(Error::new(
+                        StatusCode::BadInternalError,
+                        "Opaque body backing differs from admission",
+                    ));
+                }
+                bytes.resize(length, 0);
+                stream.read_exact(&mut bytes)?;
+                Ok(ByteStringBody {
+                    raw: ByteString::from(bytes),
+                    encoding_id,
+                })
+            })
+        }))
     }
 
     fn priority(&self) -> super::TypeLoaderPriority {
@@ -73,7 +103,58 @@ impl TypeLoader for FallbackTypeLoader {
     }
 }
 
-/// A fallback value for an [ExtensionObject](crate::ExtensionObject) body
+#[cfg(feature = "xml")]
+/// Retain raw inner XML with the original active depth and bounded output backing.
+fn capture_xml(
+    stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
+    ctx: &super::Context<'_>,
+    scope: &crate::admission::DecodeScope,
+) -> crate::EncodingResult<Vec<u8>> {
+    let _entered = ctx.options().depth_lock()?;
+    let mut nesting = StagedVec::new(scope, ctx.options().max_byte_string_length)?;
+    let mut bytes = ByteBuffer::new(scope, ctx.options().max_byte_string_length)?;
+    let parsed = (|| {
+        let mut writer = opcua_xml::encoding::writer::XmlStreamWriter::new(
+            &mut bytes as &mut dyn std::io::Write,
+        );
+        loop {
+            let event = stream.next_event()?;
+            match &event {
+                quick_xml::events::Event::Start(_) => {
+                    nesting.push_with(|| ctx.options().depth_lock())?;
+                }
+                quick_xml::events::Event::End(_) => {
+                    if nesting.pop().is_none() {
+                        return Ok(());
+                    }
+                }
+                quick_xml::events::Event::Empty(_) => {
+                    let _element = ctx.options().depth_lock()?;
+                }
+                quick_xml::events::Event::DocType(_) => {
+                    return Err(Error::decoding(
+                        "DTD is not allowed inside an ExtensionObject",
+                    ));
+                }
+                quick_xml::events::Event::Eof => {
+                    return Err(Error::decoding("Truncated opaque ExtensionObject XML body"));
+                }
+                _ => {}
+            }
+            writer.write_event(event)?;
+        }
+    })();
+    if let Some(status) = bytes.failure() {
+        return Err(Error::new(
+            status,
+            "Opaque XML output exceeds original admission",
+        ));
+    }
+    parsed?;
+    scope.adopt(bytes.finish()?)
+}
+
+/// A fallback value for an [ExtensionObject](crate::extension_object::ExtensionObject) body
 /// originally encoded as a [ByteString].
 #[derive(Debug, PartialEq, Clone)]
 pub struct ByteStringBody {
@@ -147,7 +228,7 @@ impl UaNullable for ByteStringBody {
     }
 }
 
-/// A fallback value for an [ExtensionObject](crate::ExtensionObject) body
+/// A fallback value for an [ExtensionObject](crate::extension_object::ExtensionObject) body
 /// originally encoded as a JSON object.
 #[derive(Debug, PartialEq, Clone)]
 pub struct JsonBody {
@@ -222,7 +303,7 @@ impl UaNullable for JsonBody {
     }
 }
 
-/// A fallback value for an [ExtensionObject](crate::ExtensionObject) body
+/// A fallback value for an [ExtensionObject](crate::extension_object::ExtensionObject) body
 /// originally encoded as an XML structure.
 #[derive(Debug, PartialEq, Clone)]
 pub struct XmlBody {
@@ -342,10 +423,7 @@ mod json {
 
 #[cfg(feature = "xml")]
 mod xml {
-    use crate::{
-        xml::{XmlEncodable, XmlType},
-        Error,
-    };
+    use {crate::xml::encoding::XmlEncodable, crate::xml::encoding::XmlType, crate::Error};
 
     use super::{ByteStringBody, JsonBody, XmlBody};
 
@@ -356,7 +434,7 @@ mod xml {
     impl XmlEncodable for ByteStringBody {
         fn encode(
             &self,
-            writer: &mut opcua_xml::XmlStreamWriter<&mut dyn std::io::Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
             _context: &crate::Context<'_>,
         ) -> crate::EncodingResult<()> {
             writer.write_text(&self.raw.as_base64())?;
@@ -371,7 +449,7 @@ mod xml {
     impl XmlEncodable for JsonBody {
         fn encode(
             &self,
-            _writer: &mut opcua_xml::XmlStreamWriter<&mut dyn std::io::Write>,
+            _writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
             _context: &crate::Context<'_>,
         ) -> crate::EncodingResult<()> {
             // This just isn't supported by the standard.
@@ -391,11 +469,48 @@ mod xml {
     impl XmlEncodable for XmlBody {
         fn encode(
             &self,
-            writer: &mut opcua_xml::XmlStreamWriter<&mut dyn std::io::Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
             _context: &crate::Context<'_>,
         ) -> crate::EncodingResult<()> {
             writer.write_raw(&self.raw)?;
             Ok(())
         }
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for ByteStringBody {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            raw: crate::admission::cloning::AdmittedClone::try_clone(&self.raw, scope)?,
+            encoding_id: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.encoding_id,
+                scope,
+            )?,
+        })
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for JsonBody {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            raw: crate::admission::cloning::AdmittedClone::try_clone(&self.raw, scope)?,
+            encoding_id: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.encoding_id,
+                scope,
+            )?,
+        })
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for XmlBody {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            raw: crate::admission::cloning::AdmittedClone::try_clone(&self.raw, scope)?,
+            encoding_id: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.encoding_id,
+                scope,
+            )?,
+            tag_name: crate::admission::cloning::AdmittedClone::try_clone(&self.tag_name, scope)?,
+        })
     }
 }

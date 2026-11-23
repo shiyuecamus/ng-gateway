@@ -97,8 +97,8 @@ mod json {
 
 #[cfg(feature = "xml")]
 mod xml {
-    use crate::xml::*;
     use std::io::{Read, Write};
+    use {crate::xml::encoding::*, crate::Context, crate::EncodingResult};
 
     use super::DiagnosticBits;
 
@@ -109,7 +109,7 @@ mod xml {
     impl XmlEncodable for DiagnosticBits {
         fn encode(
             &self,
-            writer: &mut XmlStreamWriter<&mut dyn Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
             context: &Context<'_>,
         ) -> EncodingResult<()> {
             self.bits().encode(writer, context)
@@ -118,7 +118,7 @@ mod xml {
 
     impl XmlDecodable for DiagnosticBits {
         fn decode(
-            reader: &mut XmlStreamReader<&mut dyn Read>,
+            reader: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
             context: &Context<'_>,
         ) -> EncodingResult<Self> {
             let v = u32::decode(reader, context)?;
@@ -127,21 +127,21 @@ mod xml {
     }
 }
 
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-
 /// Diagnostic information.
-#[derive(PartialEq, Debug, Clone, crate::UaNullable)]
+#[derive(PartialEq, Debug, Clone, ::opcua_macros::UaNullable)]
 #[cfg_attr(
     feature = "json",
     derive(opcua_macros::JsonEncodable, opcua_macros::JsonDecodable)
 )]
 #[cfg_attr(
     feature = "xml",
-    derive(crate::XmlEncodable, crate::XmlDecodable, crate::XmlType)
+    derive(
+        ::opcua_macros::XmlEncodable,
+        ::opcua_macros::XmlDecodable,
+        ::opcua_macros::XmlType
+    )
 )]
+#[opcua(types = crate)]
 pub struct DiagnosticInfo {
     /// A symbolic name for the status code.
     pub symbolic_id: Option<i32>,
@@ -160,7 +160,7 @@ pub struct DiagnosticInfo {
 }
 
 impl BinaryEncodable for DiagnosticInfo {
-    fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
+    fn byte_len(&self, ctx: &crate::Context<'_>) -> usize {
         let mut size: usize = 0;
         size += 1; // self.encoding_mask())
         if let Some(ref symbolic_id) = self.symbolic_id {
@@ -312,5 +312,37 @@ impl DiagnosticInfo {
             encoding_mask |= DiagnosticInfoMask::HAS_INNER_DIAGNOSTIC_INFO;
         }
         encoding_mask
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for DiagnosticInfo {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            symbolic_id: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.symbolic_id,
+                scope,
+            )?,
+            namespace_uri: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.namespace_uri,
+                scope,
+            )?,
+            locale: crate::admission::cloning::AdmittedClone::try_clone(&self.locale, scope)?,
+            localized_text: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.localized_text,
+                scope,
+            )?,
+            additional_info: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.additional_info,
+                scope,
+            )?,
+            inner_status_code: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.inner_status_code,
+                scope,
+            )?,
+            inner_diagnostic_info: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.inner_diagnostic_info,
+                scope,
+            )?,
+        })
     }
 }

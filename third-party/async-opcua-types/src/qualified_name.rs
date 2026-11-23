@@ -12,16 +12,12 @@ use std::{
 use percent_encoding_rfc3986::percent_decode_str;
 use regex::Regex;
 
+use crate::namespaces::NamespaceMap;
 use crate::{
     encoding::{BinaryDecodable, BinaryEncodable, EncodingResult},
     string::*,
-    NamespaceMap, UaNullable,
+    UaNullable,
 };
-
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
 
 /// An identifier for a error or condition that is associated with a value or an operation.
 ///
@@ -54,7 +50,10 @@ impl UaNullable for QualifiedName {
 
 #[cfg(feature = "xml")]
 mod xml {
-    use crate::{xml::*, UAString};
+    use {
+        crate::xml::encoding::*, crate::Context, crate::EncodingResult, crate::Error,
+        crate::UAString,
+    };
 
     use super::QualifiedName;
 
@@ -65,7 +64,7 @@ mod xml {
     impl XmlEncodable for QualifiedName {
         fn encode(
             &self,
-            writer: &mut XmlStreamWriter<&mut dyn std::io::Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
             context: &Context<'_>,
         ) -> EncodingResult<()> {
             let namespace_index = context.resolve_namespace_index_inverse(self.namespace_index)?;
@@ -77,7 +76,7 @@ mod xml {
 
     impl XmlDecodable for QualifiedName {
         fn decode(
-            read: &mut XmlStreamReader<&mut dyn std::io::Read>,
+            read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
             context: &Context<'_>,
         ) -> Result<Self, Error> {
             let mut namespace_index = None;
@@ -186,7 +185,7 @@ impl From<String> for QualifiedName {
 }
 
 impl BinaryEncodable for QualifiedName {
-    fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
+    fn byte_len(&self, ctx: &crate::Context<'_>) -> usize {
         let mut size: usize = 0;
         size += self.namespace_index.byte_len(ctx);
         size += self.name.byte_len(ctx);
@@ -260,11 +259,7 @@ impl QualifiedName {
             // Ignore errors here, if we fail we fall back on other options.
             if let Ok(namespace_index) = caps.get(1).unwrap().as_str().parse::<u16>() {
                 let name = caps.get(2).unwrap().as_str();
-                if namespaces
-                    .known_namespaces()
-                    .iter()
-                    .any(|n| n.1 == &namespace_index)
-                {
+                if namespaces.contains_index(namespace_index) {
                     return QualifiedName::new(namespace_index, name);
                 }
             }
@@ -281,5 +276,34 @@ impl QualifiedName {
         }
 
         QualifiedName::new(0, raw)
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for QualifiedName {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            namespace_index: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.namespace_index,
+                scope,
+            )?,
+            name: crate::admission::cloning::AdmittedClone::try_clone(&self.name, scope)?,
+        })
+    }
+}
+
+impl TryFrom<(u16, &str, crate::admission::DecodeScope)>
+    for crate::admission::Decoded<QualifiedName>
+{
+    type Error = crate::Error;
+
+    /// Retain the admitted name together with its explicit namespace index.
+    fn try_from(
+        (namespace_index, text, scope): (u16, &str, crate::admission::DecodeScope),
+    ) -> crate::EncodingResult<Self> {
+        let text = crate::admission::Decoded::<crate::UAString>::try_from((text, scope))?;
+        Ok(text.map(|name| QualifiedName {
+            namespace_index,
+            name,
+        }))
     }
 }

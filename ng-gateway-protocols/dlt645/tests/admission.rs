@@ -100,7 +100,9 @@ fn twenty_four_unmodified_c_builder_requests_match_native_versions_and_address_b
         let di = fields[1].parse::<Di>()?;
         let parse = |text: &str| {
             text.as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| {
                     Ok::<_, Box<dyn StdError>>(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?)
                 })

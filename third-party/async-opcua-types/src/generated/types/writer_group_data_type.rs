@@ -5,42 +5,40 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.6/#6.2.6.7.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WriterGroupDataType {
-    pub name: opcua::types::string::UAString,
+    pub name: crate::string::UAString,
     pub enabled: bool,
     pub security_mode: super::enums::MessageSecurityMode,
-    pub security_group_id: opcua::types::string::UAString,
+    pub security_group_id: crate::string::UAString,
     pub security_key_services: Option<Vec<super::endpoint_description::EndpointDescription>>,
     pub max_network_message_size: u32,
     pub group_properties: Option<Vec<super::key_value_pair::KeyValuePair>>,
     pub writer_group_id: u16,
-    pub publishing_interval: opcua::types::data_types::Duration,
-    pub keep_alive_time: opcua::types::data_types::Duration,
+    pub publishing_interval: crate::data_types::Duration,
+    pub keep_alive_time: crate::data_types::Duration,
     pub priority: u8,
-    pub locale_ids: Option<Vec<opcua::types::LocaleId>>,
-    pub header_layout_uri: opcua::types::string::UAString,
-    pub transport_settings: opcua::types::extension_object::ExtensionObject,
-    pub message_settings: opcua::types::extension_object::ExtensionObject,
+    pub locale_ids: Option<Vec<crate::LocaleId>>,
+    pub header_layout_uri: crate::string::UAString,
+    pub transport_settings: crate::extension_object::ExtensionObject,
+    pub message_settings: crate::extension_object::ExtensionObject,
     pub data_set_writers: Option<Vec<super::data_set_writer_data_type::DataSetWriterDataType>>,
 }
-impl opcua::types::MessageInfo for WriterGroupDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::WriterGroupDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for WriterGroupDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::WriterGroupDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::WriterGroupDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::WriterGroupDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::WriterGroupDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::WriterGroupDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::WriterGroupDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::WriterGroupDataType
     }
 }

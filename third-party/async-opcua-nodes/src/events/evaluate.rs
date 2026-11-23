@@ -1,538 +1,583 @@
-use std::cmp::Ordering;
-
-use regex::Regex;
-use tracing::error;
-
-use opcua_types::numeric_range::NumericRange;
-use opcua_types::{
-    AttributeId, EventFieldList, FilterOperator, NodeId, QualifiedName, Variant,
-    VariantScalarTypeId, VariantTypeId,
-};
-
-use crate::TypeTree;
+//! Event evaluation retains each actual source/output owner and computes reachable elements once.
 
 use super::{
     event::Event,
     validation::{
-        ParsedContentFilter, ParsedEventFilter, ParsedOperand, ParsedSimpleAttributeOperand,
+        ParsedContentFilter, ParsedContentFilterElement, ParsedEventFilter, ParsedOperand,
     },
 };
+use crate::TypeTree;
+use opcua_types::{
+    admission::Decoded, array::values::Values, Context, EncodingResult, Error, EventFieldList,
+    FilterOperator, StatusCode, Variant, VariantScalarTypeId, VariantTypeId,
+};
+use std::cmp::Ordering;
 
 impl ParsedEventFilter {
-    /// Evaluate the event filter, returning `None` if the
-    /// filter does not accept the event, and a list of event fields fetched from
-    /// the event if it does.
+    /// Evaluate one event into an actually admitted notification row in original select order.
     pub fn evaluate(
         &self,
         event: &dyn Event,
         client_handle: u32,
-        type_tree: &dyn TypeTree,
-    ) -> Option<EventFieldList> {
-        if !self.content_filter.evaluate(event, type_tree) {
-            return None;
+        tree: &dyn TypeTree,
+        ctx: &Context<'_>,
+    ) -> EncodingResult<Option<Decoded<EventFieldList>>> {
+        if !tree
+            .namespaces()
+            .contains_index(event.event_type_id().namespace)
+        {
+            return Ok(None);
         }
-
-        let fields: Vec<_> = self
-            .select_clauses
-            .iter()
-            .map(|c| get_field(event, c))
-            .collect();
-        Some(EventFieldList {
+        if !self.data.content_filter.evaluate(event, tree, ctx)? {
+            return Ok(None);
+        }
+        let clauses = self.data.raw.select_clauses.as_deref().unwrap_or_default();
+        if clauses.len() != self.data.select_clauses.len() {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "Parsed select clause cardinality changed",
+            ));
+        }
+        let scope = ctx.allocation_scope()?;
+        let marker = scope.finish(());
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            marker.allocation_budget(),
+            tree.namespaces().allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Event evaluation belongs to another domain",
+            ));
+        }
+        drop(marker);
+        let scope = ctx.allocation_scope()?;
+        scope.reserve_array::<Variant>(clauses.len())?;
+        let mut fields = Vec::new();
+        fields.try_reserve_exact(clauses.len()).map_err(|_| {
+            Error::new(
+                StatusCode::BadOutOfMemory,
+                "Cannot allocate admitted event fields",
+            )
+        })?;
+        if fields.capacity() != clauses.len() {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "Event field backing differs from admission",
+            ));
+        }
+        let mut fields = scope.finish(fields);
+        for (clause, selector) in clauses.iter().zip(self.data.select_clauses.iter()) {
+            let value = if let Some(selector) = selector {
+                event.select_field(
+                    tree,
+                    &clause.type_definition_id,
+                    selector.attribute_id,
+                    &selector.index_range,
+                    clause.browse_path.as_deref().unwrap_or_default(),
+                )?
+            } else {
+                ctx.allocation_scope()?.finish(Variant::Empty)
+            };
+            fields
+                .append(value, |fields, value| fields.push(value))
+                .map_err(|status| {
+                    Error::new(status, "Cannot transfer the actual event field owner")
+                })?;
+        }
+        Ok(Some(fields.map(|fields| EventFieldList {
             client_handle,
             event_fields: Some(fields),
-        })
+        })))
     }
 }
 
-macro_rules! cmp_op {
-    ($slf:ident, $evt:ident, $tt:ident, $op:ident, $pt:pat) => {
-        matches!(
-            ParsedContentFilter::compare_op(
-                $slf.evaluate_operand($evt, $tt, &$op.operands[0]),
-                $slf.evaluate_operand($evt, $tt, &$op.operands[1]),
-            ),
-            $pt
-        )
-        .into()
-    };
+enum Value<'a> {
+    Borrowed(&'a Variant),
+    Owned(Decoded<Variant>),
 }
-
-macro_rules! as_type {
-    ($v:expr, $t:ident, $def:expr) => {{
-        let v = $v.convert(VariantTypeId::Scalar(VariantScalarTypeId::$t));
-        let Variant::$t(v) = v else {
-            return $def;
-        };
-        v
-    }};
-}
-
-macro_rules! bw_op {
-    ($lhs:expr, $rhs:expr, $op:expr) => {{
-        match $op {
-            BitOperation::And => ($lhs & $rhs).into(),
-            BitOperation::Or => ($lhs | $rhs).into(),
+impl AsRef<Variant> for Value<'_> {
+    fn as_ref(&self) -> &Variant {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value.as_ref(),
         }
-    }};
-}
-
-/// Trait for something that can be queried for attribute values.
-///
-/// Implemented by `dyn Event`. Types passed to a content filter must
-/// implement this.
-pub trait AttributeQueryable: Copy {
-    /// Get an attribute value from the item.
-    fn get_attribute(
-        &self,
-        type_definition_id: &NodeId,
-        browse_path: &[QualifiedName],
-        attribute_id: AttributeId,
-        index_range: &NumericRange,
-    ) -> Variant;
-
-    /// Get the type definition of the item.
-    fn get_type(&self) -> NodeId;
-}
-
-impl AttributeQueryable for &dyn Event {
-    fn get_attribute(
-        &self,
-        type_definition_id: &NodeId,
-        browse_path: &[QualifiedName],
-        attribute_id: AttributeId,
-        index_range: &NumericRange,
-    ) -> Variant {
-        self.get_field(type_definition_id, attribute_id, index_range, browse_path)
     }
-
-    fn get_type(&self) -> NodeId {
-        self.event_type_id().clone()
-    }
-}
-
-enum BitOperation {
-    And,
-    Or,
 }
 
 impl ParsedContentFilter {
-    /// Evaluate the content filter, returning `true` if it
-    /// passes the filter.
-    pub fn evaluate(&self, item: impl AttributeQueryable, type_tree: &dyn TypeTree) -> bool {
-        if self.elements.is_empty() {
-            return true;
-        }
-        matches!(
-            self.evulate_element(item, type_tree, 0),
-            Variant::Boolean(true)
-        )
-    }
-
-    fn evulate_element(
+    /// Evaluate a bounded reachable graph without recursive traversal or repeated subexpressions.
+    pub fn evaluate(
         &self,
-        item: impl AttributeQueryable,
-        type_tree: &dyn TypeTree,
-        index: usize,
-    ) -> Variant {
-        let Some(op) = self.elements.get(index) else {
-            return Variant::Empty;
-        };
+        event: &dyn Event,
+        tree: &dyn TypeTree,
+        ctx: &Context<'_>,
+    ) -> EncodingResult<bool> {
+        if !tree
+            .namespaces()
+            .preserves_indices_of(&self.data.namespaces)
+            || !ctx.namespaces().preserves_indices_of(&self.data.namespaces)
+            || !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                self.data.namespaces.allocation_budget(),
+                ctx.namespaces().allocation_budget(),
+            )
+        {
+            return Err(Error::new(
+                StatusCode::BadInvalidState,
+                "Filter namespace meaning changed before evaluation",
+            ));
+        }
+        if self.data.elements.is_empty() {
+            return Ok(true);
+        }
+        let scratch = ctx.allocation_scope()?;
+        scratch.reserve_array::<Option<Decoded<Variant>>>(self.data.elements.len())?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.data.elements.len())
+            .map_err(|_| {
+                Error::new(
+                    StatusCode::BadOutOfMemory,
+                    "Cannot allocate admitted filter evaluation slots",
+                )
+            })?;
+        values.resize_with(self.data.elements.len(), || None);
+        if values.capacity() != self.data.elements.len() {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "Filter evaluation backing differs from admission",
+            ));
+        }
+        for &index in self.data.postorder.iter() {
+            let element = self.data.elements.get(index).ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Parsed filter element disappeared",
+                )
+            })?;
+            let value = self.element(element, &values, event, tree, ctx)?;
+            let slot = values.get_mut(index).ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Filter output slot disappeared",
+                )
+            })?;
+            if slot.is_some() {
+                return Err(Error::new(
+                    StatusCode::BadInternalError,
+                    "Filter dependency order repeats an element",
+                ));
+            }
+            *slot = Some(value);
+        }
+        let root = values.first().and_then(Option::as_ref).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadInternalError,
+                "Filter root was not evaluated",
+            )
+        })?;
+        Ok(matches!(root.as_ref(), Variant::Boolean(true)))
+    }
 
-        match op.operator {
-            FilterOperator::Equals => cmp_op!(self, item, type_tree, op, Some(Ordering::Equal)),
-            FilterOperator::IsNull => {
-                (self.evaluate_operand(item, type_tree, &op.operands[0]) == Variant::Empty).into()
-            }
-            FilterOperator::GreaterThan => {
-                cmp_op!(self, item, type_tree, op, Some(Ordering::Greater))
-            }
-            FilterOperator::LessThan => cmp_op!(self, item, type_tree, op, Some(Ordering::Less)),
-            FilterOperator::GreaterThanOrEqual => {
-                cmp_op!(
-                    self,
-                    item,
-                    type_tree,
-                    op,
-                    Some(Ordering::Equal | Ordering::Greater)
+    fn operand<'a>(
+        &'a self,
+        operand: &'a ParsedOperand,
+        values: &'a [Option<Decoded<Variant>>],
+        event: &dyn Event,
+        tree: &dyn TypeTree,
+    ) -> EncodingResult<Value<'a>> {
+        match operand {
+            ParsedOperand::ElementOperand(operand) => values
+                .get(operand.index as usize)
+                .and_then(Option::as_ref)
+                .map(|value| Value::Borrowed(value.as_ref()))
+                .ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadInternalError,
+                        "Filter operand was evaluated before its dependency",
+                    )
+                }),
+            ParsedOperand::LiteralOperand(operand) => Ok(Value::Borrowed(&operand.value)),
+            ParsedOperand::AttributeOperand(_) => Ok(Value::Borrowed(&Variant::Empty)),
+            ParsedOperand::SimpleAttributeOperand(operand) => event
+                .select_field(
+                    tree,
+                    &operand.body.type_definition_id,
+                    operand.selector.attribute_id,
+                    &operand.selector.index_range,
+                    operand.body.browse_path.as_deref().unwrap_or_default(),
                 )
-            }
-            FilterOperator::LessThanOrEqual => {
-                cmp_op!(
-                    self,
-                    item,
-                    type_tree,
-                    op,
-                    Some(Ordering::Equal | Ordering::Less)
-                )
-            }
-            FilterOperator::Like => Self::like(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                self.evaluate_operand(item, type_tree, &op.operands[1]),
-            )
-            .into(),
-            FilterOperator::Not => {
-                Self::not(self.evaluate_operand(item, type_tree, &op.operands[0]))
-            }
-            FilterOperator::Between => Self::between(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                self.evaluate_operand(item, type_tree, &op.operands[1]),
-                self.evaluate_operand(item, type_tree, &op.operands[2]),
-            )
-            .into(),
-            FilterOperator::InList => Self::in_list(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                op.operands
-                    .iter()
-                    .skip(1)
-                    .map(|o| self.evaluate_operand(item, type_tree, o)),
-            )
-            .into(),
-            FilterOperator::And => Self::and(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                self.evaluate_operand(item, type_tree, &op.operands[1]),
-            ),
-            FilterOperator::Or => Self::or(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                self.evaluate_operand(item, type_tree, &op.operands[1]),
-            ),
-            FilterOperator::Cast => Self::cast(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                self.evaluate_operand(item, type_tree, &op.operands[1]),
-            ),
-            FilterOperator::BitwiseAnd => Self::bitwise_op(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                self.evaluate_operand(item, type_tree, &op.operands[1]),
-                BitOperation::And,
-            ),
-            FilterOperator::BitwiseOr => Self::bitwise_op(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                self.evaluate_operand(item, type_tree, &op.operands[1]),
-                BitOperation::Or,
-            ),
-            FilterOperator::OfType => Self::of_type(
-                self.evaluate_operand(item, type_tree, &op.operands[0]),
-                item,
-                type_tree,
-            )
-            .into(),
-            // TODO: Support RelatedTo. InView is not really possible until we build
-            // proper view support.
-            _ => Variant::Empty,
+                .map(Value::Owned),
         }
     }
 
-    fn evaluate_operand(
+    fn element(
         &self,
-        item: impl AttributeQueryable,
-        type_tree: &dyn TypeTree,
-        op: &ParsedOperand,
-    ) -> Variant {
-        match op {
-            ParsedOperand::ElementOperand(o) => {
-                self.evulate_element(item, type_tree, o.index as usize)
-            }
-            ParsedOperand::LiteralOperand(o) => o.value.clone(),
-            ParsedOperand::AttributeOperand(_) => unreachable!(),
-            ParsedOperand::SimpleAttributeOperand(o) => item.get_attribute(
-                &o.type_definition_id,
-                &o.browse_path,
-                o.attribute_id,
-                &o.index_range,
-            ),
-        }
-    }
-
-    fn in_list(lhs: Variant, rhs: impl Iterator<Item = Variant>) -> bool {
-        for it in rhs {
-            if matches!(Self::compare_op(lhs.clone(), it), Some(Ordering::Equal)) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn between(it: Variant, gte: Variant, lte: Variant) -> bool {
-        matches!(
-            Self::compare_op(it.clone(), gte),
-            Some(Ordering::Greater | Ordering::Equal)
-        ) && matches!(
-            Self::compare_op(it, lte),
-            Some(Ordering::Less | Ordering::Equal)
-        )
-    }
-
-    fn not(rhs: Variant) -> Variant {
-        let rhs = as_type!(rhs, Boolean, Variant::Empty);
-        (!rhs).into()
-    }
-
-    fn and(lhs: Variant, rhs: Variant) -> Variant {
-        let lhs = as_type!(lhs, Boolean, Variant::Empty);
-        let rhs = as_type!(rhs, Boolean, Variant::Empty);
-
-        (lhs && rhs).into()
-    }
-
-    fn or(lhs: Variant, rhs: Variant) -> Variant {
-        let lhs = as_type!(lhs, Boolean, Variant::Empty);
-        let rhs = as_type!(rhs, Boolean, Variant::Empty);
-
-        (lhs || rhs).into()
-    }
-
-    fn like(lhs: Variant, rhs: Variant) -> bool {
-        let lhs = as_type!(lhs, String, false);
-        let rhs = as_type!(rhs, String, false);
-        let Ok(re) = like_to_regex(rhs.as_ref()) else {
-            return false;
+        element: &ParsedContentFilterElement,
+        values: &[Option<Decoded<Variant>>],
+        event: &dyn Event,
+        tree: &dyn TypeTree,
+        ctx: &Context<'_>,
+    ) -> EncodingResult<Decoded<Variant>> {
+        let operand = |index| -> EncodingResult<Value<'_>> {
+            let operand = element.operands.get(index).ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Validated filter operand count changed",
+                )
+            })?;
+            self.operand(operand, values, event, tree)
         };
-        re.is_match(lhs.as_ref())
-    }
-
-    fn cast(lhs: Variant, rhs: Variant) -> Variant {
-        let type_id = match rhs {
-            Variant::NodeId(n) => {
-                let Ok(t) = VariantTypeId::try_from(&*n) else {
-                    return Variant::Empty;
+        let fixed = |value| ctx.allocation_scope().map(|scope| scope.finish(value));
+        if matches!(
+            element.operator,
+            FilterOperator::InView | FilterOperator::RelatedTo
+        ) {
+            return fixed(Variant::Empty);
+        }
+        let lhs = operand(0)?;
+        let lhs = lhs.as_ref();
+        if element.operator == FilterOperator::IsNull {
+            return fixed(Variant::Boolean(matches!(lhs, Variant::Empty)));
+        }
+        if element.operator == FilterOperator::Not {
+            return fixed(
+                boolean(lhs, ctx)?.map_or(Variant::Empty, |value| Variant::Boolean(!value)),
+            );
+        }
+        if element.operator == FilterOperator::OfType {
+            if matches!(lhs, Variant::Empty) {
+                return fixed(Variant::Empty);
+            }
+            let value = converted(lhs, VariantScalarTypeId::NodeId, ctx)?;
+            return fixed(match value.as_ref() {
+                Variant::NodeId(id) => {
+                    Variant::Boolean(tree.is_subtype_of(event.event_type_id(), id))
+                }
+                _ => Variant::Boolean(false),
+            });
+        }
+        let rhs = operand(1)?;
+        let rhs = rhs.as_ref();
+        if matches!(element.operator, FilterOperator::And | FilterOperator::Or) {
+            let lhs = boolean(lhs, ctx)?;
+            let rhs = boolean(rhs, ctx)?;
+            let result = match (element.operator, lhs, rhs) {
+                (FilterOperator::And, Some(false), _) | (FilterOperator::And, _, Some(false)) => {
+                    Some(false)
+                }
+                (FilterOperator::And, Some(true), Some(true)) => Some(true),
+                (FilterOperator::Or, Some(true), _) | (FilterOperator::Or, _, Some(true)) => {
+                    Some(true)
+                }
+                (FilterOperator::Or, Some(false), Some(false)) => Some(false),
+                _ => None,
+            };
+            return fixed(result.map_or(Variant::Empty, Variant::Boolean));
+        }
+        if matches!(lhs, Variant::Empty)
+            || (element.operator != FilterOperator::InList && matches!(rhs, Variant::Empty))
+        {
+            return fixed(Variant::Empty);
+        }
+        match element.operator {
+            FilterOperator::Equals => fixed(Variant::Boolean(equal(lhs, rhs, ctx)?)),
+            FilterOperator::GreaterThan
+            | FilterOperator::LessThan
+            | FilterOperator::GreaterThanOrEqual
+            | FilterOperator::LessThanOrEqual => {
+                let ordering = compare(lhs, rhs, ctx)?;
+                let accepted = match element.operator {
+                    FilterOperator::GreaterThan => ordering == Some(Ordering::Greater),
+                    FilterOperator::LessThan => ordering == Some(Ordering::Less),
+                    FilterOperator::GreaterThanOrEqual => {
+                        matches!(ordering, Some(Ordering::Greater | Ordering::Equal))
+                    }
+                    FilterOperator::LessThanOrEqual => {
+                        matches!(ordering, Some(Ordering::Less | Ordering::Equal))
+                    }
+                    _ => false,
                 };
-                t
+                fixed(Variant::Boolean(accepted))
             }
-            Variant::ExpandedNodeId(n) => {
-                let Ok(t) = VariantTypeId::try_from(&n.node_id) else {
-                    return Variant::Empty;
+            FilterOperator::Between => {
+                let upper = operand(2)?;
+                if matches!(upper.as_ref(), Variant::Empty) {
+                    return fixed(Variant::Empty);
+                }
+                let lower = compare(lhs, rhs, ctx)?;
+                let upper = compare(lhs, upper.as_ref(), ctx)?;
+                fixed(Variant::Boolean(
+                    matches!(lower, Some(Ordering::Greater | Ordering::Equal))
+                        && matches!(upper, Some(Ordering::Less | Ordering::Equal)),
+                ))
+            }
+            FilterOperator::InList => {
+                let mut missing = false;
+                for input in element.operands.iter().skip(1) {
+                    let value = self.operand(input, values, event, tree)?;
+                    if matches!(value.as_ref(), Variant::Empty) {
+                        missing = true;
+                        continue;
+                    }
+                    if equal(lhs, value.as_ref(), ctx)? {
+                        return fixed(Variant::Boolean(true));
+                    }
+                }
+                fixed(if missing {
+                    Variant::Empty
+                } else {
+                    Variant::Boolean(false)
+                })
+            }
+            FilterOperator::Like => {
+                let lhs = converted(lhs, VariantScalarTypeId::String, ctx)?;
+                let rhs = converted(rhs, VariantScalarTypeId::String, ctx)?;
+                let result = match (lhs.as_ref(), rhs.as_ref()) {
+                    (Variant::String(lhs), Variant::String(rhs)) => {
+                        super::like::matches(lhs.as_ref(), rhs.as_ref(), ctx)?
+                    }
+                    _ => false,
                 };
-                t
+                fixed(Variant::Boolean(result))
             }
-            _ => return Variant::Empty,
-        };
-        lhs.cast(type_id)
-    }
-
-    fn convert(lhs: Variant, rhs: Variant) -> (Variant, Variant) {
-        let lhs_type = lhs.type_id();
-        match lhs_type.precedence().cmp(&rhs.type_id().precedence()) {
-            std::cmp::Ordering::Less => {
-                let c = rhs.convert(lhs_type);
-                (lhs, c)
+            FilterOperator::Cast => {
+                let target = match rhs {
+                    Variant::NodeId(id) => VariantTypeId::try_from(id.as_ref()).ok(),
+                    Variant::ExpandedNodeId(id)
+                        if id.server_index == 0 && id.namespace_uri.is_empty() =>
+                    {
+                        VariantTypeId::try_from(&id.node_id).ok()
+                    }
+                    _ => None,
+                };
+                match target {
+                    Some(VariantTypeId::Scalar(target)) => {
+                        Decoded::<Variant>::cast_scalar(lhs, target, ctx)
+                    }
+                    _ => fixed(Variant::Empty),
+                }
             }
-            std::cmp::Ordering::Equal => (lhs, rhs),
-            std::cmp::Ordering::Greater => (lhs.convert(rhs.type_id()), rhs),
+            FilterOperator::BitwiseAnd | FilterOperator::BitwiseOr => {
+                let (lhs, rhs) = coerce(lhs, rhs, ctx)?;
+                fixed(bitwise(lhs.as_ref(), rhs.as_ref(), element.operator))
+            }
+            _ => fixed(Variant::Empty),
         }
-    }
-
-    fn bitwise_op(lhs: Variant, rhs: Variant, op: BitOperation) -> Variant {
-        let (lhs, rhs) = Self::convert(lhs, rhs);
-
-        match (lhs, rhs) {
-            (Variant::SByte(lhs), Variant::SByte(rhs)) => bw_op!(lhs, rhs, op),
-            (Variant::Byte(lhs), Variant::Byte(rhs)) => bw_op!(lhs, rhs, op),
-            (Variant::Int16(lhs), Variant::Int16(rhs)) => bw_op!(lhs, rhs, op),
-            (Variant::Int32(lhs), Variant::Int32(rhs)) => bw_op!(lhs, rhs, op),
-            (Variant::Int64(lhs), Variant::Int64(rhs)) => bw_op!(lhs, rhs, op),
-            (Variant::UInt16(lhs), Variant::UInt16(rhs)) => bw_op!(lhs, rhs, op),
-            (Variant::UInt32(lhs), Variant::UInt32(rhs)) => bw_op!(lhs, rhs, op),
-            (Variant::UInt64(lhs), Variant::UInt64(rhs)) => bw_op!(lhs, rhs, op),
-            _ => Variant::Empty,
-        }
-    }
-
-    fn compare_op(lhs: Variant, rhs: Variant) -> Option<Ordering> {
-        let (lhs, rhs) = Self::convert(lhs, rhs);
-        match (lhs, rhs) {
-            (Variant::SByte(lhs), Variant::SByte(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::Byte(lhs), Variant::Byte(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::Int16(lhs), Variant::Int16(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::Int32(lhs), Variant::Int32(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::Int64(lhs), Variant::Int64(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::UInt16(lhs), Variant::UInt16(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::UInt32(lhs), Variant::UInt32(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::UInt64(lhs), Variant::UInt64(rhs)) => Some(lhs.cmp(&rhs)),
-            (Variant::Double(lhs), Variant::Double(rhs)) => Some(lhs.total_cmp(&rhs)),
-            (Variant::Float(lhs), Variant::Float(rhs)) => Some(lhs.total_cmp(&rhs)),
-            (Variant::Boolean(lhs), Variant::Boolean(rhs)) => Some(lhs.cmp(&rhs)),
-            _ => None,
-        }
-    }
-
-    fn of_type(lhs: Variant, item: impl AttributeQueryable, type_tree: &dyn TypeTree) -> bool {
-        let type_id = as_type!(lhs, NodeId, false);
-
-        let item_type = item.get_type();
-        type_tree.is_subtype_of(&item_type, &type_id)
     }
 }
 
-fn get_field(event: &dyn Event, attr: &ParsedSimpleAttributeOperand) -> Variant {
-    event.get_field(
-        &attr.type_definition_id,
-        attr.attribute_id,
-        &attr.index_range,
-        &attr.browse_path,
-    )
+fn converted<'a>(
+    value: &'a Variant,
+    target: VariantScalarTypeId,
+    ctx: &Context<'_>,
+) -> EncodingResult<Value<'a>> {
+    if value.type_id() == VariantTypeId::Scalar(target) {
+        return Ok(Value::Borrowed(value));
+    }
+    Decoded::<Variant>::convert_scalar(value, target, ctx).map(Value::Owned)
 }
 
-/// Converts the OPC UA SQL-esque Like format into a regular expression.
-fn like_to_regex(v: &str) -> Result<Regex, ()> {
-    // Give a reasonable buffer
-    let mut pattern = String::with_capacity(v.len() * 2);
-
-    let mut in_list = false;
-
-    // Turn the chars into a vec to make it easier to index them
-    let v = v.chars().collect::<Vec<char>>();
-
-    pattern.push('^');
-    v.iter().enumerate().for_each(|(i, c)| {
-        if in_list {
-            if *c == ']' && (i == 0 || v[i - 1] != '\\') {
-                // Close the list
-                in_list = false;
-                pattern.push(*c);
-            } else {
-                // Chars in list are escaped if required
-                match c {
-                    '$' | '(' | ')' | '.' | '+' | '*' | '?' => {
-                        // Other regex chars except for ^ are escaped
-                        pattern.push('\\');
-                        pattern.push(*c);
-                    }
-                    _ => {
-                        // Everything between two [] will be treated as-is
-                        pattern.push(*c);
-                    }
-                }
-            }
-        } else {
-            match c {
-                '$' | '^' | '(' | ')' | '.' | '+' | '*' | '?' => {
-                    // Other regex chars are escaped
-                    pattern.push('\\');
-                    pattern.push(*c);
-                }
-                '[' => {
-                    // Opens a list of chars to match
-                    if i == 0 || v[i - 1] != '\\' {
-                        // Open the list
-                        in_list = true;
-                    }
-                    pattern.push(*c);
-                }
-                '%' if i == 0 || v[i - 1] != '\\' => {
-                    // An unescaped percent matches zero or more characters.
-                    pattern.push_str(".*");
-                }
-                '_' => {
-                    if i == 0 || v[i - 1] != '\\' {
-                        // A _ is a match on a single char unless it is escaped
-                        pattern.push('?');
-                    } else {
-                        // Remove escaping of the underscore
-                        let _ = pattern.pop();
-                        pattern.push(*c);
-                    }
-                }
-                _ => {
-                    pattern.push(*c);
-                }
-            }
-        }
-    });
-    pattern.push('$');
-    Regex::new(&pattern).map_err(|err| {
-        error!("Problem parsing, error = {}", err);
+fn boolean(value: &Variant, ctx: &Context<'_>) -> EncodingResult<Option<bool>> {
+    let value = converted(value, VariantScalarTypeId::Boolean, ctx)?;
+    Ok(match value.as_ref() {
+        Variant::Boolean(value) => Some(*value),
+        _ => None,
     })
+}
+
+fn coerce<'a>(
+    lhs: &'a Variant,
+    rhs: &'a Variant,
+    ctx: &Context<'_>,
+) -> EncodingResult<(Value<'a>, Value<'a>)> {
+    if lhs.type_id() == rhs.type_id() {
+        return Ok((Value::Borrowed(lhs), Value::Borrowed(rhs)));
+    }
+    let target = if lhs.type_id().precedence() < rhs.type_id().precedence() {
+        lhs.type_id()
+    } else {
+        rhs.type_id()
+    };
+    let VariantTypeId::Scalar(target) = target else {
+        return Ok((Value::Borrowed(lhs), Value::Borrowed(rhs)));
+    };
+    Ok((converted(lhs, target, ctx)?, converted(rhs, target, ctx)?))
+}
+
+fn equal(lhs: &Variant, rhs: &Variant, ctx: &Context<'_>) -> EncodingResult<bool> {
+    let (lhs, rhs) = coerce(lhs, rhs, ctx)?;
+    Ok(match (lhs.as_ref(), rhs.as_ref()) {
+        (Variant::String(lhs), Variant::String(rhs)) => lhs.as_ref() == rhs.as_ref(),
+        (Variant::ByteString(lhs), Variant::ByteString(rhs)) => lhs.as_ref() == rhs.as_ref(),
+        (Variant::Array(lhs), Variant::Array(rhs)) => {
+            if lhs.dimensions() != rhs.dimensions() {
+                false
+            } else {
+                match (lhs.values(), rhs.values()) {
+                    (Values::String(lhs), Values::String(rhs)) => {
+                        lhs.len() == rhs.len()
+                            && lhs
+                                .iter()
+                                .zip(rhs)
+                                .all(|(lhs, rhs)| lhs.as_ref() == rhs.as_ref())
+                    }
+                    (Values::ByteString(lhs), Values::ByteString(rhs)) => {
+                        lhs.len() == rhs.len()
+                            && lhs
+                                .iter()
+                                .zip(rhs)
+                                .all(|(lhs, rhs)| lhs.as_ref() == rhs.as_ref())
+                    }
+                    (lhs, rhs) => lhs == rhs,
+                }
+            }
+        }
+        (Variant::Empty, _) | (_, Variant::Empty) => false,
+        (lhs, rhs) => lhs == rhs,
+    })
+}
+
+fn compare(lhs: &Variant, rhs: &Variant, ctx: &Context<'_>) -> EncodingResult<Option<Ordering>> {
+    let (lhs, rhs) = coerce(lhs, rhs, ctx)?;
+    Ok(match (lhs.as_ref(), rhs.as_ref()) {
+        (Variant::SByte(lhs), Variant::SByte(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::Byte(lhs), Variant::Byte(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::Int16(lhs), Variant::Int16(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::UInt16(lhs), Variant::UInt16(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::Int32(lhs), Variant::Int32(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::UInt32(lhs), Variant::UInt32(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::Int64(lhs), Variant::Int64(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::UInt64(lhs), Variant::UInt64(rhs)) => Some(lhs.cmp(rhs)),
+        (Variant::Float(lhs), Variant::Float(rhs)) => lhs.partial_cmp(rhs),
+        (Variant::Double(lhs), Variant::Double(rhs)) => lhs.partial_cmp(rhs),
+        (Variant::DateTime(lhs), Variant::DateTime(rhs)) => lhs.partial_cmp(rhs),
+        _ => None,
+    })
+}
+
+fn bitwise(lhs: &Variant, rhs: &Variant, operator: FilterOperator) -> Variant {
+    let and = operator == FilterOperator::BitwiseAnd;
+    match (lhs, rhs) {
+        (Variant::SByte(lhs), Variant::SByte(rhs)) => {
+            Variant::SByte(if and { lhs & rhs } else { lhs | rhs })
+        }
+        (Variant::Byte(lhs), Variant::Byte(rhs)) => {
+            Variant::Byte(if and { lhs & rhs } else { lhs | rhs })
+        }
+        (Variant::Int16(lhs), Variant::Int16(rhs)) => {
+            Variant::Int16(if and { lhs & rhs } else { lhs | rhs })
+        }
+        (Variant::UInt16(lhs), Variant::UInt16(rhs)) => {
+            Variant::UInt16(if and { lhs & rhs } else { lhs | rhs })
+        }
+        (Variant::Int32(lhs), Variant::Int32(rhs)) => {
+            Variant::Int32(if and { lhs & rhs } else { lhs | rhs })
+        }
+        (Variant::UInt32(lhs), Variant::UInt32(rhs)) => {
+            Variant::UInt32(if and { lhs & rhs } else { lhs | rhs })
+        }
+        (Variant::Int64(lhs), Variant::Int64(rhs)) => {
+            Variant::Int64(if and { lhs & rhs } else { lhs | rhs })
+        }
+        (Variant::UInt64(lhs), Variant::UInt64(rhs)) => {
+            Variant::UInt64(if and { lhs & rhs } else { lhs | rhs })
+        }
+        _ => Variant::Empty,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use regex::Regex;
-
-    use crate::{
-        events::evaluate::like_to_regex, BaseEventType, DefaultTypeTree, Event, ParsedContentFilter,
-    };
     use opcua_types::numeric_range::NumericRange;
+
+    use crate::events::event::{BaseEventType, Event};
+    use crate::{
+        events::{
+            test_support::{context, element_operand, literal, simple_attribute},
+            validation::ParsedContentFilter,
+        },
+        DefaultTypeTree,
+    };
+
     use opcua_types::{
         AttributeId, ByteString, ContentFilter, ContentFilterElement, DateTime, FilterOperator,
-        LocalizedText, NodeClass, NodeId, ObjectTypeId, Operand,
+        LocalizedText, NodeClass, NodeId, ObjectTypeId, Operand, StatusCode,
     };
 
-    fn compare_regex(r1: Regex, r2: Regex) {
-        assert_eq!(r1.as_str(), r2.as_str());
-    }
-
     #[test]
-    fn like_to_regex_tests() {
-        compare_regex(like_to_regex("").unwrap(), Regex::new("^$").unwrap());
-        compare_regex(like_to_regex("^$").unwrap(), Regex::new(r"^\^\$$").unwrap());
-        compare_regex(like_to_regex("%").unwrap(), Regex::new("^.*$").unwrap());
-        compare_regex(like_to_regex("[%]").unwrap(), Regex::new("^[%]$").unwrap());
-        compare_regex(like_to_regex("[_]").unwrap(), Regex::new("^[_]$").unwrap());
-        compare_regex(
-            like_to_regex(r"[\]]").unwrap(),
-            Regex::new(r"^[\]]$").unwrap(),
+    fn like_pattern_tests() -> Result<(), Box<dyn std::error::Error>> {
+        let owner = opcua_types::ContextOwned::new_default(
+            opcua_types::namespaces::NamespaceMap::try_default()
+                .expect("test namespace root admission"),
+            opcua_types::DecodingOptions::default(),
         );
-        compare_regex(
-            like_to_regex("[$().+*?]").unwrap(),
-            Regex::new(r"^[\$\(\)\.\+\*\?]$").unwrap(),
-        );
-        compare_regex(like_to_regex("_").unwrap(), Regex::new("^?$").unwrap());
-        compare_regex(
-            like_to_regex("[a-z]").unwrap(),
-            Regex::new("^[a-z]$").unwrap(),
-        );
-        compare_regex(
-            like_to_regex("[abc]").unwrap(),
-            Regex::new("^[abc]$").unwrap(),
-        );
-        compare_regex(
-            like_to_regex(r"\[\]").unwrap(),
-            Regex::new(r"^\[\]$").unwrap(),
-        );
-        compare_regex(
-            like_to_regex("[^0-9]").unwrap(),
-            Regex::new("^[^0-9]$").unwrap(),
-        );
-
-        // Some samples from OPC UA part 4
-        let re = like_to_regex("Th[ia][ts]%").unwrap();
-        assert!(re.is_match("That is fine"));
-        assert!(re.is_match("This is fine"));
-        assert!(re.is_match("That as one"));
-        assert!(!re.is_match("Then at any")); // Spec says this should pass when it obviously wouldn't
-
-        let re = like_to_regex("%en%").unwrap();
-        assert!(re.is_match("entail"));
-        assert!(re.is_match("green"));
-        assert!(re.is_match("content"));
-
-        let re = like_to_regex("abc[13-68]").unwrap();
-        assert!(re.is_match("abc1"));
-        assert!(!re.is_match("abc2"));
-        assert!(re.is_match("abc3"));
-        assert!(re.is_match("abc4"));
-        assert!(re.is_match("abc5"));
-        assert!(re.is_match("abc6"));
-        assert!(!re.is_match("abc7"));
-        assert!(re.is_match("abc8"));
-
-        let re = like_to_regex("ABC[^13-5]").unwrap();
-        assert!(!re.is_match("ABC1"));
-        assert!(re.is_match("ABC2"));
-        assert!(!re.is_match("ABC3"));
-        assert!(!re.is_match("ABC4"));
-        assert!(!re.is_match("ABC5"));
+        let ctx = owner.context();
+        for (pattern, matching, rejected) in [
+            ("", "", "x"),
+            ("^$", "^$", "x"),
+            ("%", "anything", ""),
+            ("[%]", "%", "x"),
+            ("[_]", "_", "x"),
+            (r"[\]]", "]", "x"),
+            ("[$().+*?]", "$", "a"),
+            ("_", "水", "水二"),
+            ("[a-z]", "c", "C"),
+            ("[abc]", "b", "d"),
+            (r"\[\]", "[]", "x"),
+            ("[^0-9]", "x", "5"),
+        ] {
+            assert!(
+                crate::events::like::matches(matching, pattern, &ctx)?,
+                "pattern={pattern}"
+            );
+            if pattern != "%" {
+                assert!(
+                    !crate::events::like::matches(rejected, pattern, &ctx)?,
+                    "pattern={pattern}"
+                );
+            }
+        }
+        for text in ["That is fine", "This is fine", "That as one"] {
+            assert!(crate::events::like::matches(text, "Th[ia][ts]%", &ctx)?);
+        }
+        assert!(!crate::events::like::matches(
+            "Then at any",
+            "Th[ia][ts]%",
+            &ctx
+        )?);
+        for text in ["entail", "green", "content"] {
+            assert!(crate::events::like::matches(text, "%en%", &ctx)?);
+        }
+        for number in ['1', '3', '4', '5', '6', '8'] {
+            assert!(crate::events::like::matches(
+                &format!("abc{number}"),
+                "abc[13-68]",
+                &ctx
+            )?);
+        }
+        for number in ['2', '7'] {
+            assert!(!crate::events::like::matches(
+                &format!("abc{number}"),
+                "abc[13-68]",
+                &ctx
+            )?);
+        }
+        for number in ['1', '3', '4', '5'] {
+            assert!(!crate::events::like::matches(
+                &format!("ABC{number}"),
+                "ABC[^13-5]",
+                &ctx
+            )?);
+        }
+        assert!(crate::events::like::matches("ABC2", "ABC[^13-5]", &ctx)?);
+        Ok(())
     }
 
-    mod opcua {
-        pub(super) use crate as nodes;
-        pub(super) use opcua_types as types;
-    }
-
-    #[derive(Event)]
-    #[opcua(identifier = "i=123", namespace = "my:namespace:uri")]
+    #[derive(opcua_macros::Event)]
+    #[opcua(identifier = "i=123", namespace = "my:namespace:uri",nodes=crate)]
     struct TestEvent {
         base: BaseEventType,
-        own_namespace_index: u16,
+
         field: i32,
     }
 
@@ -547,13 +592,17 @@ mod tests {
             Self {
                 base: BaseEventType::new(type_id, event_id, message, time),
                 field,
-                own_namespace_index: 1,
             }
         }
     }
 
     fn type_tree() -> DefaultTypeTree {
-        let mut type_tree = DefaultTypeTree::new();
+        let mut namespaces = opcua_types::namespaces::NamespaceMap::try_default()
+            .expect("test namespace root admission");
+        namespaces
+            .add_namespace("my:namespace:uri")
+            .expect("valid event filter namespace fixture");
+        let mut type_tree = DefaultTypeTree::new(namespaces);
 
         let event_type_id = NodeId::new(1, 123);
         type_tree.add_type_node(
@@ -575,15 +624,17 @@ mod tests {
         elements: Vec<ContentFilterElement>,
         type_tree: &DefaultTypeTree,
     ) -> ParsedContentFilter {
-        let (_, f) = ParsedContentFilter::parse(
-            ContentFilter {
-                elements: Some(elements),
-            },
+        let prototype = ContentFilter {
+            elements: Some(elements),
+        };
+        let (_, filter) = ParsedContentFilter::parse(
+            &prototype,
             type_tree,
             false,
             &[FilterOperator::InView, FilterOperator::RelatedTo],
-        );
-        f.unwrap()
+        )
+        .expect("admitted native filter fixture");
+        filter.expect("valid native filter fixture")
     }
 
     fn filter_elem(operands: &[Operand], op: FilterOperator) -> ContentFilterElement {
@@ -606,20 +657,24 @@ mod tests {
     #[test]
     fn test_equality_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(10), Operand::literal(9)],
+                &[literal(&type_tree, 10), literal(&type_tree, 9)],
                 FilterOperator::Equals,
             )],
             &type_tree,
         );
         let event = event(2);
-        assert!(!f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(2),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 2),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -630,26 +685,32 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_lt_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(10), Operand::literal(9)],
+                &[literal(&type_tree, 10), literal(&type_tree, 9)],
                 FilterOperator::LessThan,
             )],
             &type_tree,
         );
         let event = event(2);
-        assert!(!f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(1),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 1),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -660,12 +721,15 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(2),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 2),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -676,26 +740,32 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(!f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_lte_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(10), Operand::literal(9)],
+                &[literal(&type_tree, 10), literal(&type_tree, 9)],
                 FilterOperator::LessThanOrEqual,
             )],
             &type_tree,
         );
         let event = event(2);
-        assert!(!f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(1),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 1),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -706,12 +776,15 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(2),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 2),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -722,26 +795,32 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_gt_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(10), Operand::literal(9)],
+                &[literal(&type_tree, 10), literal(&type_tree, 9)],
                 FilterOperator::GreaterThan,
             )],
             &type_tree,
         );
         let event = event(2);
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(3),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 3),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -752,12 +831,15 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(2),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 2),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -768,26 +850,32 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(!f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_gte_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(10), Operand::literal(9)],
+                &[literal(&type_tree, 10), literal(&type_tree, 9)],
                 FilterOperator::GreaterThanOrEqual,
             )],
             &type_tree,
         );
         let event = event(2);
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(3),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 3),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -798,12 +886,15 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(2),
-                    Operand::simple_attribute(
+                    literal(&type_tree, 2),
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
@@ -814,243 +905,516 @@ mod tests {
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&event as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&event as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_not_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
-            vec![filter_elem(&[Operand::literal(false)], FilterOperator::Not)],
+            vec![filter_elem(
+                &[literal(&type_tree, false)],
+                FilterOperator::Not,
+            )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
 
         let f = filter(
             vec![
-                filter_elem(&[Operand::element(1)], FilterOperator::Not),
+                filter_elem(&[element_operand(&type_tree, 1)], FilterOperator::Not),
                 filter_elem(
                     &[
-                        Operand::simple_attribute(
+                        simple_attribute(
+                            &type_tree,
                             ObjectTypeId::BaseEventType,
                             "Field",
                             AttributeId::Value,
                             NumericRange::default(),
                         ),
-                        Operand::literal(3),
+                        literal(&type_tree, 3),
                     ],
                     FilterOperator::Equals,
                 ),
             ],
             &type_tree,
         );
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(3);
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_between_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(9),
-                    Operand::literal(8),
-                    Operand::literal(10),
+                    literal(&type_tree, 9),
+                    literal(&type_tree, 8),
+                    literal(&type_tree, 10),
                 ],
                 FilterOperator::Between,
             )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::simple_attribute(
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
                         NumericRange::default(),
                     ),
-                    Operand::literal(8),
-                    Operand::literal(10),
+                    literal(&type_tree, 8),
+                    literal(&type_tree, 10),
                 ],
                 FilterOperator::Between,
             )],
             &type_tree,
         );
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(9);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(10);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(8);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(11);
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_and_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(true), Operand::literal(false)],
+                &[literal(&type_tree, true), literal(&type_tree, false)],
                 FilterOperator::And,
             )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![
                 filter_elem(
-                    &[Operand::element(1), Operand::element(2)],
+                    &[
+                        element_operand(&type_tree, 1),
+                        element_operand(&type_tree, 2),
+                    ],
                     FilterOperator::And,
                 ),
                 filter_elem(
                     &[
-                        Operand::simple_attribute(
+                        simple_attribute(
+                            &type_tree,
                             ObjectTypeId::BaseEventType,
                             "Field",
                             AttributeId::Value,
                             NumericRange::default(),
                         ),
-                        Operand::literal(3),
+                        literal(&type_tree, 3),
                     ],
                     FilterOperator::Equals,
                 ),
                 filter_elem(
-                    &[Operand::literal(3), Operand::literal(3)],
+                    &[literal(&type_tree, 3), literal(&type_tree, 3)],
                     FilterOperator::Equals,
                 ),
             ],
             &type_tree,
         );
 
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(3);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_or_filter() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(true), Operand::literal(false)],
+                &[literal(&type_tree, true), literal(&type_tree, false)],
                 FilterOperator::Or,
             )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![
                 filter_elem(
-                    &[Operand::element(1), Operand::element(2)],
+                    &[
+                        element_operand(&type_tree, 1),
+                        element_operand(&type_tree, 2),
+                    ],
                     FilterOperator::Or,
                 ),
                 filter_elem(
                     &[
-                        Operand::simple_attribute(
+                        simple_attribute(
+                            &type_tree,
                             ObjectTypeId::BaseEventType,
                             "Field",
                             AttributeId::Value,
                             NumericRange::default(),
                         ),
-                        Operand::literal(3),
+                        literal(&type_tree, 3),
                     ],
                     FilterOperator::Equals,
                 ),
                 filter_elem(
-                    &[Operand::literal(3), Operand::literal(2)],
+                    &[literal(&type_tree, 3), literal(&type_tree, 2)],
                     FilterOperator::Equals,
                 ),
             ],
             &type_tree,
         );
 
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(3);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_in_list() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::literal(1),
-                    Operand::literal(2),
-                    Operand::literal(3),
-                    Operand::literal(1),
+                    literal(&type_tree, 1),
+                    literal(&type_tree, 2),
+                    literal(&type_tree, 3),
+                    literal(&type_tree, 1),
                 ],
                 FilterOperator::InList,
             )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let f = filter(
             vec![filter_elem(
                 &[
-                    Operand::simple_attribute(
+                    simple_attribute(
+                        &type_tree,
                         ObjectTypeId::BaseEventType,
                         "Field",
                         AttributeId::Value,
                         NumericRange::default(),
                     ),
-                    Operand::literal(1),
-                    Operand::literal(2),
-                    Operand::literal(3),
+                    literal(&type_tree, 1),
+                    literal(&type_tree, 2),
+                    literal(&type_tree, 3),
                 ],
                 FilterOperator::InList,
             )],
             &type_tree,
         );
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
         let evt = event(4);
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
     }
 
     #[test]
     fn test_of_type() {
         let type_tree = type_tree();
+        let encoding = context(&type_tree);
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(NodeId::new(1, 123))],
+                &[literal(&type_tree, NodeId::new(1, 123))],
                 FilterOperator::OfType,
             )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
 
         // Test a non-match as well...
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(NodeId::new(1, 456))],
+                &[literal(&type_tree, NodeId::new(1, 456))],
                 FilterOperator::OfType,
             )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(!f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(!f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
 
         // And with the super-type
         let f = filter(
             vec![filter_elem(
-                &[Operand::literal(ObjectTypeId::BaseEventType)],
+                &[literal(
+                    &type_tree,
+                    NodeId::from(ObjectTypeId::BaseEventType),
+                )],
                 FilterOperator::OfType,
             )],
             &type_tree,
         );
         let evt = event(2);
-        assert!(f.evaluate(&evt as &dyn Event, &type_tree));
+        assert!(f
+            .evaluate(&evt as &dyn Event, &type_tree, &encoding.context())
+            .expect("admitted native filter evaluation"));
+    }
+    struct CountedEvent {
+        base: BaseEventType,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl opcua_types::event_field::EventField for CountedEvent {
+        fn select_value(
+            &self,
+            namespaces: &opcua_types::namespaces::NamespaceMap,
+            attribute: AttributeId,
+            range: &NumericRange,
+            path: &[opcua_types::QualifiedName],
+        ) -> opcua_types::EncodingResult<opcua_types::admission::Decoded<opcua_types::Variant>>
+        {
+            if attribute == AttributeId::Value
+                && path.len() == 1
+                && path[0].namespace_index == 0
+                && path[0].name.as_ref() == "Field"
+            {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(opcua_types::admission::DecodeScope::new(
+                    namespaces.allocation_budget(),
+                )
+                .finish(opcua_types::Variant::Int32(10)));
+            }
+            opcua_types::event_field::EventField::select_value(
+                &self.base, namespaces, attribute, range, path,
+            )
+        }
+    }
+
+    impl Event for CountedEvent {
+        fn time(&self) -> &DateTime {
+            &self.base.time
+        }
+        fn event_type_id(&self) -> &NodeId {
+            &self.base.event_type
+        }
+    }
+
+    fn counted_event() -> CountedEvent {
+        CountedEvent {
+            base: BaseEventType::new(
+                NodeId::new(1, 123),
+                ByteString::null(),
+                "event",
+                DateTime::now(),
+            ),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn shared_filter_dependency_is_evaluated_once_and_quota_refusal_precedes_field_factory(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tree = type_tree();
+        let encoding = context(&tree);
+        let filter = filter(
+            vec![
+                filter_elem(
+                    &[element_operand(&tree, 1), element_operand(&tree, 1)],
+                    FilterOperator::And,
+                ),
+                filter_elem(
+                    &[
+                        simple_attribute(
+                            &tree,
+                            ObjectTypeId::BaseEventType,
+                            "Field",
+                            AttributeId::Value,
+                            NumericRange::default(),
+                        ),
+                        literal(&tree, 10i32),
+                    ],
+                    FilterOperator::Equals,
+                ),
+            ],
+            &tree,
+        );
+        let event = counted_event();
+        let budget = encoding.allocation_budget();
+        let baseline = budget.used_bytes();
+        let mut pressure = ng_gateway_runtime::admission::ByteLease::new(budget.clone());
+        assert!(pressure.grow(budget.limit() - baseline));
+        let result = filter.evaluate(&event, &tree, &encoding.context());
+        assert!(
+            matches!(result, Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+        );
+        assert_eq!(event.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(pressure);
+        assert!(filter.evaluate(&event, &tree, &encoding.context())?);
+        assert_eq!(event.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_select_clause_keeps_its_original_null_slot_and_diagnostic_index(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tree = type_tree();
+        let encoding = context(&tree);
+        let selector = |name: &str, attribute: AttributeId| opcua_types::SimpleAttributeOperand {
+            type_definition_id: ObjectTypeId::BaseEventType.into(),
+            browse_path: Some(vec![name.into()]),
+            attribute_id: attribute as u32,
+            index_range: opcua_types::UAString::null(),
+        };
+        let raw = opcua_types::EventFilter {
+            select_clauses: Some(vec![
+                selector("Field", AttributeId::Value),
+                selector("Field", AttributeId::NodeClass),
+                selector("Severity", AttributeId::Value),
+            ]),
+            where_clause: ContentFilter { elements: None },
+        };
+        let typed = crate::events::test_support::body(&tree, raw);
+        let (report, filter) = crate::events::validation::ParsedEventFilter::new(typed, &tree)?;
+        assert_eq!(
+            report.select_clause_results.as_deref(),
+            Some(
+                [
+                    opcua_types::StatusCode::Good,
+                    opcua_types::StatusCode::BadAttributeIdInvalid,
+                    opcua_types::StatusCode::Good
+                ]
+                .as_slice()
+            )
+        );
+        let filter = filter.map_err(|status| format!("unexpected filter rejection: {status}"))?;
+        let event = counted_event();
+        let row = filter
+            .evaluate(&event, 77, &tree, &encoding.context())?
+            .ok_or("valid event rejected")?;
+        assert_eq!(row.client_handle, 77);
+        assert_eq!(
+            row.event_fields.as_deref(),
+            Some(
+                [
+                    opcua_types::Variant::Int32(10),
+                    opcua_types::Variant::Empty,
+                    opcua_types::Variant::UInt16(0)
+                ]
+                .as_slice()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_null_truth_tables_do_not_turn_missing_comparisons_into_positive_notifications(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tree = type_tree();
+        let encoding = context(&tree);
+        let event = counted_event();
+        for (operator, right, expected_after_not) in [
+            (FilterOperator::And, false, true),
+            (FilterOperator::And, true, false),
+            (FilterOperator::Or, false, false),
+            (FilterOperator::Or, true, false),
+        ] {
+            let filter = filter(
+                vec![
+                    filter_elem(&[element_operand(&tree, 1)], FilterOperator::Not),
+                    filter_elem(
+                        &[
+                            literal(&tree, opcua_types::Variant::Empty),
+                            literal(&tree, right),
+                        ],
+                        operator,
+                    ),
+                ],
+                &tree,
+            );
+            assert_eq!(
+                filter.evaluate(&event, &tree, &encoding.context())?,
+                expected_after_not
+            );
+        }
+        let missing = filter(
+            vec![
+                filter_elem(&[element_operand(&tree, 1)], FilterOperator::Not),
+                filter_elem(
+                    &[
+                        literal(&tree, opcua_types::Variant::Empty),
+                        literal(&tree, 42i32),
+                    ],
+                    FilterOperator::Equals,
+                ),
+            ],
+            &tree,
+        );
+        assert!(!missing.evaluate(&event, &tree, &encoding.context())?);
+        let in_list = filter(
+            vec![filter_elem(
+                &[
+                    literal(&tree, 42i32),
+                    literal(&tree, opcua_types::Variant::Empty),
+                    literal(&tree, 42i32),
+                ],
+                FilterOperator::InList,
+            )],
+            &tree,
+        );
+        assert!(in_list.evaluate(&event, &tree, &encoding.context())?);
+        Ok(())
     }
 }

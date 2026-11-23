@@ -1,9 +1,13 @@
 //! This module contains the diagnostics node manager, and related types.
 
+/// Original-domain namespace facts and snapshots.
+pub mod namespace;
 mod node_manager;
 mod server;
-pub use node_manager::{DiagnosticsNodeManager, DiagnosticsNodeManagerBuilder, NamespaceMetadata};
+use ng_gateway_runtime::admission::ByteBudget;
+pub use node_manager::{DiagnosticsNodeManager, DiagnosticsNodeManagerBuilder};
 use opcua_core::sync::Mutex;
+use opcua_types::admission::{DecodeScope, Decoded};
 use opcua_types::{DataValue, DateTime, IntoVariant};
 pub use server::{ServerDiagnostics, ServerDiagnosticsSummary};
 
@@ -46,12 +50,6 @@ impl<T: Clone + IntoVariant> LocalValue<T> {
         inner.timestamp = DateTime::now();
     }
 
-    /// Get the current value as a datavalue.
-    pub fn sample(&self) -> DataValue {
-        let inner = self.inner.lock();
-        DataValue::new_at(inner.value.clone().into_variant(), inner.timestamp)
-    }
-
     /// Get the current value.
     pub fn get(&self) -> T {
         let inner = self.inner.lock();
@@ -66,6 +64,18 @@ impl<T: Clone + IntoVariant> LocalValue<T> {
 }
 
 impl LocalValue<u32> {
+    /// Sample the actual inline counter with its known source-change time and current accuracy time.
+    pub fn sample(&self, budget: &ByteBudget) -> Decoded<DataValue> {
+        let inner = self.inner.lock();
+        DecodeScope::new(budget).finish(DataValue {
+            value: Some(inner.value.into_variant()),
+            status: Some(opcua_types::StatusCode::Good),
+            source_timestamp: Some(inner.timestamp),
+            server_timestamp: Some(DateTime::now()),
+            ..Default::default()
+        })
+    }
+
     /// Convenience function to increment the value.
     pub fn increment(&self) {
         self.modify(|v| *v += 1);

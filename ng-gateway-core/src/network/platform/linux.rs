@@ -9,45 +9,54 @@
 //!
 //! All D-Bus operations are asynchronous via `zbus` + tokio runtime.
 
+use super::{
+    autoconnect::{AutoconnectJournal, PendingProfile},
+    bus::NativeBus,
+    hostapd::Client,
+    ipv4_input::Ipv4Input,
+    restore_input::RestoreInput,
+    settings_data::{self, Ipv4Fingerprint, SavedConnections},
+    settings_reply::{NativeReply, ReservedSettings, SettingsReply},
+};
 use crate::network::{
-    ap_config::{self, ApRenderContext, AP_CONFIG_DIR, AP_ENV_FILE, HOSTAPD_CONF_FILE},
-    ap_manager::{ApServiceManager, ApServiceStatus},
+    ap_config::{self, current::CurrentApFiles, AP_CONFIG_DIR},
+    ap_manager::ApServiceManager,
     capability::{
         aggregate_sta_ap_capability, detect_phy_capabilities, determine_ap_mode, resolve_phy_name,
     },
     platform::{
         nm_dbus::{
             active_conn_state, ap_sec, conn, dbus_method, device_state, device_type, iface,
-            key_mgmt, method, prop, settings_path, wifi_mode,
+            key_mgmt, method, object_path, prop, settings_path, wifi_mode,
         },
         PlatformNetworkManager,
     },
 };
 use async_trait::async_trait;
-use ng_gateway_error::{network::NetworkError, NGResult};
-use ng_gateway_models::domain::prelude::{
-    ApMode, ApStatus, ConfigureApRequest, ConfigureInterfaceRequest, ForgetWifiRequest,
-    InterfaceKind, IpConfig, IpMethod, Ipv4AddressInfo, Ipv4Config, Ipv6AddressInfo, Ipv6Config,
-    LinkState, NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary,
-    PlatformSupport, SavedWifiConnection, StaticIpConfig, WifiAccessPoint, WifiBand,
-    WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest, WifiMode, WifiSecurity,
-    WifiStaStatus, WirelessInterfaceCapability,
+use ng_gateway_error::{network::NetworkError, NGError, NGResult};
+use ng_gateway_models::domain::network::{
+    ApAction, ApMode, ApStatus, ConfigureApRequest, ForgetWifiRequest, InterfaceKind, IpConfig,
+    IpMethod, Ipv4AddressInfo, Ipv4Config, Ipv6AddressInfo, Ipv6Config, LinkState,
+    NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary, PlatformSupport,
+    SavedWifiConnection, StaticIpConfig, WifiAccessPoint, WifiBand, WifiConnectPreflight,
+    WifiConnectRequest, WifiDisconnectRequest, WifiMode, WifiSecurity, WifiStaStatus,
+};
+use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::{BackingOwner, PreparedShared, Shared},
 };
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
+    env,
     net::{IpAddr, Ipv4Addr},
     path::Path,
-    process, str,
+    sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::{sync::RwLock, time::sleep};
+use tokio::{io::AsyncReadExt, sync::RwLock, time::sleep};
 use tracing::{debug, info, warn};
-use zbus::{
-    proxy,
-    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
-    Connection,
-};
+use zbus::{proxy, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 // ─── D-Bus Proxy Definitions ───
 //
@@ -74,7 +83,7 @@ trait NetworkManager {
     #[zbus(name = "AddAndActivateConnection")]
     fn add_and_activate_connection(
         &self,
-        connection: HashMap<&str, HashMap<&str, Value<'_>>>,
+        connection: HashMap<&str, HashMap<&str, Variant<'_>>>,
         device: &ObjectPath<'_>,
         specific_object: &ObjectPath<'_>,
     ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
@@ -95,9 +104,9 @@ trait NetworkManager {
     default_service = "org.freedesktop.NetworkManager"
 )]
 trait NMProperties {
-    fn get(&self, interface_name: &str, property_name: &str) -> zbus::Result<OwnedValue>;
+    fn get(&self, interface_name: &str, property_name: &str) -> zbus::Result<OwnedVariant>;
 
-    fn get_all(&self, interface_name: &str) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn get_all(&self, interface_name: &str) -> zbus::Result<HashMap<String, OwnedVariant>>;
 }
 
 // ─── Linux-specific path and protocol constants ───
@@ -119,20 +128,13 @@ mod sysfs {
     }
 }
 
-/// hostapd control interface constants.
-mod hostapd_ctrl {
-    pub const CTRL_DIR: &str = "/var/run/hostapd";
-    pub const CLIENT_PATH_PREFIX: &str = "/tmp/ng-gw-hapd";
-    pub const CMD_STA_FIRST: &str = "STA-FIRST";
-    pub const CMD_STA_NEXT: &str = "STA-NEXT";
-    pub const RESP_FAIL: &str = "FAIL";
-}
-
 /// Runtime state directory for persisting transient data across restarts.
 const RUNTIME_STATE_DIR: &str = "/run/ng-gateway";
 
 /// File used to persist the stashed STA connection across gateway restarts.
-const STA_RESTORE_FILE: &str = "sta-restore.json";
+const STA_RESTORE_PATH: &str = "/run/ng-gateway/sta-restore.json";
+const AUTOCONNECT_RESTORE_PATH: &str = "/run/ng-gateway/sta-autoconnect-restore.json";
+const AUTOCONNECT_RESTORE_TEMP: &str = "/run/ng-gateway/sta-autoconnect-restore.tmp";
 
 /// Stashed STA connection info for restore-after-stop-AP in exclusive mode.
 ///
@@ -145,7 +147,7 @@ const STA_RESTORE_FILE: &str = "sta-restore.json";
 /// the NM profile remains canonical — but it lets the restore path verify that the
 /// connection was re-established with the expected IP strategy (static vs DHCP) and,
 /// if not, trigger a corrective re-activation.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct StashedStaConnection {
     /// Settings connection path (org.freedesktop.NetworkManager.Settings.Connection).
     connection_path: String,
@@ -161,71 +163,140 @@ struct StashedStaConnection {
     ipv4_fingerprint: Option<Ipv4Fingerprint>,
 }
 
-/// Lightweight snapshot of the IPv4 configuration from an NM connection profile.
-///
-/// Captured at stash time and compared after restore to detect mismatches
-/// (e.g. NM autoconnect selected a different profile, or the profile was
-/// unexpectedly reverted to DHCP).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-struct Ipv4Fingerprint {
-    /// `"manual"` (static) or `"auto"` (DHCP).
-    method: String,
-    /// First static IP address (if method == manual).
-    address: Option<String>,
-    /// Prefix length (if method == manual).
-    prefix: Option<u8>,
-    /// Gateway (if method == manual).
-    gateway: Option<String>,
-}
-
-/// Saved autoconnect state for a profile temporarily modified during STA restore.
-///
-/// We use this to suppress competing Wi-Fi profiles while explicitly restoring
-/// the stashed profile, then restore the original autoconnect flags afterward.
-#[derive(Debug, Clone)]
-struct AutoconnectSuppression {
-    settings_path: String,
-    previous_autoconnect: bool,
-}
-
 impl StashedStaConnection {
     /// Persist to `/run/ng-gateway/sta-restore.json`.
-    async fn persist(&self) {
-        if let Err(e) = tokio::fs::create_dir_all(RUNTIME_STATE_DIR).await {
-            warn!("Failed to create runtime state dir: {e}");
-            return;
-        }
-        let path = format!("{RUNTIME_STATE_DIR}/{STA_RESTORE_FILE}");
-        match serde_json::to_string(self) {
-            Ok(json) => {
-                if let Err(e) = tokio::fs::write(&path, json).await {
-                    warn!("Failed to persist STA restore info: {e}");
-                }
+    async fn persist(&self, original: &ByteBudget) -> NGResult<()> {
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len())
+                    .ok_or(std::io::ErrorKind::OutOfMemory)?;
+                Ok(bytes.len())
             }
-            Err(e) => warn!("Failed to serialize STA restore info: {e}"),
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
+        let mut count = Count(0);
+        if let Err(error) = serde_json::to_writer(&mut count, self) {
+            warn!(error = %error, "Failed to serialize STA restore info");
+            return Ok(());
+        }
+        let _wire = original
+            .reserve(count.0)
+            .ok_or_else(|| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(count.0)
+            .map_err(|_| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        if bytes.capacity() != count.0 {
+            return Err(super::input_failure(std::io::ErrorKind::OutOfMemory.into()));
+        }
+        if let Err(error) = serde_json::to_writer(&mut bytes, self) {
+            warn!(error = %error, "Failed to serialize STA restore info");
+            return Ok(());
+        }
+        if let Err(error) = tokio::fs::create_dir_all(RUNTIME_STATE_DIR).await {
+            warn!(error = %error, "Failed to create runtime state dir");
+            return Ok(());
+        }
+        if let Err(error) = tokio::fs::write(STA_RESTORE_PATH, &bytes).await {
+            warn!(error = %error, "Failed to persist STA restore info");
+        }
+        Ok(())
     }
 
     /// Load from disk (best-effort).
-    async fn load() -> Option<Self> {
-        let path = format!("{RUNTIME_STATE_DIR}/{STA_RESTORE_FILE}");
-        let content = tokio::fs::read_to_string(&path).await.ok()?;
-        serde_json::from_str(&content).ok()
+    async fn load(
+        original: &ByteBudget,
+        path: &Path,
+    ) -> NGResult<Option<Shared<BackingOwner<Self, DataLease>>>> {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        options.custom_flags(nix::libc::O_NONBLOCK);
+        let mut file = match options.open(path).await {
+            Ok(file) => file,
+            Err(_) => return Ok(None),
+        };
+        let metadata = match file.metadata().await {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => return Ok(None),
+        };
+        let len = usize::try_from(metadata.len())
+            .map_err(|_| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        let maximum = len
+            .checked_add(1)
+            .ok_or_else(|| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        let _working = original
+            .reserve(maximum)
+            .ok_or_else(|| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        let retained = len
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>()))
+            .ok_or_else(|| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        let receiving = original
+            .reserve(retained)
+            .ok_or_else(|| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        let prepared = PreparedShared::try_new(original).map_err(super::input_failure)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(maximum)
+            .map_err(|_| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        if bytes.capacity() != maximum {
+            return Err(super::input_failure(std::io::ErrorKind::OutOfMemory.into()));
+        }
+        bytes.resize(maximum, 0);
+        let mut read = 0;
+        while read < maximum {
+            match file.read(&mut bytes[read..]).await {
+                Ok(0) => break,
+                Ok(count) => read += count,
+                Err(_) => return Ok(None),
+            }
+        }
+        if read > len {
+            return Err(super::input_failure(std::io::ErrorKind::OutOfMemory.into()));
+        }
+        let model = match serde_json::from_slice::<Self>(&bytes[..read]) {
+            Ok(model) => model,
+            Err(_) => return Ok(None),
+        };
+        prepared
+            .initialize(BackingOwner::new(model, DataLease::from(receiving)))
+            .map(Some)
+            .map_err(super::input_failure)
     }
 
     /// Remove the persisted file.
     async fn remove() {
-        let path = format!("{RUNTIME_STATE_DIR}/{STA_RESTORE_FILE}");
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(STA_RESTORE_PATH).await;
     }
 }
 
 /// Linux network manager backed by NetworkManager D-Bus.
+#[derive(Clone)]
 pub struct LinuxNetworkManager {
-    dbus_conn: Connection,
+    state: Shared<LinuxNetworkState>,
+}
+
+struct LinuxNetworkState {
+    dbus_conn: NativeBus,
+    /// Only existing bounded native jobs lock these synchronous operation/recovery guards.
+    operation: Mutex<()>,
+    autoconnect: tokio::sync::Mutex<AutoconnectJournal>,
+    /// Original Web process data domain, shared with actual request receiving.
+    original: ByteBudget,
+    /// Validated deadlines and intent path are owned by the original process domain.
+    probe: BackingOwner<ng_gateway_models::settings::NetworkProbeSettings, ByteLease>,
+    /// Scalar status limits travel by value; native work uses the original input domain.
+    status: ng_gateway_models::settings::NetworkStatusSettings,
+    /// Service path data remains admitted in the original process; limits are startup-only.
+    services: BackingOwner<ng_gateway_models::settings::NetworkServiceSettings, ByteLease>,
     /// In exclusive mode, STA is disconnected before AP start; this holds the connection
     /// info for restore when the user stops AP.
-    stashed_sta_for_restore: RwLock<Option<StashedStaConnection>>,
+    stashed_sta_for_restore: RwLock<Option<Shared<BackingOwner<StashedStaConnection, DataLease>>>>,
     /// Whether the most recent exclusive-mode STA restore attempt failed.
     ///
     /// Exposed via `ApStatus.sta_restore_failed` so the frontend can guide the
@@ -241,37 +312,410 @@ impl LinuxNetworkManager {
     ///
     /// On startup, attempts to load any persisted STA restore info from a previous
     /// session (covers gateway restart while AP was running in exclusive mode).
-    pub async fn new() -> NGResult<Self> {
-        let dbus_conn = Connection::system().await.map_err(|e| {
-            NetworkError::DBusError(format!("Failed to connect to system D-Bus: {e}"))
-        })?;
+    pub async fn new(
+        original: ByteBudget,
+        startup: &ng_gateway_models::lifecycle::StartupContext,
+        probe: &ng_gateway_models::settings::NetworkProbeSettings,
+        status: ng_gateway_models::settings::NetworkStatusSettings,
+        services: &ng_gateway_models::settings::NetworkServiceSettings,
+        bus: ng_gateway_models::settings::NetworkBusSettings,
+    ) -> NGResult<Self> {
+        probe.validate()?;
+        status.validate()?;
+        services.validate()?;
+        let mut service_credit = ByteLease::new(original.clone());
+        let services = ng_gateway_models::settings::NetworkServiceSettings {
+            timeout_ms: services.timeout_ms,
+            cleanup_timeout_ms: services.cleanup_timeout_ms,
+            max_response_bytes: services.max_response_bytes,
+            max_pending_events: services.max_pending_events,
+            intent_path: settings_data::text(&mut service_credit, &services.intent_path)
+                .map_err(super::input_failure)?,
+        };
+        let services = BackingOwner::new(services, service_credit);
+        let mut probe_credit = ByteLease::new(original.clone());
+        let probe = ng_gateway_models::settings::NetworkProbeSettings {
+            timeout_ms: probe.timeout_ms,
+            cleanup_timeout_ms: probe.cleanup_timeout_ms,
+            intent_path: settings_data::text(&mut probe_credit, &probe.intent_path)
+                .map_err(super::input_failure)?,
+        };
+        let probe = BackingOwner::new(probe, probe_credit);
+        let address = zbus::Address::system()
+            .map_err(|_| NetworkError::DBusError("Invalid native system bus address".into()))?;
+        let dbus_conn = NativeBus::connect(&original, startup, bus, address).await?;
 
-        let stashed = StashedStaConnection::load().await;
+        let stashed = StashedStaConnection::load(&original, Path::new(STA_RESTORE_PATH)).await?;
         if stashed.is_some() {
             info!("Loaded persisted STA restore info from previous session");
         }
 
         info!("Connected to system D-Bus for NetworkManager");
-        Ok(Self {
+        let recovery_pending = match tokio::fs::metadata(AUTOCONNECT_RESTORE_PATH).await {
+            Ok(metadata) => metadata.len() != 2,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                warn!(error = %error, "Cannot inspect pending autoconnect recovery");
+                true
+            }
+        };
+        let storage = original.clone();
+        let state = Shared::try_new(&storage, move || LinuxNetworkState {
             dbus_conn,
+            operation: Mutex::new(()),
+            autoconnect: tokio::sync::Mutex::new(AutoconnectJournal::new(&original)),
+            original,
+            probe,
+            status,
+            services,
             stashed_sta_for_restore: RwLock::new(stashed),
-            sta_restore_failed: RwLock::new(false),
+            sta_restore_failed: RwLock::new(recovery_pending),
             cached_ap_mode: RwLock::new(None),
         })
+        .map_err(super::input_failure)?;
+        Ok(Self { state })
+    }
+
+    /// Read only inside the accepted native callback; internal AP operations do not nest slots.
+    async fn read_capabilities(
+        &self,
+        receiving: &RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkCapabilities>> {
+        receiving.check().map_err(super::input_failure)?;
+        if !receiving
+            .origin()
+            .allocation_budget()
+            .is_same_domain(&self.state.original)
+        {
+            return Err(super::input_failure(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        }
+        let original = receiving.origin().allocation_budget();
+        let version = self
+            .state
+            .dbus_conn
+            .call_method(
+                Some(iface::NM),
+                object_path::ROOT,
+                Some(iface::PROPERTIES),
+                dbus_method::GET,
+                &(iface::NM, prop::VERSION),
+            )
+            .await;
+        receiving.check().map_err(super::input_failure)?;
+        let nm_version = match version {
+            Ok(reply) => match NativeReply::<OwnedVariant>::receive(original, &reply.body())? {
+                Some(value) => match value.downcast_ref::<&str>() {
+                    Ok(text) => Some(
+                        receiving
+                            .derive(|| {
+                                let mut credit = ByteLease::new(original.clone());
+                                let value = settings_data::text(&mut credit, text)?;
+                                Ok((value, credit))
+                            })
+                            .map_err(super::input_failure)?
+                            .into_parts()
+                            .value,
+                    ),
+                    Err(_) => None,
+                },
+                None => None,
+            },
+            Err(_) => None,
+        };
+        let nm_available = nm_version.is_some();
+        let mut wireless_interfaces = Vec::new();
+        if nm_available {
+            receiving.check().map_err(super::input_failure)?;
+            let devices = self
+                .state
+                .dbus_conn
+                .call_method(
+                    Some(iface::NM),
+                    object_path::ROOT,
+                    Some(iface::NM),
+                    dbus_method::GET_DEVICES,
+                    &(),
+                )
+                .await;
+            receiving.check().map_err(super::input_failure)?;
+            let devices = match devices {
+                Ok(reply) => NativeReply::<Vec<OwnedObjectPath>>::receive(original, &reply.body())?,
+                Err(_) => None,
+            };
+            if let Some(devices) = devices {
+                // Count/receive paths before allocation; admit the complete possible output rows.
+                let mut rows = ng_gateway_runtime::allocation::Buffer::try_with_capacity(
+                    original,
+                    devices.len(),
+                )
+                .map_err(super::input_failure)?;
+                for path in devices.iter() {
+                    receiving.check().map_err(super::input_failure)?;
+                    let properties = self
+                        .state
+                        .dbus_conn
+                        .call_method(
+                            Some(iface::NM),
+                            path.as_str(),
+                            Some(iface::PROPERTIES),
+                            dbus_method::GET_ALL,
+                            &(iface::DEVICE),
+                        )
+                        .await;
+                    receiving.check().map_err(super::input_failure)?;
+                    let properties = match properties {
+                        Ok(reply) => NativeReply::<HashMap<String, OwnedVariant>>::receive(
+                            original,
+                            &reply.body(),
+                        )?,
+                        Err(_) => None,
+                    };
+                    let Some(properties) = properties else {
+                        continue;
+                    };
+                    if properties
+                        .get(prop::DEVICE_TYPE)
+                        .and_then(|value| value.downcast_ref::<u32>().ok())
+                        != Some(device_type::WIFI)
+                    {
+                        continue;
+                    }
+                    let name = properties
+                        .get(prop::INTERFACE)
+                        .and_then(|value| value.downcast_ref::<&str>().ok())
+                        .unwrap_or_default();
+                    if let Some(phy) = resolve_phy_name(receiving, name)? {
+                        if let Some(cap) =
+                            detect_phy_capabilities(receiving, name, &phy, &self.state.probe)
+                                .await?
+                        {
+                            rows.try_push_with(|| cap).map_err(super::input_failure)?;
+                        }
+                    }
+                }
+                wireless_interfaces = rows
+                    .transfer(receiving.storage_credit())
+                    .map_err(super::input_failure)?;
+            }
+        }
+
+        let has_wifi = !wireless_interfaces.is_empty();
+        let sta_ap = aggregate_sta_ap_capability(&wireless_interfaces);
+        let ap_mode = determine_ap_mode(&wireless_interfaces, sta_ap);
+        let can_manage_ap = !matches!(ap_mode, ApMode::Unavailable);
+
+        receiving
+            .reserve("linux".len() + env::consts::ARCH.len())
+            .map_err(super::input_failure)?;
+        let value = NetworkCapabilities {
+            platform: if nm_available {
+                PlatformSupport::Full
+            } else {
+                PlatformSupport::Unavailable
+            },
+            os: "linux".to_string(),
+            arch: env::consts::ARCH.to_string(),
+            network_manager_available: nm_available,
+            network_manager_version: nm_version,
+            can_configure_interfaces: nm_available,
+            can_scan_wifi: nm_available && has_wifi,
+            can_connect_wifi: nm_available && has_wifi,
+            can_manage_ap,
+            ap_mode,
+            sta_ap_capability: sta_ap,
+            wireless_interfaces,
+        };
+        let result = receiving.context().map(|()| value);
+        let mut cached = self.state.cached_ap_mode.write().await;
+        receiving.check().map_err(super::input_failure)?;
+        *cached = Some(ap_mode);
+        Ok(result)
+    }
+
+    /// Inspect AP status inside an already accepted native operation without recursive ownership.
+    async fn read_ap_status(&self, context: &RequestInput<()>) -> NGResult<ApStatus> {
+        context.check().map_err(super::input_failure)?;
+        // Use locally cached ap_mode to avoid expensive detect_capabilities on every call.
+        // Falls back to a fresh detection if no cached value exists.
+        let ap_mode = {
+            let cached = self.state.cached_ap_mode.read().await;
+            match *cached {
+                Some(mode) => mode,
+                None => {
+                    drop(cached);
+                    let caps = match self.read_capabilities(context).await {
+                        Ok(caps) => Some(caps),
+                        Err(
+                            error @ (NGError::WebError(_)
+                            | NGError::DataAdmission
+                            | NGError::ApFile(_)
+                            | NGError::ApChange(_)
+                            | NGError::ApService(_)
+                            | NGError::ApServiceFault(_)
+                            | NGError::NetworkProbe(_)
+                            | NGError::ServiceUnavailable),
+                        ) => return Err(error),
+                        Err(_) => None,
+                    };
+                    caps.map(|c| c.ap_mode).unwrap_or(ApMode::Unavailable)
+                }
+            }
+        };
+        let sta_will_disconnect = ap_mode == ApMode::Exclusive;
+        let sta_restore_failed = *self.state.sta_restore_failed.read().await;
+
+        let mut mgr =
+            ApServiceManager::receive(context, &self.state.dbus_conn, &self.state.services)?;
+        let svc_status = mgr.status().await?;
+
+        context.check().map_err(super::input_failure)?;
+        if !svc_status.ap_broadcasting() {
+            return Ok(ApStatus {
+                active: false,
+                interface_name: None,
+                ssid: None,
+                band: None,
+                channel: None,
+                frequency: None,
+                security: None,
+                connected_clients: None,
+                ip_address: None,
+                prefix_length: None,
+                ap_mode,
+                sta_will_disconnect,
+                sta_restore_failed,
+            });
+        }
+
+        let current = CurrentApFiles::read(context, AP_CONFIG_DIR)?;
+        let mut status = current
+            .status(context, ap_mode, sta_restore_failed)
+            .map_err(super::input_failure)?
+            .into_parts()
+            .value;
+        drop(current);
+        status.connected_clients = Client::read(
+            context,
+            status.interface_name.as_deref().unwrap_or_default(),
+            self.state.status,
+        )
+        .await?;
+        context.check().map_err(super::input_failure)?;
+        Ok(status)
+    }
+
+    async fn start_ap_inner(&self, context: &RequestInput<()>) -> NGResult<ApStatus> {
+        self.recover_pending_autoconnect().await?;
+        info!("Starting AP hotspot...");
+
+        let mut mgr =
+            ApServiceManager::receive(context, &self.state.dbus_conn, &self.state.services)?;
+        let caps = self.read_capabilities(context).await?;
+        if !caps.can_manage_ap {
+            return Err(NetworkError::ApError(
+                "AP management is not available on this hardware".into(),
+            )
+            .into());
+        }
+
+        self.synchronize_ap_files(context, &caps).await?;
+
+        let is_exclusive = caps.ap_mode == ApMode::Exclusive;
+
+        // In exclusive mode, stash the current STA connection info so we can
+        // restore it when the user stops AP later. We do NOT disconnect STA
+        // here — ap-setup.sh handles the full interface lifecycle:
+        //   release from NM → down → set type __ap → up → assign IP
+        // Doing a D-Bus DeactivateConnection here would race with the shell
+        // script's nmcli operations and leave the interface in an inconsistent
+        // state.
+        if is_exclusive {
+            let mut restore_failed = self.state.sta_restore_failed.write().await;
+            *restore_failed = false;
+            drop(restore_failed);
+
+            info!("Exclusive mode: stashing STA connection for later restore");
+            if let Some(stashed) = self.stash_active_sta_connection().await? {
+                stashed.persist(&self.state.original).await?;
+                let mut guard = self.state.stashed_sta_for_restore.write().await;
+                *guard = Some(stashed);
+            }
+        }
+
+        match mgr.start_all().await {
+            Ok(()) => {
+                info!("AP hotspot started");
+                let status = match self.read_ap_status(context).await {
+                    Ok(status) => status,
+                    Err(primary) => {
+                        mgr.rollback().await?;
+                        return Err(primary);
+                    }
+                };
+                if let Err(primary) = mgr.commit().await {
+                    mgr.rollback().await?;
+                    return Err(primary);
+                }
+                Ok(status)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "AP service stack failed to start");
+                if let Err(cleanup) = mgr.rollback().await {
+                    *self.state.sta_restore_failed.write().await = true;
+                    return Err(cleanup);
+                }
+                if is_exclusive {
+                    warn!("Rolling back confirmed AP scope and restoring STA");
+                    // Force interface back to managed mode via the teardown script,
+                    // then restore the previous STA connection.
+                    if let Err(cleanup) = self.force_restore_wifi_interface(context).await {
+                        *self.state.sta_restore_failed.write().await = true;
+                        warn!(error = %cleanup, "Interface rollback did not complete; native ownership remains fenced");
+                        return Err(e);
+                    }
+                    if let Err(restore_error) = self.restore_stashed_sta_connection(context).await {
+                        warn!(error = %restore_error, "STA rollback failed after AP startup failure");
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn stop_ap_inner(&self, context: &RequestInput<()>) -> NGResult<ApStatus> {
+        self.recover_pending_autoconnect().await?;
+        info!("Stopping AP hotspot...");
+
+        let mut mgr =
+            ApServiceManager::receive(context, &self.state.dbus_conn, &self.state.services)?;
+        mgr.stop_all().await?;
+        mgr.commit().await?;
+
+        // In exclusive mode, restore the previously disconnected STA connection
+        // and clean up the persisted restore file.
+        //
+        // ap-teardown.sh (ExecStop) handles low-level restoration: switching the
+        // interface back to managed type and handing it to NM. We wait briefly
+        // for NM to re-discover the interface, then activate the stashed connection.
+        self.restore_stashed_sta_connection(context).await?;
+
+        info!("AP hotspot stopped");
+        self.read_ap_status(context).await
     }
 
     /// Create the NM root proxy.
     async fn nm_proxy(&self) -> NGResult<NetworkManagerProxy<'_>> {
-        NetworkManagerProxy::new(&self.dbus_conn)
+        NetworkManagerProxy::new(&self.state.dbus_conn)
             .await
             .map_err(|e| NetworkError::NetworkManagerUnavailable(e.to_string()).into())
     }
 
     /// Create a properties proxy for a given object path.
     async fn props_proxy(&self, path: &ObjectPath<'_>) -> NGResult<NMPropertiesProxy<'_>> {
-        NMPropertiesProxy::builder(&self.dbus_conn)
+        NMPropertiesProxy::builder(&self.state.dbus_conn)
             .path(path.to_owned())
-            .map_err(|e| NetworkError::DBusError(format!("Invalid object path: {e}")))?
             .build()
             .await
             .map_err(|e| {
@@ -285,7 +729,7 @@ impl LinuxNetworkManager {
         path: &ObjectPath<'_>,
         iface: &str,
         prop: &str,
-    ) -> NGResult<OwnedValue> {
+    ) -> NGResult<OwnedVariant> {
         let proxy = self.props_proxy(path).await?;
         proxy.get(iface, prop).await.map_err(|e| {
             NetworkError::DBusError(format!("Failed to read {iface}.{prop}: {e}")).into()
@@ -297,7 +741,7 @@ impl LinuxNetworkManager {
         &self,
         path: &ObjectPath<'_>,
         iface: &str,
-    ) -> NGResult<HashMap<String, OwnedValue>> {
+    ) -> NGResult<HashMap<String, OwnedVariant>> {
         let proxy = self.props_proxy(path).await?;
         proxy.get_all(iface).await.map_err(|e| {
             NetworkError::DBusError(format!("Failed to read all props of {iface}: {e}")).into()
@@ -332,21 +776,26 @@ impl LinuxNetworkManager {
         let link_state = nm_state_to_link_state(state);
 
         let mac_address = prop_str(&dev_props, prop::HW_ADDRESS);
-        let speed_mbps =
-            prop_u32(&dev_props, prop::SPEED).and_then(|s| if s > 0 { Some(s) } else { None });
+        let speed_mbps = prop_u32(&dev_props, prop::SPEED).filter(|&s| s > 0);
         let _mtu = prop_u32(&dev_props, prop::MTU);
         let _driver = prop_str(&dev_props, prop::DRIVER);
 
         // IPv4 config
         let ipv4 = if state == device_state::ACTIVATED {
-            self.read_ipv4_config(&dev_props).await.ok()
+            match self.read_ipv4_config(&dev_props).await {
+                Err(error @ NGError::WebError(_)) => return Err(error),
+                native => native.ok(),
+            }
         } else {
             None
         };
 
         // IPv6 config
         let ipv6 = if state == device_state::ACTIVATED {
-            self.read_ipv6_config(&dev_props).await.ok()
+            match self.read_ipv6_config(&dev_props).await {
+                Err(error @ NGError::WebError(_)) => return Err(error),
+                native => native.ok(),
+            }
         } else {
             None
         };
@@ -389,7 +838,7 @@ impl LinuxNetworkManager {
     /// NM connection profile rather than guessing.
     async fn read_ipv4_config(
         &self,
-        dev_props: &HashMap<String, OwnedValue>,
+        dev_props: &HashMap<String, OwnedVariant>,
     ) -> NGResult<Ipv4Config> {
         let config_path = prop_object_path(dev_props, prop::IP4_CONFIG)
             .ok_or(NetworkError::ConfigError("No Ip4Config path".to_string()))?;
@@ -410,7 +859,7 @@ impl LinuxNetworkManager {
         let dns = parse_nm_ip4_nameservers(&ip4_props);
         let search_domains = parse_nm_ip4_search_domains(&ip4_props);
 
-        let method = self.resolve_ip_method(dev_props, conn::IPV4).await;
+        let method = self.resolve_ip_method(dev_props, conn::IPV4).await?;
 
         Ok(Ipv4Config {
             addresses,
@@ -424,7 +873,7 @@ impl LinuxNetworkManager {
     /// Read IPv6 configuration from the device's Ip6Config object.
     async fn read_ipv6_config(
         &self,
-        dev_props: &HashMap<String, OwnedValue>,
+        dev_props: &HashMap<String, OwnedVariant>,
     ) -> NGResult<Ipv6Config> {
         let config_path = prop_object_path(dev_props, prop::IP6_CONFIG)
             .ok_or(NetworkError::ConfigError("No Ip6Config path".to_string()))?;
@@ -444,7 +893,7 @@ impl LinuxNetworkManager {
         let gateway = prop_str(&ip6_props, prop::GATEWAY).and_then(|s| s.parse::<IpAddr>().ok());
         let dns = parse_nm_ip6_nameservers(&ip6_props);
 
-        let method = self.resolve_ip_method(dev_props, conn::IPV6).await;
+        let method = self.resolve_ip_method(dev_props, conn::IPV6).await?;
 
         Ok(Ipv6Config {
             addresses,
@@ -460,19 +909,19 @@ impl LinuxNetworkManager {
     /// `ipv4.method` / `ipv6.method` to determine the real method.
     async fn resolve_ip_method(
         &self,
-        dev_props: &HashMap<String, OwnedValue>,
+        dev_props: &HashMap<String, OwnedVariant>,
         section: &str,
-    ) -> IpMethod {
+    ) -> NGResult<IpMethod> {
         let active_conn_path = match prop_object_path(dev_props, prop::ACTIVE_CONNECTION)
             .filter(|p| !p.is_empty() && p != "/")
         {
             Some(p) => p,
-            None => return IpMethod::Dhcp,
+            None => return Ok(IpMethod::Dhcp),
         };
 
         let active_ref = match ObjectPath::try_from(active_conn_path.as_str()) {
             Ok(p) => p,
-            Err(_) => return IpMethod::Dhcp,
+            Err(_) => return Ok(IpMethod::Dhcp),
         };
 
         let active_props = self
@@ -484,39 +933,23 @@ impl LinuxNetworkManager {
             .filter(|p| !p.is_empty() && p != "/")
         {
             Some(p) => p,
-            None => return IpMethod::Dhcp,
+            None => return Ok(IpMethod::Dhcp),
         };
 
-        // Call GetSettings() on the connection to read ipv4/ipv6.method.
-        let method_str = self
-            .dbus_conn
-            .call_method(
-                Some(iface::NM),
-                settings_path.as_str(),
-                Some(iface::SETTINGS_CONN),
-                dbus_method::GET_SETTINGS,
-                &(),
-            )
-            .await
-            .ok()
-            .and_then(|reply| {
-                let body = reply
-                    .body()
-                    .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
-                    .ok()?;
-                let ip_section = body.get(section)?;
-                let method_val = ip_section.get(conn::METHOD)?;
-                method_val
-                    .downcast_ref::<&str>()
-                    .ok()
-                    .map(|s| s.to_string())
-            });
-
-        match method_str.as_deref() {
+        let Ok(settings_ref) = ObjectPath::try_from(settings_path.as_str()) else {
+            return Ok(IpMethod::Dhcp);
+        };
+        let settings = self.get_connection_settings(&settings_ref).await?;
+        let method_str = settings
+            .as_ref()
+            .and_then(|settings| settings.get(section))
+            .and_then(|section| section.get(conn::METHOD))
+            .and_then(|value| value.downcast_ref::<&str>().ok());
+        Ok(match method_str {
             Some(method::MANUAL) => IpMethod::Static,
             Some(method::DISABLED) => IpMethod::Disabled,
             _ => IpMethod::Dhcp,
-        }
+        })
     }
 
     /// Read Wi-Fi specific information (mode, SSID, signal) for a wireless device.
@@ -620,6 +1053,7 @@ impl LinuxNetworkManager {
 
         // Delete the connection profile via Settings.Connection.Delete (best-effort).
         let _ = self
+            .state
             .dbus_conn
             .call_method(
                 Some(iface::NM),
@@ -641,9 +1075,9 @@ impl LinuxNetworkManager {
     ///    (highest `connection.timestamp`). Handles transient NM states where the
     ///    active connection object is unavailable (DHCP renegotiation, state
     ///    transitions, etc.).
-    async fn find_connection_for_interface(&self, iface_name: &str) -> Option<String> {
+    async fn find_connection_for_interface(&self, iface_name: &str) -> NGResult<Option<String>> {
         if let Some(path) = self.find_active_connection_for_device(iface_name).await {
-            return Some(path);
+            return Ok(Some(path));
         }
 
         debug!(
@@ -680,8 +1114,12 @@ impl LinuxNetworkManager {
     /// When multiple profiles match (e.g. a WiFi interface that has connected to
     /// several networks), picks the one with the highest `connection.timestamp`
     /// (most recently used).
-    async fn find_saved_connection_for_interface(&self, iface_name: &str) -> Option<String> {
-        let conn_paths: Vec<OwnedObjectPath> = self
+    async fn find_saved_connection_for_interface(
+        &self,
+        iface_name: &str,
+    ) -> NGResult<Option<String>> {
+        let conn_paths: Vec<OwnedObjectPath> = match self
+            .state
             .dbus_conn
             .call_method(
                 Some(iface::NM),
@@ -691,10 +1129,12 @@ impl LinuxNetworkManager {
                 &(),
             )
             .await
-            .ok()?
-            .body()
-            .deserialize::<Vec<OwnedObjectPath>>()
-            .ok()?;
+            .ok()
+            .and_then(|reply| reply.body().deserialize::<Vec<OwnedObjectPath>>().ok())
+        {
+            Some(paths) => paths,
+            None => return Ok(None),
+        };
 
         let mut best: Option<(String, u64)> = None;
 
@@ -704,7 +1144,7 @@ impl LinuxNetworkManager {
                 Err(_) => continue,
             };
 
-            let settings = match self.get_connection_settings(&conn_ref).await {
+            let settings = match self.get_connection_settings(&conn_ref).await? {
                 Some(s) => s,
                 None => continue,
             };
@@ -732,7 +1172,7 @@ impl LinuxNetworkManager {
             );
         }
 
-        best.map(|(path, _)| path)
+        Ok(best.map(|(path, _)| path))
     }
 
     /// Stash the current active STA connection for later restore (exclusive mode only).
@@ -743,31 +1183,40 @@ impl LinuxNetworkManager {
     /// - A lightweight IPv4 fingerprint from the profile for post-restore verification.
     ///
     /// Returns `None` if no active connection.
-    async fn stash_active_sta_connection(&self) -> Option<StashedStaConnection> {
-        let dev_path = self.find_wireless_device(None).await.ok()?;
-        let dev_path_ref = ObjectPath::try_from(dev_path.as_str()).ok()?;
-        let dev_props = self
-            .get_all_properties(&dev_path_ref, iface::DEVICE)
-            .await
-            .ok()?;
+    async fn stash_active_sta_connection(
+        &self,
+    ) -> NGResult<Option<Shared<BackingOwner<StashedStaConnection, DataLease>>>> {
+        let Some((dev_path, connection_path, connection_uuid)) = (async {
+            let dev_path = self.find_wireless_device(None).await.ok()?;
+            let dev_path_ref = ObjectPath::try_from(dev_path.as_str()).ok()?;
+            let dev_props = self
+                .get_all_properties(&dev_path_ref, iface::DEVICE)
+                .await
+                .ok()?;
 
-        let active_conn_path = prop_object_path(&dev_props, prop::ACTIVE_CONNECTION)
-            .filter(|p| !p.is_empty() && p != "/")?;
+            let active_conn_path = prop_object_path(&dev_props, prop::ACTIVE_CONNECTION)
+                .filter(|p| !p.is_empty() && p != "/")?;
 
-        let active_conn_ref = ObjectPath::try_from(active_conn_path.as_str()).ok()?;
-        let active_props = self
-            .get_all_properties(&active_conn_ref, iface::ACTIVE_CONN)
-            .await
-            .ok()?;
+            let active_conn_ref = ObjectPath::try_from(active_conn_path.as_str()).ok()?;
+            let active_props = self
+                .get_all_properties(&active_conn_ref, iface::ACTIVE_CONN)
+                .await
+                .ok()?;
 
-        let connection_path = prop_object_path(&active_props, prop::CONNECTION)
-            .filter(|p| !p.is_empty() && p != "/")?;
+            let connection_path = prop_object_path(&active_props, prop::CONNECTION)
+                .filter(|p| !p.is_empty() && p != "/")?;
 
-        // Capture the stable UUID from the active connection properties.
-        let connection_uuid = prop_str(&active_props, prop::UUID);
+            // Capture the stable UUID from the active connection properties.
+            let connection_uuid = prop_str(&active_props, prop::UUID);
+            Some((dev_path, connection_path, connection_uuid))
+        })
+        .await
+        else {
+            return Ok(None);
+        };
 
         // Read the NM profile's ipv4 section to build a verification fingerprint.
-        let ipv4_fingerprint = self.read_ipv4_fingerprint(&connection_path).await;
+        let ipv4_fingerprint = self.read_ipv4_fingerprint(&connection_path).await?;
 
         if let Some(ref fp) = ipv4_fingerprint {
             info!(
@@ -778,12 +1227,35 @@ impl LinuxNetworkManager {
             );
         }
 
-        Some(StashedStaConnection {
-            connection_path,
-            device_path: dev_path.to_string(),
-            connection_uuid,
-            ipv4_fingerprint,
-        })
+        let prepared =
+            PreparedShared::try_new(&self.state.original).map_err(super::input_failure)?;
+        let mut credit = ByteLease::new(self.state.original.clone());
+        let connection_path =
+            settings_data::text(&mut credit, &connection_path).map_err(super::input_failure)?;
+        let device_path =
+            settings_data::text(&mut credit, dev_path.as_str()).map_err(super::input_failure)?;
+        let connection_uuid = connection_uuid
+            .as_deref()
+            .map(|value| settings_data::text(&mut credit, value))
+            .transpose()
+            .map_err(super::input_failure)?;
+        let receiving = DataLease::from(credit);
+        let ipv4_fingerprint = ipv4_fingerprint
+            .map(|value| value.transfer(&receiving))
+            .transpose()
+            .map_err(super::input_failure)?;
+        prepared
+            .initialize(BackingOwner::new(
+                StashedStaConnection {
+                    connection_path,
+                    device_path,
+                    connection_uuid,
+                    ipv4_fingerprint,
+                },
+                receiving,
+            ))
+            .map(Some)
+            .map_err(super::input_failure)
     }
 
     /// Read the IPv4 fingerprint from an NM connection profile (settings path).
@@ -791,30 +1263,32 @@ impl LinuxNetworkManager {
     /// This reads the persisted profile via `GetSettings()`, not the runtime IP
     /// configuration — so it reflects the user's intended configuration rather
     /// than whatever the kernel currently has assigned.
-    async fn read_ipv4_fingerprint(&self, settings_path: &str) -> Option<Ipv4Fingerprint> {
-        let conn_ref = ObjectPath::try_from(settings_path).ok()?;
-        let settings = self.get_connection_settings(&conn_ref).await?;
-        let ipv4_section = settings.get(conn::IPV4)?;
-
-        let method = settings_str(ipv4_section, conn::METHOD).unwrap_or(method::AUTO.to_string());
-
-        let (address, prefix, gateway) = if method == method::MANUAL {
-            let addr_info = parse_settings_address_data(ipv4_section);
-            let gw = settings_str(ipv4_section, conn::GATEWAY);
-            match addr_info {
-                Some((ip, pfx)) => (Some(ip.to_string()), Some(pfx), gw),
-                None => (None, None, gw),
-            }
-        } else {
-            (None, None, None)
+    async fn read_ipv4_fingerprint(
+        &self,
+        settings_path: &str,
+    ) -> NGResult<Option<BackingOwner<Ipv4Fingerprint, ByteLease>>> {
+        let Ok(conn_ref) = ObjectPath::try_from(settings_path) else {
+            return Ok(None);
+        };
+        let Some(settings) = self.get_connection_settings(&conn_ref).await? else {
+            return Ok(None);
+        };
+        let Some(ipv4_section) = settings.get(conn::IPV4) else {
+            return Ok(None);
         };
 
-        Some(Ipv4Fingerprint {
-            method,
-            address,
-            prefix,
-            gateway,
-        })
+        let method = settings_text(ipv4_section, conn::METHOD).unwrap_or(method::AUTO);
+        let (address, gateway) = if method == method::MANUAL {
+            (
+                parse_settings_address_data(ipv4_section),
+                settings_text(ipv4_section, conn::GATEWAY),
+            )
+        } else {
+            (None, None)
+        };
+        Ipv4Fingerprint::receive(&self.state.original, method, address, gateway)
+            .map(Some)
+            .map_err(super::input_failure)
     }
 
     /// Temporarily disable autoconnect on competing Wi-Fi profiles for an interface.
@@ -830,8 +1304,10 @@ impl LinuxNetworkManager {
         &self,
         iface_name: &str,
         stashed: &StashedStaConnection,
-    ) -> Vec<AutoconnectSuppression> {
+        journal: &mut AutoconnectJournal,
+    ) -> NGResult<()> {
         let conn_paths: Vec<OwnedObjectPath> = match self
+            .state
             .dbus_conn
             .call_method(
                 Some(iface::NM),
@@ -845,19 +1321,16 @@ impl LinuxNetworkManager {
             .and_then(|reply| reply.body().deserialize::<Vec<OwnedObjectPath>>().ok())
         {
             Some(paths) => paths,
-            None => return Vec::new(),
+            None => return Ok(()),
         };
-
-        let mut suppressed = Vec::new();
 
         for conn_path in &conn_paths {
             let conn_ref = match ObjectPath::try_from(conn_path.as_str()) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            let settings = match self.get_connection_settings(&conn_ref).await {
-                Some(s) => s,
-                None => continue,
+            let Some(settings) = self.get_connection_settings(&conn_ref).await? else {
+                continue;
             };
             let conn_section = match settings.get(conn::CONNECTION) {
                 Some(s) => s,
@@ -868,20 +1341,17 @@ impl LinuxNetworkManager {
                 continue;
             }
 
-            let settings_path = conn_path.to_string();
-            let conn_uuid = settings_str(conn_section, conn::UUID);
+            let settings_path = conn_path.as_str();
+            let conn_uuid = settings_text(conn_section, conn::UUID);
 
             if settings_path == stashed.connection_path
-                || conn_uuid.as_deref() == stashed.connection_uuid.as_deref()
+                || conn_uuid == stashed.connection_uuid.as_deref()
             {
                 continue;
             }
 
-            let profile_iface = settings_str(conn_section, conn::INTERFACE_NAME);
-            if profile_iface
-                .as_deref()
-                .is_some_and(|name| name != iface_name)
-            {
+            let profile_iface = settings_text(conn_section, conn::INTERFACE_NAME);
+            if profile_iface.is_some_and(|name| name != iface_name) {
                 continue;
             }
 
@@ -890,28 +1360,235 @@ impl LinuxNetworkManager {
                 continue;
             }
 
-            info!(
-                path = %settings_path,
-                uuid = ?conn_uuid,
-                interface = iface_name,
-                "Temporarily disabling competing Wi-Fi profile autoconnect during STA restore"
-            );
-            self.set_connection_autoconnect(&settings_path, false).await;
-            suppressed.push(AutoconnectSuppression {
-                settings_path,
-                previous_autoconnect: true,
-            });
+            // Reserve every path/flag/decoder before the corresponding native update.
+            // The next native read is still fresh; this observed map is retired, never replayed.
+            let uuid = conn_uuid
+                .map(|value| {
+                    let mut credit = ByteLease::new(self.state.original.clone());
+                    settings_data::text(&mut credit, value)
+                        .map(|value| BackingOwner::new(value, credit))
+                })
+                .transpose()
+                .map_err(super::input_failure)?;
+            journal
+                .add(
+                    settings_path,
+                    uuid.as_ref().map(|value| value.as_str()),
+                    true,
+                    settings,
+                )
+                .map_err(super::input_failure)?;
         }
-
-        suppressed
+        journal.prepare_write().map_err(super::input_failure)?;
+        journal
+            .persist(
+                Path::new(AUTOCONNECT_RESTORE_PATH),
+                Path::new(AUTOCONNECT_RESTORE_TEMP),
+                Path::new(RUNTIME_STATE_DIR),
+            )
+            .map_err(super::input_failure)?;
+        for index in 0..journal.len() {
+            let profile = journal.profile(index);
+            if !profile.pending() {
+                continue;
+            }
+            if let Err(error) = self
+                .update_pending_autoconnect(journal, &profile, false)
+                .await
+            {
+                *self.state.sta_restore_failed.write().await = true;
+                let cleanup = self.restore_autoconnect_suppressions(journal).await;
+                if let Err(cleanup) = cleanup {
+                    warn!(error = %cleanup, "Autoconnect rollback after suppression failed");
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Restore autoconnect flags previously suppressed during STA restore.
-    async fn restore_autoconnect_suppressions(&self, suppressed: &[AutoconnectSuppression]) {
-        for entry in suppressed {
-            self.set_connection_autoconnect(&entry.settings_path, entry.previous_autoconnect)
-                .await;
+    async fn restore_autoconnect_suppressions(
+        &self,
+        journal: &mut AutoconnectJournal,
+    ) -> NGResult<()> {
+        let mut failure = None;
+        for index in 0..journal.len() {
+            let profile = journal.profile(index);
+            if !profile.pending() {
+                continue;
+            }
+            match self
+                .update_pending_autoconnect(journal, &profile, profile.previous_autoconnect)
+                .await
+            {
+                Ok(()) => {
+                    profile.acknowledge();
+                    if let Err(error) = journal.persist(
+                        Path::new(AUTOCONNECT_RESTORE_PATH),
+                        Path::new(AUTOCONNECT_RESTORE_TEMP),
+                        Path::new(RUNTIME_STATE_DIR),
+                    ) {
+                        profile.retry();
+                        if failure.is_none() {
+                            failure = Some(super::input_failure(error));
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(path = %profile.settings_path, error = %error, "Failed to restore suppressed autoconnect; recovery intent retained");
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
         }
+        journal.retire_completed();
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn recover_pending_autoconnect(&self) -> NGResult<()> {
+        let mut journal = self.state.autoconnect.lock().await;
+        if let Err(error) = journal
+            .load(Path::new(AUTOCONNECT_RESTORE_PATH))
+            .and_then(|()| journal.prepare_write())
+        {
+            *self.state.sta_restore_failed.write().await = true;
+            return Err(super::input_failure(error));
+        }
+        if !journal.has_pending() {
+            return Ok(());
+        }
+        let recovered = self.restore_autoconnect_suppressions(&mut journal).await;
+        *self.state.sta_restore_failed.write().await = recovered.is_err() || journal.has_pending();
+        recovered
+    }
+
+    async fn update_pending_autoconnect(
+        &self,
+        journal: &mut AutoconnectJournal,
+        profile: &Shared<PendingProfile>,
+        value: bool,
+    ) -> NGResult<()> {
+        let receiving = Shared::map(profile.clone(), |profile| &profile.receiving);
+        let current = self
+            .read_pending_settings(&profile.settings_path, receiving.clone())
+            .await?;
+        let mut current = match current {
+            Some(current)
+                if profile.connection_uuid.as_deref().is_none_or(|uuid| {
+                    current
+                        .get(conn::CONNECTION)
+                        .and_then(|section| settings_text(section, conn::UUID))
+                        == Some(uuid)
+                }) =>
+            {
+                current
+            }
+            _ => {
+                let uuid = profile
+                    .connection_uuid
+                    .as_deref()
+                    .ok_or(NGError::ServiceUnavailable)?;
+                let path = self
+                    .find_saved_connection_by_uuid(uuid)
+                    .await?
+                    .ok_or(NGError::ServiceUnavailable)?;
+                let current = self
+                    .read_pending_settings(&path, receiving)
+                    .await?
+                    .ok_or(NGError::ServiceUnavailable)?;
+                if current
+                    .get(conn::CONNECTION)
+                    .and_then(|section| settings_text(section, conn::UUID))
+                    != Some(uuid)
+                {
+                    return Err(NGError::ServiceUnavailable);
+                }
+                journal
+                    .persist(
+                        Path::new(AUTOCONNECT_RESTORE_PATH),
+                        Path::new(AUTOCONNECT_RESTORE_TEMP),
+                        Path::new(RUNTIME_STATE_DIR),
+                    )
+                    .map_err(super::input_failure)?;
+                return self.write_pending_autoconnect(&path, current, value).await;
+            }
+        };
+        journal
+            .persist(
+                Path::new(AUTOCONNECT_RESTORE_PATH),
+                Path::new(AUTOCONNECT_RESTORE_TEMP),
+                Path::new(RUNTIME_STATE_DIR),
+            )
+            .map_err(super::input_failure)?;
+        current
+            .set_autoconnect(value)
+            .map_err(super::input_failure)?;
+        self.dbus_conn_pending_update(&profile.settings_path, &current)
+            .await
+    }
+
+    async fn read_pending_settings(
+        &self,
+        path: &str,
+        receiving: Shared<DataLease>,
+    ) -> NGResult<Option<ReservedSettings>> {
+        let reply = self
+            .state
+            .dbus_conn
+            .call_method(
+                Some(iface::NM),
+                path,
+                Some(iface::SETTINGS_CONN),
+                dbus_method::GET_SETTINGS,
+                &(),
+            )
+            .await;
+        match reply {
+            Ok(reply) => SettingsReply::receive_reserved(receiving, &reply.body()),
+            Err(error) => {
+                warn!(error = %error, "Fresh pending autoconnect settings read failed");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn write_pending_autoconnect(
+        &self,
+        path: &str,
+        mut current: ReservedSettings,
+        value: bool,
+    ) -> NGResult<()> {
+        current
+            .set_autoconnect(value)
+            .map_err(super::input_failure)?;
+        self.dbus_conn_pending_update(path, &current).await
+    }
+
+    async fn dbus_conn_pending_update(
+        &self,
+        path: &str,
+        current: &ReservedSettings,
+    ) -> NGResult<()> {
+        self.state
+            .dbus_conn
+            .call_method(
+                Some(iface::NM),
+                path,
+                Some(iface::SETTINGS_CONN),
+                dbus_method::UPDATE,
+                &(&**current,),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                warn!(error = %error, "Pending autoconnect update not acknowledged");
+                NGError::ServiceUnavailable
+            })
     }
 
     /// Attempt to restore AP on a virtual interface after STA connection succeeds.
@@ -920,67 +1597,51 @@ impl LinuxNetworkManager {
     /// 1. Updating `ap-env` to use a virtual AP interface (`{sta_iface}_ap`)
     /// 2. Setting `AP_EXCLUSIVE=false`
     /// 3. Restarting the AP service stack
-    async fn try_restore_ap_concurrent(&self) -> NGResult<()> {
-        let env_path = format!("{}/{}", AP_CONFIG_DIR, AP_ENV_FILE);
-        let current_env = tokio::fs::read_to_string(&env_path)
-            .await
-            .unwrap_or_default();
-
-        let sta_iface = parse_env_value(&current_env, "STA_IFACE").unwrap_or("wlan0".to_string());
-        let ap_iface = format!("{sta_iface}_ap");
-
-        let updated_env = current_env
-            .lines()
-            .map(|line| {
-                if line.starts_with("AP_IFACE=") {
-                    format!("AP_IFACE=\"{ap_iface}\"")
-                } else if line.starts_with("AP_EXCLUSIVE=") {
-                    "AP_EXCLUSIVE=\"false\"".to_string()
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        tokio::fs::write(&env_path, &updated_env)
-            .await
-            .map_err(|e| {
-                NetworkError::ApError(format!("Failed to update ap-env for concurrent mode: {e}"))
-            })?;
-
-        // Update hostapd.conf and dnsmasq-ap.conf interface lines.
-        for filename in [HOSTAPD_CONF_FILE, ap_config::DNSMASQ_AP_CONF_FILE] {
-            let path = format!("{}/{}", AP_CONFIG_DIR, filename);
-            if let Ok(content) = tokio::fs::read_to_string(&path).await {
-                let updated = content
-                    .lines()
-                    .map(|line| {
-                        if line.starts_with("interface=") {
-                            format!("interface={ap_iface}")
-                        } else {
-                            line.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let _ = tokio::fs::write(&path, &updated).await;
-            }
+    async fn try_restore_ap_concurrent(&self, context: &RequestInput<()>) -> NGResult<()> {
+        context.check().map_err(super::input_failure)?;
+        let original = context.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(NGError::ServiceUnavailable);
         }
-
-        info!(
-            ap_iface = %ap_iface,
-            "Updated AP config for concurrent mode — restarting AP services"
-        );
-
-        let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-        mgr.start_all().await?;
-
-        // Update cached AP mode since we've transitioned to concurrent.
-        let mut cached = self.cached_ap_mode.write().await;
-        *cached = Some(ApMode::Concurrent);
-
-        info!("AP restored on virtual interface in concurrent mode");
+        let manager = self.clone();
+        let input = Shared::try_new(&original, || context.context().map(|()| manager))
+            .map_err(super::input_failure)?;
+        let completed = super::native_input(input, |input| {
+            let context = input.context();
+            let _operation = input
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let caps = runtime.block_on(input.read_capabilities(&context))?;
+            let snapshot =
+                ap_config::update::ApSynchronization::read(&context, AP_CONFIG_DIR, &caps)?;
+            let channels = runtime.block_on(
+                crate::network::capability::detect_ap_usable_channels(&context, snapshot.phy()?),
+            )?;
+            let prepared = snapshot.prepare_for_service(&channels)?;
+            let mut mgr =
+                ApServiceManager::receive(&context, &input.state.dbus_conn, &input.state.services)?;
+            let applied = prepared.apply(&context)?;
+            runtime.block_on(async {
+                if let Err(primary) = mgr.start_all().await {
+                    return Err(applied.fail_after(primary, mgr.rollback()).await);
+                }
+                if let Err(primary) = prepared.check_input(&context) {
+                    return Err(applied.fail_after(primary, mgr.rollback()).await);
+                }
+                applied.commit()?;
+                mgr.commit().await?;
+                let mut cached = input.state.cached_ap_mode.write().await;
+                context.check().map_err(super::input_failure)?;
+                *cached = Some(caps.ap_mode);
+                Ok(())
+            })
+        })
+        .await?;
+        drop(completed);
         Ok(())
     }
 
@@ -1001,9 +1662,9 @@ impl LinuxNetworkManager {
     ///    re-activation.
     ///
     /// Called from both `stop_ap` and the `start_ap` failure rollback path.
-    async fn restore_stashed_sta_connection(&self) {
-        let stashed = self.stashed_sta_for_restore.read().await.clone();
-        let Some(s) = stashed else { return };
+    async fn restore_stashed_sta_connection(&self, context: &RequestInput<()>) -> NGResult<()> {
+        let stashed = self.state.stashed_sta_for_restore.read().await.clone();
+        let Some(s) = stashed else { return Ok(()) };
 
         info!(
             connection_path = %s.connection_path,
@@ -1013,36 +1674,43 @@ impl LinuxNetworkManager {
         );
 
         // ── Step 1: L2/L3 teardown (NM handoff deferred) ──
-        let env_path = format!("{}/{}", AP_CONFIG_DIR, AP_ENV_FILE);
-        let env_content = tokio::fs::read_to_string(&env_path)
-            .await
-            .unwrap_or_default();
-        let sta_iface = parse_env_value(&env_content, "STA_IFACE").unwrap_or_default();
+        let input = RestoreInput::read(context, AP_CONFIG_DIR)?;
+        let sta_iface = &input.sta_interface;
+        let original = context.origin().allocation_budget();
+        let environment = input.environment(original).map_err(super::input_failure)?;
+        let owner = context
+            .origin()
+            .output_owner()
+            .map_err(super::input_failure)?;
 
-        let suppressed_profiles = if !sta_iface.is_empty() {
-            self.suppress_competing_wifi_autoconnect(&sta_iface, &s)
-                .await
-        } else {
-            Vec::new()
-        };
-
+        let mut journal = self.state.autoconnect.lock().await;
+        journal
+            .load(Path::new(AUTOCONNECT_RESTORE_PATH))
+            .map_err(super::input_failure)?;
+        journal.prepare_write().map_err(super::input_failure)?;
         if !sta_iface.is_empty() {
-            let mut cmd = tokio::process::Command::new("/opt/ng-gateway/scripts/ap-teardown.sh");
-            for line in env_content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((key, val)) = line.split_once('=') {
-                    let val = val.trim_matches('"');
-                    cmd.env(key, val);
-                }
+            if let Err(error) = self
+                .suppress_competing_wifi_autoconnect(sta_iface, &s, &mut journal)
+                .await
+            {
+                *self.state.sta_restore_failed.write().await = true;
+                return Err(error);
             }
-            // Force deferred handoff regardless of what ap-env currently says,
-            // because the Rust process will manage NM re-attachment below.
-            cmd.env("DEFER_NM_HANDOFF", "true");
-            let _ = cmd.output().await;
         }
+
+        let teardown = if !sta_iface.is_empty() {
+            super::command_batch::read_child(
+                context,
+                &owner,
+                "/opt/ng-gateway/scripts/ap-teardown.sh",
+                &[],
+                &environment,
+            )
+            .await
+            .map(drop)
+        } else {
+            Ok(())
+        };
 
         // ── Step 2: Hand interface to NM and activate atomically ──
         //
@@ -1051,21 +1719,35 @@ impl LinuxNetworkManager {
         //   b) Poll device state until NM transitions it to at least DISCONNECTED
         //   c) Immediately fire ActivateConnection — no fixed sleep gap for NM
         //      to opportunistically autoconnect a different profile
-        let activate_result = if !sta_iface.is_empty() {
-            let _ = tokio::process::Command::new("nmcli")
-                .args(["device", "set", &sta_iface, "managed", "yes"])
-                .output()
-                .await;
-
-            // Poll until NM recognizes the device (state ≥ DISCONNECTED).
-            self.poll_device_ready(&sta_iface, Duration::from_secs(5))
-                .await;
-
-            self.activate_stashed_connection(&s).await
+        let activate_result = if let Err(error) = teardown {
+            Err(error)
+        } else if !sta_iface.is_empty() {
+            match super::command_batch::read_child(
+                context,
+                &owner,
+                "nmcli",
+                &["device", "set", sta_iface, "managed", "yes"],
+                &[],
+            )
+            .await
+            .map(drop)
+            {
+                Ok(()) => {
+                    self.poll_device_ready(sta_iface, Duration::from_secs(5))
+                        .await;
+                    match context.check() {
+                        Ok(()) => self.activate_stashed_connection(&s).await,
+                        Err(error) => Err(super::input_failure(error)),
+                    }
+                }
+                Err(error) => Err(error),
+            }
         } else {
             Err("No STA interface name available".into())
         };
 
+        let mut refusal = None;
+        let mut restored = false;
         match activate_result {
             Ok(()) => {
                 info!("STA connection activation requested — waiting for connection");
@@ -1073,7 +1755,7 @@ impl LinuxNetworkManager {
                 // Poll until the connection reaches ACTIVATED state (DHCP lease
                 // acquired or static IP assigned) rather than a fixed sleep.
                 let activated = self
-                    .poll_connection_activated(&sta_iface, Duration::from_secs(15))
+                    .poll_connection_activated(sta_iface, Duration::from_secs(15))
                     .await;
 
                 if !activated {
@@ -1081,19 +1763,19 @@ impl LinuxNetworkManager {
                 }
 
                 // ── Step 4: Post-restore verification ──
-                let verified = self.verify_sta_restore(&s, &sta_iface).await;
+                let verified = match self.verify_sta_restore(&s, sta_iface, context).await {
+                    Ok(verified) => verified,
+                    Err(error) => {
+                        refusal = Some(error);
+                        false
+                    }
+                };
 
                 if activated && verified {
-                    {
-                        let mut guard = self.stashed_sta_for_restore.write().await;
-                        *guard = None;
-                    }
-                    StashedStaConnection::remove().await;
-
-                    let mut restore_failed = self.sta_restore_failed.write().await;
-                    *restore_failed = false;
+                    restored = true;
+                    // Completion is published only after all known autoconnect intents are cleared durably.
                 } else {
-                    let mut restore_failed = self.sta_restore_failed.write().await;
+                    let mut restore_failed = self.state.sta_restore_failed.write().await;
                     *restore_failed = true;
                 }
             }
@@ -1103,20 +1785,34 @@ impl LinuxNetworkManager {
                     uuid = ?s.connection_uuid,
                     "Failed to restore STA connection — device may need manual WiFi reconnection"
                 );
-                let mut restore_failed = self.sta_restore_failed.write().await;
+                let mut restore_failed = self.state.sta_restore_failed.write().await;
                 *restore_failed = true;
+                refusal = Some(e);
             }
         }
 
-        self.restore_autoconnect_suppressions(&suppressed_profiles)
-            .await;
+        let cleanup = self.restore_autoconnect_suppressions(&mut journal).await;
+        if cleanup.is_err() || journal.has_pending() {
+            *self.state.sta_restore_failed.write().await = true;
+        } else if restored {
+            *self.state.stashed_sta_for_restore.write().await = None;
+            StashedStaConnection::remove().await;
+            *self.state.sta_restore_failed.write().await = false;
+        }
+        if let Some(error) = refusal {
+            if let Err(cleanup) = cleanup {
+                warn!(error = %cleanup, "Autoconnect restore also failed after STA refusal");
+            }
+            return Err(error);
+        }
+        cleanup
     }
 
     /// Attempt to activate the stashed NM connection profile.
     ///
     /// Tries `connection_path` first; if that fails (stale object path after NM
     /// restart), falls back to resolving the profile by UUID.
-    async fn activate_stashed_connection(&self, s: &StashedStaConnection) -> Result<(), String> {
+    async fn activate_stashed_connection(&self, s: &StashedStaConnection) -> NGResult<()> {
         let dev_ref = ObjectPath::try_from(s.device_path.as_str())
             .map_err(|e| format!("Invalid device path: {e}"))?;
         let root = ObjectPath::try_from("/").map_err(|e| format!("Invalid root path: {e}"))?;
@@ -1148,7 +1844,7 @@ impl LinuxNetworkManager {
 
         let resolved_path = self
             .find_saved_connection_by_uuid(uuid)
-            .await
+            .await?
             .ok_or(format!("No saved profile found for UUID {uuid}"))?;
 
         let resolved_ref = ObjectPath::try_from(resolved_path.as_str())
@@ -1163,8 +1859,9 @@ impl LinuxNetworkManager {
     }
 
     /// Find a saved NM connection profile by UUID.
-    async fn find_saved_connection_by_uuid(&self, target_uuid: &str) -> Option<String> {
-        let conn_paths: Vec<OwnedObjectPath> = self
+    async fn find_saved_connection_by_uuid(&self, target_uuid: &str) -> NGResult<Option<String>> {
+        let conn_paths: Vec<OwnedObjectPath> = match self
+            .state
             .dbus_conn
             .call_method(
                 Some(iface::NM),
@@ -1174,17 +1871,19 @@ impl LinuxNetworkManager {
                 &(),
             )
             .await
-            .ok()?
-            .body()
-            .deserialize::<Vec<OwnedObjectPath>>()
-            .ok()?;
+            .ok()
+            .and_then(|reply| reply.body().deserialize::<Vec<OwnedObjectPath>>().ok())
+        {
+            Some(paths) => paths,
+            None => return Ok(None),
+        };
 
         for conn_path in &conn_paths {
             let conn_ref = match ObjectPath::try_from(conn_path.as_str()) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            let settings = match self.get_connection_settings(&conn_ref).await {
+            let settings = match self.get_connection_settings(&conn_ref).await? {
                 Some(s) => s,
                 None => continue,
             };
@@ -1193,10 +1892,10 @@ impl LinuxNetworkManager {
                 None => continue,
             };
             if settings_str(conn_section, conn::UUID).as_deref() == Some(target_uuid) {
-                return Some(conn_path.to_string());
+                return Ok(Some(conn_path.to_string()));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Verify that the restored STA connection matches the stashed IPv4 fingerprint.
@@ -1204,34 +1903,39 @@ impl LinuxNetworkManager {
     /// If a mismatch is detected (wrong profile activated, or profile IPv4 settings
     /// reverted), logs a detailed warning with both expected and actual values and
     /// returns whether the restore outcome is acceptable.
-    async fn verify_sta_restore(&self, stashed: &StashedStaConnection, sta_iface: &str) -> bool {
+    async fn verify_sta_restore(
+        &self,
+        stashed: &StashedStaConnection,
+        sta_iface: &str,
+        context: &RequestInput<()>,
+    ) -> NGResult<bool> {
         let expected_fp = match &stashed.ipv4_fingerprint {
             Some(fp) => fp,
             None => {
                 debug!("No IPv4 fingerprint stashed — skipping post-restore verification");
-                return true;
+                return Ok(true);
             }
         };
 
         // Read the currently active connection's profile to compare.
-        let actual_fp = match self.read_active_ipv4_fingerprint(sta_iface).await {
+        let actual_fp = match self.read_active_ipv4_fingerprint(sta_iface).await? {
             Some(fp) => fp,
             None => {
                 warn!(
                     interface = sta_iface,
                     "Cannot read active connection IPv4 config — post-restore verification skipped"
                 );
-                return false;
+                return Ok(false);
             }
         };
 
-        if *expected_fp == actual_fp {
+        if *expected_fp == *actual_fp {
             info!(
                 method = %actual_fp.method,
                 address = ?actual_fp.address,
                 "Post-restore verification passed — IPv4 config matches stashed fingerprint"
             );
-            return true;
+            return Ok(true);
         }
 
         // Mismatch detected — log details for diagnostics.
@@ -1247,32 +1951,39 @@ impl LinuxNetworkManager {
 
         // Attempt corrective re-activation: resolve the profile (with UUID fallback)
         // to confirm its IPv4 settings are still intact, then force re-activate.
-        let profile_fp = self.resolve_profile_fingerprint(stashed).await;
-        if profile_fp.as_ref() == Some(expected_fp) {
+        let profile_fp = self.resolve_profile_fingerprint(stashed).await?;
+        if profile_fp.as_deref() == Some(expected_fp) {
             info!("Stashed NM profile still has correct IPv4 settings — attempting corrective re-activation");
-            if let Ok(()) = self.activate_stashed_connection(stashed).await {
-                self.poll_connection_activated(sta_iface, Duration::from_secs(15))
-                    .await;
-                if let Some(recheck) = self.read_active_ipv4_fingerprint(sta_iface).await {
-                    if recheck == *expected_fp {
-                        info!("Corrective re-activation succeeded — IPv4 config restored");
-                        return true;
+            context.check().map_err(super::input_failure)?;
+            match self.activate_stashed_connection(stashed).await {
+                Err(error @ NGError::WebError(_)) => return Err(error),
+                Err(error) => {
+                    warn!(error = %error, "Corrective STA re-activation failed");
+                }
+                Ok(()) => {
+                    self.poll_connection_activated(sta_iface, Duration::from_secs(15))
+                        .await;
+                    if let Some(recheck) = self.read_active_ipv4_fingerprint(sta_iface).await? {
+                        if *recheck == *expected_fp {
+                            info!("Corrective re-activation succeeded — IPv4 config restored");
+                            return Ok(true);
+                        }
+                        warn!(
+                            actual_method = %recheck.method,
+                            actual_address = ?recheck.address,
+                            "Corrective re-activation did not fix the mismatch"
+                        );
                     }
-                    warn!(
-                        actual_method = %recheck.method,
-                        actual_address = ?recheck.address,
-                        "Corrective re-activation did not fix the mismatch"
-                    );
                 }
             }
         } else {
             warn!(
-                profile_fp = ?profile_fp,
+                profile_fp = ?profile_fp.as_deref(),
                 "NM profile IPv4 settings differ from stashed fingerprint — profile may have been modified externally"
             );
         }
 
-        false
+        Ok(false)
     }
 
     /// Resolve the IPv4 fingerprint of a stashed profile, with UUID fallback.
@@ -1284,14 +1995,18 @@ impl LinuxNetworkManager {
     async fn resolve_profile_fingerprint(
         &self,
         stashed: &StashedStaConnection,
-    ) -> Option<Ipv4Fingerprint> {
-        if let Some(fp) = self.read_ipv4_fingerprint(&stashed.connection_path).await {
-            return Some(fp);
+    ) -> NGResult<Option<BackingOwner<Ipv4Fingerprint, ByteLease>>> {
+        if let Some(fp) = self.read_ipv4_fingerprint(&stashed.connection_path).await? {
+            return Ok(Some(fp));
         }
 
         // connection_path stale — try UUID fallback.
-        let uuid = stashed.connection_uuid.as_deref()?;
-        let resolved_path = self.find_saved_connection_by_uuid(uuid).await?;
+        let Some(uuid) = stashed.connection_uuid.as_deref() else {
+            return Ok(None);
+        };
+        let Some(resolved_path) = self.find_saved_connection_by_uuid(uuid).await? else {
+            return Ok(None);
+        };
         debug!(uuid = uuid, path = %resolved_path, "Resolved profile via UUID for fingerprint check");
         self.read_ipv4_fingerprint(&resolved_path).await
     }
@@ -1301,8 +2016,13 @@ impl LinuxNetworkManager {
     /// This reads the persisted NM profile (via `GetSettings`) of whatever connection
     /// is currently active on the device, giving us the *configured* method rather
     /// than the runtime IP state.
-    async fn read_active_ipv4_fingerprint(&self, iface_name: &str) -> Option<Ipv4Fingerprint> {
-        let settings_path = self.find_active_connection_for_device(iface_name).await?;
+    async fn read_active_ipv4_fingerprint(
+        &self,
+        iface_name: &str,
+    ) -> NGResult<Option<BackingOwner<Ipv4Fingerprint, ByteLease>>> {
+        let Some(settings_path) = self.find_active_connection_for_device(iface_name).await else {
+            return Ok(None);
+        };
         self.read_ipv4_fingerprint(&settings_path).await
     }
 
@@ -1389,48 +2109,28 @@ impl LinuxNetworkManager {
         prop_u32(&props, prop::STATE)
     }
 
-    /// Force-restore the WiFi interface to managed mode after a failed AP start.
+    /// Restore only the recorded AP owner; an unowned/replaced native interface stays fenced.
     ///
-    /// When `ap-setup.sh` runs in exclusive mode, it converts the interface to
-    /// `__ap` type and removes it from NM control. If hostapd then fails to start,
-    /// the interface is stuck in `__ap` mode and the device is unreachable.
-    ///
-    /// This method only performs L2/L3 cleanup (down → managed type → flush →
-    /// up). NM ownership handoff is intentionally omitted — the caller is
-    /// expected to invoke `restore_stashed_sta_connection` next, which handles
-    /// NM re-attachment and explicit `ActivateConnection` in a race-free sequence.
-    async fn force_restore_wifi_interface(&self) {
-        let env_path = format!("{}/{}", AP_CONFIG_DIR, AP_ENV_FILE);
-        let env_content = tokio::fs::read_to_string(&env_path)
-            .await
-            .unwrap_or_default();
-
-        let ap_iface = parse_env_value(&env_content, "AP_IFACE").unwrap_or_default();
-        if ap_iface.is_empty() {
-            warn!("Cannot restore interface: AP_IFACE not found in ap-env");
-            return;
-        }
-
-        info!(iface = %ap_iface, "Force-restoring WiFi interface to managed mode (L2/L3 only)");
-
-        let commands: &[&[&str]] = &[
-            &["ip", "link", "set", &ap_iface, "down"],
-            &["iw", "dev", &ap_iface, "set", "type", "managed"],
-            &["ip", "addr", "flush", "dev", &ap_iface],
-            &["ip", "link", "set", &ap_iface, "up"],
-        ];
-
-        for cmd in commands {
-            let result = tokio::process::Command::new(cmd[0])
-                .args(&cmd[1..])
-                .output()
-                .await;
-            if let Err(e) = result {
-                warn!(cmd = ?cmd, error = %e, "Force-restore command failed");
-            }
-        }
-
-        info!(iface = %ap_iface, "WiFi interface restored to managed mode (NM handoff deferred to restore_stashed_sta_connection)");
+    /// The same teardown contract is used by systemd and direct failure recovery. It retains
+    /// the accepted wdev/ifindex/phy instead of authorizing a second path by interface name.
+    async fn force_restore_wifi_interface(&self, context: &RequestInput<()>) -> NGResult<()> {
+        let input = RestoreInput::read(context, AP_CONFIG_DIR)?;
+        let owner = context
+            .origin()
+            .output_owner()
+            .map_err(super::input_failure)?;
+        let environment = input
+            .environment(context.origin().allocation_budget())
+            .map_err(super::input_failure)?;
+        super::command_batch::read_child(
+            context,
+            &owner,
+            "/opt/ng-gateway/scripts/ap-teardown.sh",
+            &[],
+            &environment,
+        )
+        .await
+        .map(drop)
     }
 
     /// Core Wi-Fi disconnect logic without AP restore evaluation.
@@ -1480,7 +2180,7 @@ impl LinuxNetworkManager {
 
             if disable_autoconnect {
                 if let Some(ref sp) = settings_path {
-                    self.set_connection_autoconnect(sp, false).await;
+                    self.set_connection_autoconnect(sp, false).await?;
                 }
             }
         } else {
@@ -1494,41 +2194,49 @@ impl LinuxNetworkManager {
     ///
     /// Reads current settings via `GetSettings`, modifies `connection.autoconnect`,
     /// then writes back via `Update`.
-    async fn set_connection_autoconnect(&self, settings_path: &str, autoconnect: bool) {
-        let current = self
-            .dbus_conn
-            .call_method(
-                Some(iface::NM),
-                settings_path,
-                Some(iface::SETTINGS_CONN),
-                dbus_method::GET_SETTINGS,
-                &(),
-            )
-            .await
-            .ok()
-            .and_then(|reply| {
-                reply
-                    .body()
-                    .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
-                    .ok()
-            });
-
-        let Some(mut current) = current else {
-            warn!("Failed to read connection settings for autoconnect update");
-            return;
+    async fn set_connection_autoconnect(
+        &self,
+        settings_path: &str,
+        autoconnect: bool,
+    ) -> NGResult<()> {
+        let current = match ObjectPath::try_from(settings_path) {
+            Ok(path) => self.get_connection_settings(&path).await?,
+            Err(_) => None,
         };
-
-        let conn_section = current.entry(conn::CONNECTION.to_string()).or_default();
-        conn_section.insert(conn::AUTOCONNECT.to_string(), OwnedValue::from(autoconnect));
-
+        let Some(current) = current else {
+            warn!("Failed to read connection settings for autoconnect update");
+            return Ok(());
+        };
+        // Admit additional public key/record capacity before constructing a missing section.
+        let _receiving = self
+            .state
+            .original
+            .reserve(
+                conn::CONNECTION.len()
+                    + conn::AUTOCONNECT.len()
+                    + std::mem::size_of::<(String, HashMap<String, OwnedVariant>)>()
+                    + std::mem::size_of::<(String, OwnedVariant)>(),
+            )
+            .ok_or_else(|| super::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+        let current = current
+            .modify(|values| {
+                let section = values.entry(conn::CONNECTION.to_string()).or_default();
+                section.insert(
+                    conn::AUTOCONNECT.to_string(),
+                    OwnedVariant::from(autoconnect),
+                );
+                Ok(())
+            })
+            .map_err(super::input_failure)?;
         if let Err(e) = self
+            .state
             .dbus_conn
             .call_method(
                 Some(iface::NM),
                 settings_path,
                 Some(iface::SETTINGS_CONN),
                 dbus_method::UPDATE,
-                &(current,),
+                &(&*current,),
             )
             .await
         {
@@ -1540,87 +2248,132 @@ impl LinuxNetworkManager {
                 "Updated connection autoconnect"
             );
         }
+        Ok(())
     }
 
-    /// Evaluate whether AP hotspot should be restored after STA disconnection.
-    ///
-    /// Restores AP unconditionally as long as hardware supports it and no Wi-Fi
-    /// STA connection is active. This ensures the gateway always has a reachable
-    /// management channel when possible.
-    async fn evaluate_and_restore_ap(&self) {
-        let ap_mode = {
-            let cached = self.cached_ap_mode.read().await;
-            cached.unwrap_or(ApMode::Unavailable)
-        };
-
-        if matches!(ap_mode, ApMode::Unavailable) {
-            return;
+    /// Outside callers register one whole AP transition with the existing native owner and mutex.
+    async fn change_ap_services(
+        &self,
+        context: &RequestInput<()>,
+        action: ApAction,
+    ) -> NGResult<()> {
+        context.check().map_err(super::input_failure)?;
+        let original = context.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(NGError::ServiceUnavailable);
         }
-
-        if self.has_any_active_sta().await {
-            debug!("STA still connected — AP restore not needed");
-            return;
-        }
-
-        let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-        if let Ok(status) = mgr.status().await {
-            if status.ap_broadcasting() {
-                debug!("AP already broadcasting — no restore needed");
-                return;
-            }
-        }
-
-        info!("No active STA connection — restoring AP hotspot");
-
-        if let Ok(caps) = self.detect_capabilities().await {
-            if let Err(e) = self.sync_ap_config_with_mode(&caps).await {
-                warn!(error = %e, "Failed to sync AP config before restore");
-            }
-        }
-
-        if let Err(e) = mgr.start_all().await {
-            tracing::error!(error = %e, "CRITICAL: Failed to restore AP after WiFi disconnect");
-        } else {
-            info!("AP hotspot restored as fallback management channel");
-        }
+        let manager = self.clone();
+        let input = Shared::try_new(&original, || context.context().map(|()| (manager, action)))
+            .map_err(super::input_failure)?;
+        let completed = super::native_input(input, |input| {
+            let context = input.context();
+            let manager = &input.0;
+            let _operation = manager
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            runtime.block_on(async {
+                let mut mgr = ApServiceManager::receive(
+                    &context,
+                    &manager.state.dbus_conn,
+                    &manager.state.services,
+                )?;
+                let result = match input.1 {
+                    ApAction::Start => mgr.start_all().await,
+                    ApAction::Stop => mgr.stop_all().await,
+                };
+                if let Err(primary) = result {
+                    mgr.rollback().await?;
+                    return Err(primary);
+                }
+                mgr.commit().await
+            })
+        })
+        .await?;
+        drop(completed);
+        Ok(())
     }
 
-    /// Check if any Wi-Fi STA connection is currently active across all wireless devices.
-    async fn has_any_active_sta(&self) -> bool {
-        let nm = match self.nm_proxy().await {
-            Ok(nm) => nm,
-            Err(_) => return false,
-        };
+    /// AP fallback observes real STA/service state and all file/service work in one accepted owner.
+    async fn evaluate_and_restore_ap(&self, context: &RequestInput<()>) -> NGResult<()> {
+        context.check().map_err(super::input_failure)?;
+        let original = context.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(NGError::ServiceUnavailable);
+        }
+        let manager = self.clone();
+        let input = Shared::try_new(&original, || context.context().map(|()| manager))
+            .map_err(super::input_failure)?;
+        let completed = super::native_input(input, |input| {
+            let context = input.context();
+            let _operation = input
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            runtime.block_on(async {
+                let cached = *input.state.cached_ap_mode.read().await;
+                if cached == Some(ApMode::Unavailable) || input.has_any_active_sta().await? {
+                    return Ok(());
+                }
+                let mut mgr = ApServiceManager::receive(
+                    &context,
+                    &input.state.dbus_conn,
+                    &input.state.services,
+                )?;
+                if mgr.status().await?.ap_broadcasting() {
+                    return Ok(());
+                }
+                let caps = input.read_capabilities(&context).await?;
+                if !caps.can_manage_ap {
+                    return Ok(());
+                }
+                input.synchronize_ap_files(&context, &caps).await?;
+                if let Err(primary) = mgr.start_all().await {
+                    mgr.rollback().await?;
+                    return Err(primary);
+                }
+                mgr.commit().await
+            })
+        })
+        .await?;
+        drop(completed);
+        Ok(())
+    }
 
-        let devices = nm.get_devices().await.unwrap_or_default();
-        for dev_path in &devices {
-            let dev_path_ref = match ObjectPath::try_from(dev_path.as_str()) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let dev_props = self
-                .get_all_properties(&dev_path_ref, iface::DEVICE)
-                .await
-                .unwrap_or_default();
-
-            if prop_u32(&dev_props, prop::DEVICE_TYPE) != Some(device_type::WIFI) {
+    /// An unknown NM observation cannot authorize exclusive AP takeover of a possible STA link.
+    async fn has_any_active_sta(&self) -> NGResult<bool> {
+        let nm = self.nm_proxy().await?;
+        let devices = nm
+            .get_devices()
+            .await
+            .map_err(|_| NGError::ServiceUnavailable)?;
+        for path in &devices {
+            let path =
+                ObjectPath::try_from(path.as_str()).map_err(|_| NGError::ServiceUnavailable)?;
+            let props = self.get_all_properties(&path, iface::DEVICE).await?;
+            let kind = prop_u32(&props, prop::DEVICE_TYPE).ok_or(NGError::ServiceUnavailable)?;
+            if kind != device_type::WIFI {
                 continue;
             }
-
-            let state = prop_u32(&dev_props, prop::STATE).unwrap_or(0);
+            let state = prop_u32(&props, prop::STATE).ok_or(NGError::ServiceUnavailable)?;
             if state == device_state::ACTIVATED {
-                let wifi_props = self
-                    .get_all_properties(&dev_path_ref, iface::DEVICE_WIRELESS)
-                    .await
-                    .unwrap_or_default();
-                let mode = prop_u32(&wifi_props, prop::MODE).unwrap_or(0);
-                // NM_802_11_MODE_INFRA = 2 (STA mode)
+                let wifi = self
+                    .get_all_properties(&path, iface::DEVICE_WIRELESS)
+                    .await?;
+                let mode = prop_u32(&wifi, prop::MODE).ok_or(NGError::ServiceUnavailable)?;
+                // NetworkManager NM_802_11_MODE_INFRA = 2.
                 if mode == 2 {
-                    return true;
+                    return Ok(true);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// Collect UUIDs of all currently active NM connections.
@@ -1667,8 +2420,10 @@ impl LinuxNetworkManager {
     async fn get_connection_settings(
         &self,
         conn_path: &ObjectPath<'_>,
-    ) -> Option<HashMap<String, HashMap<String, OwnedValue>>> {
-        self.dbus_conn
+    ) -> NGResult<Option<SettingsReply>> {
+        let reply = match self
+            .state
+            .dbus_conn
             .call_method(
                 Some(iface::NM),
                 conn_path.as_str(),
@@ -1677,13 +2432,11 @@ impl LinuxNetworkManager {
                 &(),
             )
             .await
-            .ok()
-            .and_then(|reply| {
-                reply
-                    .body()
-                    .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
-                    .ok()
-            })
+        {
+            Ok(reply) => reply,
+            Err(_) => return Ok(None),
+        };
+        SettingsReply::receive(&self.state.original, &reply.body())
     }
 
     /// Find the active connection path for a given UUID.
@@ -1722,379 +2475,185 @@ impl LinuxNetworkManager {
         None
     }
 
-    /// Ensure `ap-env` and `hostapd.conf` reflect the runtime-detected AP mode
-    /// and that the hostapd channel is actually usable (non-DFS, non-disabled).
-    ///
-    /// Handles three classes of drift:
-    /// 1. **Mode mismatch** — install-time probe vs runtime probe gave different
-    ///    AP mode results (Concurrent vs Exclusive).
-    /// 2. **Channel unusable** — configured channel is DFS/RADAR or disabled in
-    ///    the current regulatory domain (e.g. channel 36 in CN).
-    /// 3. **Band mismatch** — `hw_mode` in hostapd.conf doesn't match the channel.
-    async fn sync_ap_config_with_mode(&self, caps: &NetworkCapabilities) -> NGResult<()> {
-        let env_path = format!("{}/{}", AP_CONFIG_DIR, AP_ENV_FILE);
-        let current_env = tokio::fs::read_to_string(&env_path)
-            .await
-            .unwrap_or_default();
-        let conf_path = format!("{}/{}", AP_CONFIG_DIR, HOSTAPD_CONF_FILE);
-        let current_conf = tokio::fs::read_to_string(&conf_path)
-            .await
-            .unwrap_or_default();
-
-        // ── 1. Check AP mode (exclusive vs concurrent) ──
-        let file_exclusive = parse_env_value(&current_env, "AP_EXCLUSIVE")
-            .map(|s| s.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let runtime_exclusive = caps.ap_mode == ApMode::Exclusive;
-        let mode_changed = file_exclusive != runtime_exclusive;
-
-        // ── 2. Query kernel for AP-usable channels and validate current config ──
-        let file_channel: u32 = parse_conf_value(&current_conf, "channel")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let file_hw_mode = parse_conf_value(&current_conf, "hw_mode").unwrap_or("g".to_string());
-
-        // Get the phy name from the first wireless interface for channel query.
-        let phy_name = caps.wireless_interfaces.first().map(|w| w.phy.as_str());
-
-        let usable_channels = if let Some(phy) = phy_name {
-            crate::network::capability::detect_ap_usable_channels(phy).await
-        } else {
-            Vec::new()
-        };
-
-        let supported_bands: Vec<WifiBand> = caps
-            .wireless_interfaces
-            .iter()
-            .flat_map(|w| w.supported_bands.iter().cloned())
-            .collect();
-
-        // Check if the currently configured channel is usable.
-        let current_channel_usable =
-            file_channel > 0 && usable_channels.iter().any(|c| c.channel == file_channel);
-
-        // Resolve the effective channel: use current if usable, otherwise pick best.
-        let effective_channel = if current_channel_usable {
-            file_channel
-        } else if !usable_channels.is_empty() {
-            let best = ap_config::select_best_ap_channel(&usable_channels)
-                .unwrap_or(ap_config::default_channel_for_bands(&supported_bands));
-            if file_channel > 0 {
-                warn!(
-                    old_channel = file_channel,
-                    new_channel = best,
-                    "Configured AP channel is not usable (DFS/RADAR/disabled) — switching"
-                );
+    /// Already accepted AP callbacks reuse their original native slot and operation lock.
+    async fn synchronize_ap_files(
+        &self,
+        context: &RequestInput<()>,
+        caps: &NetworkCapabilities,
+    ) -> NGResult<()> {
+        let snapshot = ap_config::update::ApSynchronization::read(context, AP_CONFIG_DIR, caps)?;
+        let channels =
+            crate::network::capability::detect_ap_usable_channels(context, snapshot.phy()?).await?;
+        if let Some(prepared) = snapshot.prepare(&channels)? {
+            let applied = prepared.apply(context)?;
+            if let Err(primary) = prepared.check_input(context) {
+                return Err(applied.fail(primary));
             }
-            best
-        } else {
-            ap_config::default_channel_for_bands(&supported_bands)
-        };
-
-        let expected_hw_mode = ap_config::hw_mode_for_channel(effective_channel);
-        let band_changed =
-            file_hw_mode != expected_hw_mode || file_channel == 0 || !current_channel_usable;
-
-        if !mode_changed && !band_changed {
-            return Ok(());
+            applied.commit()?;
+            info!(mode=?caps.ap_mode,"AP configuration generation synchronized");
         }
-
-        // ── Rewrite files ──
-        let sta_iface = parse_env_value(&current_env, "STA_IFACE").unwrap_or("wlan0".to_string());
-        let (new_ap_iface, new_exclusive) = if runtime_exclusive {
-            (sta_iface.clone(), true)
-        } else if mode_changed {
-            (format!("{sta_iface}_ap"), false)
-        } else {
-            (
-                parse_env_value(&current_env, "AP_IFACE").unwrap_or(sta_iface.clone()),
-                file_exclusive,
-            )
-        };
-
-        if mode_changed {
-            warn!(
-                file_exclusive = file_exclusive,
-                runtime_exclusive = runtime_exclusive,
-                new_ap_iface = %new_ap_iface,
-                "AP config/runtime mode mismatch — rewriting"
-            );
-        }
-        if band_changed {
-            info!(
-                old_hw_mode = %file_hw_mode,
-                new_hw_mode = %expected_hw_mode,
-                channel = effective_channel,
-                "Synchronizing hostapd band configuration with channel"
-            );
-        }
-
-        // Rewrite ap-env.
-        if mode_changed {
-            let updated_env = current_env
-                .lines()
-                .map(|line| {
-                    if line.starts_with("AP_IFACE=") {
-                        format!("AP_IFACE=\"{new_ap_iface}\"")
-                    } else if line.starts_with("AP_EXCLUSIVE=") {
-                        format!("AP_EXCLUSIVE=\"{new_exclusive}\"")
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            tokio::fs::write(&env_path, &updated_env)
-                .await
-                .map_err(|e| NetworkError::ApError(format!("Failed to rewrite ap-env: {e}")))?;
-        }
-
-        // Rewrite hostapd.conf — fix interface, hw_mode, channel, and 802.11 flags.
-        let is_5ghz = ap_config::is_5ghz_channel(effective_channel);
-        let mut conf_lines: Vec<String> = current_conf
-            .lines()
-            .filter(|line| {
-                // Remove old 802.11 and wmm lines — they will be re-added below.
-                !line.starts_with("ieee80211n=")
-                    && !line.starts_with("ieee80211ac=")
-                    && !line.starts_with("wmm_enabled=")
-            })
-            .map(|line| {
-                if mode_changed && line.starts_with("interface=") {
-                    format!("interface={new_ap_iface}")
-                } else if line.starts_with("hw_mode=") {
-                    format!("hw_mode={expected_hw_mode}")
-                } else if line.starts_with("channel=") {
-                    format!("channel={effective_channel}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-
-        // Insert 802.11 capability lines after the channel= line.
-        if let Some(pos) = conf_lines.iter().position(|l| l.starts_with("channel=")) {
-            let cap_lines = if is_5ghz {
-                vec![
-                    "ieee80211n=1".to_string(),
-                    "ieee80211ac=1".to_string(),
-                    "wmm_enabled=1".to_string(),
-                ]
-            } else {
-                vec!["ieee80211n=1".to_string(), "wmm_enabled=0".to_string()]
-            };
-            for (i, line) in cap_lines.into_iter().enumerate() {
-                conf_lines.insert(pos + 1 + i, line);
-            }
-        }
-
-        tokio::fs::write(&conf_path, conf_lines.join("\n"))
-            .await
-            .map_err(|e| NetworkError::ApError(format!("Failed to rewrite hostapd.conf: {e}")))?;
-
-        // Update dnsmasq-ap.conf interface if mode changed.
-        if mode_changed {
-            let dnsmasq_path = format!("{}/{}", AP_CONFIG_DIR, ap_config::DNSMASQ_AP_CONF_FILE);
-            if let Ok(dnsmasq_content) = tokio::fs::read_to_string(&dnsmasq_path).await {
-                let updated_dnsmasq = dnsmasq_content
-                    .lines()
-                    .map(|line| {
-                        if line.starts_with("interface=") {
-                            format!("interface={new_ap_iface}")
-                        } else {
-                            line.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                tokio::fs::write(&dnsmasq_path, &updated_dnsmasq)
-                    .await
-                    .map_err(|e| {
-                        NetworkError::ApError(format!("Failed to rewrite dnsmasq-ap.conf: {e}"))
-                    })?;
-            }
-        }
-
-        info!(
-            ap_iface = %new_ap_iface,
-            exclusive = new_exclusive,
-            hw_mode = %expected_hw_mode,
-            channel = effective_channel,
-            "AP config files synchronized"
-        );
         Ok(())
     }
 }
 
 #[async_trait]
 impl PlatformNetworkManager for LinuxNetworkManager {
-    async fn list_interfaces(&self) -> NGResult<Vec<NetworkInterfaceSummary>> {
-        let nm = self.nm_proxy().await?;
-        let devices = nm
-            .get_devices()
-            .await
-            .map_err(|e| NetworkError::DBusError(format!("GetDevices failed: {e}")))?;
-
-        // Query all devices concurrently for maximum throughput.
-        let futures: Vec<_> = devices
-            .iter()
-            .map(|dev_path| self.build_interface_summary(dev_path))
-            .collect();
-
-        let results = futures::future::join_all(futures).await;
-
-        let mut interfaces = Vec::with_capacity(results.len());
-        for result in results {
-            match result {
-                Ok(Some(summary)) => interfaces.push(summary),
-                Ok(None) => {}
-                Err(e) => {
-                    warn!("Failed to read device: {e}");
-                }
-            }
-        }
-
-        // Sort: Ethernet first, then Wi-Fi, then others.
-        interfaces.sort_unstable_by_key(|i| match i.kind {
-            InterfaceKind::Ethernet => 0,
-            InterfaceKind::Wifi => 1,
-            InterfaceKind::Bridge => 2,
-            _ => 3,
-        });
-
-        Ok(interfaces)
+    async fn retire(&self, deadline: Instant) -> NGResult<()> {
+        self.state.dbus_conn.retire(deadline).await
     }
 
-    async fn get_interface(&self, name: &str) -> NGResult<NetworkInterfaceDetail> {
-        let nm = self.nm_proxy().await?;
-
-        // Resolve device path directly by interface name (O(1) via NM D-Bus).
-        let dev_path = nm
-            .get_device_by_ip_iface(name)
-            .await
-            .map_err(|_| NetworkError::InterfaceNotFound(name.to_string()))?;
-
-        let dev_path_ref = ObjectPath::try_from(dev_path.as_str())
-            .map_err(|e| NetworkError::DBusError(format!("Invalid device path: {e}")))?;
-
-        let summary = self
-            .build_interface_summary(&dev_path)
-            .await?
-            .ok_or(NetworkError::InterfaceNotFound(name.to_string()))?;
-
-        let dev_props = self
-            .get_all_properties(&dev_path_ref, iface::DEVICE)
-            .await?;
-
-        let mtu = prop_u32(&dev_props, prop::MTU);
-        let driver = prop_str(&dev_props, prop::DRIVER);
-        let firmware_version = prop_str(&dev_props, "FirmwareVersion").filter(|v| !v.is_empty());
-
-        // Read NM connection UUID from active connection if present.
-        let active_connection_path = prop_object_path(&dev_props, prop::ACTIVE_CONNECTION)
-            .filter(|p| !p.is_empty() && p != "/");
-
-        let nm_connection_uuid = if let Some(active_path) = active_connection_path {
-            let active_ref = ObjectPath::try_from(active_path.as_str()).ok();
-            if let Some(active_ref) = active_ref {
-                self.get_all_properties(&active_ref, iface::ACTIVE_CONN)
-                    .await
-                    .ok()
-                    .and_then(|props| prop_str(&props, prop::UUID))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let (rx_packets, tx_packets, rx_errors, tx_errors) = read_sysfs_counters(name).await;
-
-        Ok(NetworkInterfaceDetail {
-            summary,
-            nm_connection_uuid,
-            mtu,
-            driver,
-            firmware_version,
-            rx_packets,
-            tx_packets,
-            rx_errors,
-            tx_errors,
-        })
-    }
-
-    async fn detect_capabilities(&self) -> NGResult<NetworkCapabilities> {
-        let nm_version = match self.nm_proxy().await {
-            Ok(nm) => nm.version().await.ok(),
-            Err(_) => None,
-        };
-
-        let nm_available = nm_version.is_some();
-
-        // Discover wireless interfaces and their capabilities.
-        let mut wireless_interfaces: Vec<WirelessInterfaceCapability> = Vec::new();
-
-        if nm_available {
+    async fn list_interfaces(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<NetworkInterfaceSummary>>> {
+        receiving.check().map_err(super::input_failure)?;
+        let value: NGResult<_> = async {
             let nm = self.nm_proxy().await?;
-            let devices = nm.get_devices().await.unwrap_or_default();
-            for dev_path in &devices {
-                let dev_path_ref = match ObjectPath::try_from(dev_path.as_str()) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                let dev_props = self
-                    .get_all_properties(&dev_path_ref, iface::DEVICE)
-                    .await
-                    .unwrap_or_default();
+            let devices = nm
+                .get_devices()
+                .await
+                .map_err(|e| NetworkError::DBusError(format!("GetDevices failed: {e}")))?;
 
-                if prop_u32(&dev_props, prop::DEVICE_TYPE) != Some(device_type::WIFI) {
-                    continue;
-                }
+            // Query all devices concurrently for maximum throughput.
+            let futures: Vec<_> = devices
+                .iter()
+                .map(|dev_path| self.build_interface_summary(dev_path))
+                .collect();
 
-                let iface_name = prop_str(&dev_props, prop::INTERFACE).unwrap_or_default();
+            let results = futures::future::join_all(futures).await;
 
-                if let Some(phy) = resolve_phy_name(&iface_name).await {
-                    if let Some(cap) = detect_phy_capabilities(&iface_name, &phy).await {
-                        wireless_interfaces.push(cap);
+            let mut interfaces = Vec::with_capacity(results.len());
+            for result in results {
+                match result {
+                    Ok(Some(summary)) => interfaces.push(summary),
+                    Ok(None) => {}
+                    Err(error @ NGError::WebError(_)) => return Err(error),
+                    Err(e) => {
+                        warn!("Failed to read device: {e}");
                     }
                 }
             }
+
+            // Sort: Ethernet first, then Wi-Fi, then others.
+            interfaces.sort_unstable_by_key(|i| match i.kind {
+                InterfaceKind::Ethernet => 0,
+                InterfaceKind::Wifi => 1,
+                InterfaceKind::Bridge => 2,
+                _ => 3,
+            });
+
+            Ok(interfaces)
         }
+        .await;
+        let value = value?;
+        Ok(receiving.map(|()| value))
+    }
 
-        let has_wifi = !wireless_interfaces.is_empty();
-        let sta_ap = aggregate_sta_ap_capability(&wireless_interfaces);
-        let ap_mode = determine_ap_mode(&wireless_interfaces, sta_ap);
-        let can_manage_ap = !matches!(ap_mode, ApMode::Unavailable);
+    async fn get_interface(
+        &self,
+        name: &str,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkInterfaceDetail>> {
+        receiving.check().map_err(super::input_failure)?;
+        let value: NGResult<_> = async {
+            let nm = self.nm_proxy().await?;
 
-        // Cache ap_mode locally so `ap_status` can avoid re-running detect_capabilities.
-        *self.cached_ap_mode.write().await = Some(ap_mode);
+            // Resolve device path directly by interface name (O(1) via NM D-Bus).
+            let dev_path = nm
+                .get_device_by_ip_iface(name)
+                .await
+                .map_err(|_| NetworkError::InterfaceNotFound(name.to_string()))?;
 
-        Ok(NetworkCapabilities {
-            platform: if nm_available {
-                PlatformSupport::Full
+            let dev_path_ref = ObjectPath::try_from(dev_path.as_str())
+                .map_err(|e| NetworkError::DBusError(format!("Invalid device path: {e}")))?;
+
+            let summary = self
+                .build_interface_summary(&dev_path)
+                .await?
+                .ok_or(NetworkError::InterfaceNotFound(name.to_string()))?;
+
+            let dev_props = self
+                .get_all_properties(&dev_path_ref, iface::DEVICE)
+                .await?;
+
+            let mtu = prop_u32(&dev_props, prop::MTU);
+            let driver = prop_str(&dev_props, prop::DRIVER);
+            let firmware_version =
+                prop_str(&dev_props, "FirmwareVersion").filter(|v| !v.is_empty());
+
+            // Read NM connection UUID from active connection if present.
+            let active_connection_path = prop_object_path(&dev_props, prop::ACTIVE_CONNECTION)
+                .filter(|p| !p.is_empty() && p != "/");
+
+            let nm_connection_uuid = if let Some(active_path) = active_connection_path {
+                let active_ref = ObjectPath::try_from(active_path.as_str()).ok();
+                if let Some(active_ref) = active_ref {
+                    self.get_all_properties(&active_ref, iface::ACTIVE_CONN)
+                        .await
+                        .ok()
+                        .and_then(|props| prop_str(&props, prop::UUID))
+                } else {
+                    None
+                }
             } else {
-                PlatformSupport::Unavailable
-            },
-            os: "linux".to_string(),
-            arch: env::consts::ARCH.to_string(),
-            network_manager_available: nm_available,
-            network_manager_version: nm_version,
-            can_configure_interfaces: nm_available,
-            can_scan_wifi: nm_available && has_wifi,
-            can_connect_wifi: nm_available && has_wifi,
-            can_manage_ap,
-            ap_mode,
-            sta_ap_capability: sta_ap,
-            wireless_interfaces,
+                None
+            };
+
+            let (rx_packets, tx_packets, rx_errors, tx_errors) = read_sysfs_counters(name).await;
+
+            Ok(NetworkInterfaceDetail {
+                summary,
+                nm_connection_uuid,
+                mtu,
+                driver,
+                firmware_version,
+                rx_packets,
+                tx_packets,
+                rx_errors,
+                tx_errors,
+            })
+        }
+        .await;
+        let value = value?;
+        Ok(receiving.map(|()| value))
+    }
+
+    async fn detect_capabilities(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkCapabilities>> {
+        receiving.check().map_err(super::input_failure)?;
+        let original = receiving.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(super::input_failure(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        }
+        let manager = self.clone();
+        let request = Shared::try_new(&original, move || receiving.map(|()| manager))
+            .map_err(super::input_failure)?;
+        super::native_input(request, |request| {
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let context = request.context();
+            let _operation = request
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            let caps = runtime.block_on(request.read_capabilities(&context))?;
+            Ok(caps.into_parts().value)
         })
+        .await
     }
 
     async fn configure_interface(
         &self,
         name: &str,
-        config: &ConfigureInterfaceRequest,
+        ip_config: &IpConfig,
+        context: &RequestInput<()>,
     ) -> NGResult<()> {
-        info!(interface = name, method = ?config.ip_config.method(), "Configuring interface");
+        info!(interface = name, method = ?ip_config.method(), "Configuring interface");
 
         let nm = self.nm_proxy().await?;
 
@@ -2112,14 +2671,14 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         let device_type = prop_u32(&dev_props, prop::DEVICE_TYPE).unwrap_or(0);
         let is_wifi = device_type == device_type::WIFI;
 
-        let ip_strings = IpConfigStrings::from_config(&config.ip_config);
+        let ip_strings = Ipv4Input::receive(context, ip_config).map_err(super::input_failure)?;
 
         // ── Path A: update an existing connection profile ──
         //
         // For WiFi this is the *only* valid path — a bare WiFi connection without
         // SSID/security is invalid.  For wired interfaces this is the preferred
         // path when a profile already exists.
-        if let Some(settings_path) = self.find_connection_for_interface(name).await {
+        if let Some(settings_path) = self.find_connection_for_interface(name).await? {
             debug!(interface = name, path = %settings_path, "Updating existing NM connection");
 
             let settings_ref = ObjectPath::try_from(settings_path.as_str())
@@ -2128,22 +2687,29 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             // NM Update() replaces ALL settings — GetSettings first, merge our
             // ipv4 changes, then Update.  This preserves WiFi-specific sections
             // (802-11-wireless, 802-11-wireless-security) intact.
-            let mut current = self.get_connection_settings(&settings_ref).await.ok_or(
+            let current = self.get_connection_settings(&settings_ref).await?.ok_or(
                 NetworkError::ConfigError(format!(
                     "Failed to read existing connection settings for {name}"
                 )),
             )?;
 
-            let ipv4_owned = build_ipv4_settings_owned(&config.ip_config, &ip_strings);
-            current.insert(conn::IPV4.to_string(), ipv4_owned);
+            let ipv4_owned = build_ipv4_settings_owned(ip_config, &ip_strings)?;
+            let current = current
+                .modify(|values| {
+                    context.reserve(conn::IPV4.len())?;
+                    values.insert(conn::IPV4.to_string(), ipv4_owned);
+                    Ok(())
+                })
+                .map_err(super::input_failure)?;
 
-            self.dbus_conn
+            self.state
+                .dbus_conn
                 .call_method(
                     Some(iface::NM),
                     settings_path.as_str(),
                     Some(iface::SETTINGS_CONN),
                     dbus_method::UPDATE,
-                    &(current,),
+                    &(&*current,),
                 )
                 .await
                 .map_err(|e| {
@@ -2182,21 +2748,22 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         }
 
         // ── Path C: wired first-time configuration — create new profile ──
-        let conn_id = format!("{name}-config");
-        let mut conn_settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+        let conn_id = Ipv4Input::text(context, format_args!("{name}-config"))
+            .map_err(super::input_failure)?;
+        let mut conn_settings: HashMap<&str, HashMap<&str, Variant<'_>>> = HashMap::new();
 
-        let mut connection: HashMap<&str, Value<'_>> = HashMap::new();
-        connection.insert(conn::ID, Value::from(conn_id.as_str()));
-        connection.insert(conn::TYPE, Value::from(conn::ETHERNET));
-        connection.insert(conn::INTERFACE_NAME, Value::from(name));
-        connection.insert(conn::AUTOCONNECT, Value::from(true));
+        let mut connection: HashMap<&str, Variant<'_>> = HashMap::new();
+        connection.insert(conn::ID, Variant::from(conn_id.as_str()));
+        connection.insert(conn::TYPE, Variant::from(conn::ETHERNET));
+        connection.insert(conn::INTERFACE_NAME, Variant::from(name));
+        connection.insert(conn::AUTOCONNECT, Variant::from(true));
         conn_settings.insert(conn::CONNECTION, connection);
 
-        let ipv4 = build_nm_ipv4_settings(&config.ip_config, &ip_strings);
+        let ipv4 = build_nm_ipv4_settings(ip_config, &ip_strings)?;
         conn_settings.insert(conn::IPV4, ipv4);
 
-        let mut ipv6: HashMap<&str, Value<'_>> = HashMap::new();
-        ipv6.insert(conn::METHOD, Value::from(method::AUTO));
+        let mut ipv6: HashMap<&str, Variant<'_>> = HashMap::new();
+        ipv6.insert(conn::METHOD, Variant::from(method::AUTO));
         conn_settings.insert(conn::IPV6, ipv6);
 
         let device_path_ref = ObjectPath::try_from(device_path.as_str())
@@ -2240,7 +2807,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             return Ok(Vec::new());
         }
 
-        let scan_options: HashMap<&str, Value<'_>> = HashMap::new();
+        let scan_options: HashMap<&str, Variant<'_>> = HashMap::new();
         let wireless_iface = iface::DEVICE_WIRELESS;
 
         let proxy = self.props_proxy(&dev_path_ref).await?;
@@ -2389,24 +2956,37 @@ impl PlatformNetworkManager for LinuxNetworkManager {
 
     async fn wifi_connect_preflight(
         &self,
-        request: &WifiConnectRequest,
-    ) -> NGResult<WifiConnectPreflight> {
-        let caps = self.detect_capabilities().await?;
-        let ap_status = self.ap_status().await.unwrap_or(ApStatus {
-            active: false,
-            interface_name: None,
-            ssid: None,
-            band: None,
-            channel: None,
-            frequency: None,
-            security: None,
-            connected_clients: None,
-            ip_address: None,
-            prefix_length: None,
-            ap_mode: caps.ap_mode,
-            sta_will_disconnect: false,
-            sta_restore_failed: false,
-        });
+        request: &RequestInput<WifiConnectRequest>,
+    ) -> NGResult<RequestInput<WifiConnectPreflight>> {
+        let caps = self.detect_capabilities(request.context()).await?;
+        let ap_status = match self.ap_status(&request.context()).await {
+            Ok(status) => status,
+            Err(
+                error @ (NGError::WebError(_)
+                | NGError::DataAdmission
+                | NGError::ApFile(_)
+                | NGError::ApChange(_)
+                | NGError::ApService(_)
+                | NGError::ApServiceFault(_)
+                | NGError::NetworkProbe(_)
+                | NGError::ServiceUnavailable),
+            ) => return Err(error),
+            Err(_) => ApStatus {
+                active: false,
+                interface_name: None,
+                ssid: None,
+                band: None,
+                channel: None,
+                frequency: None,
+                security: None,
+                connected_clients: None,
+                ip_address: None,
+                prefix_length: None,
+                ap_mode: caps.ap_mode,
+                sta_will_disconnect: false,
+                sta_restore_failed: false,
+            },
+        };
 
         let ap_running = ap_status.active;
         let is_exclusive = caps.ap_mode == ApMode::Exclusive;
@@ -2423,46 +3003,69 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             false
         };
 
-        let mut warnings = Vec::new();
-
-        if ap_will_stop {
-            if ap_can_restore {
-                warnings.push(
-                    "AP hotspot will briefly stop during the switch. \
-                     It will be automatically restored on a virtual interface after \
-                     Wi-Fi connection succeeds."
-                        .to_string(),
-                );
-            } else {
-                warnings.push(
-                    "AP hotspot will be stopped to free the wireless interface. \
-                     You will lose your current connection to the gateway. \
-                     After connecting, access the gateway via the new Wi-Fi \
-                     network's IP address."
-                        .to_string(),
-                );
-            }
-        }
-
-        Ok(WifiConnectPreflight {
-            ssid: request.ssid.clone(),
+        let warnings: &[&str] = match (ap_will_stop, ap_can_restore) {
+            (true, true) => &["AP hotspot will briefly stop during the switch. \
+                 It will be automatically restored on a virtual interface after \
+                 Wi-Fi connection succeeds."],
+            (true, false) => &[
+                "AP hotspot will be stopped to free the wireless interface. \
+                 You will lose your current connection to the gateway. \
+                 After connecting, access the gateway via the new Wi-Fi \
+                 network's IP address.",
+            ],
+            (false, _) => &[],
+        };
+        WifiConnectPreflight::receive(
+            request,
             ap_will_stop,
             connection_will_be_lost,
             ap_can_restore,
             warnings,
-        })
+        )
+        .map_err(super::input_failure)
     }
 
-    async fn connect_wifi(&self, request: &WifiConnectRequest) -> NGResult<WifiStaStatus> {
+    async fn connect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiConnectRequest>>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
         info!(ssid = %request.ssid, "Connecting to Wi-Fi network");
 
+        let ssid_bytes = request
+            .derive(|| {
+                let count = request.ssid.len();
+                let credit = request
+                    .origin()
+                    .allocation_budget()
+                    .reserve(count)
+                    .ok_or(std::io::ErrorKind::OutOfMemory)?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(count)
+                    .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+                if bytes.capacity() != count {
+                    return Err(std::io::ErrorKind::OutOfMemory.into());
+                }
+                bytes.extend_from_slice(request.ssid.as_bytes());
+                Ok((bytes, credit))
+            })
+            .map_err(super::input_failure)?;
+
+        let default_ip_config = IpConfig::Dhcp {
+            dns: None,
+            search_domains: None,
+        };
+        let effective_ip_config = request.ip_config.as_ref().unwrap_or(&default_ip_config);
+        let context = request.context();
+        let ip_strings =
+            Ipv4Input::receive(&context, effective_ip_config).map_err(super::input_failure)?;
+        let ipv4 = build_nm_ipv4_settings(effective_ip_config, &ip_strings)?;
+
         // ─── Orchestrate AP stop if needed (exclusive mode) ───
-        let preflight = self.wifi_connect_preflight(request).await?;
+        let preflight = self.wifi_connect_preflight(&request).await?;
         if preflight.ap_will_stop {
             info!("AP is running in exclusive mode — stopping AP before STA connect");
-            let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-            mgr.stop_all().await?;
-            sleep(Duration::from_millis(500)).await;
+            self.change_ap_services(&context, ApAction::Stop).await?;
         }
 
         let dev_path = self
@@ -2479,49 +3082,39 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         let nm = self.nm_proxy().await?;
 
         // Build NM connection settings for 802-11-wireless.
-        let mut conn_settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+        let mut conn_settings: HashMap<&str, HashMap<&str, Variant<'_>>> = HashMap::new();
 
-        let mut connection: HashMap<&str, Value<'_>> = HashMap::new();
-        connection.insert(conn::ID, Value::from(request.ssid.as_str()));
-        connection.insert(conn::TYPE, Value::from(conn::WIFI));
-        connection.insert(conn::AUTOCONNECT, Value::from(true));
+        let mut connection: HashMap<&str, Variant<'_>> = HashMap::new();
+        connection.insert(conn::ID, Variant::from(request.ssid.as_str()));
+        connection.insert(conn::TYPE, Variant::from(conn::WIFI));
+        connection.insert(conn::AUTOCONNECT, Variant::from(true));
         conn_settings.insert(conn::CONNECTION, connection);
 
-        let mut wireless: HashMap<&str, Value<'_>> = HashMap::new();
-        let ssid_bytes: Vec<u8> = request.ssid.as_bytes().to_vec();
-        wireless.insert(conn::WIFI_SSID, Value::from(ssid_bytes));
-        wireless.insert(conn::WIFI_MODE, Value::from(wifi_mode::INFRASTRUCTURE));
+        let mut wireless: HashMap<&str, Variant<'_>> = HashMap::new();
+        let ssid_bytes = ssid_bytes.into_parts().value;
+        wireless.insert(conn::WIFI_SSID, Variant::from(ssid_bytes));
+        wireless.insert(conn::WIFI_MODE, Variant::from(wifi_mode::INFRASTRUCTURE));
         if request.hidden.unwrap_or(false) {
-            wireless.insert(conn::WIFI_HIDDEN, Value::from(true));
+            wireless.insert(conn::WIFI_HIDDEN, Variant::from(true));
         }
         if let Some(bssid) = &request.bssid {
-            wireless.insert(conn::WIFI_BSSID, Value::from(bssid.as_str()));
+            wireless.insert(conn::WIFI_BSSID, Variant::from(bssid.as_str()));
         }
         conn_settings.insert(conn::WIFI, wireless);
 
         if let Some(password) = &request.password {
             if !password.is_empty() {
-                let mut security: HashMap<&str, Value<'_>> = HashMap::new();
-                security.insert(conn::KEY_MGMT, Value::from(key_mgmt::WPA_PSK));
-                security.insert(conn::PSK, Value::from(password.as_str()));
+                let mut security: HashMap<&str, Variant<'_>> = HashMap::new();
+                security.insert(conn::KEY_MGMT, Variant::from(key_mgmt::WPA_PSK));
+                security.insert(conn::PSK, Variant::from(password.as_str()));
                 conn_settings.insert(conn::WIFI_SECURITY, security);
             }
         }
 
-        let effective_ip_config = request
-            .ip_config
-            .as_ref()
-            .cloned()
-            .unwrap_or(IpConfig::Dhcp {
-                dns: None,
-                search_domains: None,
-            });
-        let ip_strings = IpConfigStrings::from_config(&effective_ip_config);
-        let ipv4 = build_nm_ipv4_settings(&effective_ip_config, &ip_strings);
         conn_settings.insert(conn::IPV4, ipv4);
 
-        let mut ipv6: HashMap<&str, Value<'_>> = HashMap::new();
-        ipv6.insert(conn::METHOD, Value::from(method::AUTO));
+        let mut ipv6: HashMap<&str, Variant<'_>> = HashMap::new();
+        ipv6.insert(conn::METHOD, Variant::from(method::AUTO));
         conn_settings.insert(conn::IPV6, ipv6);
 
         let root_path = ObjectPath::try_from("/")
@@ -2608,8 +3201,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
 
             if preflight.ap_will_stop {
                 warn!("STA connection failed after AP was stopped — restarting AP as fallback");
-                let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-                if let Err(ap_err) = mgr.start_all().await {
+                if let Err(ap_err) = self.change_ap_services(&context, ApAction::Start).await {
                     warn!(error = %ap_err, "Failed to restart AP fallback after STA failure");
                 } else {
                     info!("AP restarted as fallback — gateway is reachable via AP hotspot");
@@ -2624,9 +3216,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             if preflight.ap_can_restore {
                 // Hardware supports concurrent STA+AP (e.g. Realtek via virtual interface).
                 info!("STA connected — restoring AP on virtual interface");
-                if let Err(e) = self.try_restore_ap_concurrent().await {
-                    warn!(error = %e, "Failed to restore AP in concurrent mode after STA connect");
-                }
+                self.try_restore_ap_concurrent(&request.context()).await?;
             } else {
                 // True exclusive mode — AP stays off, STA is now the management channel.
                 info!(
@@ -2636,11 +3226,14 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             }
         }
 
-        self.wifi_sta_status(request.interface_name.as_deref())
+        self.wifi_sta_status(request.interface_name.as_deref(), request.context())
             .await
     }
 
-    async fn disconnect_wifi(&self, request: &WifiDisconnectRequest) -> NGResult<()> {
+    async fn disconnect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiDisconnectRequest>>,
+    ) -> NGResult<()> {
         info!("Disconnecting Wi-Fi STA");
 
         self.disconnect_wifi_inner(
@@ -2651,119 +3244,119 @@ impl PlatformNetworkManager for LinuxNetworkManager {
 
         // Evaluate AP restore only for user-initiated disconnects (via API).
         // Internal callers (e.g. start_ap) manage AP lifecycle themselves.
-        self.evaluate_and_restore_ap().await;
+        self.evaluate_and_restore_ap(&request.context()).await?;
 
         Ok(())
     }
 
-    async fn list_saved_wifi_connections(&self) -> NGResult<Vec<SavedWifiConnection>> {
-        let conn_paths: Vec<OwnedObjectPath> = self
-            .dbus_conn
-            .call_method(
-                Some(iface::NM),
-                settings_path::ROOT,
-                Some(iface::SETTINGS),
-                dbus_method::LIST_CONNECTIONS,
-                &(),
-            )
-            .await
-            .map_err(|e| NetworkError::DBusError(format!("ListConnections failed: {e}")))?
-            .body()
-            .deserialize::<Vec<OwnedObjectPath>>()
-            .map_err(|e| NetworkError::DBusError(format!("ListConnections parse failed: {e}")))?;
-
-        // Collect active connection UUIDs for is_active determination.
-        let active_uuids = self.collect_active_connection_uuids().await;
-
-        let mut saved: Vec<SavedWifiConnection> = Vec::new();
-
-        for conn_path in &conn_paths {
-            let conn_path_ref = match ObjectPath::try_from(conn_path.as_str()) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            let settings = match self.get_connection_settings(&conn_path_ref).await {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let conn_section = match settings.get(conn::CONNECTION) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let conn_type = settings_str(conn_section, conn::TYPE);
-            if conn_type.as_deref() != Some(conn::WIFI) {
-                continue;
+    async fn list_saved_wifi_connections(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<SavedWifiConnection>>> {
+        receiving.check().map_err(super::input_failure)?;
+        let value: NGResult<_> = async {
+            if !self
+                .state
+                .original
+                .is_same_domain(receiving.origin().allocation_budget())
+            {
+                return Err(super::input_failure(
+                    std::io::ErrorKind::InvalidInput.into(),
+                ));
             }
+            let conn_paths: Vec<OwnedObjectPath> = self
+                .state
+                .dbus_conn
+                .call_method(
+                    Some(iface::NM),
+                    settings_path::ROOT,
+                    Some(iface::SETTINGS),
+                    dbus_method::LIST_CONNECTIONS,
+                    &(),
+                )
+                .await
+                .map_err(|e| NetworkError::DBusError(format!("ListConnections failed: {e}")))?
+                .body()
+                .deserialize::<Vec<OwnedObjectPath>>()
+                .map_err(|e| {
+                    NetworkError::DBusError(format!("ListConnections parse failed: {e}"))
+                })?;
 
-            let uuid = match settings_str(conn_section, conn::UUID) {
-                Some(u) => u,
-                None => continue,
-            };
-
-            let ssid = settings
-                .get(conn::WIFI)
-                .and_then(|wifi_s| {
-                    wifi_s.get(conn::WIFI_SSID).and_then(|v| {
-                        v.downcast_ref::<&zbus::zvariant::Array>().ok().map(|arr| {
-                            let bytes: Vec<u8> = arr
-                                .iter()
-                                .filter_map(|i| i.downcast_ref::<u8>().ok())
-                                .collect();
-                            String::from_utf8_lossy(&bytes).to_string()
-                        })
+            let active_uuids = self.collect_active_connection_uuids().await;
+            let mut saved = SavedConnections::new(&self.state.original);
+            for conn_path in &conn_paths {
+                let conn_ref = match ObjectPath::try_from(conn_path.as_str()) {
+                    Ok(path) => path,
+                    Err(_) => continue,
+                };
+                let Some(settings) = self.get_connection_settings(&conn_ref).await? else {
+                    continue;
+                };
+                let Some(connection) = settings.get(conn::CONNECTION) else {
+                    continue;
+                };
+                if settings_text(connection, conn::TYPE) != Some(conn::WIFI) {
+                    continue;
+                }
+                let Some(uuid) = settings_text(connection, conn::UUID) else {
+                    continue;
+                };
+                let Some(ssid_array) = settings
+                    .get(conn::WIFI)
+                    .and_then(|section| section.get(conn::WIFI_SSID))
+                    .and_then(|value| value.downcast_ref::<&zbus::Array>().ok())
+                else {
+                    continue;
+                };
+                if !ssid_array
+                    .iter()
+                    .any(|value| value.downcast_ref::<u8>().is_ok())
+                {
+                    continue;
+                }
+                saved.reserve_row().map_err(super::input_failure)?;
+                let uuid = saved.text(uuid).map_err(super::input_failure)?;
+                let ssid = saved
+                    .native_ssid(ssid_array)
+                    .map_err(super::input_failure)?;
+                let autoconnect = settings_bool(connection, conn::AUTOCONNECT).unwrap_or(true);
+                let timestamp = settings_u64(connection, conn::TIMESTAMP);
+                let security = settings
+                    .get(conn::WIFI_SECURITY)
+                    .and_then(|section| settings_text(section, conn::KEY_MGMT))
+                    .map(|value| match value {
+                        "wpa-psk" => WifiSecurity::Wpa2Psk,
+                        "sae" => WifiSecurity::Wpa3Sae,
+                        "wpa-eap" | "wpa-eap-suite-b-192" => WifiSecurity::Wpa2Enterprise,
+                        "ieee8021x" => WifiSecurity::WpaEnterprise,
+                        "none" => WifiSecurity::Open,
+                        _ => WifiSecurity::Unknown,
                     })
-                })
-                .unwrap_or_default();
-
-            if ssid.is_empty() {
-                continue;
-            }
-
-            let autoconnect = settings_bool(conn_section, conn::AUTOCONNECT).unwrap_or(true);
-            let timestamp = settings_u64(conn_section, conn::TIMESTAMP);
-
-            let security = settings
-                .get(conn::WIFI_SECURITY)
-                .and_then(|sec_s| settings_str(sec_s, conn::KEY_MGMT))
-                .map(|km| match km.as_str() {
-                    "wpa-psk" => WifiSecurity::Wpa2Psk,
-                    "sae" => WifiSecurity::Wpa3Sae,
-                    "wpa-eap" | "wpa-eap-suite-b-192" => WifiSecurity::Wpa2Enterprise,
-                    "ieee8021x" => WifiSecurity::WpaEnterprise,
-                    "none" => WifiSecurity::Open,
-                    _ => WifiSecurity::Unknown,
-                })
-                .unwrap_or(WifiSecurity::Open);
-
-            let ip_config = settings
-                .get(conn::IPV4)
-                .and_then(|ipv4_s| settings_str(ipv4_s, conn::METHOD))
-                .map(|m| match m.as_str() {
-                    method::MANUAL => {
-                        let (ip_address, prefix_length) = settings
-                            .get(conn::IPV4)
+                    .unwrap_or(WifiSecurity::Open);
+                let ipv4 = settings.get(conn::IPV4);
+                let method = ipv4.and_then(|section| settings_text(section, conn::METHOD));
+                let ip_config = match method {
+                    Some(method::MANUAL) => {
+                        let (ip_address, prefix_length) = ipv4
                             .and_then(parse_settings_address_data)
-                            .unwrap_or((
-                                "0.0.0.0"
-                                    .parse()
-                                    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                                24,
-                            ));
-                        let gateway = settings
-                            .get(conn::IPV4)
-                            .and_then(|ipv4_s| settings_str(ipv4_s, conn::GATEWAY))
-                            .and_then(|g| g.parse::<IpAddr>().ok());
-                        let dns = settings
-                            .get(conn::IPV4)
-                            .map(parse_settings_dns)
-                            .filter(|d| !d.is_empty());
-                        let search_domains = settings
-                            .get(conn::IPV4)
-                            .map(parse_settings_search_domains)
-                            .filter(|d| !d.is_empty());
+                            .unwrap_or((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 24));
+                        let gateway = ipv4
+                            .and_then(|section| settings_text(section, conn::GATEWAY))
+                            .and_then(|value| value.parse::<IpAddr>().ok());
+                        let dns = ipv4
+                            .and_then(|section| section.get(conn::DNS))
+                            .and_then(|value| value.downcast_ref::<&zbus::Array>().ok())
+                            .map(|values| saved.native_dns(values))
+                            .transpose()
+                            .map_err(super::input_failure)?
+                            .filter(|values| !values.is_empty());
+                        let search_domains = ipv4
+                            .and_then(|section| section.get(conn::DNS_SEARCH))
+                            .and_then(|value| value.downcast_ref::<&zbus::Array>().ok())
+                            .map(|values| saved.native_domains(values))
+                            .transpose()
+                            .map_err(super::input_failure)?
+                            .filter(|values| !values.is_empty());
                         IpConfig::Static {
                             config: StaticIpConfig {
                                 ip_address,
@@ -2774,44 +3367,40 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                             },
                         }
                     }
-                    method::DISABLED => IpConfig::Disabled,
+                    Some(method::DISABLED) => IpConfig::Disabled,
                     _ => IpConfig::Dhcp {
                         dns: None,
                         search_domains: None,
                     },
-                })
-                .unwrap_or(IpConfig::Dhcp {
-                    dns: None,
-                    search_domains: None,
-                });
-
-            let is_active = active_uuids.contains(&uuid);
-
-            saved.push(SavedWifiConnection {
-                uuid,
-                ssid,
-                is_active,
-                autoconnect,
-                security,
-                ip_config,
-                last_connected: timestamp,
-            });
+                };
+                let is_active = active_uuids.contains(&uuid);
+                saved
+                    .push(SavedWifiConnection {
+                        uuid,
+                        ssid,
+                        is_active,
+                        autoconnect,
+                        security,
+                        ip_config,
+                        last_connected: timestamp,
+                    })
+                    .map_err(super::input_failure)?;
+            }
+            saved.sort_linux();
+            saved
+                .finish(receiving.storage_credit())
+                .map_err(super::input_failure)
         }
-
-        // Sort: active first, then by last_connected descending.
-        saved.sort_by(|a, b| {
-            b.is_active
-                .cmp(&a.is_active)
-                .then(b.last_connected.cmp(&a.last_connected))
-        });
-
-        Ok(saved)
+        .await;
+        let value = value?;
+        Ok(receiving.map(|()| value))
     }
 
-    async fn forget_wifi(&self, request: &ForgetWifiRequest) -> NGResult<()> {
+    async fn forget_wifi(&self, request: Shared<RequestInput<ForgetWifiRequest>>) -> NGResult<()> {
         info!(uuid = %request.uuid, "Forgetting saved Wi-Fi connection");
 
         let conn_paths: Vec<OwnedObjectPath> = self
+            .state
             .dbus_conn
             .call_method(
                 Some(iface::NM),
@@ -2835,7 +3424,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 Err(_) => continue,
             };
 
-            let settings = match self.get_connection_settings(&conn_path_ref).await {
+            let settings = match self.get_connection_settings(&conn_path_ref).await? {
                 Some(s) => s,
                 None => continue,
             };
@@ -2854,7 +3443,21 @@ impl PlatformNetworkManager for LinuxNetworkManager {
 
             if uuid.as_deref() == Some(&request.uuid) {
                 target_path = Some(conn_path.to_string());
-                target_ssid = settings_str(conn_section, conn::ID).unwrap_or(request.uuid.clone());
+                let ssid = settings_text(conn_section, conn::ID).unwrap_or(&request.uuid);
+                target_ssid = request
+                    .derive(|| {
+                        let mut credit =
+                            ByteLease::new(request.origin().allocation_budget().clone());
+                        let copy = settings_data::text(&mut credit, ssid)?;
+                        // Preserve capacity for the same field while native error Display builds its receiving String.
+                        if !credit.grow(ssid.len()) {
+                            return Err(std::io::ErrorKind::OutOfMemory.into());
+                        }
+                        Ok((copy, credit))
+                    })
+                    .map_err(super::input_failure)?
+                    .into_parts()
+                    .value;
                 break;
             }
         }
@@ -2878,7 +3481,9 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         }
 
         // Delete the connection profile.
-        self.dbus_conn
+        if let Err(error) = self
+            .state
+            .dbus_conn
             .call_method(
                 Some(iface::NM),
                 settings_path.as_str(),
@@ -2887,388 +3492,273 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 &(),
             )
             .await
-            .map_err(|e| NetworkError::WifiForgetFailed {
-                ssid: target_ssid.clone(),
-                reason: format!("Delete failed: {e}"),
-            })?;
+        {
+            return Err(NetworkError::WifiForgetFailed {
+                ssid: target_ssid,
+                reason: format!("Delete failed: {error}"),
+            }
+            .into());
+        }
 
         info!(ssid = %target_ssid, uuid = %request.uuid, "Wi-Fi connection profile deleted");
 
-        self.evaluate_and_restore_ap().await;
+        self.evaluate_and_restore_ap(&request.context()).await?;
 
         Ok(())
     }
 
-    async fn wifi_sta_status(&self, interface_name: Option<&str>) -> NGResult<WifiStaStatus> {
-        let dev_path = match self.find_wireless_device(interface_name).await {
-            Ok(p) => p,
-            Err(_) => {
-                return Ok(WifiStaStatus::default());
-            }
-        };
-
-        let dev_path_ref = ObjectPath::try_from(dev_path.as_str())
-            .map_err(|e| NetworkError::DBusError(format!("Invalid device path: {e}")))?;
-
-        let dev_props = self
-            .get_all_properties(&dev_path_ref, iface::DEVICE)
-            .await?;
-
-        let iface_name = prop_str(&dev_props, prop::INTERFACE);
-        let state = prop_u32(&dev_props, prop::STATE).unwrap_or(0);
-        let speed = prop_u32(&dev_props, prop::SPEED);
-
-        if state != device_state::ACTIVATED {
-            return Ok(WifiStaStatus {
-                interface_name: iface_name,
-                speed_mbps: speed,
-                ..Default::default()
-            });
-        }
-
-        // Read active AP properties.
-        let wifi_props = self
-            .get_all_properties(&dev_path_ref, iface::DEVICE_WIRELESS)
-            .await
-            .unwrap_or_default();
-
-        let (ssid, bssid, security, band, channel, frequency, signal_dbm, signal_quality) =
-            if let Some(ap_path) =
-                prop_object_path(&wifi_props, prop::ACTIVE_ACCESS_POINT).filter(|p| p != "/")
-            {
-                let ap_path_ref = ObjectPath::try_from(ap_path.as_str())
-                    .map_err(|e| NetworkError::DBusError(format!("Invalid AP path: {e}")))?;
-                let ap_props = self
-                    .get_all_properties(&ap_path_ref, iface::ACCESS_POINT)
-                    .await
-                    .unwrap_or_default();
-
-                let ssid = prop_byte_array(&ap_props, prop::SSID)
-                    .map(|b| String::from_utf8_lossy(&b).to_string());
-                let bssid = prop_str(&ap_props, prop::HW_ADDRESS);
-                let strength = prop_u8(&ap_props, prop::STRENGTH).unwrap_or(0);
-                let freq = prop_u32(&ap_props, prop::FREQUENCY).unwrap_or(0);
-                let flags = prop_u32(&ap_props, prop::FLAGS).unwrap_or(0);
-                let wpa_flags = prop_u32(&ap_props, prop::WPA_FLAGS).unwrap_or(0);
-                let rsn_flags = prop_u32(&ap_props, prop::RSN_FLAGS).unwrap_or(0);
-
-                (
-                    ssid,
-                    bssid,
-                    Some(derive_security(flags, wpa_flags, rsn_flags)),
-                    Some(frequency_to_band(freq)),
-                    Some(frequency_to_channel(freq)),
-                    Some(freq),
-                    Some(quality_to_rssi(strength)),
-                    Some(strength),
-                )
-            } else {
-                (None, None, None, None, None, None, None, None)
+    async fn wifi_sta_status(
+        &self,
+        interface_name: Option<&str>,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
+        receiving.check().map_err(super::input_failure)?;
+        let value: NGResult<_> = async {
+            let dev_path = match self.find_wireless_device(interface_name).await {
+                Ok(p) => p,
+                Err(_) => {
+                    return Ok(WifiStaStatus::default());
+                }
             };
 
-        // Read IP configuration.
-        let ip4 = self.read_ipv4_config(&dev_props).await.ok();
-        let ip_address = ip4
-            .as_ref()
-            .and_then(|c| c.addresses.first())
-            .map(|a| a.address);
-        let gateway = ip4.as_ref().and_then(|c| c.gateway);
-        let dns = ip4.as_ref().map(|c| c.dns.clone()).unwrap_or_default();
+            let dev_path_ref = ObjectPath::try_from(dev_path.as_str())
+                .map_err(|e| NetworkError::DBusError(format!("Invalid device path: {e}")))?;
 
-        Ok(WifiStaStatus {
-            connected: true,
-            interface_name: iface_name,
-            ssid,
-            bssid,
-            security,
-            band,
-            channel,
-            frequency,
-            signal_dbm,
-            signal_quality,
-            ip_address,
-            gateway,
-            dns,
-            speed_mbps: speed,
-            connected_secs: None,
-        })
+            let dev_props = self
+                .get_all_properties(&dev_path_ref, iface::DEVICE)
+                .await?;
+
+            let iface_name = prop_str(&dev_props, prop::INTERFACE);
+            let state = prop_u32(&dev_props, prop::STATE).unwrap_or(0);
+            let speed = prop_u32(&dev_props, prop::SPEED);
+
+            if state != device_state::ACTIVATED {
+                return Ok(WifiStaStatus {
+                    interface_name: iface_name,
+                    speed_mbps: speed,
+                    ..Default::default()
+                });
+            }
+
+            // Read active AP properties.
+            let wifi_props = self
+                .get_all_properties(&dev_path_ref, iface::DEVICE_WIRELESS)
+                .await
+                .unwrap_or_default();
+
+            let (ssid, bssid, security, band, channel, frequency, signal_dbm, signal_quality) =
+                if let Some(ap_path) =
+                    prop_object_path(&wifi_props, prop::ACTIVE_ACCESS_POINT).filter(|p| p != "/")
+                {
+                    let ap_path_ref = ObjectPath::try_from(ap_path.as_str())
+                        .map_err(|e| NetworkError::DBusError(format!("Invalid AP path: {e}")))?;
+                    let ap_props = self
+                        .get_all_properties(&ap_path_ref, iface::ACCESS_POINT)
+                        .await
+                        .unwrap_or_default();
+
+                    let ssid = prop_byte_array(&ap_props, prop::SSID)
+                        .map(|b| String::from_utf8_lossy(&b).to_string());
+                    let bssid = prop_str(&ap_props, prop::HW_ADDRESS);
+                    let strength = prop_u8(&ap_props, prop::STRENGTH).unwrap_or(0);
+                    let freq = prop_u32(&ap_props, prop::FREQUENCY).unwrap_or(0);
+                    let flags = prop_u32(&ap_props, prop::FLAGS).unwrap_or(0);
+                    let wpa_flags = prop_u32(&ap_props, prop::WPA_FLAGS).unwrap_or(0);
+                    let rsn_flags = prop_u32(&ap_props, prop::RSN_FLAGS).unwrap_or(0);
+
+                    (
+                        ssid,
+                        bssid,
+                        Some(derive_security(flags, wpa_flags, rsn_flags)),
+                        Some(frequency_to_band(freq)),
+                        Some(frequency_to_channel(freq)),
+                        Some(freq),
+                        Some(quality_to_rssi(strength)),
+                        Some(strength),
+                    )
+                } else {
+                    (None, None, None, None, None, None, None, None)
+                };
+
+            // Read IP configuration.
+            let ip4 = match self.read_ipv4_config(&dev_props).await {
+                Err(error @ NGError::WebError(_)) => return Err(error),
+                native => native.ok(),
+            };
+            let ip_address = ip4
+                .as_ref()
+                .and_then(|c| c.addresses.first())
+                .map(|a| a.address);
+            let gateway = ip4.as_ref().and_then(|c| c.gateway);
+            let dns = ip4.as_ref().map(|c| c.dns.clone()).unwrap_or_default();
+
+            Ok(WifiStaStatus {
+                connected: true,
+                interface_name: iface_name,
+                ssid,
+                bssid,
+                security,
+                band,
+                channel,
+                frequency,
+                signal_dbm,
+                signal_quality,
+                ip_address,
+                gateway,
+                dns,
+                speed_mbps: speed,
+                connected_secs: None,
+            })
+        }
+        .await;
+        let value = value?;
+        Ok(receiving.map(|()| value))
     }
 
-    async fn ap_status(&self) -> NGResult<ApStatus> {
-        // Use locally cached ap_mode to avoid expensive detect_capabilities on every call.
-        // Falls back to a fresh detection if no cached value exists.
-        let ap_mode = {
-            let cached = self.cached_ap_mode.read().await;
-            match *cached {
-                Some(mode) => mode,
-                None => {
-                    drop(cached);
-                    let caps = self.detect_capabilities().await.ok();
-                    caps.map(|c| c.ap_mode).unwrap_or(ApMode::Unavailable)
-                }
-            }
-        };
-        let sta_will_disconnect = ap_mode == ApMode::Exclusive;
-        let sta_restore_failed = *self.sta_restore_failed.read().await;
-
-        let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-        let svc_status = mgr.status().await.unwrap_or(ApServiceStatus {
-            setup_active: false,
-            hostapd_active: false,
-            dnsmasq_active: false,
-        });
-
-        if !svc_status.ap_broadcasting() {
-            return Ok(ApStatus {
-                active: false,
-                interface_name: None,
-                ssid: None,
-                band: None,
-                channel: None,
-                frequency: None,
-                security: None,
-                connected_clients: None,
-                ip_address: None,
-                prefix_length: None,
-                ap_mode,
-                sta_will_disconnect,
-                sta_restore_failed,
-            });
+    async fn ap_status(&self, context: &RequestInput<()>) -> NGResult<ApStatus> {
+        context.check().map_err(super::input_failure)?;
+        let original = context.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(super::input_failure(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
         }
-
-        // Read hostapd.conf for SSID / channel / hw_mode.
-        let conf_path = format!("{AP_CONFIG_DIR}/{HOSTAPD_CONF_FILE}");
-        let conf_content = tokio::fs::read_to_string(&conf_path)
-            .await
-            .unwrap_or_default();
-
-        let ssid = parse_conf_value(&conf_content, "ssid");
-        let channel: Option<u32> =
-            parse_conf_value(&conf_content, "channel").and_then(|s| s.parse().ok());
-        let iface = parse_conf_value(&conf_content, "interface");
-
-        let band = match parse_conf_value(&conf_content, "hw_mode").as_deref() {
-            Some("a") => Some(WifiBand::Band5Ghz),
-            Some("g") | Some("b") => Some(WifiBand::Band2_4Ghz),
-            _ => Some(WifiBand::Band2_4Ghz),
-        };
-
-        let frequency = channel.map(|ch| match ch {
-            14 => 2484,
-            1..=13 => 2407 + ch * 5,
-            _ => 5000 + ch * 5,
-        });
-
-        // Read ap-env for IP info.
-        let env_path = format!("{AP_CONFIG_DIR}/{AP_ENV_FILE}");
-        let env_content = tokio::fs::read_to_string(&env_path)
-            .await
-            .unwrap_or_default();
-
-        let ip_str = parse_env_value(&env_content, "AP_IP");
-        let prefix_str = parse_env_value(&env_content, "AP_PREFIX");
-        let ip_address = ip_str.and_then(|s| s.parse::<IpAddr>().ok());
-        let prefix_length: Option<u8> = prefix_str.and_then(|s| s.parse().ok());
-
-        let connected_clients = count_hostapd_clients(&iface.clone().unwrap_or_default()).await;
-
-        Ok(ApStatus {
-            active: true,
-            interface_name: iface,
-            ssid,
-            band,
-            channel,
-            frequency,
-            security: Some(parse_hostapd_security(&conf_content)),
-            connected_clients,
-            ip_address,
-            prefix_length,
-            ap_mode,
-            sta_will_disconnect,
-            sta_restore_failed,
+        let manager = self.clone();
+        let context = context.context();
+        let request = Shared::try_new(&original, move || context.map(|()| manager))
+            .map_err(super::input_failure)?;
+        let result = super::native_input(request, |request| {
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let context = request.context();
+            let _operation = request
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            runtime.block_on(request.read_ap_status(&context))
         })
+        .await?;
+        Ok(result.into_parts().value)
     }
 
-    async fn start_ap(&self) -> NGResult<ApStatus> {
-        info!("Starting AP hotspot...");
-
-        let caps = self.detect_capabilities().await?;
-        if !caps.can_manage_ap {
-            return Err(NetworkError::ApError(
-                "AP management is not available on this hardware".into(),
-            )
-            .into());
+    async fn start_ap(&self, context: RequestInput<()>) -> NGResult<ApStatus> {
+        let original = context.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(super::input_failure(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
         }
+        let manager = self.clone();
+        let request = Shared::try_new(&original, move || context.map(|()| manager))
+            .map_err(super::input_failure)?;
+        let completed = super::native_input(request, |request| {
+            request.check().map_err(super::input_failure)?;
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let context = request.context();
+            let _operation = request
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            request.check().map_err(super::input_failure)?;
+            runtime.block_on(request.start_ap_inner(&context))
+        })
+        .await?;
+        Ok(completed.into_parts().value)
+    }
 
-        self.sync_ap_config_with_mode(&caps).await?;
-
-        let is_exclusive = caps.ap_mode == ApMode::Exclusive;
-
-        // In exclusive mode, stash the current STA connection info so we can
-        // restore it when the user stops AP later. We do NOT disconnect STA
-        // here — ap-setup.sh handles the full interface lifecycle:
-        //   release from NM → down → set type __ap → up → assign IP
-        // Doing a D-Bus DeactivateConnection here would race with the shell
-        // script's nmcli operations and leave the interface in an inconsistent
-        // state.
-        if is_exclusive {
-            let mut restore_failed = self.sta_restore_failed.write().await;
-            *restore_failed = false;
-            drop(restore_failed);
-
-            info!("Exclusive mode: stashing STA connection for later restore");
-            if let Some(stashed) = self.stash_active_sta_connection().await {
-                stashed.persist().await;
-                let mut guard = self.stashed_sta_for_restore.write().await;
-                *guard = Some(stashed);
-            }
+    async fn stop_ap(&self, context: RequestInput<()>) -> NGResult<ApStatus> {
+        let original = context.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(super::input_failure(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
         }
+        let manager = self.clone();
+        let request = Shared::try_new(&original, move || context.map(|()| manager))
+            .map_err(super::input_failure)?;
+        let completed = super::native_input(request, |request| {
+            request.check().map_err(super::input_failure)?;
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let context = request.context();
+            let _operation = request
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            request.check().map_err(super::input_failure)?;
+            runtime.block_on(request.stop_ap_inner(&context))
+        })
+        .await?;
+        Ok(completed.into_parts().value)
+    }
 
-        let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-        match mgr.start_all().await {
-            Ok(()) => {
-                info!("AP hotspot started");
-                self.ap_status().await
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "AP service stack failed to start");
-                if is_exclusive {
-                    warn!("Rolling back: stopping failed AP services and restoring STA");
-                    if let Err(stop_err) = mgr.stop_all().await {
-                        warn!(error = %stop_err, "Failed to stop partially-started AP services");
+    async fn configure_ap(&self, config: RequestInput<ConfigureApRequest>) -> NGResult<ApStatus> {
+        config.check().map_err(super::input_failure)?;
+        let original = config.origin().allocation_budget().clone();
+        if !original.is_same_domain(&self.state.original) {
+            return Err(NGError::ServiceUnavailable);
+        }
+        let manager = self.clone();
+        let request = Shared::try_new(&original, move || config.map(|config| (manager, config)))
+            .map_err(super::input_failure)?;
+        let completed = super::native_input(request, |request| {
+            let manager = &request.0;
+            let config = &request.1;
+            let context = request.context();
+            let _operation = manager
+                .state
+                .operation
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?;
+            context.check().map_err(super::input_failure)?;
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            // The original operation lock covers source reading, borrowing, render, publication,
+            // service decision and final status. No separate read/write job can lose another patch.
+            let files = CurrentApFiles::read(&context, AP_CONFIG_DIR)?;
+            let render = files
+                .rendering(&context, config)
+                .map_err(super::input_failure)?;
+            let prepared = ap_config::PreparedApConfig::receive(&render, AP_CONFIG_DIR)?;
+            drop(render);
+            drop(files);
+            let mut mgr = ApServiceManager::receive(
+                &context,
+                &manager.state.dbus_conn,
+                &manager.state.services,
+            )?;
+            let running = runtime.block_on(mgr.status())?.ap_broadcasting();
+            let applied = prepared.apply(&context)?;
+            runtime.block_on(async {
+                let restart = config.restart.unwrap_or(true);
+                if restart && running {
+                    if let Err(primary) = mgr.restart_hostapd().await {
+                        return Err(applied.fail_after(primary, mgr.rollback()).await);
                     }
-                    // Force interface back to managed mode via the teardown script,
-                    // then restore the previous STA connection.
-                    self.force_restore_wifi_interface().await;
-                    self.restore_stashed_sta_connection().await;
                 }
-                Err(e)
-            }
-        }
-    }
-
-    async fn stop_ap(&self) -> NGResult<ApStatus> {
-        info!("Stopping AP hotspot...");
-
-        let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-        mgr.stop_all().await?;
-
-        // In exclusive mode, restore the previously disconnected STA connection
-        // and clean up the persisted restore file.
-        //
-        // ap-teardown.sh (ExecStop) handles low-level restoration: switching the
-        // interface back to managed type and handing it to NM. We wait briefly
-        // for NM to re-discover the interface, then activate the stashed connection.
-        self.restore_stashed_sta_connection().await;
-
-        info!("AP hotspot stopped");
-        self.ap_status().await
-    }
-
-    async fn configure_ap(&self, config: &ConfigureApRequest) -> NGResult<ApStatus> {
-        info!(ssid = ?config.ssid, channel = ?config.channel, "Configuring AP hotspot");
-
-        // Detect hardware capabilities for supported_bands.
-        let caps = self.detect_capabilities().await?;
-        let supported_bands: Vec<WifiBand> = caps
-            .wireless_interfaces
-            .iter()
-            .flat_map(|w| w.supported_bands.iter().cloned())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        // Read current config for merge.
-        let conf_path = format!("{}/{}", AP_CONFIG_DIR, ap_config::HOSTAPD_CONF_FILE);
-        let current_conf = tokio::fs::read_to_string(&conf_path)
-            .await
-            .unwrap_or_default();
-        let env_path = format!("{}/{}", AP_CONFIG_DIR, ap_config::AP_ENV_FILE);
-        let current_env = tokio::fs::read_to_string(&env_path)
-            .await
-            .unwrap_or_default();
-
-        let current_ssid = parse_conf_value(&current_conf, "ssid").unwrap_or_default();
-        let current_password =
-            parse_conf_value(&current_conf, "wpa_passphrase").unwrap_or_default();
-        let current_channel: u32 = parse_conf_value(&current_conf, "channel")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6);
-        let current_country = parse_conf_value(&current_conf, "country_code")
-            .unwrap_or(ap_config::DEFAULT_COUNTRY_CODE.to_string());
-        let current_iface =
-            parse_env_value(&current_env, "AP_IFACE").unwrap_or("wlan0_ap".to_string());
-        let current_ip = parse_env_value(&current_env, "AP_IP").unwrap_or("10.47.0.1".to_string());
-        let current_prefix: u8 = parse_env_value(&current_env, "AP_PREFIX")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(24);
-        let current_dhcp_start =
-            parse_env_value(&current_env, "AP_DHCP_START").unwrap_or("10.47.0.10".to_string());
-        let current_dhcp_end =
-            parse_env_value(&current_env, "AP_DHCP_END").unwrap_or("10.47.0.200".to_string());
-        let current_sta_iface =
-            parse_env_value(&current_env, "STA_IFACE").unwrap_or("wlan0".to_string());
-        let current_uplink_iface =
-            parse_env_value(&current_env, "UPLINK_IFACE").unwrap_or(current_sta_iface.clone());
-        let current_exclusive = parse_env_value(&current_env, "AP_EXCLUSIVE")
-            .map(|s| s.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-
-        let ctx = ApRenderContext {
-            interface: current_iface,
-            ssid: config.ssid.clone().unwrap_or(current_ssid),
-            password: config.password.clone().unwrap_or(current_password),
-            channel: config.channel.unwrap_or(current_channel),
-            ip: current_ip,
-            prefix_length: current_prefix,
-            dhcp_range_start: current_dhcp_start,
-            dhcp_range_end: current_dhcp_end,
-            dhcp_lease_time: "12h".to_string(),
-            sta_iface: current_sta_iface,
-            uplink_iface: current_uplink_iface,
-            exclusive: current_exclusive,
-            country_code: config.country_code.clone().unwrap_or(current_country),
-            supported_bands,
-        };
-
-        // Backup → render → rollback on failure.
-        ap_config::backup_ap_config(AP_CONFIG_DIR).await?;
-
-        if let Err(e) = ap_config::render_and_write_ap_config(&ctx, AP_CONFIG_DIR).await {
-            warn!(error = %e, "Failed to render AP config, restoring backup");
-            ap_config::restore_ap_config(AP_CONFIG_DIR).await?;
-            return Err(e);
-        }
-
-        // Only restart hostapd if AP is currently running.
-        let mgr = ApServiceManager::from_connection(self.dbus_conn.clone());
-        let svc_status = mgr.status().await.ok();
-        let ap_running = svc_status
-            .as_ref()
-            .map(|s| s.ap_broadcasting())
-            .unwrap_or(false);
-
-        let should_restart = config.restart.unwrap_or(true) && ap_running;
-        if should_restart {
-            if let Err(e) = mgr.restart_hostapd().await {
-                warn!(error = %e, "hostapd restart failed, restoring backup");
-                ap_config::restore_ap_config(AP_CONFIG_DIR).await?;
-                if let Err(restore_err) = mgr.restart_hostapd().await {
-                    tracing::error!(
-                        error = %restore_err,
-                        "CRITICAL: hostapd restart after rollback also failed — AP is in degraded state"
-                    );
+                if let Err(primary) = prepared.check_input(&context) {
+                    return Err(applied
+                        .fail_after(primary, async {
+                            if restart && running {
+                                mgr.rollback().await
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .await);
                 }
-                return Err(NetworkError::ApConfigRollback {
-                    reason: e.to_string(),
-                }
-                .into());
-            }
-        } else if !ap_running {
-            info!("AP is not running — configuration saved, will take effect on next start");
-        }
-
-        self.ap_status().await
+                applied.commit()?;
+                mgr.commit().await?;
+                context.check().map_err(super::input_failure)?;
+                manager.read_ap_status(&context).await
+            })
+        })
+        .await?;
+        Ok(completed.into_parts().value)
     }
 }
 
@@ -3276,192 +3766,276 @@ impl PlatformNetworkManager for LinuxNetworkManager {
 
 // ─── Shared IPv4 NM Settings Builder ───
 
-/// Pre-computed owned string representations of [`IpConfig`] fields.
-///
-/// Because NM D-Bus expects `Value<'a>` borrowing from string data, we need
-/// owned strings that outlive the `HashMap<&str, Value<'_>>`. This struct
-/// holds those strings so both `configure_interface` and `connect_wifi` can
-/// borrow from a single allocation.
-struct IpConfigStrings {
-    addr_str: Option<String>,
-    gw_str: Option<String>,
+/// Convert the closed non-fd argument surface without panicking on a native error.
+fn to_owned_value(value: Variant<'_>) -> NGResult<OwnedVariant> {
+    OwnedVariant::try_from(value).map_err(|_| ng_gateway_error::NGError::ServiceUnavailable)
 }
 
-impl IpConfigStrings {
-    fn from_config(config: &IpConfig) -> Self {
-        match config {
-            IpConfig::Static { config: sc } => Self {
-                addr_str: Some(sc.ip_address.to_string()),
-                gw_str: sc.gateway.as_ref().map(|g| g.to_string()),
-            },
-            _ => Self {
-                addr_str: None,
-                gw_str: None,
-            },
+/// Admit exposed native array records and copied text; private HashMap nodes are excluded.
+fn admit_ipv4_values(config: &IpConfig, input: &Ipv4Input, owned: bool) -> NGResult<()> {
+    let (dns, domains) = match config {
+        IpConfig::Dhcp {
+            dns,
+            search_domains,
+        } => (
+            dns.as_deref().unwrap_or_default(),
+            search_domains.as_deref().unwrap_or_default(),
+        ),
+        IpConfig::Static { config } => (
+            config.dns.as_deref().unwrap_or_default(),
+            config.search_domains.as_deref().unwrap_or_default(),
+        ),
+        IpConfig::Disabled => (&[][..], &[][..]),
+    };
+    let count = dns
+        .iter()
+        .filter(|value| value.is_ipv4())
+        .count()
+        .checked_add(domains.len())
+        .ok_or(ng_gateway_error::NGError::DataAdmission)?;
+    let count = count
+        .checked_add(usize::from(matches!(config, IpConfig::Static { .. })))
+        .and_then(|count| count.checked_mul(if owned { 2 } else { 1 }))
+        .ok_or(ng_gateway_error::NGError::DataAdmission)?;
+    let mut bytes = std::alloc::Layout::array::<Variant<'_>>(count)
+        .map_err(|_| ng_gateway_error::NGError::DataAdmission)?
+        .size();
+    if matches!(config, IpConfig::Static { .. }) {
+        bytes = bytes
+            .checked_add(std::mem::size_of::<HashMap<&str, Variant<'_>>>())
+            .ok_or(ng_gateway_error::NGError::DataAdmission)?;
+    }
+    if owned {
+        let method = match config {
+            IpConfig::Dhcp { .. } => method::AUTO,
+            IpConfig::Static { .. } => method::MANUAL,
+            IpConfig::Disabled => method::DISABLED,
+        };
+        bytes = bytes
+            .checked_add(method.len())
+            .ok_or(ng_gateway_error::NGError::DataAdmission)?;
+        for value in domains
+            .iter()
+            .map(String::as_str)
+            .chain(input.addr_str.as_deref())
+            .chain(input.gw_str.as_deref())
+        {
+            bytes = bytes
+                .checked_add(value.len())
+                .ok_or(ng_gateway_error::NGError::DataAdmission)?;
+        }
+        if matches!(config, IpConfig::Static { .. }) {
+            bytes = bytes
+                .checked_add(prop::ADDR_KEY_ADDRESS.len() + prop::ADDR_KEY_PREFIX.len())
+                .ok_or(ng_gateway_error::NGError::DataAdmission)?;
         }
     }
+    input.context.reserve(bytes).map_err(super::input_failure)
 }
 
-/// Infallible `Value<'_>` → `OwnedValue` conversion.
-///
-/// `OwnedValue::try_from(Value)` only fails for fd-passing variants which we
-/// never construct. This helper avoids scattering `.unwrap()` across the
-/// settings builders while keeping the code honest about the invariant.
-#[inline]
-fn to_owned_value(v: Value<'_>) -> OwnedValue {
-    OwnedValue::try_from(v).expect("BUG: Value→OwnedValue conversion failed for non-fd variant")
-}
-
-/// Build NM IPv4 settings as `HashMap<String, OwnedValue>` for merging into
+/// Build NM IPv4 settings as `HashMap<String, OwnedVariant>` for merging into
 /// existing connection settings via GetSettings → modify → Update.
 ///
-/// Unlike [`build_nm_ipv4_settings`] (which returns borrowed `Value<'a>`), this
-/// produces owned values compatible with the `HashMap<String, HashMap<String, OwnedValue>>`
+/// Unlike [`build_nm_ipv4_settings`] (which returns borrowed `Variant<'a>`), this
+/// produces owned values compatible with the `HashMap<String, HashMap<String, OwnedVariant>>`
 /// returned by `GetSettings()`.
 fn build_ipv4_settings_owned(
     ip_config: &IpConfig,
-    strings: &IpConfigStrings,
-) -> HashMap<String, OwnedValue> {
-    let mut ipv4: HashMap<String, OwnedValue> = HashMap::new();
+    strings: &Ipv4Input,
+) -> NGResult<HashMap<String, OwnedVariant>> {
+    admit_ipv4_values(ip_config, strings, true)?;
+    let mut ipv4: HashMap<String, OwnedVariant> = HashMap::new();
     match ip_config {
         IpConfig::Dhcp {
             dns,
             search_domains,
         } => {
             ipv4.insert(
-                conn::METHOD.to_string(),
-                to_owned_value(Value::from(method::AUTO)),
+                Ipv4Input::text(&strings.context, format_args!("{}", conn::METHOD))
+                    .map_err(super::input_failure)?,
+                to_owned_value(Variant::from(method::AUTO))?,
             );
             if let Some(dns_addrs) = dns {
-                let dns_u32s = ip_addrs_to_nm_dns(dns_addrs);
+                let dns_u32s = strings.dns(dns_addrs).map_err(super::input_failure)?;
                 if !dns_u32s.is_empty() {
-                    ipv4.insert(conn::DNS.to_string(), to_owned_value(Value::from(dns_u32s)));
+                    ipv4.insert(
+                        Ipv4Input::text(&strings.context, format_args!("{}", conn::DNS))
+                            .map_err(super::input_failure)?,
+                        to_owned_value(Variant::from(dns_u32s))?,
+                    );
                 }
             }
             if let Some(domains) = search_domains {
                 if !domains.is_empty() {
-                    let domain_strs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
+                    let domain_strs: Vec<&str> =
+                        strings.domains(domains).map_err(super::input_failure)?;
                     ipv4.insert(
-                        conn::DNS_SEARCH.to_string(),
-                        to_owned_value(Value::from(domain_strs)),
+                        Ipv4Input::text(&strings.context, format_args!("{}", conn::DNS_SEARCH))
+                            .map_err(super::input_failure)?,
+                        to_owned_value(Variant::from(domain_strs))?,
                     );
                 }
             }
         }
         IpConfig::Static { config: sc } => {
             ipv4.insert(
-                conn::METHOD.to_string(),
-                to_owned_value(Value::from(method::MANUAL)),
+                Ipv4Input::text(&strings.context, format_args!("{}", conn::METHOD))
+                    .map_err(super::input_failure)?,
+                to_owned_value(Variant::from(method::MANUAL))?,
             );
 
             if let Some(ip_s) = strings.addr_str.as_deref() {
                 let prefix_u32 = sc.prefix_length as u32;
-                let mut addr_dict: HashMap<&str, Value<'_>> = HashMap::new();
-                addr_dict.insert(prop::ADDR_KEY_ADDRESS, Value::from(ip_s));
-                addr_dict.insert(prop::ADDR_KEY_PREFIX, Value::from(prefix_u32));
-                if let Ok(v) = OwnedValue::try_from(Value::from(vec![addr_dict])) {
-                    ipv4.insert(conn::ADDRESS_DATA.to_string(), v);
+                let mut addr_dict: HashMap<&str, Variant<'_>> = HashMap::new();
+                addr_dict.insert(prop::ADDR_KEY_ADDRESS, Variant::from(ip_s));
+                addr_dict.insert(prop::ADDR_KEY_PREFIX, Variant::from(prefix_u32));
+                let mut addresses = Vec::new();
+                addresses
+                    .try_reserve_exact(1)
+                    .map_err(|_| ng_gateway_error::NGError::DataAdmission)?;
+                if addresses.capacity() != 1 {
+                    return Err(ng_gateway_error::NGError::DataAdmission);
                 }
+                addresses.push(addr_dict);
+                let value = to_owned_value(Variant::from(addresses))?;
+                ipv4.insert(
+                    Ipv4Input::text(&strings.context, format_args!("{}", conn::ADDRESS_DATA))
+                        .map_err(super::input_failure)?,
+                    value,
+                );
             }
 
             if let Some(gw) = strings.gw_str.as_deref() {
-                ipv4.insert(conn::GATEWAY.to_string(), to_owned_value(Value::from(gw)));
+                ipv4.insert(
+                    Ipv4Input::text(&strings.context, format_args!("{}", conn::GATEWAY))
+                        .map_err(super::input_failure)?,
+                    to_owned_value(Variant::from(gw))?,
+                );
             }
 
-            let dns_u32s: Vec<u32> = ip_addrs_to_nm_dns(sc.dns.as_deref().unwrap_or_default());
+            let dns_u32s: Vec<u32> = strings
+                .dns(sc.dns.as_deref().unwrap_or_default())
+                .map_err(super::input_failure)?;
             if !dns_u32s.is_empty() {
-                ipv4.insert(conn::DNS.to_string(), to_owned_value(Value::from(dns_u32s)));
+                ipv4.insert(
+                    Ipv4Input::text(&strings.context, format_args!("{}", conn::DNS))
+                        .map_err(super::input_failure)?,
+                    to_owned_value(Variant::from(dns_u32s))?,
+                );
             }
 
             if let Some(domains) = &sc.search_domains {
                 if !domains.is_empty() {
-                    let domain_strs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
+                    let domain_strs: Vec<&str> =
+                        strings.domains(domains).map_err(super::input_failure)?;
                     ipv4.insert(
-                        conn::DNS_SEARCH.to_string(),
-                        to_owned_value(Value::from(domain_strs)),
+                        Ipv4Input::text(&strings.context, format_args!("{}", conn::DNS_SEARCH))
+                            .map_err(super::input_failure)?,
+                        to_owned_value(Variant::from(domain_strs))?,
                     );
                 }
             }
         }
         IpConfig::Disabled => {
             ipv4.insert(
-                conn::METHOD.to_string(),
-                to_owned_value(Value::from(method::DISABLED)),
+                Ipv4Input::text(&strings.context, format_args!("{}", conn::METHOD))
+                    .map_err(super::input_failure)?,
+                to_owned_value(Variant::from(method::DISABLED))?,
             );
         }
     }
-    ipv4
+    Ok(ipv4)
 }
 
 /// Build NM D-Bus IPv4 settings dict from the unified [`IpConfig`] enum.
 ///
 /// Shared between `configure_interface` (path C) and `connect_wifi` to
 /// eliminate duplicated IP configuration logic. The `strings` parameter must
-/// be pre-computed via [`IpConfigStrings::from_config`] and must outlive the
+/// be pre-computed via [`Ipv4Input::receive`] and must outlive the
 /// returned `HashMap`.
 fn build_nm_ipv4_settings<'a>(
     ip_config: &'a IpConfig,
-    strings: &'a IpConfigStrings,
-) -> HashMap<&'a str, Value<'a>> {
-    let mut ipv4: HashMap<&str, Value<'_>> = HashMap::new();
+    strings: &'a Ipv4Input,
+) -> NGResult<HashMap<&'a str, Variant<'a>>> {
+    admit_ipv4_values(ip_config, strings, false)?;
+    let mut ipv4: HashMap<&str, Variant<'_>> = HashMap::new();
     match ip_config {
         IpConfig::Dhcp {
             dns,
             search_domains,
         } => {
-            ipv4.insert(conn::METHOD, Value::from(method::AUTO));
+            ipv4.insert(conn::METHOD, Variant::from(method::AUTO));
             if let Some(dns_addrs) = dns {
-                let dns_u32s = ip_addrs_to_nm_dns(dns_addrs);
+                let dns_u32s = strings.dns(dns_addrs).map_err(super::input_failure)?;
                 if !dns_u32s.is_empty() {
-                    ipv4.insert(conn::DNS, Value::from(dns_u32s));
+                    ipv4.insert(conn::DNS, Variant::from(dns_u32s));
                 }
             }
             if let Some(domains) = search_domains {
                 if !domains.is_empty() {
-                    let domain_strs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
-                    ipv4.insert(conn::DNS_SEARCH, Value::from(domain_strs));
+                    let domain_strs: Vec<&str> =
+                        strings.domains(domains).map_err(super::input_failure)?;
+                    ipv4.insert(conn::DNS_SEARCH, Variant::from(domain_strs));
                 }
             }
         }
         IpConfig::Static { config: sc } => {
-            ipv4.insert(conn::METHOD, Value::from(method::MANUAL));
+            ipv4.insert(conn::METHOD, Variant::from(method::MANUAL));
 
             if let Some(ip_s) = strings.addr_str.as_deref() {
                 let prefix_u32 = sc.prefix_length as u32;
-                let mut addr_dict: HashMap<&str, Value<'_>> = HashMap::new();
-                addr_dict.insert(prop::ADDR_KEY_ADDRESS, Value::from(ip_s));
-                addr_dict.insert(prop::ADDR_KEY_PREFIX, Value::from(prefix_u32));
-                ipv4.insert(conn::ADDRESS_DATA, Value::from(vec![addr_dict]));
+                let mut addr_dict: HashMap<&str, Variant<'_>> = HashMap::new();
+                addr_dict.insert(prop::ADDR_KEY_ADDRESS, Variant::from(ip_s));
+                addr_dict.insert(prop::ADDR_KEY_PREFIX, Variant::from(prefix_u32));
+                let mut addresses = Vec::new();
+                addresses
+                    .try_reserve_exact(1)
+                    .map_err(|_| ng_gateway_error::NGError::DataAdmission)?;
+                if addresses.capacity() != 1 {
+                    return Err(ng_gateway_error::NGError::DataAdmission);
+                }
+                addresses.push(addr_dict);
+                ipv4.insert(conn::ADDRESS_DATA, Variant::from(addresses));
             }
 
             if let Some(gw) = strings.gw_str.as_deref() {
-                ipv4.insert(conn::GATEWAY, Value::from(gw));
+                ipv4.insert(conn::GATEWAY, Variant::from(gw));
             }
 
-            let dns_u32s: Vec<u32> = ip_addrs_to_nm_dns(sc.dns.as_deref().unwrap_or_default());
+            let dns_u32s: Vec<u32> = strings
+                .dns(sc.dns.as_deref().unwrap_or_default())
+                .map_err(super::input_failure)?;
             if !dns_u32s.is_empty() {
-                ipv4.insert(conn::DNS, Value::from(dns_u32s));
+                ipv4.insert(conn::DNS, Variant::from(dns_u32s));
             }
 
             if let Some(domains) = &sc.search_domains {
                 if !domains.is_empty() {
-                    let domain_strs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
-                    ipv4.insert(conn::DNS_SEARCH, Value::from(domain_strs));
+                    let domain_strs: Vec<&str> =
+                        strings.domains(domains).map_err(super::input_failure)?;
+                    ipv4.insert(conn::DNS_SEARCH, Variant::from(domain_strs));
                 }
             }
         }
         IpConfig::Disabled => {
-            ipv4.insert(conn::METHOD, Value::from(method::DISABLED));
+            ipv4.insert(conn::METHOD, Variant::from(method::DISABLED));
         }
     }
-    ipv4
+    Ok(ipv4)
 }
 
 // ─── NM GetSettings() Parsing Helpers ───
 
+/// Borrow a native text value while its actual SettingsReply remains alive.
+fn settings_text<'a>(section: &'a HashMap<String, OwnedVariant>, key: &str) -> Option<&'a str> {
+    section
+        .get(key)
+        .and_then(|value| value.downcast_ref::<&str>().ok())
+}
+
 /// Extract a string value from NM connection settings section.
 #[inline]
-fn settings_str(section: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn settings_str(section: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     section
         .get(key)
         .and_then(|v| v.downcast_ref::<&str>().ok().map(|s| s.to_string()))
@@ -3469,77 +4043,30 @@ fn settings_str(section: &HashMap<String, OwnedValue>, key: &str) -> Option<Stri
 
 /// Extract a boolean value from NM connection settings section.
 #[inline]
-fn settings_bool(section: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
+fn settings_bool(section: &HashMap<String, OwnedVariant>, key: &str) -> Option<bool> {
     section.get(key).and_then(|v| v.downcast_ref::<bool>().ok())
 }
 
 /// Extract a u64 value from NM connection settings section.
 #[inline]
-fn settings_u64(section: &HashMap<String, OwnedValue>, key: &str) -> Option<u64> {
+fn settings_u64(section: &HashMap<String, OwnedVariant>, key: &str) -> Option<u64> {
     section.get(key).and_then(|v| v.downcast_ref::<u64>().ok())
 }
 
 /// Parse `address-data` from NM connection settings (ipv4 section).
 ///
 /// Returns (ip_address, prefix_length) of the first address entry.
-fn parse_settings_address_data(ipv4_section: &HashMap<String, OwnedValue>) -> Option<(IpAddr, u8)> {
+fn parse_settings_address_data(
+    ipv4_section: &HashMap<String, OwnedVariant>,
+) -> Option<(IpAddr, u8)> {
     let addr_data = ipv4_section.get(conn::ADDRESS_DATA)?;
-    let arr = addr_data.downcast_ref::<&zbus::zvariant::Array>().ok()?;
+    let arr = addr_data.downcast_ref::<&zbus::Array>().ok()?;
     let first = arr.iter().next()?;
-    let dict = first.downcast_ref::<&zbus::zvariant::Dict>().ok()?;
+    let dict = first.downcast_ref::<&zbus::Dict>().ok()?;
     let address =
         dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS).and_then(|s| s.parse::<IpAddr>().ok())?;
     let prefix = dict_lookup_u32(dict, prop::ADDR_KEY_PREFIX).unwrap_or(24) as u8;
     Some((address, prefix))
-}
-
-/// Parse DNS servers from NM connection settings (ipv4 section).
-///
-/// NM stores DNS in the `dns` key as `Array<UInt32>` — each entry is an IPv4
-/// address in **network byte order** (little-endian on LE hosts due to how NM
-/// internally stores `in_addr`).
-fn parse_settings_dns(ipv4_section: &HashMap<String, OwnedValue>) -> Vec<IpAddr> {
-    let Some(dns_val) = ipv4_section.get(conn::DNS) else {
-        return Vec::new();
-    };
-    let Ok(arr) = dns_val.downcast_ref::<&zbus::zvariant::Array>() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            item.downcast_ref::<u32>()
-                .ok()
-                .map(|n| IpAddr::V4(Ipv4Addr::from(u32::from_ne_bytes(n.to_ne_bytes()))))
-        })
-        .collect()
-}
-
-/// Parse DNS search domains from NM connection settings (ipv4 section).
-///
-/// NM stores search domains in the `dns-search` key as `Array<String>`.
-fn parse_settings_search_domains(ipv4_section: &HashMap<String, OwnedValue>) -> Vec<String> {
-    let Some(val) = ipv4_section.get(conn::DNS_SEARCH) else {
-        return Vec::new();
-    };
-    let Ok(arr) = val.downcast_ref::<&zbus::zvariant::Array>() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| item.downcast_ref::<&str>().ok().map(|s| s.to_string()))
-        .collect()
-}
-
-/// Convert `IpAddr` slice to NM's `dns` format (`Array<UInt32>`, network byte order).
-///
-/// IPv6 addresses are silently skipped — NM's `ipv4.dns` only accepts v4.
-fn ip_addrs_to_nm_dns(addrs: &[IpAddr]) -> Vec<u32> {
-    addrs
-        .iter()
-        .filter_map(|addr| match addr {
-            IpAddr::V4(v4) => Some(u32::from_ne_bytes(v4.octets())),
-            IpAddr::V6(_) => None,
-        })
-        .collect()
 }
 
 // ─── Device Type / State Mapping ───
@@ -3645,59 +4172,59 @@ fn quality_to_rssi(quality: u8) -> i32 {
 ///
 /// Centralizes the repetitive `downcast_ref` pattern into a single generic lookup.
 trait NmPropExtract: Sized {
-    fn extract(value: &OwnedValue) -> Option<Self>;
+    fn extract(value: &OwnedVariant) -> Option<Self>;
 }
 
 impl NmPropExtract for String {
-    fn extract(value: &OwnedValue) -> Option<Self> {
+    fn extract(value: &OwnedVariant) -> Option<Self> {
         value.downcast_ref::<&str>().ok().map(|s| s.to_string())
     }
 }
 
 impl NmPropExtract for u32 {
-    fn extract(value: &OwnedValue) -> Option<Self> {
+    fn extract(value: &OwnedVariant) -> Option<Self> {
         value.downcast_ref::<u32>().ok()
     }
 }
 
 impl NmPropExtract for u8 {
-    fn extract(value: &OwnedValue) -> Option<Self> {
+    fn extract(value: &OwnedVariant) -> Option<Self> {
         value.downcast_ref::<u8>().ok()
     }
 }
 
 impl NmPropExtract for i64 {
-    fn extract(value: &OwnedValue) -> Option<Self> {
+    fn extract(value: &OwnedVariant) -> Option<Self> {
         value.downcast_ref::<i64>().ok()
     }
 }
 
-/// Generic D-Bus property lookup from a `HashMap<String, OwnedValue>`.
+/// Generic D-Bus property lookup from a `HashMap<String, OwnedVariant>`.
 #[inline]
-fn prop<T: NmPropExtract>(props: &HashMap<String, OwnedValue>, key: &str) -> Option<T> {
+fn prop<T: NmPropExtract>(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<T> {
     props.get(key).and_then(T::extract)
 }
 
 /// Convenience aliases for backward compatibility and readability.
 #[inline]
-fn prop_str(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn prop_str(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     prop::<String>(props, key)
 }
 
 #[inline]
-fn prop_u32(props: &HashMap<String, OwnedValue>, key: &str) -> Option<u32> {
+fn prop_u32(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<u32> {
     prop::<u32>(props, key)
 }
 
 #[inline]
-fn prop_u8(props: &HashMap<String, OwnedValue>, key: &str) -> Option<u8> {
+fn prop_u8(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<u8> {
     prop::<u8>(props, key)
 }
 
 #[inline]
-fn prop_byte_array(props: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<u8>> {
+fn prop_byte_array(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<Vec<u8>> {
     props.get(key).and_then(|v| {
-        let arr = v.downcast_ref::<&zbus::zvariant::Array>().ok()?;
+        let arr = v.downcast_ref::<&zbus::Array>().ok()?;
         let bytes: Vec<u8> = arr
             .iter()
             .filter_map(|item| item.downcast_ref::<u8>().ok())
@@ -3711,7 +4238,7 @@ fn prop_byte_array(props: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec
 }
 
 #[inline]
-fn prop_object_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn prop_object_path(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     props.get(key).and_then(|v| {
         v.downcast_ref::<&ObjectPath<'_>>()
             .ok()
@@ -3723,14 +4250,14 @@ fn prop_object_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<St
 ///
 /// `Dict::get` has complex lifetime constraints; iteration is O(n) but NM dicts are tiny.
 #[inline]
-fn dict_lookup_str(dict: &zbus::zvariant::Dict<'_, '_>, key: &str) -> Option<String> {
+fn dict_lookup_str(dict: &zbus::Dict<'_, '_>, key: &str) -> Option<String> {
     dict.iter()
         .find(|(k, _)| k.downcast_ref::<&str>().ok() == Some(key))
         .and_then(|(_, v)| v.downcast_ref::<&str>().ok().map(|s| s.to_string()))
 }
 
 #[inline]
-fn dict_lookup_u32(dict: &zbus::zvariant::Dict<'_, '_>, key: &str) -> Option<u32> {
+fn dict_lookup_u32(dict: &zbus::Dict<'_, '_>, key: &str) -> Option<u32> {
     dict.iter()
         .find(|(k, _)| k.downcast_ref::<&str>().ok() == Some(key))
         .and_then(|(_, v)| v.downcast_ref::<u32>().ok())
@@ -3739,13 +4266,13 @@ fn dict_lookup_u32(dict: &zbus::zvariant::Dict<'_, '_>, key: &str) -> Option<u32
 /// Parse NM IP4Config AddressData property.
 ///
 /// NM >= 1.0 exposes `AddressData` as `aa{sv}` with "address" (string) and "prefix" (uint32).
-fn parse_nm_ip4_addresses(props: &HashMap<String, OwnedValue>) -> Vec<Ipv4AddressInfo> {
+fn parse_nm_ip4_addresses(props: &HashMap<String, OwnedVariant>) -> Vec<Ipv4AddressInfo> {
     let mut result = Vec::new();
 
     if let Some(addr_data) = props.get(prop::ADDRESS_DATA) {
-        if let Ok(arr) = addr_data.downcast_ref::<&zbus::zvariant::Array>() {
+        if let Ok(arr) = addr_data.downcast_ref::<&zbus::Array>() {
             for item in arr.iter() {
-                if let Ok(dict) = item.downcast_ref::<&zbus::zvariant::Dict>() {
+                if let Ok(dict) = item.downcast_ref::<&zbus::Dict>() {
                     let address = dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS)
                         .and_then(|s| s.parse::<IpAddr>().ok());
                     let prefix = dict_lookup_u32(dict, prop::ADDR_KEY_PREFIX).unwrap_or(24) as u8;
@@ -3766,13 +4293,13 @@ fn parse_nm_ip4_addresses(props: &HashMap<String, OwnedValue>) -> Vec<Ipv4Addres
 
 /// Parse NM IP4Config NameserverData property.
 #[inline]
-fn parse_nm_ip4_nameservers(props: &HashMap<String, OwnedValue>) -> Vec<IpAddr> {
+fn parse_nm_ip4_nameservers(props: &HashMap<String, OwnedVariant>) -> Vec<IpAddr> {
     let mut result = Vec::new();
 
     if let Some(ns_data) = props.get(prop::NAMESERVER_DATA) {
-        if let Ok(arr) = ns_data.downcast_ref::<&zbus::zvariant::Array>() {
+        if let Ok(arr) = ns_data.downcast_ref::<&zbus::Array>() {
             for item in arr.iter() {
-                if let Ok(dict) = item.downcast_ref::<&zbus::zvariant::Dict>() {
+                if let Ok(dict) = item.downcast_ref::<&zbus::Dict>() {
                     if let Some(addr) = dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS)
                         .and_then(|s| s.parse::<IpAddr>().ok())
                     {
@@ -3790,11 +4317,11 @@ fn parse_nm_ip4_nameservers(props: &HashMap<String, OwnedValue>) -> Vec<IpAddr> 
 ///
 /// NM exposes `Searches` as `Array<String>` on the `Ip4Config` D-Bus interface.
 #[inline]
-fn parse_nm_ip4_search_domains(props: &HashMap<String, OwnedValue>) -> Vec<String> {
+fn parse_nm_ip4_search_domains(props: &HashMap<String, OwnedVariant>) -> Vec<String> {
     let Some(val) = props.get(prop::SEARCHES) else {
         return Vec::new();
     };
-    let Ok(arr) = val.downcast_ref::<&zbus::zvariant::Array>() else {
+    let Ok(arr) = val.downcast_ref::<&zbus::Array>() else {
         return Vec::new();
     };
     arr.iter()
@@ -3804,13 +4331,13 @@ fn parse_nm_ip4_search_domains(props: &HashMap<String, OwnedValue>) -> Vec<Strin
 
 /// Parse NM IP6Config AddressData property.
 #[inline]
-fn parse_nm_ip6_addresses(props: &HashMap<String, OwnedValue>) -> Vec<Ipv6AddressInfo> {
+fn parse_nm_ip6_addresses(props: &HashMap<String, OwnedVariant>) -> Vec<Ipv6AddressInfo> {
     let mut result = Vec::new();
 
     if let Some(addr_data) = props.get(prop::ADDRESS_DATA) {
-        if let Ok(arr) = addr_data.downcast_ref::<&zbus::zvariant::Array>() {
+        if let Ok(arr) = addr_data.downcast_ref::<&zbus::Array>() {
             for item in arr.iter() {
-                if let Ok(dict) = item.downcast_ref::<&zbus::zvariant::Dict>() {
+                if let Ok(dict) = item.downcast_ref::<&zbus::Dict>() {
                     let address = dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS)
                         .and_then(|s| s.parse::<IpAddr>().ok());
                     let prefix = dict_lookup_u32(dict, prop::ADDR_KEY_PREFIX).unwrap_or(64) as u8;
@@ -3831,7 +4358,7 @@ fn parse_nm_ip6_addresses(props: &HashMap<String, OwnedValue>) -> Vec<Ipv6Addres
 
 /// Parse NM IP6Config NameserverData / Nameservers property.
 #[inline]
-fn parse_nm_ip6_nameservers(props: &HashMap<String, OwnedValue>) -> Vec<IpAddr> {
+fn parse_nm_ip6_nameservers(props: &HashMap<String, OwnedVariant>) -> Vec<IpAddr> {
     // Try NameserverData first (NM >= 1.14), fallback to Nameservers.
     parse_nm_ip4_nameservers(props) // Same format
 }
@@ -3867,118 +4394,118 @@ async fn read_sysfs_counters(iface: &str) -> (Option<u64>, Option<u64>, Option<u
     (rx_packets, tx_packets, rx_errors, tx_errors)
 }
 
-// ─── Configuration File Parsing Helpers ───
+#[cfg(test)]
+mod native_input_tests {
+    use super::*;
+    use std::{
+        error::Error,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
-/// Parse a `key=value` line from an INI-style config file (hostapd.conf).
-#[inline]
-fn parse_conf_value(content: &str, key: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
-            continue;
+    struct TemporaryState(PathBuf);
+    impl TemporaryState {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("ng-sta-receiving16-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&path)?;
+            Ok(Self(path))
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == key {
-                return Some(v.trim().to_string());
+    }
+    impl Drop for TemporaryState {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("temporary STA state cleanup failed: {error}");
             }
         }
     }
-    None
-}
 
-/// Parse a `KEY="value"` line from a shell env file (ap-env).
-#[inline]
-fn parse_env_value(content: &str, key: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == key {
-                return Some(v.trim().trim_matches('"').to_string());
-            }
-        }
-    }
-    None
-}
+    const STATE: &[u8] = br#"{"connection_path":"/connection/17","device_path":"/device/2","connection_uuid":"uuid-17","ipv4_fingerprint":{"method":"manual","address":"192.0.2.17","prefix":24,"gateway":"192.0.2.1"}}"#;
 
-/// Derive the Wi-Fi security type from hostapd.conf content.
-#[inline]
-fn parse_hostapd_security(conf_content: &str) -> WifiSecurity {
-    let wpa_val = parse_conf_value(conf_content, "wpa");
-    let key_mgmt = parse_conf_value(conf_content, "wpa_key_mgmt");
-
-    match (wpa_val.as_deref(), key_mgmt.as_deref()) {
-        (Some("2"), Some("SAE")) => WifiSecurity::Wpa3Sae,
-        (Some("2"), _) => WifiSecurity::Wpa2Psk,
-        (Some("1"), _) => WifiSecurity::WpaPsk,
-        (Some("3"), _) => WifiSecurity::Wpa2Psk, // mixed mode WPA/WPA2
-        (None, _) | (Some("0"), _) => WifiSecurity::Open,
-        _ => WifiSecurity::Unknown,
-    }
-}
-
-/// Count connected clients via hostapd's control interface.
-///
-/// Sends the `STA-FIRST` / `STA-NEXT` commands to the UNIX socket at
-/// `/var/run/hostapd/<iface>`. Returns `None` if the socket is unavailable.
-#[inline]
-async fn count_hostapd_clients(iface: &str) -> Option<u32> {
-    use tokio::net::UnixDatagram;
-
-    let ctrl_path = format!("{}/{iface}", hostapd_ctrl::CTRL_DIR);
-    if !Path::new(&ctrl_path).exists() {
-        return None;
+    #[tokio::test]
+    async fn cold_stash_exact_fields_share_real_data_receipt_through_last_reader(
+    ) -> Result<(), Box<dyn Error>> {
+        let temp = TemporaryState::new()?;
+        let path = temp.0.join("state.json");
+        std::fs::write(&path, STATE)?;
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let before = original.used_bytes();
+        let stored = StashedStaConnection::load(&original, &path)
+            .await?
+            .ok_or("state absent")?;
+        assert_eq!(
+            serde_json::to_value(&**stored)?,
+            serde_json::from_slice::<serde_json::Value>(STATE)?
+        );
+        assert_eq!(
+            stored
+                .ipv4_fingerprint
+                .as_ref()
+                .map(|value| value.method.as_str()),
+            Some("manual")
+        );
+        let reader = stored.clone();
+        let held = original.used_bytes();
+        drop(stored);
+        assert_eq!(original.used_bytes(), held);
+        assert_eq!(reader.connection_uuid.as_deref(), Some("uuid-17"));
+        drop(reader);
+        assert_eq!(original.used_bytes(), before);
+        Ok(())
     }
 
-    let client_path = format!(
-        "{}-{}-{}",
-        hostapd_ctrl::CLIENT_PATH_PREFIX,
-        iface,
-        process::id()
-    );
-    let _ = fs::remove_file(&client_path);
-
-    let sock = UnixDatagram::bind(&client_path).ok()?;
-    sock.connect(&ctrl_path).ok()?;
-
-    sock.send(hostapd_ctrl::CMD_STA_FIRST.as_bytes())
-        .await
-        .ok()?;
-
-    let mut buf = [0u8; 4096];
-    let mut count: u32 = 0;
-    const MAX_CLIENTS: u32 = 255;
-
-    loop {
-        let n = tokio::time::timeout(Duration::from_millis(200), sock.recv(&mut buf))
-            .await
-            .ok()?
-            .ok()?;
-
-        let resp = str::from_utf8(&buf[..n]).unwrap_or("");
-        if resp.is_empty() || resp.starts_with(hostapd_ctrl::RESP_FAIL) {
-            break;
-        }
-
-        count += 1;
-        if count >= MAX_CLIENTS {
-            break;
-        }
-
-        // Extract MAC from first line for STA-NEXT.
-        let mac = resp.lines().next().unwrap_or("");
-        if mac.is_empty() || !mac.contains(':') {
-            break;
-        }
-
-        let next_cmd = format!("{} {mac}", hostapd_ctrl::CMD_STA_NEXT);
-        if sock.send(next_cmd.as_bytes()).await.is_err() {
-            break;
-        }
+    #[tokio::test]
+    async fn cold_stash_quota_is_not_missing_and_same_domain_recovers() -> Result<(), Box<dyn Error>>
+    {
+        let temp = TemporaryState::new()?;
+        let path = temp.0.join("state.json");
+        std::fs::write(&path, STATE)?;
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let before = original.used_bytes();
+        let pressure = original
+            .reserve(original.limit() - before)
+            .ok_or("state pressure fixture")?;
+        let used = original.used_bytes();
+        assert!(matches!(
+            StashedStaConnection::load(&original, &path).await,
+            Err(NGError::WebError(
+                ng_gateway_error::web::WebError::TooManyRequests
+            ))
+        ));
+        assert_eq!(original.used_bytes(), used);
+        drop(pressure);
+        let received = StashedStaConnection::load(&original, &path)
+            .await?
+            .ok_or("state did not recover")?;
+        drop(received);
+        assert_eq!(original.used_bytes(), before);
+        Ok(())
     }
 
-    let _ = fs::remove_file(&client_path);
-    Some(count)
+    #[tokio::test]
+    async fn cold_stash_missing_invalid_and_regular_symlink_keep_original_outcomes(
+    ) -> Result<(), Box<dyn Error>> {
+        let temp = TemporaryState::new()?;
+        let path = temp.0.join("state.json");
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let before = original.used_bytes();
+        assert!(StashedStaConnection::load(&original, &path)
+            .await?
+            .is_none());
+        std::fs::write(&path, b"not-json")?;
+        assert!(StashedStaConnection::load(&original, &path)
+            .await?
+            .is_none());
+        std::fs::write(&path, STATE)?;
+        let link = temp.0.join("linked.json");
+        std::os::unix::fs::symlink(&path, &link)?;
+        let received = StashedStaConnection::load(&original, &link)
+            .await?
+            .ok_or("regular symlink state absent")?;
+        assert_eq!(received.device_path, "/device/2");
+        drop(received);
+        assert_eq!(original.used_bytes(), before);
+        Ok(())
+    }
 }

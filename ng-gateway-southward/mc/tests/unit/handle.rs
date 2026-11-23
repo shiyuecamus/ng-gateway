@@ -5,9 +5,11 @@ use crate::{
     connection::{Connection, ConnectionConfig},
     types::{McAddress, McChannelConfig},
 };
+use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 use ng_gateway_sdk::{
-    collection::{CollectionIdentity, CollectionPoint},
-    ingress::{IngressGeneration, PendingIngressBudget},
+    collection::CollectionIdentity,
+    ingress::IngressGeneration,
     southward::{
         model::ConnectionPolicy,
         types::{CollectionType, DataPointType, DataType, ReportType, Status},
@@ -115,10 +117,13 @@ async fn aliased_points_share_one_native_frame_across_the_connection_pool(
             },
             attempt: 1,
         },
-        CollectionPoint::from_items(&items)?,
+        CollectionPlan::from_items(&items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
-        Arc::new(PendingIngressBudget::new(1024 * 1024)),
     )?;
     let outcome = handle.collect_data(&items, context).await?;
     let count = observed_frames.load(Ordering::Relaxed);

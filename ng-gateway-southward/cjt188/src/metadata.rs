@@ -30,7 +30,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 items: vec![
                     EnumItem {
                         key: json!("standard2004"),
-                        label: ui_text!(en = "CJ/T 188-2004", zh = "CJ/T 188-2004"),
+                        label: ui_text!(en = "CJ/T 188-2004 plaintext", zh = "CJ/T 188-2004 明文"),
                     },
                     EnumItem {
                         key: json!("standard2018"),

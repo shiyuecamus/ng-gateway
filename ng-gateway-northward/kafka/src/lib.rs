@@ -5,12 +5,13 @@
 
 pub mod config;
 mod connector;
+mod consumer;
 mod converter;
+mod error;
 mod handle;
 mod metadata;
+mod producer;
 mod session;
-
-pub use config::KafkaPluginConfig;
 
 use connector::KafkaConnector;
 use converter::KafkaConverter;

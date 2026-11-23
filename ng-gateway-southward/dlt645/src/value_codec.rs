@@ -9,11 +9,29 @@ use ng_gateway_sdk::{
     value::NGValue,
 };
 use ng_proto_dlt645::bcd::Number;
-use std::sync::Arc;
+use std::{alloc::Layout, mem, sync::Arc};
 
 /// Typed native-value projection without duplicate DI parsing or implicit numeric quantization.
 pub struct Dl645ValueCodec;
 impl Dl645ValueCodec {
+    /// Admit native string/binary backing and any bounded normalization before decoding.
+    pub fn projection_heap_bytes(point: &Dl645Point, payload_bytes: usize) -> DriverResult<usize> {
+        match point.wire_data_type() {
+            DataType::String => Layout::new::<[usize; 2]>()
+                .extend(
+                    Layout::array::<u8>(payload_bytes)
+                        .map_err(|_| invalid("String layout overflow"))?,
+                )
+                .map(|(layout, _)| layout.pad_to_align().size())
+                .map_err(|_| invalid("String Arc layout overflow")),
+            DataType::Binary => payload_bytes
+                .checked_mul(2)
+                .and_then(|bytes| bytes.checked_add(4 * mem::size_of::<usize>()))
+                .ok_or_else(|| invalid("binary projection layout overflow")),
+            _ => Ok(0),
+        }
+    }
+
     /// Project only a completely correlated original logical read's value bytes.
     pub fn decode_point_value(point: &Dl645Point, payload: &[u8]) -> DriverResult<NGValue> {
         if payload.is_empty() {
@@ -35,7 +53,9 @@ impl Dl645ValueCodec {
                     .map_err(|_| invalid("String requires valid UTF-8"))?;
                 NGValue::String(Arc::from(text))
             }
-            DataType::Binary => NGValue::Binary(Bytes::copy_from_slice(payload)),
+            DataType::Binary => {
+                NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(payload))
+            }
             DataType::Timestamp => {
                 return Err(invalid("Timestamp has no admitted native calendar mapping"))
             }
@@ -98,7 +118,7 @@ impl Dl645ValueCodec {
         let number = match value {
             NGValue::Boolean(value) => return Ok(Bytes::from(vec![u8::from(*value)])),
             NGValue::String(value) => return Ok(Bytes::copy_from_slice(value.as_bytes())),
-            NGValue::Binary(value) => return Ok(value.clone()),
+            NGValue::Binary(value) => return Ok(Bytes::from(value)),
             NGValue::Timestamp(_) => {
                 return Err(invalid("Timestamp has no admitted native calendar mapping"))
             }

@@ -1,3 +1,7 @@
+mod receiver;
+
+use crate::extractors::{ValidatedPath, ValidatedQuery};
+use crate::ingress::RequestArrival;
 use crate::{
     rbac::{has_any_role, has_resource_operation, has_scope},
     AppState,
@@ -7,33 +11,29 @@ use actix_web::{
     http::{header, Method},
     web, HttpResponse,
 };
-use actix_web_validator::{Path, Query};
-use futures::StreamExt;
 use ng_gateway_common::permission::NGPermChecker;
-use ng_gateway_error::{rbac::RBACError, web::WebError, NGError, WebResult};
+use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
+use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     constants::{CUSTOM_DIR, DRIVER_DIR, SYSTEM_ADMIN_ROLE_CODE},
-    domain::prelude::{
-        DriverInfo, DriverPageParams, NewDriver, PageResult, PathEntityId, PathId, TemplateQuery,
+    domain::{
+        common::{PageResult, PathId},
+        driver::{DriverInfo, DriverPageParams, NewDriver, PathEntityId, TemplateQuery},
     },
     enums::common::{EntityType, Operation, SourceType},
     rbac::PermRule,
     web::WebResponse,
     PermChecker,
 };
-use ng_gateway_repository::{ChannelRepository, DriverRepository};
+use ng_gateway_repository::{channel::ChannelRepository, driver::DriverRepository};
 use ng_gateway_sdk::{
-    bin_inspect::BinaryOsType,
+    plugin_identity::PluginKind,
     southward::probe::DriverProbeInfo,
     ui_schema::{DriverSchemas, FlattenEntity, TemplateMetadata},
 };
-use sea_orm::{DatabaseConnection, IntoActiveModel};
-use std::{
-    path::{Path as StdPath, PathBuf},
-    sync::Arc,
-};
-use tempfile::{Builder, NamedTempFile};
-use tokio::{fs::File, io::AsyncWriteExt};
+use sea_orm::IntoActiveModel;
+use std::{path::PathBuf, sync::Arc};
+use tokio::fs::File;
 use tracing::{info, instrument};
 
 pub(super) const ROUTER_PREFIX: &str = "/driver";
@@ -186,8 +186,15 @@ pub(crate) async fn init_rbac_rules(
 ///
 /// # Returns
 /// - `WebResult<WebResponse<Vec<DriverInfo>>>`: Success or error result
-pub async fn list() -> WebResult<WebResponse<Vec<DriverInfo>>> {
-    Ok(WebResponse::ok(DriverRepository::find_all().await?))
+pub async fn list(
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<DriverInfo>>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match DriverRepository::list(input.storage_credit()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_list(snapshot, input))
 }
 
 /// Retrieve paginated list of drivers
@@ -204,11 +211,20 @@ pub async fn list() -> WebResult<WebResponse<Vec<DriverInfo>>> {
 /// # Errors
 /// - Internal Server Error (500): When page fails
 pub async fn page(
-    params: Query<DriverPageParams>,
-) -> WebResult<WebResponse<PageResult<DriverInfo>>> {
-    Ok(WebResponse::ok(
-        DriverRepository::page(params.into_inner()).await?,
-    ))
+    params: ValidatedQuery<DriverPageParams>,
+) -> RequestInput<WebResult<WebResponse<PageResult<DriverInfo>>>> {
+    let input = params.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|params| async { DriverRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    match result.transpose() {
+        Ok(snapshot) => {
+            let parts = snapshot.into_parts();
+            receiver::receive_page(parts.value, parts.retention.wrap(()))
+        }
+        Err(error) => error.map(|error| Err(receiver::failure(error))),
+    }
 }
 
 /// Retrieve driver details by ID
@@ -225,12 +241,19 @@ pub async fn page(
 /// # Errors
 /// - Not Found (404): When driver is not found
 /// - Internal Server Error (500): When get by id fails
-pub async fn get_by_id(req: Path<PathId>) -> WebResult<WebResponse<DriverInfo>> {
-    Ok(WebResponse::ok(
-        DriverRepository::find_info_by_id(req.id)
-            .await?
-            .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?,
-    ))
+pub async fn get_by_id(
+    req: ValidatedPath<PathId>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<DriverInfo>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match DriverRepository::detail(req.id, input.storage_credit()).await {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return Ok(input.map(|()| Err(WebError::NotFound(EntityType::Driver.to_string()))))
+        }
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_detail(snapshot, input))
 }
 
 /// Upload and install a new driver
@@ -246,74 +269,92 @@ pub async fn get_by_id(req: Path<PathId>) -> WebResult<WebResponse<DriverInfo>> 
 ///
 /// # Errors
 /// - Bad Request (400): When driver is built-in
-/// - Internal Server Error (500): When install fails
+/// - Unprocessable Entity (422) for an incompatible platform or driver identity
+/// - Internal Server Error (500) for an internal install failure
 pub async fn install(
     mut multipart: Multipart,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    // Save upload to target directory as temporary file (auto-cleanup on failure)
-    let upload_permit = Arc::clone(&state.native_uploads)
-        .try_acquire_owned()
-        .map_err(|_| WebError::ServiceUnavailable)?;
-    let temp_file = save_to_target_dir(
-        &mut multipart,
-        DRIVER_DIR,
-        CUSTOM_DIR,
-        state.native_max_image_bytes,
-    )
-    .await?;
-    let temp_path = temp_file.path().to_path_buf();
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let input = arrival.fixed(())?;
+    let context = input.context();
+    Ok(input
+        .then(|()| async move {
+            // Save upload to target directory as temporary file (auto-cleanup on failure)
+            let (temp_file, upload_permit) = super::native_upload::receive(
+                &mut multipart,
+                &arrival,
+                &state,
+                PluginKind::Southward,
+                Some(PathBuf::from(DRIVER_DIR).join(CUSTOM_DIR)),
+            )
+            .await?;
+            let temp_path = temp_file.path().to_path_buf();
 
-    // Probe library (platform/API gates), includes checksum/size/os/arch
-    let probe = state.gateway.probe_driver(temp_path.as_path()).await?;
+            // Probe library (platform/API gates), includes checksum/size/os/arch
+            let probe = state.gateway.probe_driver(temp_path.as_path()).await?;
 
-    // Generate final filename based on UUID
-    let ext = temp_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("dylib");
-    let final_filename = format!("{}.{}", uuid::Uuid::new_v4(), ext);
-    let final_path = PathBuf::from(DRIVER_DIR)
-        .join(CUSTOM_DIR)
-        .join(&final_filename);
+            // Generate final filename based on UUID
+            let ext = temp_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("dylib");
+            let final_filename = format!("{}.{}", uuid::Uuid::new_v4(), ext);
+            let final_path = PathBuf::from(DRIVER_DIR)
+                .join(CUSTOM_DIR)
+                .join(&final_filename);
 
-    let driver = NewDriver {
-        name: probe.name,
-        description: probe.description,
-        driver_type: probe.driver_type.to_ascii_lowercase(),
-        source: SourceType::Custom,
-        version: probe.version,
-        boot_contract: probe.boot_contract,
-        sdk_version: probe.sdk_version,
-        os_type: probe.os_type.into(),
-        os_arch: probe.os_arch.into(),
-        size: probe.size,
-        path: final_path.to_string_lossy().to_string(),
-        checksum: probe.checksum,
-        metadata: serde_json::to_value(&probe.metadata)
-            .map_err(|e| WebError::InternalError(e.to_string()))?,
-    }
-    .into_active_model();
+            let driver = NewDriver {
+                name: probe.name,
+                description: probe.description,
+                driver_type: probe.driver_type.to_ascii_lowercase(),
+                source: SourceType::Custom,
+                version: probe.version,
+                boot_contract: probe.boot_contract,
+                sdk_version: probe.sdk_version,
+                os_type: probe.os_type.into(),
+                os_arch: probe.os_arch.into(),
+                size: probe.size,
+                path: final_path.to_string_lossy().to_string(),
+                checksum: probe.checksum,
+                metadata: serde_json::to_value(&probe.metadata)
+                    .map_err(|e| WebError::InternalError(e.to_string()))?,
+            }
+            .into_active_model();
 
-    state.validator.validate(&driver, Operation::Create).await?;
+            state.validator.validate(&driver, Operation::Create).await?;
 
-    // Publish and synchronize the artifact before any database reference or runtime factory.
-    let published = temp_file.persist(&final_path).map_err(|error| {
-        WebError::InternalError(format!(
-            "Failed to publish driver artifact: {}",
-            error.error
-        ))
-    })?;
-    published.sync_all()?;
-    let parent = final_path
-        .parent()
-        .ok_or_else(|| WebError::InternalError("Driver artifact has no parent".into()))?;
-    File::open(parent).await?.sync_all().await?;
-    let created = DriverRepository::create::<DatabaseConnection>(driver, None).await?;
-    // A failed activation keeps its published registration and artifact visible for diagnosis.
-    state.gateway.install_driver(created.id).await?;
-    drop(upload_permit);
-    Ok(WebResponse::ok(true))
+            // Publish and synchronize the artifact before any database reference or runtime factory.
+            let published = temp_file.persist(&final_path).map_err(|error| {
+                WebError::InternalError(format!(
+                    "Failed to publish driver artifact: {}",
+                    error.error
+                ))
+            })?;
+            published.sync_all()?;
+            let parent = final_path
+                .parent()
+                .ok_or_else(|| WebError::InternalError("Driver artifact has no parent".into()))?;
+            File::open(parent).await?.sync_all().await?;
+            let created = DriverRepository::create(
+                driver,
+                &ng_gateway_repository::get_db_connection().await?,
+                context.storage_credit(),
+            )
+            .await
+            .map_err(|error| WebError::from(error.into_received_error(context.storage_credit())))?;
+            // A failed activation keeps its published registration and artifact visible for diagnosis.
+            state
+                .gateway
+                .install_driver(context.map(|()| created.id))
+                .await
+                .into_parts()
+                .value
+                .map_err(WebError::from)?;
+            drop(upload_permit);
+            Ok(WebResponse::ok(true))
+        })
+        .await)
 }
 
 /// Uninstall a driver
@@ -331,22 +372,37 @@ pub async fn install(
 /// - Bad Request (400): When driver is built-in
 /// - Internal Server Error (500): When uninstall fails
 pub async fn uninstall(
-    req: Path<PathId>,
+    req: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let existing_driver =
-        DriverRepository::find_by_id(&ng_gateway_repository::get_db_connection().await?, req.id)
-            .await?
-            .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?;
-
-    // Check if the role is a built-in role
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let input = arrival.fixed(req.id)?;
+    let existing = DriverRepository::read_by_id(
+        &ng_gateway_repository::get_db_connection().await?,
+        req.id,
+        input.storage_credit(),
+    )
+    .await;
+    let existing_driver = match existing {
+        Ok(Some(driver)) => driver,
+        Ok(None) => {
+            return Ok(input.map(|_| Err(WebError::NotFound(EntityType::Driver.to_string()))))
+        }
+        Err(error) => return Ok(input.map(|_| Err(receiver::failure(error)))),
+    };
     if existing_driver.source == SourceType::BuiltIn {
-        return Err(WebError::BadRequest(
-            "Cannot uninstall built-in driver".to_string(),
-        ));
+        return Ok(input.map(|_| {
+            Err(WebError::BadRequest(
+                "Cannot uninstall built-in driver".to_string(),
+            ))
+        }));
     }
-    state.gateway.uninstall_driver(req.id).await?;
-    Ok(WebResponse::ok(true))
+    drop(existing_driver);
+    Ok(state.gateway.uninstall_driver(input).await.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    }))
 }
 
 /// Probe a driver
@@ -365,12 +421,17 @@ pub async fn uninstall(
 pub async fn probe(
     mut multipart: Multipart,
     state: web::Data<Arc<AppState>>,
+    arrival: RequestArrival,
 ) -> WebResult<WebResponse<DriverProbeInfo>> {
     // Save to system temp directory (auto-cleanup after probe)
-    let upload_permit = Arc::clone(&state.native_uploads)
-        .try_acquire_owned()
-        .map_err(|_| WebError::ServiceUnavailable)?;
-    let temp_file = save_to_system_temp(&mut multipart, state.native_max_image_bytes).await?;
+    let (temp_file, upload_permit) = super::native_upload::receive(
+        &mut multipart,
+        &arrival,
+        &state,
+        PluginKind::Southward,
+        None,
+    )
+    .await?;
     let temp_path = temp_file.path();
     let meta = state.gateway.probe_driver(temp_path).await?;
     drop(temp_file);
@@ -388,7 +449,7 @@ pub async fn probe(
 ///
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: Success or error result
-pub async fn is_referenced(req: Path<PathId>) -> WebResult<WebResponse<bool>> {
+pub async fn is_referenced(req: ValidatedPath<PathId>) -> WebResult<WebResponse<bool>> {
     let count = ChannelRepository::count_by_driver_id(req.id).await?;
     Ok(WebResponse::ok(count > 0))
 }
@@ -407,7 +468,9 @@ pub async fn is_referenced(req: Path<PathId>) -> WebResult<WebResponse<bool>> {
 /// # Errors
 /// - Not Found (404): When driver is not found
 /// - Internal Server Error (500): When get metadata by type fails
-pub async fn get_metadata_by_id(req: Path<PathId>) -> WebResult<WebResponse<DriverSchemas>> {
+pub async fn get_metadata_by_id(
+    req: ValidatedPath<PathId>,
+) -> WebResult<WebResponse<DriverSchemas>> {
     let list =
         DriverRepository::find_by_id(&ng_gateway_repository::get_db_connection().await?, req.id)
             .await?;
@@ -433,24 +496,34 @@ pub async fn get_metadata_by_id(req: Path<PathId>) -> WebResult<WebResponse<Driv
 /// - Not Found (404): When driver is not found
 /// - Internal Server Error (500): When download template fails
 pub async fn download_template(
-    path: Path<PathEntityId>,
-    query: Query<TemplateQuery>,
-) -> WebResult<HttpResponse> {
+    path: ValidatedPath<PathEntityId>,
+    query: ValidatedQuery<TemplateQuery>,
+    database: Option<web::Data<sea_orm::DatabaseConnection>>,
+    imports: web::Data<crate::api::boot::import::transport::Service>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<HttpResponse>>> {
     let query = query.into_inner();
-
-    let driver =
-        DriverRepository::find_by_id(&ng_gateway_repository::get_db_connection().await?, path.id)
-            .await?
-            .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?;
-    let schemas: DriverSchemas = serde_json::from_value(driver.metadata)
-        .map_err(|e| WebError::InternalError(format!("Invalid driver schemas: {e}")))?;
+    if query.locale.is_none() {
+        query
+            .reserve("zh-CN".len())
+            .map_err(crate::ingress::input_error)?;
+    }
+    let database = super::import::read_database(database).await?;
+    let driver = DriverRepository::find_by_id(&database, path.id)
+        .await?
+        .ok_or(WebError::NotFound(EntityType::Driver.to_string()))?;
     let entity = FlattenEntity::try_from(path.entity.as_str())
-        .map_err(|e| WebError::BadRequest(e.to_string()))?;
-    let locale = query.locale.unwrap_or("zh-CN".to_string());
-    let template = schemas.build_template(entity, &locale);
-
-    // Generate workbook in-memory and return as attachment
-    // Special handling for device-points to use descriptive filename
+        .map_err(|error| WebError::BadRequest(error.to_string()))?;
+    let name_peak = driver
+        .driver_type
+        .len()
+        .checked_add(path.entity.len())
+        .and_then(|n| n.checked_add(64))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(WebError::TooManyRequests)?;
+    query
+        .reserve(name_peak)
+        .map_err(crate::ingress::input_error)?;
     let filename = if path.entity.eq_ignore_ascii_case("device-points") {
         format!("{}_device_points_template.xlsx", driver.driver_type)
     } else {
@@ -460,163 +533,35 @@ pub async fn download_template(
             path.entity.to_ascii_lowercase()
         )
     };
-    let bytes = template
-        .write_with_meta_to_buffer(&TemplateMetadata {
-            driver_type: driver.driver_type,
-            driver_version: Some(driver.version),
-            boot_contract: driver.boot_contract,
-            entity: entity.to_string(),
-            locale,
-        })
-        .map_err(|e| WebError::InternalError(e.to_string()))?;
-
-    Ok(HttpResponse::Ok()
-        .insert_header((
-            header::CONTENT_TYPE,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        ))
-        .insert_header((
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        ))
-        .body(bytes))
-}
-
-/// Save uploaded file to system temporary directory (for probe operations)
-async fn save_to_system_temp(
-    multipart: &mut Multipart,
-    maximum_bytes: u64,
-) -> WebResult<NamedTempFile> {
-    let mut field = multipart
-        .next()
-        .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-
-    let content_disposition = field.content_disposition();
-    let uploaded_name = content_disposition.and_then(|cd| cd.get_filename().map(String::from));
-    let ext = uploaded_name
-        .and_then(|n| {
-            let path = StdPath::new(&n);
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_string())
-        })
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))?;
-
-    // Basic extension check to fail fast (OS-aware)
-    let current_os = BinaryOsType::current();
-    let expected_ext = current_os.expected_driver_ext();
-    if !expected_ext.is_empty() && ext != expected_ext {
-        return Err(WebError::BadRequest(format!(
-            "Invalid driver file extension: .{} (expected .{} for {:?})",
-            ext, expected_ext, current_os
-        )));
+    let metadata = TemplateMetadata {
+        driver_type: driver.driver_type,
+        driver_version: Some(driver.version),
+        boot_contract: driver.boot_contract,
+        entity: entity.to_string(),
+        locale: String::new(),
+    };
+    let output = imports
+        .export_template(&arrival, query, driver.metadata, metadata, entity)
+        .await;
+    match output.transpose() {
+        Err(error) => Ok(error.map(Err)),
+        Ok(bytes) => {
+            let context = bytes.context();
+            let body = bytes::Bytes::from_owner(super::import::ExportBody::from(bytes));
+            Ok(context.map(|()| {
+                Ok(HttpResponse::Ok()
+                    .insert_header((
+                        header::CONTENT_TYPE,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    ))
+                    .insert_header((
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ))
+                    .body(body))
+            }))
+        }
     }
-
-    // Create temp file in system temp directory with proper extension
-    let temp_file = Builder::new()
-        .prefix("ng-driver-probe-")
-        .suffix(&format!(".{}", ext))
-        .tempfile()
-        .map_err(|e| WebError::InternalError(format!("Failed to create temp file: {}", e)))?;
-
-    // Write uploaded data to temp file
-    let mut f = File::from_std(
-        temp_file
-            .reopen()
-            .map_err(|e| WebError::InternalError(format!("Failed to reopen temp file: {}", e)))?,
-    );
-
-    let mut received_bytes = 0_u64;
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        received_bytes = received_bytes
-            .checked_add(data.len() as u64)
-            .filter(|size| *size <= maximum_bytes)
-            .ok_or_else(|| {
-                WebError::from(NGError::ResourceExhausted(
-                    "Native artifact upload byte budget exceeded".into(),
-                ))
-            })?;
-        f.write_all(&data).await?;
-    }
-    f.sync_all().await?;
-
-    Ok(temp_file)
-}
-
-/// Save uploaded file to target directory as temporary file (for install operations)
-/// This avoids cross-filesystem moves when persisting
-async fn save_to_target_dir(
-    multipart: &mut Multipart,
-    base_dir: &str,
-    sub_dir: &str,
-    maximum_bytes: u64,
-) -> WebResult<NamedTempFile> {
-    let target_dir = PathBuf::from(base_dir).join(sub_dir);
-    if !target_dir.exists() || !target_dir.is_dir() {
-        return Err(WebError::InternalError(format!(
-            "Directory {} does not exist",
-            target_dir.display()
-        )));
-    }
-
-    let mut field = multipart
-        .next()
-        .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-
-    let content_disposition = field.content_disposition();
-    let uploaded_name = content_disposition.and_then(|cd| cd.get_filename().map(String::from));
-    let ext = uploaded_name
-        .and_then(|n| {
-            let path = StdPath::new(&n);
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_string())
-        })
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))?;
-
-    // Basic extension check to fail fast (OS-aware)
-    let current_os = BinaryOsType::current();
-    let expected_ext = current_os.expected_driver_ext();
-    if !expected_ext.is_empty() && ext != expected_ext {
-        return Err(WebError::BadRequest(format!(
-            "Invalid driver file extension: .{} (expected .{} for {:?})",
-            ext, expected_ext, current_os
-        )));
-    }
-
-    // Create temp file in target directory to avoid cross-filesystem moves
-    let temp_file = Builder::new()
-        .prefix("ng-driver-")
-        .suffix(&format!(".{}", ext))
-        .tempfile_in(&target_dir)
-        .map_err(|e| WebError::InternalError(format!("Failed to create temp file: {}", e)))?;
-
-    // Write uploaded data to temp file
-    let mut f = File::from_std(
-        temp_file
-            .reopen()
-            .map_err(|e| WebError::InternalError(format!("Failed to reopen temp file: {}", e)))?,
-    );
-
-    let mut received_bytes = 0_u64;
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        received_bytes = received_bytes
-            .checked_add(data.len() as u64)
-            .filter(|size| *size <= maximum_bytes)
-            .ok_or_else(|| {
-                WebError::from(NGError::ResourceExhausted(
-                    "Native artifact upload byte budget exceeded".into(),
-                ))
-            })?;
-        f.write_all(&data).await?;
-    }
-    f.sync_all().await?;
-
-    Ok(temp_file)
 }
 
 #[cfg(test)]
@@ -651,3 +596,7 @@ mod route_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "driver/driver_tests.rs"]
+mod receiving_tests;

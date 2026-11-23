@@ -1,0 +1,3 @@
+# Preserve the standalone lock's local dependency owners.
+[patch.crates-io]
+tokio = { path = "../tokio" }

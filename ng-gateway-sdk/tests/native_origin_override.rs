@@ -1,5 +1,8 @@
 #![cfg(target_os = "macos")]
 
+#[path = "support/native_budget.rs"]
+mod native_budget;
+
 #[path = "support/identity_fixture.rs"]
 mod identity_fixture;
 
@@ -52,12 +55,16 @@ fn dyld_search_override_cannot_be_reported_as_the_verified_snapshot(
 #[ignore = "only launched in an isolated process with controlled loader overrides"]
 async fn origin_override_child() -> Result<(), Box<dyn std::error::Error>> {
     let source = std::env::var_os("NG_TEST_NATIVE_ORIGIN_SOURCE").ok_or("missing child source")?;
-    let images = NativeImageRegistry::process(NativeImageLimits {
-        max_images: 2,
-        max_total_bytes: 128 * 1024 * 1024,
-        max_image_bytes: 64 * 1024 * 1024,
-        max_concurrent_loads: 1,
-    })?;
+    let images = NativeImageRegistry::process(
+        NativeImageLimits {
+            max_images: 2,
+            max_total_bytes: 128 * 1024 * 1024,
+            max_image_bytes: 64 * 1024 * 1024,
+            max_concurrent_loads: 1,
+        },
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let called = Arc::new(AtomicBool::new(false));
     let witness = Arc::clone(&called);
     let result = images

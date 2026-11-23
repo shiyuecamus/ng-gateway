@@ -1,6 +1,6 @@
 use super::pk_auto;
 use crate::{
-    domain::prelude::NewUserWithId,
+    domain::user::NewUserWithId,
     enums::common::Status,
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,

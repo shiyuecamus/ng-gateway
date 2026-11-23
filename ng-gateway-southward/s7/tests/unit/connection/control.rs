@@ -332,7 +332,7 @@ async fn queued_expiry_does_not_register_an_inflight_write() -> TestResult {
     let request = SessionRequest {
         payload: Bytes::from_static(&[0x32, 1, 0, 0, 0, 1, 0, 0, 0, 0]),
         deadline: Instant::now() - Duration::from_millis(1),
-        cancel: CancellationToken::new(),
+        cancel: CancellationToken::new().into(),
         response_tx: reply,
         permit,
     };
@@ -345,7 +345,12 @@ async fn queued_expiry_does_not_register_an_inflight_write() -> TestResult {
         &AtomicUsize::new(0)
     )
     .is_none());
-    assert!(matches!(result.await?, Err(Error::ErrRequestTimeout)));
+    assert!(matches!(
+        result.await?,
+        Err(Error::NotDispatched(ng_proto_s7::error::Error::Deadline {
+            operation: "queued request admission"
+        }))
+    ));
     assert!(inflight.is_empty() && transactions.deadline().is_none());
     Ok(())
 }
@@ -470,5 +475,285 @@ async fn later_rejection_or_missing_response_retains_earlier_acceptance() -> Tes
         cancel.cancel();
         runner.await?;
     }
+    Ok(())
+}
+
+/// Cancelling a queued request proves no I/O without claiming its future deadline elapsed.
+#[tokio::test]
+async fn queued_cancellation_is_unsent_and_distinct_from_deadline_expiry() -> TestResult {
+    let semaphore = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&semaphore).acquire_owned().await?;
+    let (reply, result) = oneshot::channel();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let request = SessionRequest {
+        payload: Bytes::from_static(&[0x32, 1, 0, 0, 0, 1, 0, 0, 0, 0]),
+        deadline,
+        cancel: cancelled.into(),
+        response_tx: reply,
+        permit,
+    };
+    let mut inflight = HashMap::new();
+    let mut transactions = Transactions::new(1, 960)?;
+    assert!(register_inflight_request(
+        request,
+        &mut transactions,
+        &mut inflight,
+        &AtomicUsize::new(0)
+    )
+    .is_none());
+    assert!(matches!(
+        result.await?,
+        Err(Error::ErrRequestCancelledBeforeDispatch)
+    ));
+    assert!(Instant::now() < deadline);
+    assert!(inflight.is_empty() && transactions.deadline().is_none());
+    assert_eq!(semaphore.available_permits(), 1);
+    Ok(())
+}
+
+/// A fully sent request stays Unknown on caller cancellation and retains native ownership until join.
+#[tokio::test]
+async fn cancelling_a_sent_write_does_not_fabricate_deadline_expiry_or_replay() -> TestResult {
+    let config = Arc::new(ConnectionConfig::default());
+    let owner_cancel = CancellationToken::new();
+    let session = Connection::new(Arc::clone(&config), owner_cancel.clone());
+    let (stream, peer) = tokio::io::duplex(4096);
+    let mut peer = Framed::new(peer, Codec::default());
+    let mut lifecycle = session.lifecycle();
+    let runner = tokio::spawn(run_connection_with_stream(
+        Arc::clone(&session),
+        Box::new(stream),
+        config,
+        owner_cancel.clone(),
+    ));
+    handshake(&mut peer).await?;
+    lifecycle
+        .wait_for(|state| *state == ConnectionLifecycle::Active)
+        .await?;
+    let address: Address = "DB1.W0".parse()?;
+    let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(1))])?;
+    let caller_cancel = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let operation = tokio::spawn({
+        let session = Arc::clone(&session);
+        let caller_cancel = caller_cancel.clone();
+        async move {
+            session
+                .send_prepared_writes(prepared, deadline, caller_cancel)
+                .await
+        }
+    });
+    let raw = peer.next().await.ok_or("missing original native write")??;
+    assert_eq!(Pdu::try_from(&raw[7..])?.parameters().first(), Some(&5));
+    caller_cancel.cancel();
+    let report = operation.await?;
+    assert!(Instant::now() < deadline);
+    assert!(matches!(
+        report.batches.as_slice(),
+        [WriteBatchResult::Indeterminate { item_count: 1, reason }] if reason == "S7 request cancelled"
+    ));
+    assert!(matches!(
+        crate::control::outcome(report)?,
+        ControlOutcome::Indeterminate { .. }
+    ));
+    assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 1);
+    assert!(tokio::time::timeout(Duration::from_millis(30), peer.next())
+        .await
+        .is_err());
+    owner_cancel.cancel();
+    runner.await?;
+    assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+/// Actual prepared jobs cancelled or expired before request creation prove zero wire and preserve recovery.
+#[tokio::test]
+async fn unsent_prepared_jobs_return_not_sent_without_consuming_wire_identity_or_permits(
+) -> TestResult {
+    let config = Arc::new(ConnectionConfig::default());
+    let owner_cancel = CancellationToken::new();
+    let session = Connection::new(Arc::clone(&config), owner_cancel.clone());
+    let (stream, peer) = tokio::io::duplex(4096);
+    let mut peer = Framed::new(peer, Codec::default());
+    let mut lifecycle = session.lifecycle();
+    let runner = tokio::spawn(run_connection_with_stream(
+        Arc::clone(&session),
+        Box::new(stream),
+        config,
+        owner_cancel.clone(),
+    ));
+    handshake(&mut peer).await?;
+    lifecycle
+        .wait_for(|state| *state == ConnectionLifecycle::Active)
+        .await?;
+    let first: Address = "DB1.W0".parse()?;
+    let second: Address = "DB1.W2".parse()?;
+    for expired in [false, true] {
+        let prepared = session.prepare_write_addresses_typed(&[
+            (&first, Value::Word(1)),
+            (&second, Value::Word(2)),
+        ])?;
+        let caller = CancellationToken::new();
+        let deadline = if expired {
+            Instant::now() - Duration::from_millis(1)
+        } else {
+            caller.cancel();
+            Instant::now() + Duration::from_secs(60)
+        };
+        let report = session
+            .send_prepared_writes(prepared, deadline, caller)
+            .await;
+        let ControlOutcome::NotSent { evidence, .. } = crate::control::outcome(report)? else {
+            return Err("native producer zero-send proof lost its SDK result".into());
+        };
+        assert_eq!(evidence["notAttemptedItems"], 2);
+        assert_eq!(evidence["acceptedItems"], 0);
+        assert_eq!(evidence["indeterminateItems"], 0);
+        assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.next())
+            .await
+            .is_err());
+    }
+    let prepared = session.prepare_write_addresses_typed(&[(&first, Value::Word(3))])?;
+    let response = async {
+        let raw = peer
+            .next()
+            .await
+            .ok_or("missing recovered native write")??;
+        let request = Pdu::try_from(&raw[7..])?;
+        assert_eq!(
+            request.reference(),
+            1,
+            "unsent work must not consume a native reference"
+        );
+        peer.send(ack_bytes(request.reference(), &[5, 1], &[0xff]))
+            .await?;
+        Ok::<_, Box<dyn StdError + Send + Sync>>(())
+    };
+    let (report, replied) = tokio::join!(
+        session.send_prepared_writes(
+            prepared,
+            Instant::now() + Duration::from_secs(2),
+            CancellationToken::new()
+        ),
+        response,
+    );
+    replied?;
+    assert!(matches!(
+        crate::control::outcome(report)?,
+        ControlOutcome::ServiceAccepted { .. }
+    ));
+    assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
+    owner_cancel.cancel();
+    runner.await?;
+    Ok(())
+}
+
+/// Permit wait cancellation/expiry never commits a native job or consumes its identity.
+#[tokio::test]
+async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers() -> TestResult {
+    let config = Arc::new(ConnectionConfig::default());
+    let owner_cancel = CancellationToken::new();
+    let session = Connection::new(Arc::clone(&config), owner_cancel.clone());
+    let (stream, peer) = tokio::io::duplex(4096);
+    let mut peer = Framed::new(peer, Codec::default());
+    let mut lifecycle = session.lifecycle();
+    let runner = tokio::spawn(run_connection_with_stream(
+        Arc::clone(&session),
+        Box::new(stream),
+        config,
+        owner_cancel.clone(),
+    ));
+    handshake(&mut peer).await?;
+    lifecycle
+        .wait_for(|state| *state == ConnectionLifecycle::Active)
+        .await?;
+    let semaphore = session
+        .request_semaphore
+        .load_full()
+        .ok_or("native request semaphore missing")?;
+    let available = semaphore.available_permits();
+    let occupied = Arc::clone(&semaphore)
+        .acquire_many_owned(u32::try_from(available)?)
+        .await?;
+    let address: Address = "DB1.W0".parse()?;
+    for expires in [false, true] {
+        let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(1))])?;
+        let caller = CancellationToken::new();
+        let deadline = Instant::now()
+            + if expires {
+                Duration::from_millis(80)
+            } else {
+                Duration::from_secs(2)
+            };
+        let mut operation =
+            Box::pin(session.send_prepared_writes(prepared, deadline, caller.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut operation)
+                .await
+                .is_err()
+        );
+        if !expires {
+            caller.cancel();
+        }
+        let ControlOutcome::NotSent { evidence, .. } = crate::control::outcome(operation.await)?
+        else {
+            return Err("permit wait refusal lost its zero-send proof".into());
+        };
+        assert_eq!(evidence["notAttemptedItems"], 1);
+        assert_eq!(evidence["indeterminateItems"], 0);
+        assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
+        assert_eq!(semaphore.available_permits(), 0);
+        assert!(tokio::time::timeout(Duration::from_millis(20), peer.next())
+            .await
+            .is_err());
+    }
+    drop(occupied);
+    assert_eq!(semaphore.available_permits(), available);
+    let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(3))])?;
+    let reply = async {
+        let raw = peer.next().await.ok_or("missing recovered request")??;
+        let request = Pdu::try_from(&raw[7..])?;
+        assert_eq!(request.reference(), 1);
+        peer.send(ack_bytes(request.reference(), &[5, 1], &[0xff]))
+            .await?;
+        Ok::<_, Box<dyn StdError + Send + Sync>>(())
+    };
+    let (report, replied) = tokio::join!(
+        session.send_prepared_writes(
+            prepared,
+            Instant::now() + Duration::from_secs(2),
+            CancellationToken::new()
+        ),
+        reply,
+    );
+    replied?;
+    assert!(matches!(
+        crate::control::outcome(report)?,
+        ControlOutcome::ServiceAccepted { .. }
+    ));
+    assert_eq!(semaphore.available_permits(), available);
+    semaphore.close();
+    let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(4))])?;
+    assert!(matches!(
+        crate::control::outcome(
+            session
+                .send_prepared_writes(
+                    prepared,
+                    Instant::now() + Duration::from_secs(2),
+                    CancellationToken::new()
+                )
+                .await
+        )?,
+        ControlOutcome::NotSent { .. }
+    ));
+    assert!(tokio::time::timeout(Duration::from_millis(20), peer.next())
+        .await
+        .is_err());
+    owner_cancel.cancel();
+    runner.await?;
+    assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
     Ok(())
 }

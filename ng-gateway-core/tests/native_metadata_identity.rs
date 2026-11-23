@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "../../ng-gateway-sdk/tests/support/native_budget.rs"]
+mod native_budget;
+
 use dashmap::DashMap;
 use ng_gateway_core::{northward::loader::NorthwardLoader, southward::loader::SouthwardLoader};
 use ng_gateway_models::{
@@ -61,12 +64,16 @@ async fn complete_persisted_metadata_is_verified_before_native_runtime_or_factor
         "{}",
         String::from_utf8_lossy(&compilation.stderr)
     );
-    let images = NativeImageRegistry::process(NativeImageLimits {
-        max_images: 1,
-        max_total_bytes: 64 * 1024 * 1024,
-        max_image_bytes: 64 * 1024 * 1024,
-        max_concurrent_loads: 1,
-    })?;
+    let images = NativeImageRegistry::process(
+        NativeImageLimits {
+            max_images: 1,
+            max_total_bytes: 64 * 1024 * 1024,
+            max_image_bytes: 64 * 1024 * 1024,
+            max_concurrent_loads: 1,
+        },
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let driver = probe_driver_library(Arc::clone(&images), &library).await?;
     let plugin = probe_north_library(Arc::clone(&images), &library).await?;
     let expected = DriverArtifactIdentity {

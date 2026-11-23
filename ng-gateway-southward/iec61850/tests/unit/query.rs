@@ -3,7 +3,9 @@ use crate::{
     query::{self, Query},
     query_owner,
 };
-use ng_gateway_sdk::southward::capability::{Context as QueryContext, ResponseReservation};
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use ng_gateway_runtime::cancellation::Authority;
+use ng_gateway_sdk::capability::{Context as QueryContext, Error, ResponseReservation};
 use ng_gateway_sdk::southward::types::CollectionType;
 use serde_json::{json, Value};
 use tokio::{
@@ -21,7 +23,7 @@ async fn observe(
     id: &str,
     value: Value,
     context: QueryContext,
-) -> DriverResult<ng_gateway_sdk::southward::capability::Reply> {
+) -> DriverResult<ng_gateway_sdk::capability::Reply> {
     let encoded = serde_json::to_vec(&value).map_err(crate::association::error)?;
     handle.query(id, bytes::Bytes::from(encoded), context).await
 }
@@ -29,10 +31,19 @@ async fn observe(
 struct Reservation {
     permit: OwnedSemaphorePermit,
     limit: usize,
+    budget: ByteBudget,
 }
 impl ResponseReservation for Reservation {
     fn response_limit(&self) -> usize {
         self.limit
+    }
+    fn allocation_budget(&self) -> &ByteBudget {
+        &self.budget
+    }
+    fn reserve_response(&self, bytes: usize) -> std::result::Result<ByteLease, Error> {
+        self.budget.reserve(bytes).ok_or(Error::ResourceExhausted {
+            resource: "fixture response backing",
+        })
     }
 }
 impl Drop for Reservation {
@@ -42,16 +53,34 @@ impl Drop for Reservation {
 }
 fn admitted(limit: usize, duration: Duration) -> QueryContext {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
+    // Aggregate admission includes the separately owned root and operation signal.
+    // The registered wire ceiling and its original semaphore remain unchanged.
+    let budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(
+            root.checked_add(
+                limit
+                    .checked_mul(2)
+                    .expect("fixture aggregate byte capacity")
+                    .max(65536),
+            )
+            .expect("test quota total"),
+        )
+        .expect("test budget admission")
+    };
+    let authority = Authority::new(budget.clone()).expect("fixture query cancellation authority");
     QueryContext::new(
         Instant::now() + duration,
-        CancellationToken::new(),
+        authority,
         Arc::new(Reservation {
             permit: semaphore
                 .try_acquire_many_owned(limit as u32)
                 .expect("test response reservation"),
             limit,
+            budget,
         }),
     )
+    .expect("fixture query operation admission")
 }
 
 #[test]
@@ -80,7 +109,7 @@ fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract
             },
         };
         let reply = query.respond(&admitted(4096, Duration::from_secs(1)), GENERATION, &pdu)?;
-        let observed: Value = serde_json::from_slice(&reply.body)?;
+        let observed: Value = serde_json::from_slice(reply.as_ref())?;
         assert_eq!(observed["result"]["kind"], "namedType");
         assert_eq!(observed["result"]["specification"]["width"], 32);
         assert!(query
@@ -224,7 +253,7 @@ fn report_control_observation_retains_raw_values_and_rejects_result_count_mismat
         },
     };
     let reply = query.respond(&admitted(4096, Duration::from_secs(1)), GENERATION, &pdu)?;
-    let envelope: Value = serde_json::from_slice(&reply.body)?;
+    let envelope: Value = serde_json::from_slice(reply.as_ref())?;
     assert_eq!(envelope["session_epoch"], "9");
     assert_eq!(
         envelope["result"]["results"][0]["value"]["values"][1]["value"],
@@ -276,7 +305,7 @@ fn type_contract_retains_named_components_signed_lengths_and_absent_scl_metadata
         },
     };
     let reply = query.respond(&admitted(4096, Duration::from_secs(1)), GENERATION, &pdu)?;
-    let envelope: Value = serde_json::from_slice(&reply.body)?;
+    let envelope: Value = serde_json::from_slice(reply.as_ref())?;
     assert_eq!(envelope["session_epoch"], "9");
     let value = &envelope["result"];
     assert_eq!(value["specification"]["components"][0]["name"], Value::Null);
@@ -316,7 +345,7 @@ fn passive_read_keeps_wide_integer_nan_bits_access_failure_and_source_time_octet
         },
     };
     let reply = query.respond(&admitted(4096, Duration::from_secs(1)), GENERATION, &pdu)?;
-    let envelope: Value = serde_json::from_slice(&reply.body)?;
+    let envelope: Value = serde_json::from_slice(reply.as_ref())?;
     assert_eq!(envelope["session_epoch"], "9");
     let value = &envelope["result"];
     assert_eq!(value["results"][0]["value"]["value"], u128::MAX.to_string());
@@ -370,6 +399,7 @@ async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> Result<()> 
         Arc::clone(&channel),
         Arc::new(MmsCatalog::new(&fixture, &channel)?),
         ingress,
+        fixture.pending_ingress.clone(),
     );
     let (tx, mut rx) = mpsc::channel(1);
     let count = Arc::new(tokio::sync::Semaphore::new(1));
@@ -473,7 +503,7 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
             admitted(2 * 1024 * 1024, Duration::from_secs(3)),
         )
         .await?;
-        let directory: Value = serde_json::from_slice(&directory.body)?;
+        let directory: Value = serde_json::from_slice(directory.as_ref())?;
         let directory = &directory["result"];
         assert_eq!(directory["names"], json!(["PlantDomain"]));
         assert_eq!(directory["more_follows"], false);
@@ -484,7 +514,7 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
             admitted(2 * 1024 * 1024, Duration::from_secs(3)),
         )
         .await?;
-        let specification: Value = serde_json::from_slice(&specification.body)?;
+        let specification: Value = serde_json::from_slice(specification.as_ref())?;
         let specification = &specification["result"];
         assert_eq!(
             specification["specification"]["components"][0]["specification"]["elements"],
@@ -497,7 +527,7 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
             admitted(2 * 1024 * 1024, Duration::from_secs(3)),
         )
         .await?;
-        let members: Value = serde_json::from_slice(&members.body)?;
+        let members: Value = serde_json::from_slice(members.as_ref())?;
         let members = &members["result"];
         let slots = members["members"].as_array().context("members")?;
         assert_eq!(slots.len(), 6);
@@ -517,7 +547,7 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
             admitted(2 * 1024 * 1024, Duration::from_secs(3)),
         )
         .await?;
-        let response: Value = serde_json::from_slice(&response.body)?;
+        let response: Value = serde_json::from_slice(response.as_ref())?;
         let response = &response["result"];
         assert_eq!(response["results"][0]["value"]["kind"], "structure");
         let block_type = observe(
@@ -527,7 +557,7 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
             admitted(2 * 1024 * 1024, Duration::from_secs(3)),
         )
         .await?;
-        let block_type: Value = serde_json::from_slice(&block_type.body)?;
+        let block_type: Value = serde_json::from_slice(block_type.as_ref())?;
         let block = observe(
             &handle,
             query::REPORT,
@@ -535,7 +565,7 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
             admitted(2 * 1024 * 1024, Duration::from_secs(3)),
         )
         .await?;
-        let block: Value = serde_json::from_slice(&block.body)?;
+        let block: Value = serde_json::from_slice(block.as_ref())?;
         assert_eq!(block["config_epoch"], block_type["config_epoch"]);
         assert_eq!(block["session_epoch"], block_type["session_epoch"]);
         let components = block_type["result"]["specification"]["components"]

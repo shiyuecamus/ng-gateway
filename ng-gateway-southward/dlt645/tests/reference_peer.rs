@@ -1,5 +1,6 @@
 //! Actual supervised data/control paths against an independently encoded manual peer.
 
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 mod common;
 #[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
 mod control_context;
@@ -9,10 +10,11 @@ use ng_driver_dlt645::{
     connector::Dl645Connector,
     types::{Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version},
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+    collection::{CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
-    ingress::{IngressGeneration, PendingIngressBudget},
+    ingress::IngressGeneration,
     northward::NorthwardData,
     southward::{
         supervised::SupervisedDriver,
@@ -161,12 +163,9 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
                     Arc::clone(&device),
                     Arc::new(action),
                     inputs.to_vec(),
-                    control_context::context(
-                        device.as_ref(),
-                        binding,
-                        Duration::from_millis(250),
-                        None,
-                    ),
+                    control_context::Input::new()
+                        .expect("standalone original control input")
+                        .context(device.as_ref(), binding, Duration::from_millis(250), None),
                 )
                 .await?;
             match (edition, fault, outcome) {
@@ -268,6 +267,26 @@ impl ng_gateway_sdk::ingress::SampleIngress for FixtureGeneration {
     {
         Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -337,10 +356,13 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
                     },
                     attempt,
                 },
-                CollectionPoint::from_items(&items)?,
+                CollectionPlan::from_items(&items, {
+                    let root = ByteBudget::control_bytes().expect("test root layout");
+                    ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                        .expect("test budget admission")
+                })?,
                 Instant::now() + Duration::from_secs(3),
                 CancellationToken::new(),
-                Arc::new(PendingIngressBudget::new(1024 * 1024)),
             )
         };
         let first = driver.collect_data(&items, collect(1)?).await?;
@@ -371,7 +393,9 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
                 Arc::clone(&device),
                 Arc::clone(&points[0]),
                 &wire_value,
-                control_context::context(device.as_ref(), binding, Duration::from_secs(2), None),
+                control_context::Input::new()
+                    .expect("standalone original control input")
+                    .context(device.as_ref(), binding, Duration::from_secs(2), None),
             )
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
@@ -412,7 +436,9 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
                 Arc::clone(&device),
                 Arc::new(action),
                 parameters.to_vec(),
-                control_context::context(device.as_ref(), binding, Duration::from_secs(2), None),
+                control_context::Input::new()
+                    .expect("standalone original control input")
+                    .context(device.as_ref(), binding, Duration::from_secs(2), None),
             )
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));

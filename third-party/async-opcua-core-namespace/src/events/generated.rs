@@ -5,817 +5,1245 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use opcua_nodes as nodes;
-    pub(super) use opcua_nodes::{Event, EventField};
-    pub(super) use opcua_types as types;
-}
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2881")]
 pub struct AcknowledgeableConditionType {
     pub base: ConditionType,
+    #[opcua(rename = "AckedState", namespace = "http://opcfoundation.org/UA/")]
     pub acked_state: TwoStateVariableType,
-    pub acknowledge: opcua::nodes::MethodEventField,
-    pub confirm: opcua::nodes::MethodEventField,
+    #[opcua(rename = "Acknowledge", namespace = "http://opcfoundation.org/UA/")]
+    pub acknowledge: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Confirm", namespace = "http://opcfoundation.org/UA/")]
+    pub confirm: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "ConfirmedState", namespace = "http://opcfoundation.org/UA/")]
     pub confirmed_state: TwoStateVariableType,
+    #[opcua(rename = "EnabledState", namespace = "http://opcfoundation.org/UA/")]
     pub enabled_state: TwoStateVariableType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2915")]
 pub struct AlarmConditionType {
     pub base: AcknowledgeableConditionType,
+    #[opcua(rename = "<AlarmGroup>", namespace = "http://opcfoundation.org/UA/")]
     #[opcua(placeholder)]
-    pub alarm_groups: opcua::types::PlaceholderEventField<AlarmGroupType>,
+    pub alarm_groups: ::opcua_types::PlaceholderEventField<AlarmGroupType>,
+    #[opcua(rename = "ActiveState", namespace = "http://opcfoundation.org/UA/")]
     pub active_state: TwoStateVariableType,
+    #[opcua(rename = "AudibleEnabled", namespace = "http://opcfoundation.org/UA/")]
     pub audible_enabled: bool,
+    #[opcua(rename = "AudibleSound", namespace = "http://opcfoundation.org/UA/")]
     pub audible_sound: AudioVariableType,
+    #[opcua(rename = "EnabledState", namespace = "http://opcfoundation.org/UA/")]
     pub enabled_state: TwoStateVariableType,
+    #[opcua(rename = "FirstInGroup", namespace = "http://opcfoundation.org/UA/")]
     pub first_in_group: AlarmGroupType,
+    #[opcua(
+        rename = "FirstInGroupFlag",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub first_in_group_flag: bool,
-    pub get_group_memberships: opcua::nodes::MethodEventField,
-    pub input_node: opcua::types::NodeId,
+    #[opcua(
+        rename = "GetGroupMemberships",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub get_group_memberships: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "InputNode", namespace = "http://opcfoundation.org/UA/")]
+    pub input_node: ::opcua_types::NodeId,
+    #[opcua(rename = "LatchedState", namespace = "http://opcfoundation.org/UA/")]
     pub latched_state: TwoStateVariableType,
-    pub max_time_shelved: opcua::types::Duration,
-    pub off_delay: opcua::types::Duration,
-    pub on_delay: opcua::types::Duration,
+    #[opcua(rename = "MaxTimeShelved", namespace = "http://opcfoundation.org/UA/")]
+    pub max_time_shelved: opcua_types::Duration,
+    #[opcua(rename = "OffDelay", namespace = "http://opcfoundation.org/UA/")]
+    pub off_delay: opcua_types::Duration,
+    #[opcua(rename = "OnDelay", namespace = "http://opcfoundation.org/UA/")]
+    pub on_delay: opcua_types::Duration,
+    #[opcua(
+        rename = "OutOfServiceState",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub out_of_service_state: TwoStateVariableType,
-    pub place_in_service: opcua::nodes::MethodEventField,
-    pub place_in_service_2: opcua::nodes::MethodEventField,
+    #[opcua(rename = "PlaceInService", namespace = "http://opcfoundation.org/UA/")]
+    pub place_in_service: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "PlaceInService2", namespace = "http://opcfoundation.org/UA/")]
+    pub place_in_service_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(
+        rename = "ReAlarmRepeatCount",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub re_alarm_repeat_count: i16,
-    pub re_alarm_time: opcua::types::Duration,
-    pub remove_from_service: opcua::nodes::MethodEventField,
-    pub remove_from_service_2: opcua::nodes::MethodEventField,
-    pub reset: opcua::nodes::MethodEventField,
-    pub reset_2: opcua::nodes::MethodEventField,
+    #[opcua(rename = "ReAlarmTime", namespace = "http://opcfoundation.org/UA/")]
+    pub re_alarm_time: opcua_types::Duration,
+    #[opcua(
+        rename = "RemoveFromService",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub remove_from_service: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(
+        rename = "RemoveFromService2",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub remove_from_service_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Reset", namespace = "http://opcfoundation.org/UA/")]
+    pub reset: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Reset2", namespace = "http://opcfoundation.org/UA/")]
+    pub reset_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "ShelvingState", namespace = "http://opcfoundation.org/UA/")]
     pub shelving_state: ShelvedStateMachineType,
-    pub silence: opcua::nodes::MethodEventField,
+    #[opcua(rename = "Silence", namespace = "http://opcfoundation.org/UA/")]
+    pub silence: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "SilenceState", namespace = "http://opcfoundation.org/UA/")]
     pub silence_state: TwoStateVariableType,
-    pub suppress: opcua::nodes::MethodEventField,
-    pub suppress_2: opcua::nodes::MethodEventField,
+    #[opcua(rename = "Suppress", namespace = "http://opcfoundation.org/UA/")]
+    pub suppress: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Suppress2", namespace = "http://opcfoundation.org/UA/")]
+    pub suppress_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(
+        rename = "SuppressedOrShelved",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub suppressed_or_shelved: bool,
+    #[opcua(rename = "SuppressedState", namespace = "http://opcfoundation.org/UA/")]
     pub suppressed_state: TwoStateVariableType,
-    pub unsuppress: opcua::nodes::MethodEventField,
-    pub unsuppress_2: opcua::nodes::MethodEventField,
+    #[opcua(rename = "Unsuppress", namespace = "http://opcfoundation.org/UA/")]
+    pub unsuppress: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Unsuppress2", namespace = "http://opcfoundation.org/UA/")]
+    pub unsuppress_2: ::opcua_nodes::events::event::MethodEventField,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct AlarmGroupType {
-    pub node_id: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(
+        rename = "<AlarmConditionInstance>",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     #[opcua(placeholder)]
-    pub alarm_condition_instances: opcua::types::PlaceholderEventField<AlarmConditionType>,
+    pub alarm_condition_instances: ::opcua_types::PlaceholderEventField<AlarmConditionType>,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct AudioVariableType {
-    pub node_id: opcua::types::NodeId,
-    pub value: opcua::types::AudioDataType,
-    pub agency_id: opcua::types::UAString,
-    pub list_id: opcua::types::UAString,
-    pub version_id: opcua::types::UAString,
+    pub node_id: ::opcua_types::NodeId,
+    pub value: opcua_types::AudioDataType,
+    #[opcua(rename = "AgencyId", namespace = "http://opcfoundation.org/UA/")]
+    pub agency_id: ::opcua_types::UAString,
+    #[opcua(rename = "ListId", namespace = "http://opcfoundation.org/UA/")]
+    pub list_id: ::opcua_types::UAString,
+    #[opcua(rename = "VersionId", namespace = "http://opcfoundation.org/UA/")]
+    pub version_id: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2075")]
 pub struct AuditActivateSessionEventType {
     pub base: AuditSessionEventType,
-    pub client_software_certificates: opcua::types::SignedSoftwareCertificate,
-    pub current_role_ids: opcua::types::NodeId,
-    pub secure_channel_id: opcua::types::UAString,
-    pub user_identity_token: opcua::types::ExtensionObject,
+    #[opcua(
+        rename = "ClientSoftwareCertificates",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub client_software_certificates: opcua_types::SignedSoftwareCertificate,
+    #[opcua(rename = "CurrentRoleIds", namespace = "http://opcfoundation.org/UA/")]
+    pub current_role_ids: ::opcua_types::NodeId,
+    #[opcua(rename = "SecureChannelId", namespace = "http://opcfoundation.org/UA/")]
+    pub secure_channel_id: ::opcua_types::UAString,
+    #[opcua(
+        rename = "UserIdentityToken",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub user_identity_token: ::opcua_types::extension_object::ExtensionObject,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2091")]
 pub struct AuditAddNodesEventType {
     pub base: AuditNodeManagementEventType,
-    pub nodes_to_add: opcua::types::AddNodesItem,
+    #[opcua(rename = "NodesToAdd", namespace = "http://opcfoundation.org/UA/")]
+    pub nodes_to_add: opcua_types::AddNodesItem,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2095")]
 pub struct AuditAddReferencesEventType {
     pub base: AuditNodeManagementEventType,
-    pub references_to_add: opcua::types::AddReferencesItem,
+    #[opcua(rename = "ReferencesToAdd", namespace = "http://opcfoundation.org/UA/")]
+    pub references_to_add: opcua_types::AddReferencesItem,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2078")]
 pub struct AuditCancelEventType {
     pub base: AuditSessionEventType,
+    #[opcua(rename = "RequestHandle", namespace = "http://opcfoundation.org/UA/")]
     pub request_handle: u32,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2082")]
 pub struct AuditCertificateDataMismatchEventType {
     pub base: AuditCertificateEventType,
-    pub invalid_hostname: opcua::types::UAString,
-    pub invalid_uri: opcua::types::UAString,
+    #[opcua(rename = "InvalidHostname", namespace = "http://opcfoundation.org/UA/")]
+    pub invalid_hostname: ::opcua_types::UAString,
+    #[opcua(rename = "InvalidUri", namespace = "http://opcfoundation.org/UA/")]
+    pub invalid_uri: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2080")]
 pub struct AuditCertificateEventType {
     pub base: AuditSecurityEventType,
-    pub certificate: opcua::types::ByteString,
+    #[opcua(rename = "Certificate", namespace = "http://opcfoundation.org/UA/")]
+    pub certificate: ::opcua_types::ByteString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2085")]
 pub struct AuditCertificateExpiredEventType {
     pub base: AuditCertificateEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2086")]
 pub struct AuditCertificateInvalidEventType {
     pub base: AuditCertificateEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2089")]
 pub struct AuditCertificateMismatchEventType {
     pub base: AuditCertificateEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2088")]
 pub struct AuditCertificateRevokedEventType {
     pub base: AuditCertificateEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2087")]
 pub struct AuditCertificateUntrustedEventType {
     pub base: AuditCertificateEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2059")]
 pub struct AuditChannelEventType {
     pub base: AuditSecurityEventType,
-    pub secure_channel_id: opcua::types::UAString,
+    #[opcua(rename = "SecureChannelId", namespace = "http://opcfoundation.org/UA/")]
+    pub secure_channel_id: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=23606")]
 pub struct AuditClientEventType {
     pub base: AuditEventType,
-    pub server_uri: opcua::types::UriString,
+    #[opcua(rename = "ServerUri", namespace = "http://opcfoundation.org/UA/")]
+    pub server_uri: opcua_types::UriString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=23926")]
 pub struct AuditClientUpdateMethodResultEventType {
     pub base: AuditClientEventType,
-    pub input_arguments: opcua::types::ExtensionObject,
-    pub method_id: opcua::types::ExpandedNodeId,
-    pub object_id: opcua::types::ExpandedNodeId,
-    pub output_arguments: opcua::types::ExtensionObject,
-    pub status_code_id: opcua::types::StatusCode,
+    #[opcua(rename = "InputArguments", namespace = "http://opcfoundation.org/UA/")]
+    pub input_arguments: ::opcua_types::Variant,
+    #[opcua(rename = "MethodId", namespace = "http://opcfoundation.org/UA/")]
+    pub method_id: ::opcua_types::ExpandedNodeId,
+    #[opcua(rename = "ObjectId", namespace = "http://opcfoundation.org/UA/")]
+    pub object_id: ::opcua_types::ExpandedNodeId,
+    #[opcua(rename = "OutputArguments", namespace = "http://opcfoundation.org/UA/")]
+    pub output_arguments: ::opcua_types::Variant,
+    #[opcua(rename = "StatusCodeId", namespace = "http://opcfoundation.org/UA/")]
+    pub status_code_id: ::opcua_types::StatusCode,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=8944")]
 pub struct AuditConditionAcknowledgeEventType {
     pub base: AuditConditionEventType,
-    pub comment: opcua::types::LocalizedText,
-    pub condition_event_id: opcua::types::ByteString,
+    #[opcua(rename = "Comment", namespace = "http://opcfoundation.org/UA/")]
+    pub comment: ::opcua_types::LocalizedText,
+    #[opcua(
+        rename = "ConditionEventId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_event_id: ::opcua_types::ByteString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2829")]
 pub struct AuditConditionCommentEventType {
     pub base: AuditConditionEventType,
-    pub comment: opcua::types::LocalizedText,
-    pub condition_event_id: opcua::types::ByteString,
+    #[opcua(rename = "Comment", namespace = "http://opcfoundation.org/UA/")]
+    pub comment: ::opcua_types::LocalizedText,
+    #[opcua(
+        rename = "ConditionEventId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_event_id: ::opcua_types::ByteString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=8961")]
 pub struct AuditConditionConfirmEventType {
     pub base: AuditConditionEventType,
-    pub comment: opcua::types::LocalizedText,
-    pub condition_event_id: opcua::types::ByteString,
+    #[opcua(rename = "Comment", namespace = "http://opcfoundation.org/UA/")]
+    pub comment: ::opcua_types::LocalizedText,
+    #[opcua(
+        rename = "ConditionEventId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_event_id: ::opcua_types::ByteString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2803")]
 pub struct AuditConditionEnableEventType {
     pub base: AuditConditionEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2790")]
 pub struct AuditConditionEventType {
     pub base: AuditUpdateMethodEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=17259")]
 pub struct AuditConditionOutOfServiceEventType {
     pub base: AuditConditionEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=15013")]
 pub struct AuditConditionResetEventType {
     pub base: AuditConditionEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=8927")]
 pub struct AuditConditionRespondEventType {
     pub base: AuditConditionEventType,
+    #[opcua(
+        rename = "SelectedResponse",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub selected_response: u32,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=11093")]
 pub struct AuditConditionShelvingEventType {
     pub base: AuditConditionEventType,
-    pub shelving_time: opcua::types::Duration,
+    #[opcua(rename = "ShelvingTime", namespace = "http://opcfoundation.org/UA/")]
+    pub shelving_time: opcua_types::Duration,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=17242")]
 pub struct AuditConditionSilenceEventType {
     pub base: AuditConditionEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=17225")]
 pub struct AuditConditionSuppressionEventType {
     pub base: AuditConditionEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2071")]
 pub struct AuditCreateSessionEventType {
     pub base: AuditSessionEventType,
-    pub client_certificate: opcua::types::ByteString,
-    pub client_certificate_thumbprint: opcua::types::UAString,
-    pub revised_session_timeout: opcua::types::Duration,
-    pub secure_channel_id: opcua::types::UAString,
+    #[opcua(
+        rename = "ClientCertificate",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub client_certificate: ::opcua_types::ByteString,
+    #[opcua(
+        rename = "ClientCertificateThumbprint",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub client_certificate_thumbprint: ::opcua_types::UAString,
+    #[opcua(
+        rename = "RevisedSessionTimeout",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub revised_session_timeout: opcua_types::Duration,
+    #[opcua(rename = "SecureChannelId", namespace = "http://opcfoundation.org/UA/")]
+    pub secure_channel_id: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2093")]
 pub struct AuditDeleteNodesEventType {
     pub base: AuditNodeManagementEventType,
-    pub nodes_to_delete: opcua::types::DeleteNodesItem,
+    #[opcua(rename = "NodesToDelete", namespace = "http://opcfoundation.org/UA/")]
+    pub nodes_to_delete: opcua_types::DeleteNodesItem,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2097")]
 pub struct AuditDeleteReferencesEventType {
     pub base: AuditNodeManagementEventType,
-    pub references_to_delete: opcua::types::DeleteReferencesItem,
+    #[opcua(
+        rename = "ReferencesToDelete",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub references_to_delete: opcua_types::DeleteReferencesItem,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2052")]
 pub struct AuditEventType {
-    pub base: opcua::nodes::BaseEventType,
-    pub action_time_stamp: opcua::types::UtcTime,
-    pub client_audit_entry_id: opcua::types::UAString,
-    pub client_user_id: opcua::types::UAString,
-    pub server_id: opcua::types::UAString,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
+    #[opcua(rename = "ActionTimeStamp", namespace = "http://opcfoundation.org/UA/")]
+    pub action_time_stamp: opcua_types::UtcTime,
+    #[opcua(
+        rename = "ClientAuditEntryId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub client_audit_entry_id: ::opcua_types::UAString,
+    #[opcua(rename = "ClientUserId", namespace = "http://opcfoundation.org/UA/")]
+    pub client_user_id: ::opcua_types::UAString,
+    #[opcua(rename = "ServerId", namespace = "http://opcfoundation.org/UA/")]
+    pub server_id: ::opcua_types::UAString,
+    #[opcua(rename = "Status", namespace = "http://opcfoundation.org/UA/")]
     pub status: bool,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=19095")]
 pub struct AuditHistoryAnnotationUpdateEventType {
     pub base: AuditHistoryUpdateEventType,
-    pub new_values: opcua::types::Annotation,
-    pub old_values: opcua::types::Annotation,
-    pub perform_insert_replace: opcua::types::PerformUpdateType,
+    #[opcua(rename = "NewValues", namespace = "http://opcfoundation.org/UA/")]
+    pub new_values: opcua_types::Annotation,
+    #[opcua(rename = "OldValues", namespace = "http://opcfoundation.org/UA/")]
+    pub old_values: opcua_types::Annotation,
+    #[opcua(
+        rename = "PerformInsertReplace",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub perform_insert_replace: opcua_types::PerformUpdateType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=3019")]
 pub struct AuditHistoryAtTimeDeleteEventType {
     pub base: AuditHistoryDeleteEventType,
-    pub old_values: opcua::types::DataValue,
-    pub req_times: opcua::types::UtcTime,
+    #[opcua(rename = "OldValues", namespace = "http://opcfoundation.org/UA/")]
+    pub old_values: ::opcua_types::DataValue,
+    #[opcua(rename = "ReqTimes", namespace = "http://opcfoundation.org/UA/")]
+    pub req_times: opcua_types::UtcTime,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=32803")]
 pub struct AuditHistoryBulkInsertEventType {
     pub base: AuditEventType,
-    pub end_time: opcua::types::UtcTime,
-    pub start_time: opcua::types::UtcTime,
-    pub updated_node: opcua::types::NodeId,
+    #[opcua(rename = "EndTime", namespace = "http://opcfoundation.org/UA/")]
+    pub end_time: opcua_types::UtcTime,
+    #[opcua(rename = "StartTime", namespace = "http://opcfoundation.org/UA/")]
+    pub start_time: opcua_types::UtcTime,
+    #[opcua(rename = "UpdatedNode", namespace = "http://opcfoundation.org/UA/")]
+    pub updated_node: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=32758")]
 pub struct AuditHistoryConfigurationChangeEventType {
     pub base: AuditEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=3012")]
 pub struct AuditHistoryDeleteEventType {
     pub base: AuditHistoryUpdateEventType,
-    pub updated_node: opcua::types::NodeId,
+    #[opcua(rename = "UpdatedNode", namespace = "http://opcfoundation.org/UA/")]
+    pub updated_node: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=3022")]
 pub struct AuditHistoryEventDeleteEventType {
     pub base: AuditHistoryDeleteEventType,
-    pub event_ids: opcua::types::ByteString,
-    pub old_values: opcua::types::HistoryEventFieldList,
+    #[opcua(rename = "EventIds", namespace = "http://opcfoundation.org/UA/")]
+    pub event_ids: ::opcua_types::ByteString,
+    #[opcua(rename = "OldValues", namespace = "http://opcfoundation.org/UA/")]
+    pub old_values: opcua_types::HistoryEventFieldList,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2999")]
 pub struct AuditHistoryEventUpdateEventType {
     pub base: AuditHistoryUpdateEventType,
-    pub filter: opcua::types::EventFilter,
-    pub new_values: opcua::types::HistoryEventFieldList,
-    pub old_values: opcua::types::HistoryEventFieldList,
-    pub perform_insert_replace: opcua::types::PerformUpdateType,
-    pub updated_node: opcua::types::NodeId,
+    #[opcua(rename = "Filter", namespace = "http://opcfoundation.org/UA/")]
+    pub filter: opcua_types::EventFilter,
+    #[opcua(rename = "NewValues", namespace = "http://opcfoundation.org/UA/")]
+    pub new_values: opcua_types::HistoryEventFieldList,
+    #[opcua(rename = "OldValues", namespace = "http://opcfoundation.org/UA/")]
+    pub old_values: opcua_types::HistoryEventFieldList,
+    #[opcua(
+        rename = "PerformInsertReplace",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub perform_insert_replace: opcua_types::PerformUpdateType,
+    #[opcua(rename = "UpdatedNode", namespace = "http://opcfoundation.org/UA/")]
+    pub updated_node: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=3014")]
 pub struct AuditHistoryRawModifyDeleteEventType {
     pub base: AuditHistoryDeleteEventType,
-    pub end_time: opcua::types::UtcTime,
+    #[opcua(rename = "EndTime", namespace = "http://opcfoundation.org/UA/")]
+    pub end_time: opcua_types::UtcTime,
+    #[opcua(
+        rename = "IsDeleteModified",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub is_delete_modified: bool,
-    pub old_values: opcua::types::DataValue,
-    pub start_time: opcua::types::UtcTime,
+    #[opcua(rename = "OldValues", namespace = "http://opcfoundation.org/UA/")]
+    pub old_values: ::opcua_types::DataValue,
+    #[opcua(rename = "StartTime", namespace = "http://opcfoundation.org/UA/")]
+    pub start_time: opcua_types::UtcTime,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2104")]
 pub struct AuditHistoryUpdateEventType {
     pub base: AuditUpdateEventType,
-    pub parameter_data_type_id: opcua::types::NodeId,
+    #[opcua(
+        rename = "ParameterDataTypeId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub parameter_data_type_id: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=3006")]
 pub struct AuditHistoryValueUpdateEventType {
     pub base: AuditHistoryUpdateEventType,
-    pub new_values: opcua::types::DataValue,
-    pub old_values: opcua::types::DataValue,
-    pub perform_insert_replace: opcua::types::PerformUpdateType,
-    pub updated_node: opcua::types::NodeId,
+    #[opcua(rename = "NewValues", namespace = "http://opcfoundation.org/UA/")]
+    pub new_values: ::opcua_types::DataValue,
+    #[opcua(rename = "OldValues", namespace = "http://opcfoundation.org/UA/")]
+    pub old_values: ::opcua_types::DataValue,
+    #[opcua(
+        rename = "PerformInsertReplace",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub perform_insert_replace: opcua_types::PerformUpdateType,
+    #[opcua(rename = "UpdatedNode", namespace = "http://opcfoundation.org/UA/")]
+    pub updated_node: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2090")]
 pub struct AuditNodeManagementEventType {
     pub base: AuditEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2060")]
 pub struct AuditOpenSecureChannelEventType {
     pub base: AuditChannelEventType,
-    pub certificate_error_event_id: opcua::types::ByteString,
-    pub client_certificate: opcua::types::ByteString,
-    pub client_certificate_thumbprint: opcua::types::UAString,
-    pub request_type: opcua::types::SecurityTokenRequestType,
-    pub requested_lifetime: opcua::types::Duration,
-    pub security_mode: opcua::types::MessageSecurityMode,
-    pub security_policy_uri: opcua::types::UAString,
+    #[opcua(
+        rename = "CertificateErrorEventId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub certificate_error_event_id: ::opcua_types::ByteString,
+    #[opcua(
+        rename = "ClientCertificate",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub client_certificate: ::opcua_types::ByteString,
+    #[opcua(
+        rename = "ClientCertificateThumbprint",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub client_certificate_thumbprint: ::opcua_types::UAString,
+    #[opcua(rename = "RequestType", namespace = "http://opcfoundation.org/UA/")]
+    pub request_type: opcua_types::SecurityTokenRequestType,
+    #[opcua(
+        rename = "RequestedLifetime",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub requested_lifetime: opcua_types::Duration,
+    #[opcua(rename = "SecurityMode", namespace = "http://opcfoundation.org/UA/")]
+    pub security_mode: opcua_types::MessageSecurityMode,
+    #[opcua(
+        rename = "SecurityPolicyUri",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub security_policy_uri: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=11856")]
 pub struct AuditProgramTransitionEventType {
     pub base: AuditUpdateStateEventType,
+    #[opcua(
+        rename = "TransitionNumber",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub transition_number: u32,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2058")]
 pub struct AuditSecurityEventType {
     pub base: AuditEventType,
-    pub status_code_id: opcua::types::StatusCode,
+    #[opcua(rename = "StatusCodeId", namespace = "http://opcfoundation.org/UA/")]
+    pub status_code_id: ::opcua_types::StatusCode,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2069")]
 pub struct AuditSessionEventType {
     pub base: AuditSecurityEventType,
-    pub session_id: opcua::types::NodeId,
+    #[opcua(rename = "SessionId", namespace = "http://opcfoundation.org/UA/")]
+    pub session_id: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2099")]
 pub struct AuditUpdateEventType {
     pub base: AuditEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2127")]
 pub struct AuditUpdateMethodEventType {
     pub base: AuditEventType,
-    pub input_arguments: opcua::types::ExtensionObject,
-    pub method_id: opcua::types::NodeId,
-    pub output_arguments: opcua::types::ExtensionObject,
-    pub status_code_id: opcua::types::StatusCode,
+    #[opcua(rename = "InputArguments", namespace = "http://opcfoundation.org/UA/")]
+    pub input_arguments: ::opcua_types::Variant,
+    #[opcua(rename = "MethodId", namespace = "http://opcfoundation.org/UA/")]
+    pub method_id: ::opcua_types::NodeId,
+    #[opcua(rename = "OutputArguments", namespace = "http://opcfoundation.org/UA/")]
+    pub output_arguments: ::opcua_types::Variant,
+    #[opcua(rename = "StatusCodeId", namespace = "http://opcfoundation.org/UA/")]
+    pub status_code_id: ::opcua_types::StatusCode,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2315")]
 pub struct AuditUpdateStateEventType {
     pub base: AuditUpdateMethodEventType,
-    pub new_state_id: opcua::types::ExtensionObject,
-    pub old_state_id: opcua::types::ExtensionObject,
+    #[opcua(rename = "NewStateId", namespace = "http://opcfoundation.org/UA/")]
+    pub new_state_id: ::opcua_types::Variant,
+    #[opcua(rename = "OldStateId", namespace = "http://opcfoundation.org/UA/")]
+    pub old_state_id: ::opcua_types::Variant,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2748")]
 pub struct AuditUrlMismatchEventType {
     pub base: AuditCreateSessionEventType,
-    pub endpoint_url: opcua::types::UAString,
+    #[opcua(rename = "EndpointUrl", namespace = "http://opcfoundation.org/UA/")]
+    pub endpoint_url: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2100")]
 pub struct AuditWriteUpdateEventType {
     pub base: AuditUpdateEventType,
+    #[opcua(rename = "AttributeId", namespace = "http://opcfoundation.org/UA/")]
     pub attribute_id: u32,
-    pub index_range: opcua::types::UAString,
-    pub new_value: opcua::types::ExtensionObject,
-    pub old_value: opcua::types::ExtensionObject,
+    #[opcua(rename = "IndexRange", namespace = "http://opcfoundation.org/UA/")]
+    pub index_range: ::opcua_types::UAString,
+    #[opcua(rename = "NewValue", namespace = "http://opcfoundation.org/UA/")]
+    pub new_value: ::opcua_types::Variant,
+    #[opcua(rename = "OldValue", namespace = "http://opcfoundation.org/UA/")]
+    pub old_value: ::opcua_types::Variant,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2132")]
 pub struct BaseModelChangeEventType {
-    pub base: opcua::nodes::BaseEventType,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=13225")]
 pub struct CertificateExpirationAlarmType {
     pub base: SystemOffNormalAlarmType,
-    pub certificate: opcua::types::ByteString,
-    pub certificate_type: opcua::types::NodeId,
-    pub expiration_date: opcua::types::DateTime,
-    pub expiration_limit: opcua::types::Duration,
+    #[opcua(rename = "Certificate", namespace = "http://opcfoundation.org/UA/")]
+    pub certificate: ::opcua_types::ByteString,
+    #[opcua(rename = "CertificateType", namespace = "http://opcfoundation.org/UA/")]
+    pub certificate_type: ::opcua_types::NodeId,
+    #[opcua(rename = "ExpirationDate", namespace = "http://opcfoundation.org/UA/")]
+    pub expiration_date: ::opcua_types::DateTime,
+    #[opcua(rename = "ExpirationLimit", namespace = "http://opcfoundation.org/UA/")]
+    pub expiration_limit: opcua_types::Duration,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=12620")]
 pub struct CertificateUpdatedAuditEventType {
     pub base: AuditUpdateMethodEventType,
-    pub certificate_group: opcua::types::NodeId,
-    pub certificate_type: opcua::types::NodeId,
+    #[opcua(
+        rename = "CertificateGroup",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub certificate_group: ::opcua_types::NodeId,
+    #[opcua(rename = "CertificateType", namespace = "http://opcfoundation.org/UA/")]
+    pub certificate_type: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=32306")]
 pub struct CertificateUpdateRequestedAuditEventType {
     pub base: AuditUpdateMethodEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2782")]
 pub struct ConditionType {
-    pub base: opcua::nodes::BaseEventType,
-    pub add_comment: opcua::nodes::MethodEventField,
-    pub branch_id: opcua::types::NodeId,
-    pub client_user_id: opcua::types::UAString,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
+    #[opcua(rename = "AddComment", namespace = "http://opcfoundation.org/UA/")]
+    pub add_comment: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "BranchId", namespace = "http://opcfoundation.org/UA/")]
+    pub branch_id: ::opcua_types::NodeId,
+    #[opcua(rename = "ClientUserId", namespace = "http://opcfoundation.org/UA/")]
+    pub client_user_id: ::opcua_types::UAString,
+    #[opcua(rename = "Comment", namespace = "http://opcfoundation.org/UA/")]
     pub comment: ConditionVariableType,
-    pub condition_class_id: opcua::types::NodeId,
-    pub condition_class_name: opcua::types::LocalizedText,
-    pub condition_name: opcua::types::UAString,
-    pub condition_refresh: opcua::nodes::MethodEventField,
-    pub condition_refresh_2: opcua::nodes::MethodEventField,
-    pub condition_sub_class_id: opcua::types::NodeId,
-    pub condition_sub_class_name: opcua::types::LocalizedText,
-    pub disable: opcua::nodes::MethodEventField,
-    pub enable: opcua::nodes::MethodEventField,
+    #[opcua(
+        rename = "ConditionClassId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_class_id: ::opcua_types::NodeId,
+    #[opcua(
+        rename = "ConditionClassName",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_class_name: ::opcua_types::LocalizedText,
+    #[opcua(rename = "ConditionName", namespace = "http://opcfoundation.org/UA/")]
+    pub condition_name: ::opcua_types::UAString,
+    #[opcua(
+        rename = "ConditionRefresh",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_refresh: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(
+        rename = "ConditionRefresh2",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_refresh_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(
+        rename = "ConditionSubClassId",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_sub_class_id: ::opcua_types::NodeId,
+    #[opcua(
+        rename = "ConditionSubClassName",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub condition_sub_class_name: ::opcua_types::LocalizedText,
+    #[opcua(rename = "Disable", namespace = "http://opcfoundation.org/UA/")]
+    pub disable: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Enable", namespace = "http://opcfoundation.org/UA/")]
+    pub enable: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "EnabledState", namespace = "http://opcfoundation.org/UA/")]
     pub enabled_state: TwoStateVariableType,
+    #[opcua(rename = "LastSeverity", namespace = "http://opcfoundation.org/UA/")]
     pub last_severity: ConditionVariableType,
+    #[opcua(rename = "Quality", namespace = "http://opcfoundation.org/UA/")]
     pub quality: ConditionVariableType,
+    #[opcua(rename = "Retain", namespace = "http://opcfoundation.org/UA/")]
     pub retain: bool,
+    #[opcua(
+        rename = "SupportsFilteredRetain",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub supports_filtered_retain: bool,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct ConditionVariableType {
-    pub node_id: opcua::types::NodeId,
-    pub value: opcua::types::ExtensionObject,
-    pub source_timestamp: opcua::types::UtcTime,
+    pub node_id: ::opcua_types::NodeId,
+    pub value: ::opcua_types::Variant,
+    #[opcua(rename = "SourceTimestamp", namespace = "http://opcfoundation.org/UA/")]
+    pub source_timestamp: opcua_types::UtcTime,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2131")]
 pub struct DeviceFailureEventType {
     pub base: SystemEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2830")]
 pub struct DialogConditionType {
     pub base: ConditionType,
+    #[opcua(rename = "CancelResponse", namespace = "http://opcfoundation.org/UA/")]
     pub cancel_response: i32,
+    #[opcua(rename = "DefaultResponse", namespace = "http://opcfoundation.org/UA/")]
     pub default_response: i32,
+    #[opcua(rename = "DialogState", namespace = "http://opcfoundation.org/UA/")]
     pub dialog_state: TwoStateVariableType,
+    #[opcua(rename = "EnabledState", namespace = "http://opcfoundation.org/UA/")]
     pub enabled_state: TwoStateVariableType,
+    #[opcua(rename = "LastResponse", namespace = "http://opcfoundation.org/UA/")]
     pub last_response: i32,
+    #[opcua(rename = "OkResponse", namespace = "http://opcfoundation.org/UA/")]
     pub ok_response: i32,
-    pub prompt: opcua::types::LocalizedText,
-    pub respond: opcua::nodes::MethodEventField,
-    pub respond_2: opcua::nodes::MethodEventField,
-    pub response_option_set: opcua::types::LocalizedText,
+    #[opcua(rename = "Prompt", namespace = "http://opcfoundation.org/UA/")]
+    pub prompt: ::opcua_types::LocalizedText,
+    #[opcua(rename = "Respond", namespace = "http://opcfoundation.org/UA/")]
+    pub respond: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Respond2", namespace = "http://opcfoundation.org/UA/")]
+    pub respond_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(
+        rename = "ResponseOptionSet",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub response_option_set: ::opcua_types::LocalizedText,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=17080")]
 pub struct DiscrepancyAlarmType {
     pub base: AlarmConditionType,
-    pub expected_time: opcua::types::Duration,
-    pub target_value_node: opcua::types::NodeId,
+    #[opcua(rename = "ExpectedTime", namespace = "http://opcfoundation.org/UA/")]
+    pub expected_time: opcua_types::Duration,
+    #[opcua(rename = "TargetValueNode", namespace = "http://opcfoundation.org/UA/")]
+    pub target_value_node: ::opcua_types::NodeId,
+    #[opcua(rename = "Tolerance", namespace = "http://opcfoundation.org/UA/")]
     pub tolerance: f64,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=10523")]
 pub struct DiscreteAlarmType {
     pub base: AlarmConditionType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=3035")]
 pub struct EventQueueOverflowEventType {
-    pub base: opcua::nodes::BaseEventType,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=9764")]
 pub struct ExclusiveDeviationAlarmType {
     pub base: ExclusiveLimitAlarmType,
-    pub base_setpoint_node: opcua::types::NodeId,
-    pub setpoint_node: opcua::types::NodeId,
+    #[opcua(
+        rename = "BaseSetpointNode",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub base_setpoint_node: ::opcua_types::NodeId,
+    #[opcua(rename = "SetpointNode", namespace = "http://opcfoundation.org/UA/")]
+    pub setpoint_node: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=9482")]
 pub struct ExclusiveLevelAlarmType {
     pub base: ExclusiveLimitAlarmType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=9341")]
 pub struct ExclusiveLimitAlarmType {
     pub base: LimitAlarmType,
+    #[opcua(rename = "ActiveState", namespace = "http://opcfoundation.org/UA/")]
     pub active_state: TwoStateVariableType,
+    #[opcua(rename = "LimitState", namespace = "http://opcfoundation.org/UA/")]
     pub limit_state: ExclusiveLimitStateMachineType,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct ExclusiveLimitStateMachineType {
     pub base: FiniteStateMachineType,
-    pub node_id: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(rename = "High", namespace = "http://opcfoundation.org/UA/")]
     pub high: StateType,
+    #[opcua(rename = "HighHigh", namespace = "http://opcfoundation.org/UA/")]
     pub high_high: StateType,
+    #[opcua(rename = "HighHighToHigh", namespace = "http://opcfoundation.org/UA/")]
     pub high_high_to_high: TransitionType,
+    #[opcua(rename = "HighToHighHigh", namespace = "http://opcfoundation.org/UA/")]
     pub high_to_high_high: TransitionType,
+    #[opcua(rename = "Low", namespace = "http://opcfoundation.org/UA/")]
     pub low: StateType,
+    #[opcua(rename = "LowLow", namespace = "http://opcfoundation.org/UA/")]
     pub low_low: StateType,
+    #[opcua(rename = "LowLowToLow", namespace = "http://opcfoundation.org/UA/")]
     pub low_low_to_low: TransitionType,
+    #[opcua(rename = "LowToLowLow", namespace = "http://opcfoundation.org/UA/")]
     pub low_to_low_low: TransitionType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=9623")]
 pub struct ExclusiveRateOfChangeAlarmType {
     pub base: ExclusiveLimitAlarmType,
-    pub engineering_units: opcua::types::EUInformation,
+    #[opcua(
+        rename = "EngineeringUnits",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub engineering_units: opcua_types::EUInformation,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct FiniteStateMachineType {
     pub base: StateMachineType,
-    pub node_id: opcua::types::NodeId,
-    pub available_states: opcua::types::NodeId,
-    pub available_transitions: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(rename = "AvailableStates", namespace = "http://opcfoundation.org/UA/")]
+    pub available_states: ::opcua_types::NodeId,
+    #[opcua(
+        rename = "AvailableTransitions",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub available_transitions: ::opcua_types::NodeId,
+    #[opcua(rename = "CurrentState", namespace = "http://opcfoundation.org/UA/")]
     pub current_state: FiniteStateVariableType,
+    #[opcua(rename = "LastTransition", namespace = "http://opcfoundation.org/UA/")]
     pub last_transition: FiniteTransitionVariableType,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct FiniteStateVariableType {
     pub base: StateVariableType,
-    pub node_id: opcua::types::NodeId,
-    pub id: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(rename = "Id", namespace = "http://opcfoundation.org/UA/")]
+    pub id: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct FiniteTransitionVariableType {
     pub base: TransitionVariableType,
-    pub node_id: opcua::types::NodeId,
-    pub id: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(rename = "Id", namespace = "http://opcfoundation.org/UA/")]
+    pub id: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2133")]
 pub struct GeneralModelChangeEventType {
     pub base: BaseModelChangeEventType,
-    pub changes: opcua::types::ModelChangeStructureDataType,
+    #[opcua(rename = "Changes", namespace = "http://opcfoundation.org/UA/")]
+    pub changes: opcua_types::ModelChangeStructureDataType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=18347")]
 pub struct InstrumentDiagnosticAlarmType {
     pub base: OffNormalAlarmType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=18011")]
 pub struct KeyCredentialAuditEventType {
     pub base: AuditUpdateMethodEventType,
-    pub resource_uri: opcua::types::UAString,
+    #[opcua(rename = "ResourceUri", namespace = "http://opcfoundation.org/UA/")]
+    pub resource_uri: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=18047")]
 pub struct KeyCredentialDeletedAuditEventType {
     pub base: KeyCredentialAuditEventType,
-    pub resource_uri: opcua::types::UAString,
+    #[opcua(rename = "ResourceUri", namespace = "http://opcfoundation.org/UA/")]
+    pub resource_uri: ::opcua_types::UAString,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=18029")]
 pub struct KeyCredentialUpdatedAuditEventType {
     pub base: KeyCredentialAuditEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2955")]
 pub struct LimitAlarmType {
     pub base: AlarmConditionType,
+    #[opcua(
+        rename = "BaseHighHighLimit",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub base_high_high_limit: f64,
+    #[opcua(rename = "BaseHighLimit", namespace = "http://opcfoundation.org/UA/")]
     pub base_high_limit: f64,
+    #[opcua(rename = "BaseLowLimit", namespace = "http://opcfoundation.org/UA/")]
     pub base_low_limit: f64,
+    #[opcua(rename = "BaseLowLowLimit", namespace = "http://opcfoundation.org/UA/")]
     pub base_low_low_limit: f64,
+    #[opcua(rename = "HighDeadband", namespace = "http://opcfoundation.org/UA/")]
     pub high_deadband: f64,
+    #[opcua(
+        rename = "HighHighDeadband",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub high_high_deadband: f64,
+    #[opcua(rename = "HighHighLimit", namespace = "http://opcfoundation.org/UA/")]
     pub high_high_limit: f64,
+    #[opcua(rename = "HighLimit", namespace = "http://opcfoundation.org/UA/")]
     pub high_limit: f64,
+    #[opcua(rename = "LowDeadband", namespace = "http://opcfoundation.org/UA/")]
     pub low_deadband: f64,
+    #[opcua(rename = "LowLimit", namespace = "http://opcfoundation.org/UA/")]
     pub low_limit: f64,
+    #[opcua(rename = "LowLowDeadband", namespace = "http://opcfoundation.org/UA/")]
     pub low_low_deadband: f64,
+    #[opcua(rename = "LowLowLimit", namespace = "http://opcfoundation.org/UA/")]
     pub low_low_limit: f64,
+    #[opcua(rename = "SeverityHigh", namespace = "http://opcfoundation.org/UA/")]
     pub severity_high: u16,
+    #[opcua(
+        rename = "SeverityHighHigh",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub severity_high_high: u16,
+    #[opcua(rename = "SeverityLow", namespace = "http://opcfoundation.org/UA/")]
     pub severity_low: u16,
+    #[opcua(rename = "SeverityLowLow", namespace = "http://opcfoundation.org/UA/")]
     pub severity_low_low: u16,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=10368")]
 pub struct NonExclusiveDeviationAlarmType {
     pub base: NonExclusiveLimitAlarmType,
-    pub base_setpoint_node: opcua::types::NodeId,
-    pub setpoint_node: opcua::types::NodeId,
+    #[opcua(
+        rename = "BaseSetpointNode",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub base_setpoint_node: ::opcua_types::NodeId,
+    #[opcua(rename = "SetpointNode", namespace = "http://opcfoundation.org/UA/")]
+    pub setpoint_node: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=10060")]
 pub struct NonExclusiveLevelAlarmType {
     pub base: NonExclusiveLimitAlarmType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=9906")]
 pub struct NonExclusiveLimitAlarmType {
     pub base: LimitAlarmType,
+    #[opcua(rename = "ActiveState", namespace = "http://opcfoundation.org/UA/")]
     pub active_state: TwoStateVariableType,
+    #[opcua(rename = "HighHighState", namespace = "http://opcfoundation.org/UA/")]
     pub high_high_state: TwoStateVariableType,
+    #[opcua(rename = "HighState", namespace = "http://opcfoundation.org/UA/")]
     pub high_state: TwoStateVariableType,
+    #[opcua(rename = "LowLowState", namespace = "http://opcfoundation.org/UA/")]
     pub low_low_state: TwoStateVariableType,
+    #[opcua(rename = "LowState", namespace = "http://opcfoundation.org/UA/")]
     pub low_state: TwoStateVariableType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=10214")]
 pub struct NonExclusiveRateOfChangeAlarmType {
     pub base: NonExclusiveLimitAlarmType,
-    pub engineering_units: opcua::types::EUInformation,
+    #[opcua(
+        rename = "EngineeringUnits",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub engineering_units: opcua_types::EUInformation,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=10637")]
 pub struct OffNormalAlarmType {
     pub base: DiscreteAlarmType,
-    pub normal_state: opcua::types::NodeId,
+    #[opcua(rename = "NormalState", namespace = "http://opcfoundation.org/UA/")]
+    pub normal_state: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=3806")]
 pub struct ProgramTransitionAuditEventType {
     pub base: AuditUpdateStateEventType,
+    #[opcua(rename = "Transition", namespace = "http://opcfoundation.org/UA/")]
     pub transition: FiniteTransitionVariableType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2378")]
 pub struct ProgramTransitionEventType {
     pub base: TransitionEventType,
-    pub intermediate_result: opcua::types::ExtensionObject,
+    #[opcua(
+        rename = "IntermediateResult",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub intermediate_result: ::opcua_types::Variant,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=11436")]
 pub struct ProgressEventType {
-    pub base: opcua::nodes::BaseEventType,
-    pub context: opcua::types::ExtensionObject,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
+    #[opcua(rename = "Context", namespace = "http://opcfoundation.org/UA/")]
+    pub context: ::opcua_types::Variant,
+    #[opcua(rename = "Progress", namespace = "http://opcfoundation.org/UA/")]
     pub progress: u16,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=15563")]
 pub struct PubSubCommunicationFailureEventType {
     pub base: PubSubStatusEventType,
-    pub error: opcua::types::StatusCode,
+    #[opcua(rename = "Error", namespace = "http://opcfoundation.org/UA/")]
+    pub error: ::opcua_types::StatusCode,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=15535")]
 pub struct PubSubStatusEventType {
     pub base: SystemEventType,
-    pub connection_id: opcua::types::NodeId,
-    pub group_id: opcua::types::NodeId,
-    pub state: opcua::types::PubSubState,
+    #[opcua(rename = "ConnectionId", namespace = "http://opcfoundation.org/UA/")]
+    pub connection_id: ::opcua_types::NodeId,
+    #[opcua(rename = "GroupId", namespace = "http://opcfoundation.org/UA/")]
+    pub group_id: ::opcua_types::NodeId,
+    #[opcua(rename = "State", namespace = "http://opcfoundation.org/UA/")]
+    pub state: opcua_types::PubSubState,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=15548")]
 pub struct PubSubTransportLimitsExceedEventType {
     pub base: PubSubStatusEventType,
+    #[opcua(rename = "Actual", namespace = "http://opcfoundation.org/UA/")]
     pub actual: u32,
+    #[opcua(rename = "Maximum", namespace = "http://opcfoundation.org/UA/")]
     pub maximum: u32,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2788")]
 pub struct RefreshEndEventType {
     pub base: SystemEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2789")]
 pub struct RefreshRequiredEventType {
     pub base: SystemEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2787")]
 pub struct RefreshStartEventType {
     pub base: SystemEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=17641")]
 pub struct RoleMappingRuleChangedAuditEventType {
     pub base: AuditUpdateMethodEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2738")]
 pub struct SemanticChangeEventType {
-    pub base: opcua::nodes::BaseEventType,
-    pub changes: opcua::types::SemanticChangeStructureDataType,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
+    #[opcua(rename = "Changes", namespace = "http://opcfoundation.org/UA/")]
+    pub changes: opcua_types::SemanticChangeStructureDataType,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct ShelvedStateMachineType {
     pub base: FiniteStateMachineType,
-    pub node_id: opcua::types::NodeId,
-    pub one_shot_shelve: opcua::nodes::MethodEventField,
-    pub one_shot_shelve_2: opcua::nodes::MethodEventField,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(rename = "OneShotShelve", namespace = "http://opcfoundation.org/UA/")]
+    pub one_shot_shelve: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "OneShotShelve2", namespace = "http://opcfoundation.org/UA/")]
+    pub one_shot_shelve_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "OneShotShelved", namespace = "http://opcfoundation.org/UA/")]
     pub one_shot_shelved: StateType,
+    #[opcua(
+        rename = "OneShotShelvedToTimedShelved",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub one_shot_shelved_to_timed_shelved: TransitionType,
+    #[opcua(
+        rename = "OneShotShelvedToUnshelved",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub one_shot_shelved_to_unshelved: TransitionType,
-    pub timed_shelve: opcua::nodes::MethodEventField,
-    pub timed_shelve_2: opcua::nodes::MethodEventField,
+    #[opcua(rename = "TimedShelve", namespace = "http://opcfoundation.org/UA/")]
+    pub timed_shelve: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "TimedShelve2", namespace = "http://opcfoundation.org/UA/")]
+    pub timed_shelve_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "TimedShelved", namespace = "http://opcfoundation.org/UA/")]
     pub timed_shelved: StateType,
+    #[opcua(
+        rename = "TimedShelvedToOneShotShelved",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub timed_shelved_to_one_shot_shelved: TransitionType,
+    #[opcua(
+        rename = "TimedShelvedToUnshelved",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub timed_shelved_to_unshelved: TransitionType,
-    pub unshelve: opcua::nodes::MethodEventField,
-    pub unshelve_2: opcua::nodes::MethodEventField,
-    pub unshelve_time: opcua::types::Duration,
+    #[opcua(rename = "Unshelve", namespace = "http://opcfoundation.org/UA/")]
+    pub unshelve: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "Unshelve2", namespace = "http://opcfoundation.org/UA/")]
+    pub unshelve_2: ::opcua_nodes::events::event::MethodEventField,
+    #[opcua(rename = "UnshelveTime", namespace = "http://opcfoundation.org/UA/")]
+    pub unshelve_time: opcua_types::Duration,
+    #[opcua(rename = "Unshelved", namespace = "http://opcfoundation.org/UA/")]
     pub unshelved: StateType,
+    #[opcua(
+        rename = "UnshelvedToOneShotShelved",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub unshelved_to_one_shot_shelved: TransitionType,
+    #[opcua(
+        rename = "UnshelvedToTimedShelved",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub unshelved_to_timed_shelved: TransitionType,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct StateMachineType {
-    pub node_id: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(rename = "CurrentState", namespace = "http://opcfoundation.org/UA/")]
     pub current_state: StateVariableType,
+    #[opcua(rename = "LastTransition", namespace = "http://opcfoundation.org/UA/")]
     pub last_transition: TransitionVariableType,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct StateType {
-    pub node_id: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(rename = "StateNumber", namespace = "http://opcfoundation.org/UA/")]
     pub state_number: u32,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct StateVariableType {
-    pub node_id: opcua::types::NodeId,
-    pub value: opcua::types::LocalizedText,
-    pub effective_display_name: opcua::types::LocalizedText,
-    pub id: opcua::types::ExtensionObject,
-    pub name: opcua::types::QualifiedName,
+    pub node_id: ::opcua_types::NodeId,
+    pub value: ::opcua_types::LocalizedText,
+    #[opcua(
+        rename = "EffectiveDisplayName",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub effective_display_name: ::opcua_types::LocalizedText,
+    #[opcua(rename = "Id", namespace = "http://opcfoundation.org/UA/")]
+    pub id: ::opcua_types::Variant,
+    #[opcua(rename = "Name", namespace = "http://opcfoundation.org/UA/")]
+    pub name: ::opcua_types::QualifiedName,
+    #[opcua(rename = "Number", namespace = "http://opcfoundation.org/UA/")]
     pub number: u32,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=18496")]
 pub struct SystemDiagnosticAlarmType {
     pub base: OffNormalAlarmType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2130")]
 pub struct SystemEventType {
-    pub base: opcua::nodes::BaseEventType,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=11753")]
 pub struct SystemOffNormalAlarmType {
     pub base: OffNormalAlarmType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=11446")]
 pub struct SystemStatusChangeEventType {
     pub base: SystemEventType,
-    pub system_state: opcua::types::ServerState,
+    #[opcua(rename = "SystemState", namespace = "http://opcfoundation.org/UA/")]
+    pub system_state: opcua_types::ServerState,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=2311")]
 pub struct TransitionEventType {
-    pub base: opcua::nodes::BaseEventType,
+    pub base: ::opcua_nodes::events::event::BaseEventType,
+    #[opcua(rename = "FromState", namespace = "http://opcfoundation.org/UA/")]
     pub from_state: StateVariableType,
+    #[opcua(rename = "ToState", namespace = "http://opcfoundation.org/UA/")]
     pub to_state: StateVariableType,
+    #[opcua(rename = "Transition", namespace = "http://opcfoundation.org/UA/")]
     pub transition: TransitionVariableType,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct TransitionType {
-    pub node_id: opcua::types::NodeId,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(
+        rename = "TransitionNumber",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
     pub transition_number: u32,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct TransitionVariableType {
-    pub node_id: opcua::types::NodeId,
-    pub value: opcua::types::LocalizedText,
-    pub effective_transition_time: opcua::types::UtcTime,
-    pub id: opcua::types::ExtensionObject,
-    pub name: opcua::types::QualifiedName,
+    pub node_id: ::opcua_types::NodeId,
+    pub value: ::opcua_types::LocalizedText,
+    #[opcua(
+        rename = "EffectiveTransitionTime",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub effective_transition_time: opcua_types::UtcTime,
+    #[opcua(rename = "Id", namespace = "http://opcfoundation.org/UA/")]
+    pub id: ::opcua_types::Variant,
+    #[opcua(rename = "Name", namespace = "http://opcfoundation.org/UA/")]
+    pub name: ::opcua_types::QualifiedName,
+    #[opcua(rename = "Number", namespace = "http://opcfoundation.org/UA/")]
     pub number: u32,
-    pub transition_time: opcua::types::UtcTime,
+    #[opcua(rename = "TransitionTime", namespace = "http://opcfoundation.org/UA/")]
+    pub transition_time: opcua_types::UtcTime,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=10751")]
 pub struct TripAlarmType {
     pub base: OffNormalAlarmType,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=19297")]
 pub struct TrustListOutOfDateAlarmType {
     pub base: SystemOffNormalAlarmType,
-    pub last_update_time: opcua::types::UtcTime,
-    pub trust_list_id: opcua::types::NodeId,
-    pub update_frequency: opcua::types::Duration,
+    #[opcua(rename = "LastUpdateTime", namespace = "http://opcfoundation.org/UA/")]
+    pub last_update_time: opcua_types::UtcTime,
+    #[opcua(rename = "TrustListId", namespace = "http://opcfoundation.org/UA/")]
+    pub trust_list_id: ::opcua_types::NodeId,
+    #[opcua(rename = "UpdateFrequency", namespace = "http://opcfoundation.org/UA/")]
+    pub update_frequency: opcua_types::Duration,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=12561")]
 pub struct TrustListUpdatedAuditEventType {
     pub base: AuditUpdateMethodEventType,
-    pub trust_list_id: opcua::types::NodeId,
+    #[opcua(rename = "TrustListId", namespace = "http://opcfoundation.org/UA/")]
+    pub trust_list_id: ::opcua_types::NodeId,
 }
-#[derive(Debug, opcua::Event)]
+#[derive(Debug, ::opcua_macros::Event)]
 #[opcua(identifier = "i=32260")]
 pub struct TrustListUpdateRequestedAuditEventType {
     pub base: AuditUpdateMethodEventType,
 }
-#[derive(Debug, opcua::EventField, Default)]
+#[derive(Debug, ::opcua_macros::EventField, Default)]
 pub struct TwoStateVariableType {
     pub base: StateVariableType,
-    pub node_id: opcua::types::NodeId,
-    pub effective_transition_time: opcua::types::UtcTime,
-    pub false_state: opcua::types::LocalizedText,
+    pub node_id: ::opcua_types::NodeId,
+    #[opcua(
+        rename = "EffectiveTransitionTime",
+        namespace = "http://opcfoundation.org/UA/"
+    )]
+    pub effective_transition_time: opcua_types::UtcTime,
+    #[opcua(rename = "FalseState", namespace = "http://opcfoundation.org/UA/")]
+    pub false_state: ::opcua_types::LocalizedText,
+    #[opcua(rename = "Id", namespace = "http://opcfoundation.org/UA/")]
     pub id: bool,
-    pub transition_time: opcua::types::UtcTime,
-    pub true_state: opcua::types::LocalizedText,
+    #[opcua(rename = "TransitionTime", namespace = "http://opcfoundation.org/UA/")]
+    pub transition_time: opcua_types::UtcTime,
+    #[opcua(rename = "TrueState", namespace = "http://opcfoundation.org/UA/")]
+    pub true_state: ::opcua_types::LocalizedText,
 }

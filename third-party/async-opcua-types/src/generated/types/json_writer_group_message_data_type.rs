@@ -5,27 +5,25 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.3.2/#6.3.2.1.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct JsonWriterGroupMessageDataType {
     pub network_message_content_mask: super::enums::JsonNetworkMessageContentMask,
 }
-impl opcua::types::MessageInfo for JsonWriterGroupMessageDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::JsonWriterGroupMessageDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for JsonWriterGroupMessageDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::JsonWriterGroupMessageDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::JsonWriterGroupMessageDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::JsonWriterGroupMessageDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::JsonWriterGroupMessageDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::JsonWriterGroupMessageDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::JsonWriterGroupMessageDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::JsonWriterGroupMessageDataType
     }
 }

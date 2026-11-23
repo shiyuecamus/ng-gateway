@@ -4,8 +4,14 @@
 //! It MUST keep `submit_delivery()` CPU-only and non-blocking: all Pulsar I/O is offloaded
 //! to the session publisher task via a bounded queue.
 
-use super::config::{EventUplink, PulsarPluginConfig};
+use super::{
+    config::{EventUplink, PulsarPluginConfig},
+    payload::EncodedPayload,
+};
 use async_trait::async_trait;
+use bytes::Bytes;
+use ng_gateway_runtime::{admission::ByteBudget, cancellation::Cancellation};
+use ng_gateway_sdk::northward::mapping::control::MappingControl;
 use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
@@ -13,7 +19,6 @@ use ng_gateway_sdk::{
         payload::{build_context, encode_uplink_payload, UplinkEventKind},
         runtime_api::NorthwardRuntimeApi,
         supervised::NorthwardHandle,
-        template::render_template_serde,
         NorthwardData,
     },
 };
@@ -22,18 +27,21 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::mpsc;
 
 /// Internal outbound message representation (produced on hot path).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct OutboundMessage {
     pub(crate) payload: Vec<u8>,
     pub(crate) partition_key: Option<String>,
     pub(crate) properties: HashMap<String, String>,
     pub(crate) event_time: Option<u64>,
+    /// Original encoded-source capacity is declared after the actual data fields.
+    pub(crate) data_owner: Option<Bytes>,
 }
 
 impl SerializeMessage for OutboundMessage {
     fn serialize_message(input: Self) -> Result<producer::Message, pulsar::Error> {
         Ok(producer::Message {
             payload: input.payload,
+            data_owner: input.data_owner,
             properties: input.properties,
             partition_key: input.partition_key,
             event_time: input.event_time,
@@ -59,6 +67,10 @@ pub struct PulsarHandle {
     plugin_type: Arc<str>,
     runtime: Arc<dyn NorthwardRuntimeApi>,
     outbound_tx: mpsc::Sender<OutboundPublish>,
+    /// Original attempt authority; no replacement token is minted.
+    cancellation: Cancellation,
+    /// Original init authority for actual encoded data capacity.
+    allocation_budget: ByteBudget,
 }
 
 impl PulsarHandle {
@@ -69,6 +81,8 @@ impl PulsarHandle {
         app_name: String,
         runtime: Arc<dyn NorthwardRuntimeApi>,
         outbound_tx: mpsc::Sender<OutboundPublish>,
+        cancellation: Cancellation,
+        allocation_budget: ByteBudget,
     ) -> Self {
         Self {
             config,
@@ -77,6 +91,8 @@ impl PulsarHandle {
             plugin_type: Arc::<str>::from("pulsar"),
             runtime,
             outbound_tx,
+            cancellation,
+            allocation_budget,
         }
     }
 
@@ -108,6 +124,9 @@ impl PulsarHandle {
 #[async_trait]
 impl NorthwardHandle for PulsarHandle {
     async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        if self.cancellation.is_cancelled() {
+            return Err(NorthwardError::NotConnected);
+        }
         request.validate_json_budget()?;
         let DeliveryRequest {
             delivery_id,
@@ -122,20 +141,21 @@ impl NorthwardHandle for PulsarHandle {
             });
         }
         let (ticket, completion) = DeliveryTicket::pair(delivery_id);
-        if !self.config.uplink.enabled {
-            return Err(NorthwardError::ConfigurationError {
-                message: "uplink is disabled".into(),
-            });
-        }
-        let Some((event_kind, mapping)) = self.select_uplink_mapping(data.as_ref()) else {
+        let Some((event_kind, mapping)) = self
+            .select_uplink_mapping(data.as_ref())
+            .filter(|(_, mapping)| self.config.uplink.enabled && mapping.enabled)
+        else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
             return Ok(ticket);
         };
-        if !mapping.enabled {
-            return Err(NorthwardError::ConfigurationError {
-                message: "uplink mapping is disabled".into(),
-            });
-        }
+
+        let permit = self
+            .outbound_tx
+            .try_reserve()
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+            })?;
 
         let Some(ctx) = build_context(
             self.app_id,
@@ -144,13 +164,21 @@ impl NorthwardHandle for PulsarHandle {
             event_kind,
             data.as_ref(),
             &self.runtime,
+            MappingControl::for_delivery(deadline, self.cancellation.clone()),
         ) else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
             return Ok(ticket);
         };
 
-        let topic = render_template_serde(mapping.topic.as_str(), &ctx);
-        let key_rendered = render_template_serde(mapping.key.as_str(), &ctx);
+        let topic = ctx
+            .render_stream_routing(mapping.topic.as_str(), max_payload_bytes)
+            .map_err(NorthwardError::from)?;
+        let key_rendered = ctx
+            .render_stream_routing(
+                mapping.key.as_str(),
+                max_payload_bytes.saturating_sub(topic.len()),
+            )
+            .map_err(NorthwardError::from)?;
         if key_rendered.trim().is_empty() || topic.trim().is_empty() {
             return Err(NorthwardError::ConfigurationError {
                 message: "Pulsar topic and stable stream key must be nonempty".into(),
@@ -158,52 +186,56 @@ impl NorthwardHandle for PulsarHandle {
         }
         let key = Some(key_rendered);
 
-        let payload = encode_uplink_payload(&mapping.payload, &ctx, data.as_ref(), &self.runtime)
-            .map_err(|error| NorthwardError::SerializationError {
-            reason: error.to_string(),
-        })?;
+        let routing_bytes = topic
+            .len()
+            .saturating_add(key.as_ref().map_or(0, String::len));
+        let properties = ctx.message_properties(max_payload_bytes.saturating_sub(routing_bytes))?;
+        let property_bytes = properties.iter().fold(0usize, |size, (key, value)| {
+            size.saturating_add(key.len()).saturating_add(value.len())
+        });
+        let mut payload = EncodedPayload::new(
+            &self.allocation_budget,
+            max_payload_bytes
+                .saturating_sub(routing_bytes)
+                .saturating_sub(property_bytes),
+        )?;
+        encode_uplink_payload(
+            &mapping.payload,
+            &ctx,
+            data.as_ref(),
+            &self.runtime,
+            &mut payload,
+        )
+        .map_err(NorthwardError::from)?;
+        let (payload, data_owner): (Vec<u8>, Bytes) = payload.into();
 
-        if payload.len() > max_payload_bytes {
-            return Err(NorthwardError::SerializationError {
-                reason: format!(
-                    "encoded delivery {} bytes exceeds reserved budget {max_payload_bytes}",
-                    payload.len()
-                ),
-            });
-        }
         let ts = ctx.ts.timestamp_millis() as u64;
         let msg = OutboundMessage {
             payload,
             partition_key: key,
-            properties: ctx.to_properties_map(),
+            properties,
             event_time: Some(ts),
+            data_owner: Some(data_owner),
         };
 
-        let encoded_bytes = msg.properties.iter().fold(
-            msg.payload
-                .len()
-                .saturating_add(topic.len())
-                .saturating_add(msg.partition_key.as_ref().map_or(0, String::len)),
-            |size, (key, value)| size.saturating_add(key.len()).saturating_add(value.len()),
-        );
-        if encoded_bytes > max_payload_bytes {
-            return Err(NorthwardError::SerializationError {
-                reason: "Pulsar message including properties exceeds reserved payload budget"
-                    .into(),
+        if self.cancellation.is_cancelled() || self.outbound_tx.is_closed() {
+            return Err(NorthwardError::NotConnected);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(NorthwardError::Timeout {
+                timeout_ms: 0,
+                operation: "delivery admission".into(),
             });
         }
-
-        self.outbound_tx
-            .try_send(OutboundPublish {
-                topic,
-                msg,
-                completion,
-                deadline,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
-            })?;
+        permit.send(OutboundPublish {
+            topic,
+            msg,
+            completion,
+            deadline,
+        });
         Ok(ticket)
     }
 }
+
+#[cfg(test)]
+mod tests;

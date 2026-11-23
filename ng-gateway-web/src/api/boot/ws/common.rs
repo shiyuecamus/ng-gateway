@@ -1,12 +1,18 @@
 //! Shared flow control: one unacknowledged latest-state batch and no detached writers.
 use crate::{
-    streams::{Endpoint, StreamAdmission, SUBPROTOCOL},
+    streams::{
+        traffic::{AcknowledgementSlot, StreamTraffic, TrafficPeak, TrafficRefusal},
+        Endpoint, StreamAdmission, SUBPROTOCOL,
+    },
     AppState,
 };
 use actix_web::{http::header, web, Error as ActixError, HttpRequest, HttpResponse};
-use actix_ws::{AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, Session};
+use actix_ws::{
+    AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, ProtocolError, Session,
+};
 use ng_gateway_error::web::WebError;
 use ng_gateway_models::authentication::{AuthenticationAuthority, Permission};
+use ng_gateway_runtime::cancellation::Cancellation;
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
@@ -15,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::watch,
+    sync::{oneshot, watch},
     time::{Interval, MissedTickBehavior},
 };
 
@@ -23,21 +29,30 @@ pub(super) enum Event {
     Text(String),
     Tick,
     PolicyChanged,
+    Closed,
+}
+
+struct AcknowledgementWait {
+    sequence: u64,
+    deadline: Instant,
+    _slot: AcknowledgementSlot,
 }
 
 /// This owner is the only sender for its connection and retains its capacity until exit.
 pub(super) struct Connection {
     pub state: Arc<AppState>,
     endpoint: Endpoint,
+    inflight: Option<AcknowledgementWait>,
     admission: StreamAdmission,
     authority: Arc<dyn AuthenticationAuthority>,
     policy: watch::Receiver<i64>,
     session: Session,
+    process: Cancellation,
+    transport_retired: oneshot::Receiver<()>,
     messages: AggregatedMessageStream,
     ticker: Interval,
     expires: Instant,
     sequence: u64,
-    inflight: Option<(u64, Instant)>,
     rate_window: Instant,
     messages_received: usize,
 }
@@ -51,6 +66,9 @@ enum ControlMessage {
 
 impl Connection {
     pub async fn require(&self, permission: &Permission) -> Result<(), WebError> {
+        if self.process.is_cancelled() {
+            return Err(WebError::ServiceUnavailable);
+        }
         if self.admission.session.cancellation.is_cancelled()
             || self.state.streams.cancel.is_cancelled()
             || Instant::now() >= self.expires
@@ -88,7 +106,11 @@ impl Connection {
             .sequence
             .checked_add(1)
             .ok_or(WebError::ServiceUnavailable)?;
-        Batch::new(next, self.state.streams.limits.max_ws_batch_bytes)
+        Batch::new(
+            next,
+            self.state.streams.limits.max_ws_batch_bytes,
+            Arc::clone(&self.state.streams.traffic),
+        )
     }
     pub async fn send_batch(&mut self, batch: Batch) -> Result<(), WebError> {
         if self.inflight.is_some() {
@@ -100,27 +122,55 @@ impl Connection {
         let text = batch.finish()?;
         self.send_text(text).await?;
         self.sequence = sequence;
-        self.inflight = Some((
+        self.inflight = Some(AcknowledgementWait {
             sequence,
-            Instant::now() + Duration::from_millis(self.state.streams.limits.ws_ack_timeout_ms),
-        ));
+            deadline: self.output_deadline(),
+            _slot: self.state.streams.traffic.await_acknowledgement(),
+        });
         Ok(())
     }
     pub async fn send(&mut self, message: &impl Serialize) -> Result<(), WebError> {
         let mut buffer = LimitedBuffer::new(self.state.streams.limits.max_ws_frame_bytes);
-        serde_json::to_writer(&mut buffer, message).map_err(|_| frame_error())?;
+        serde_json::to_writer(&mut buffer, message).map_err(|error| {
+            if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                self.state
+                    .streams
+                    .traffic
+                    .refuse(TrafficRefusal::EncodedFrames);
+            }
+            frame_error()
+        })?;
+        self.state
+            .streams
+            .traffic
+            .observe(TrafficPeak::EncodedFrameBytes, buffer.bytes.len());
         self.send_text(String::from_utf8(buffer.bytes).map_err(|_| frame_error())?)
             .await
     }
+
+    fn output_deadline(&self) -> Instant {
+        Instant::now()
+            .checked_add(Duration::from_millis(
+                self.state.streams.limits.ws_ack_timeout_ms,
+            ))
+            .map_or(self.expires, |deadline| deadline.min(self.expires))
+    }
+
     async fn send_text(&mut self, text: String) -> Result<(), WebError> {
-        let deadline = self.expires.min(
-            Instant::now() + Duration::from_millis(self.state.streams.limits.ws_ack_timeout_ms),
-        );
+        let deadline = self.output_deadline();
         tokio::select! {
             biased;
+            _ = self.process.cancelled() => Err(WebError::ServiceUnavailable),
             _ = self.state.streams.cancel.cancelled() => Err(WebError::ServiceUnavailable),
             _ = self.admission.session.cancellation.cancelled() => Err(WebError::Unauthorized),
-            result = tokio::time::timeout_at(deadline.into(), self.session.text(text)) => result.map_err(|_| WebError::RequestTimeout)?.map_err(|_| WebError::ServiceUnavailable),
+            result = tokio::time::timeout_at(deadline.into(), self.session.text(text)) => {
+                result.map_err(|_| {
+                    if deadline < self.expires {
+                        self.state.streams.traffic.refuse(TrafficRefusal::OutputDeadlines);
+                    }
+                    WebError::RequestTimeout
+                })?.map_err(|_| WebError::ServiceUnavailable)
+            },
         }
     }
     pub async fn event(&mut self) -> Result<Event, WebError> {
@@ -130,23 +180,45 @@ impl Connection {
             }
             let deadline = self
                 .inflight
-                .map_or(self.expires, |(_, deadline)| deadline.min(self.expires));
+                .as_ref()
+                .map_or(self.expires, |wait| wait.deadline);
             let message = tokio::select! {
                 biased;
+                _ = self.process.cancelled() => return Err(WebError::ServiceUnavailable),
                 _ = self.state.streams.cancel.cancelled() => return Err(WebError::ServiceUnavailable),
                 _ = self.admission.session.cancellation.cancelled() => return Err(WebError::Unauthorized),
-                _ = tokio::time::sleep_until(deadline.into()) => return Err(WebError::RequestTimeout),
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    if deadline < self.expires {
+                        self.state.streams.traffic.refuse(TrafficRefusal::AckDeadlines);
+                    }
+                    return Err(WebError::RequestTimeout);
+                },
                 changed = self.policy.changed() => { changed.map_err(|_| WebError::ServiceUnavailable)?; return Ok(Event::PolicyChanged); },
                 _ = self.ticker.tick() => return Ok(Event::Tick),
-                message = self.messages.recv() => message.ok_or(WebError::ServiceUnavailable)?.map_err(|_| frame_error())?,
+                message = self.messages.recv() => message.ok_or(WebError::ServiceUnavailable)?.map_err(|error| {
+                    if matches!(error, ProtocolError::Overflow) {
+                        self.state.streams.traffic.refuse(TrafficRefusal::IncomingFrames);
+                    }
+                    frame_error()
+                })?,
             };
-            if self.rate_window.elapsed() >= Duration::from_secs(1) {
-                self.rate_window = Instant::now();
-                self.messages_received = 0;
-            }
-            self.messages_received += 1;
-            if self.messages_received > self.state.streams.limits.max_ws_messages_per_second {
-                return Err(WebError::TooManyRequests);
+            if !matches!(&message, AggregatedMessage::Close(_)) {
+                if self.rate_window.elapsed() >= Duration::from_secs(1) {
+                    self.rate_window = Instant::now();
+                    self.messages_received = 0;
+                }
+                self.messages_received += 1;
+                if self.messages_received > self.state.streams.limits.max_ws_messages_per_second {
+                    self.state
+                        .streams
+                        .traffic
+                        .refuse(TrafficRefusal::MessageRate);
+                    return Err(WebError::TooManyRequests);
+                }
+                self.state
+                    .streams
+                    .traffic
+                    .observe(TrafficPeak::MessageRate, self.messages_received);
             }
             match message {
                 AggregatedMessage::Text(text) => {
@@ -159,7 +231,11 @@ impl Connection {
                                     .ok()
                                     .filter(|number| number.to_string() == sequence)
                                     .ok_or_else(frame_error)?;
-                                if self.inflight.is_none_or(|(expected, _)| expected != parsed) {
+                                if self
+                                    .inflight
+                                    .as_ref()
+                                    .is_none_or(|wait| wait.sequence != parsed)
+                                {
                                     return Err(frame_error());
                                 }
                                 self.inflight = None;
@@ -176,31 +252,38 @@ impl Connection {
                 AggregatedMessage::Ping(bytes) => {
                     tokio::select! {
                         biased;
+                        _ = self.process.cancelled() => return Err(WebError::ServiceUnavailable),
                         _ = self.state.streams.cancel.cancelled() => return Err(WebError::ServiceUnavailable),
                         _ = self.admission.session.cancellation.cancelled() => return Err(WebError::Unauthorized),
                         result = tokio::time::timeout_at(deadline.into(), self.session.pong(&bytes)) => { result.map_err(|_| WebError::RequestTimeout)?.map_err(|_| WebError::ServiceUnavailable)?; },
                     }
                 }
                 AggregatedMessage::Pong(_) => {}
-                AggregatedMessage::Close(_) => return Err(WebError::ServiceUnavailable),
+                AggregatedMessage::Close(_) => return Ok(Event::Closed),
                 AggregatedMessage::Binary(_) => return Err(frame_error()),
             }
         }
     }
-    async fn close(self, failed: bool) {
+    async fn close(mut self, failed: bool) {
+        self.inflight = None;
         let reason = CloseReason {
             code: if failed {
                 CloseCode::Policy
             } else {
                 CloseCode::Normal
             },
-            description: Some("snapshot_required".into()),
+            description: failed.then(|| "snapshot_required".into()),
         };
-        let _ = tokio::time::timeout(
-            Duration::from_millis(self.state.streams.limits.ws_ack_timeout_ms),
-            self.session.close(Some(reason)),
-        )
-        .await;
+        let Some(deadline) = Instant::now().checked_add(self.state.streams.close_timeout) else {
+            return;
+        };
+        if tokio::time::timeout_at(deadline.into(), self.session.close(Some(reason)))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            // Local close enqueue is not native transport retirement.
+            let _ = tokio::time::timeout_at(deadline.into(), self.transport_retired).await;
+        }
     }
 }
 
@@ -231,7 +314,10 @@ where
         .ok()
         .filter(|value| *value > 0)
         .ok_or(WebError::Unauthorized)?;
+    let transport = crate::ingress::upgrade_output(&request, state.streams.close_timeout)
+        .map_err(crate::ingress::input_error)?;
     let (mut response, session, messages) = actix_ws::handle(&request, body)?;
+    response.head_mut().output_owner = Some(transport.output);
     response.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
         header::HeaderValue::from_static(SUBPROTOCOL),
@@ -245,6 +331,8 @@ where
         policy: authority.policy_events(),
         authority,
         session,
+        process: transport.process,
+        transport_retired: transport.retired,
         messages: messages
             .max_frame_size(state.streams.limits.max_ws_frame_bytes)
             .aggregate_continuations()
@@ -295,7 +383,10 @@ impl LimitedBuffer {
 impl Write for LimitedBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("stream byte quota exhausted"));
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "stream byte quota exhausted",
+            ));
         }
         let required = self.bytes.len() + bytes.len();
         if required > self.bytes.capacity() {
@@ -322,26 +413,31 @@ pub(super) struct Batch {
     sequence: u64,
     buffer: LimitedBuffer,
     count: usize,
+    traffic: Arc<StreamTraffic>,
 }
 impl Batch {
-    fn new(sequence: u64, limit: usize) -> Result<Self, WebError> {
-        let mut buffer = LimitedBuffer::new(limit);
+    fn new(sequence: u64, limit: usize, traffic: Arc<StreamTraffic>) -> Result<Self, WebError> {
+        let mut batch = Self {
+            sequence,
+            buffer: LimitedBuffer::new(limit),
+            count: 0,
+            traffic,
+        };
         write!(
-            buffer,
+            batch.buffer,
             "{{\"type\":\"batch\",\"sequence\":\"{sequence}\",\"messages\":["
         )
-        .map_err(|_| frame_error())?;
-        Ok(Self {
-            sequence,
-            buffer,
-            count: 0,
-        })
+        .map_err(|error| batch.encoding_error(Some(error.kind())))?;
+        Ok(batch)
     }
     pub fn push(&mut self, message: &impl Serialize) -> Result<(), WebError> {
         if self.count > 0 {
-            self.buffer.write_all(b",").map_err(|_| frame_error())?;
+            self.buffer
+                .write_all(b",")
+                .map_err(|error| self.encoding_error(Some(error.kind())))?;
         }
-        serde_json::to_writer(&mut self.buffer, message).map_err(|_| frame_error())?;
+        serde_json::to_writer(&mut self.buffer, message)
+            .map_err(|error| self.encoding_error(error.io_error_kind()))?;
         self.count += 1;
         Ok(())
     }
@@ -349,10 +445,41 @@ impl Batch {
         self.count == 0
     }
     fn finish(mut self) -> Result<String, WebError> {
-        self.buffer.write_all(b"]}").map_err(|_| frame_error())?;
+        self.buffer
+            .write_all(b"]}")
+            .map_err(|error| self.encoding_error(Some(error.kind())))?;
+        self.traffic
+            .observe(TrafficPeak::EncodedBatchBytes, self.buffer.bytes.len());
         String::from_utf8(self.buffer.bytes).map_err(|_| frame_error())
+    }
+
+    fn encoding_error(&self, kind: Option<io::ErrorKind>) -> WebError {
+        if kind == Some(io::ErrorKind::FileTooLarge) {
+            self.traffic.refuse(TrafficRefusal::EncodedBatches);
+        }
+        frame_error()
     }
 }
 fn frame_error() -> WebError {
     WebError::BadRequest("Invalid or oversized WebSocket frame; request a new snapshot".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_frame_limit_reports_its_exact_writer_error() -> Result<(), serde_json::Error> {
+        let mut exact = LimitedBuffer::new(1024);
+        serde_json::to_writer(&mut exact, &"x".repeat(1022))?;
+        assert_eq!(exact.bytes.len(), 1024);
+
+        let mut above = LimitedBuffer::new(1024);
+        let error = serde_json::to_writer(&mut above, &"x".repeat(1023));
+        assert!(
+            matches!(error, Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge))
+        );
+        assert!(above.bytes.len() <= 1024);
+        Ok(())
+    }
 }

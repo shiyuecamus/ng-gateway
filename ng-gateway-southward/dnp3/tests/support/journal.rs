@@ -1,3 +1,7 @@
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+};
 use ng_gateway_sdk::{
     control::{
         ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlSendPhase,
@@ -71,28 +75,49 @@ impl ControlProgress for Journal {
     }
 }
 
-pub fn context(binding: ControlBinding, journal: Arc<Journal>) -> ControlContext {
-    let operation_id = Uuid::new_v4();
-    ControlContext::new(
-        ControlIdentity {
-            operation_id,
-            principal: Arc::from("local-peer-test"),
-            scope: Arc::from("control"),
-            idempotency_key: Arc::from(operation_id.to_string()),
-        },
-        ControlTarget {
-            channel_id: 1,
-            device_id: 1,
-            binding,
-            authority_binding_revision: 1,
-            configuration_revision: 1,
-            generation: ng_gateway_sdk::ingress::IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+/// One actual original input owner can precede binding resolution in the protocol fixture.
+pub struct Input {
+    receiving: Shared<DataLease>,
+}
+impl Input {
+    /// Admit the real original input capability before resolving any parameter.
+    pub fn new() -> DriverResult<Self> {
+        let original = ByteBudget::try_new(1024 * 1024).map_err(|_| DriverError::DataAdmission)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })
+        .map_err(|_| DriverError::DataAdmission)?;
+        Ok(Self { receiving })
+    }
+    /// Borrow the same capability later stored in the actual driver context.
+    pub fn receiving(&self) -> &Shared<DataLease> {
+        &self.receiving
+    }
+    /// Construct this fixture context with the original input token, without replacing its domain.
+    pub fn context(&self, binding: ControlBinding, journal: Arc<Journal>) -> ControlContext {
+        let operation_id = Uuid::new_v4();
+        ControlContext::new(
+            ControlIdentity {
+                operation_id,
+                principal: Arc::from("local-peer-test"),
+                scope: Arc::from("control"),
+                idempotency_key: Arc::from(operation_id.to_string()),
             },
-        },
-        Instant::now() + Duration::from_secs(5),
-        CancellationToken::new(),
-        journal as Arc<dyn ControlProgress>,
-    )
+            ControlTarget {
+                channel_id: 1,
+                device_id: 1,
+                binding,
+                authority_binding_revision: 1,
+                configuration_revision: 1,
+                generation: ng_gateway_sdk::ingress::IngressGeneration {
+                    config_epoch: 1,
+                    session_epoch: 1,
+                },
+            },
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+            journal as Arc<dyn ControlProgress>,
+            self.receiving().clone(),
+        )
+    }
 }

@@ -2,17 +2,19 @@
 use ng_gateway_error::{init::InitContextError, NGError, NGResult};
 use ng_gateway_models::{
     constants::{BUILTIN_DIR, DRIVER_DIR, PLUGIN_DIR},
-    domain::{
-        control::ControlCapacity,
-        prelude::{NewDriver, NewPlugin},
-    },
-    entities::prelude::{
-        App, AppColumn, Driver, DriverActiveModel, DriverColumn, Plugin, PluginActiveModel,
-        PluginColumn, PluginModel,
+    domain::{control::ControlCapacity, driver::NewDriver, plugin::NewPlugin},
+    entities::{
+        app::{Column as AppColumn, Entity as App},
+        driver::{ActiveModel as DriverActiveModel, Column as DriverColumn, Entity as Driver},
+        plugin::{
+            ActiveModel as PluginActiveModel, Column as PluginColumn, Entity as Plugin,
+            Model as PluginModel,
+        },
     },
     enums::common::SourceType,
 };
-use ng_gateway_repository::DriverRepository;
+use ng_gateway_repository::driver::DriverRepository;
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::{
     bin_inspect::BinaryOsType, northward::probe::probe_north_library,
     plugin_identity::resident::NativeImageRegistry, southward::probe::probe_driver_library,
@@ -37,13 +39,14 @@ impl BuiltinArtifacts {
         db: &DatabaseConnection,
         images: Arc<NativeImageRegistry>,
         limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
     ) -> NGResult<()> {
         tracing::info!("Starting builtin artifacts synchronization...");
 
         // Complete both bounded native scans before opening the database transaction.
         let drivers = Self::scan_builtin_drivers(Arc::clone(&images)).await?;
         let plugins = Self::scan_builtin_plugins(images).await?;
-        Self::sync_records(db, drivers, plugins, limits).await?;
+        Self::sync_records(db, drivers, plugins, limits, receiving).await?;
         tracing::info!("Builtin artifacts synchronization completed.");
         Ok(())
     }
@@ -54,10 +57,11 @@ impl BuiltinArtifacts {
         drivers: Vec<NewDriver>,
         plugins: Vec<NewPlugin>,
         limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
     ) -> NGResult<()> {
         let transaction = db.begin().await?;
         let result = async {
-            Self::sync_drivers(&transaction, drivers, limits).await?;
+            Self::sync_drivers(&transaction, drivers, limits, receiving).await?;
             Self::sync_plugins(&transaction, plugins).await
         }
         .await;
@@ -73,6 +77,7 @@ impl BuiltinArtifacts {
         db: &DatabaseTransaction,
         disk_drivers: Vec<NewDriver>,
         limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
     ) -> NGResult<()> {
         let mut discovered = HashSet::new();
         for driver in &disk_drivers {
@@ -147,9 +152,9 @@ impl BuiltinArtifacts {
                     active.metadata = Set(new_driver.metadata);
                     active.updated_at = Set(Some(chrono::Utc::now()));
 
-                    DriverRepository::update(active, db, limits)
+                    DriverRepository::update(active, db, limits, receiving)
                         .await
-                        .map_err(NGError::from)?;
+                        .map_err(|error| error.into_received_error(receiving))?;
                 } else {
                     // Insert
                     to_insert.push(new_driver.into_active_model());
@@ -173,9 +178,9 @@ impl BuiltinArtifacts {
                     existing_map.keys().collect::<Vec<_>>()
                 );
                 for id in ids_to_delete {
-                    DriverRepository::delete(id, db)
+                    DriverRepository::delete(id, db, receiving)
                         .await
-                        .map_err(NGError::from)?;
+                        .map_err(|error| error.into_received_error(receiving))?;
                 }
             }
         } else {
@@ -197,9 +202,9 @@ impl BuiltinArtifacts {
                     "Removing all builtin drivers as disk directory is empty/scanned empty"
                 );
                 for id in ids_to_delete {
-                    DriverRepository::delete(id, db)
+                    DriverRepository::delete(id, db, receiving)
                         .await
-                        .map_err(NGError::from)?;
+                        .map_err(|error| error.into_received_error(receiving))?;
                 }
             }
         }
@@ -505,6 +510,7 @@ mod builtin_sync_tests {
         settings::ControlSettings,
     };
     use ng_gateway_repository::control_authority::ControlAuthorityRepository;
+    use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
     use sea_orm::{ConnectionTrait, Database, DatabaseBackend, QueryOrder, Statement};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -558,6 +564,10 @@ mod builtin_sync_tests {
     #[tokio::test]
     async fn distinct_builtin_versions_keep_independent_driver_and_plugin_ids() -> TestResult {
         let database = database().await?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })?;
         let boot_driver = driver("iec61850");
         let mut next_driver = boot_driver.clone();
         next_driver.version = "1.0.0".into();
@@ -573,6 +583,7 @@ mod builtin_sync_tests {
             vec![boot_driver.clone(), next_driver.clone()],
             vec![boot_plugin.clone(), next_plugin.clone()],
             &limits(),
+            &receiving,
         )
         .await?;
         let drivers = Driver::find()
@@ -592,6 +603,7 @@ mod builtin_sync_tests {
             vec![next_driver.clone(), boot_driver],
             vec![next_plugin.clone(), boot_plugin],
             &limits(),
+            &receiving,
         )
         .await?;
         assert_eq!(
@@ -613,6 +625,7 @@ mod builtin_sync_tests {
             vec![next_driver.clone(), next_driver],
             vec![],
             &limits(),
+            &receiving
         )
         .await
         .is_err());
@@ -621,6 +634,7 @@ mod builtin_sync_tests {
             vec![],
             vec![next_plugin.clone(), next_plugin],
             &limits(),
+            &receiving
         )
         .await
         .is_err());
@@ -630,6 +644,10 @@ mod builtin_sync_tests {
     #[tokio::test]
     async fn selected_plugin_version_cannot_disappear_during_builtin_sync() -> TestResult {
         let database = database().await?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })?;
         let boot = plugin("opcua");
         let mut next = boot.clone();
         next.version = "1.0.0".into();
@@ -640,22 +658,27 @@ mod builtin_sync_tests {
             vec![],
             vec![boot.clone(), next.clone()],
             &limits(),
+            &receiving,
         )
         .await?;
         let before = Plugin::find()
             .order_by_asc(PluginColumn::Id)
             .all(&database)
             .await?;
-        database.execute(Statement::from_sql_and_values(
+        database.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "INSERT INTO app(plugin_id,name,config,retry_policy,queue_policy) VALUES(?,'fixture','{}','{}','{}')",
             [before[0].id.into()],
         )).await?;
-        assert!(
-            BuiltinArtifacts::sync_records(&database, vec![], vec![next.clone()], &limits(),)
-                .await
-                .is_err()
-        );
+        assert!(BuiltinArtifacts::sync_records(
+            &database,
+            vec![],
+            vec![next.clone()],
+            &limits(),
+            &receiving
+        )
+        .await
+        .is_err());
         assert_eq!(
             Plugin::find()
                 .order_by_asc(PluginColumn::Id)
@@ -664,12 +687,13 @@ mod builtin_sync_tests {
             before
         );
         assert!(
-            BuiltinArtifacts::sync_records(&database, vec![], vec![], &limits())
+            BuiltinArtifacts::sync_records(&database, vec![], vec![], &limits(), &receiving)
                 .await
                 .is_err()
         );
         App::delete_many().exec(&database).await?;
-        BuiltinArtifacts::sync_records(&database, vec![], vec![next], &limits()).await?;
+        BuiltinArtifacts::sync_records(&database, vec![], vec![next], &limits(), &receiving)
+            .await?;
         let after = Plugin::find().all(&database).await?;
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, before[1].id);
@@ -680,6 +704,10 @@ mod builtin_sync_tests {
     async fn rejected_artifact_change_rolls_back_earlier_updates_and_keeps_definitions_queryable(
     ) -> TestResult {
         let database = database().await?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })?;
         let first = driver("modbus");
         let second = driver("iec61850");
         BuiltinArtifacts::sync_records(
@@ -687,19 +715,21 @@ mod builtin_sync_tests {
             vec![first.clone(), second.clone()],
             vec![],
             &limits(),
+            &receiving,
         )
         .await?;
         let before = Driver::find()
             .order_by_asc(DriverColumn::Id)
             .all(&database)
             .await?;
-        database.execute(Statement::from_string(DatabaseBackend::Sqlite,
+        database.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
             "CREATE TRIGGER unresolved_control_fixture BEFORE UPDATE ON driver WHEN OLD.driver_type = 'iec61850' BEGIN SELECT RAISE(ABORT, 'unresolved control freezes artifact'); END;".to_owned())).await?;
         BuiltinArtifacts::sync_records(
             &database,
             vec![first.clone(), second.clone()],
             vec![],
             &limits(),
+            &receiving,
         )
         .await?;
         let mut changed_first = first;
@@ -711,6 +741,7 @@ mod builtin_sync_tests {
             vec![changed_first, changed_second],
             vec![],
             &limits(),
+            &receiving,
         )
         .await;
         assert!(result.is_err());
@@ -728,15 +759,33 @@ mod builtin_sync_tests {
     async fn renamed_builtin_keeps_its_version_id_and_duplicate_discovery_is_atomic() -> TestResult
     {
         let database = database().await?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })?;
         let first = driver("modbus");
-        BuiltinArtifacts::sync_records(&database, vec![first.clone()], vec![], &limits()).await?;
+        BuiltinArtifacts::sync_records(
+            &database,
+            vec![first.clone()],
+            vec![],
+            &limits(),
+            &receiving,
+        )
+        .await?;
         let before = Driver::find()
             .one(&database)
             .await?
             .ok_or("missing seed driver")?;
         let mut renamed = first;
         renamed.name = "changed package label".into();
-        BuiltinArtifacts::sync_records(&database, vec![renamed.clone()], vec![], &limits()).await?;
+        BuiltinArtifacts::sync_records(
+            &database,
+            vec![renamed.clone()],
+            vec![],
+            &limits(),
+            &receiving,
+        )
+        .await?;
         let after = Driver::find()
             .one(&database)
             .await?
@@ -752,6 +801,7 @@ mod builtin_sync_tests {
             vec![renamed.clone(), renamed],
             vec![],
             &limits(),
+            &receiving
         )
         .await
         .is_err());
@@ -763,17 +813,22 @@ mod builtin_sync_tests {
     async fn changed_builtin_atomically_invalidates_verified_routes_and_keeps_their_audit(
     ) -> TestResult {
         let database = database().await?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })?;
         let limits = limits();
         let first = driver("modbus");
-        BuiltinArtifacts::sync_records(&database, vec![first.clone()], vec![], &limits).await?;
+        BuiltinArtifacts::sync_records(&database, vec![first.clone()], vec![], &limits, &receiving)
+            .await?;
         let registered = Driver::find()
             .one(&database)
             .await?
             .ok_or("missing driver")?;
-        database.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+        database.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "INSERT INTO channel(id,driver_id,name,collection_type,period,report_type,status,connection_policy,driver_config) VALUES(1,?,'fixture',1,500,0,0,'{}','{}')", [registered.id.into()],
         )).await?;
-        database.execute(Statement::from_string(DatabaseBackend::Sqlite,
+        database.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
             "INSERT INTO device(id,channel_id,device_name,device_type,status,driver_config) VALUES(7,1,'fixture','fixture',0,'{}')",
         )).await?;
         let authority = uuid::Uuid::new_v4().try_into()?;
@@ -783,6 +838,7 @@ mod builtin_sync_tests {
             "fixture".into(),
             "test:engineer",
             &limits,
+            &receiving,
         )
         .await?;
         let verification = || ControlVerification {
@@ -790,8 +846,15 @@ mod builtin_sync_tests {
             reason: "Fixture identity confirmed".into(),
             evidence: serde_json::json!({"isolated":true}),
         };
-        ControlAuthorityRepository::verify(&database, authority, 1, verification(), &limits)
-            .await?;
+        ControlAuthorityRepository::verify(
+            &database,
+            authority,
+            1,
+            verification(),
+            &limits,
+            &receiving,
+        )
+        .await?;
         ControlAuthorityRepository::propose_route(
             &database,
             ControlRouteProposal {
@@ -804,15 +867,23 @@ mod builtin_sync_tests {
             "test:engineer",
             "Fixture route",
             &limits,
+            &receiving,
         )
         .await?;
-        let before =
-            ControlAuthorityRepository::verify_route(&database, 7, 1, verification(), &limits)
-                .await?;
+        let before = ControlAuthorityRepository::verify_route(
+            &database,
+            7,
+            1,
+            verification(),
+            &limits,
+            &receiving,
+        )
+        .await?;
         let mut updated = first;
         updated.checksum = "b".repeat(64);
-        BuiltinArtifacts::sync_records(&database, vec![updated], vec![], &limits).await?;
-        let after = ControlAuthorityRepository::get_route(&database, 7)
+        BuiltinArtifacts::sync_records(&database, vec![updated], vec![], &limits, &receiving)
+            .await?;
+        let after = ControlAuthorityRepository::read_route(&database, 7, &receiving)
             .await?
             .ok_or("missing route")?;
         assert_eq!(after.state, ControlVerificationState::Unverified);
@@ -823,7 +894,7 @@ mod builtin_sync_tests {
         );
         assert!(after.verified_by.is_none());
         let recorded = database
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT principal,kind FROM control_authority_event ORDER BY id DESC LIMIT 1",
             ))

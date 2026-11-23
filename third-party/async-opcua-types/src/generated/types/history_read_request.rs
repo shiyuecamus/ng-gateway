@@ -5,31 +5,29 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.11.3/#5.11.3.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryReadRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
-    pub history_read_details: opcua::types::extension_object::ExtensionObject,
+    pub request_header: crate::request_header::RequestHeader,
+    pub history_read_details: crate::extension_object::ExtensionObject,
     pub timestamps_to_return: super::enums::TimestampsToReturn,
     pub release_continuation_points: bool,
     pub nodes_to_read: Option<Vec<super::history_read_value_id::HistoryReadValueId>>,
 }
-impl opcua::types::MessageInfo for HistoryReadRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryReadRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for HistoryReadRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryReadRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryReadRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryReadRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryReadRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryReadRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::HistoryReadRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::HistoryReadRequest
     }
 }

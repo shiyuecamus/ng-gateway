@@ -14,30 +14,19 @@ workspace = true
 workspace = true
 
 # Hashing
-[dependencies.bcrypt]
-workspace = true
-[dependencies.md-5]
-workspace = true
 [dependencies.hex]
 workspace = true
 
 # JWT
-[dependencies.jsonwebtoken]
-workspace = true
-
-# Json serialization
-[dependencies.serde]
-workspace = true
-[dependencies.serde_json]
-workspace = true
-
-# Bytes (used for streaming downloads)
 [dependencies.bytes]
 workspace = true
 
 # ZIP (used by streaming log downloads)
 [dependencies.zip]
-version = "6.0"
+version = "=9.0.5"
+
+[dependencies.crc32fast]
+workspace = true
 
 # Date and Time
 [dependencies.chrono]
@@ -46,35 +35,23 @@ workspace = true
 workspace = true
 
 # UUID
-[dependencies.uuid]
-workspace = true
-
-# TLS
-[dependencies.rustls]
-workspace = true
-[dependencies.rcgen]
-workspace = true
-[dependencies.rustls-pemfile]
-workspace = true
 
 # Random
-[dependencies.rand]
-workspace = true
-
-# SHA2
 [dependencies.sha2]
 workspace = true
 
 # File System
-[dependencies.fs2]
-workspace = true
 
 # Async runtime and utilities
 [dependencies.tokio]
 workspace = true
-[dependencies.tokio-util]
+
+[dev-dependencies.tempfile]
 workspace = true
 
-# Logging and tracing
-[dependencies.tracing]
+[dependencies.ng-gateway-runtime]
+workspace = true
+[dependencies.futures-intrusive]
+version = "=0.5.0"
+[dependencies.parking_lot]
 workspace = true

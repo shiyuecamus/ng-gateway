@@ -1,28 +1,26 @@
-use std::{
-    collections::{hash_map::Entry, HashMap},
-    num::NonZeroU32,
-    sync::Arc,
-    time::Instant,
-};
+use opcua_core::messages::OutboundMessage;
+use std::{num::NonZeroU32, sync::Arc, time::Instant};
 
 use futures::future::Either;
 use opcua_core::{
-    comms::sequence_number::SequenceNumberHandle, trace_read_lock, RequestMessage, ResponseMessage,
+    comms::sequence_number::SequenceNumberHandle, trace_read_lock, trace_write_lock,
+    ResponseMessage,
 };
-use tracing::{debug, error, trace, warn};
+use opcua_types::admission::Decoded;
+use tracing::trace;
 
 use opcua_core::comms::{
-    chunker::Chunker,
-    message_chunk::{MessageChunk, MessageIsFinalType},
-    tcp_codec::Message,
+    chunker::Chunker, message_chunk::MessageIsFinalType, received_chunk::ReceivedChunk,
+    received_chunks::ReceivedChunks, tcp_codec::Message,
 };
 use opcua_types::{Error, StatusCode};
 
 use crate::transport::{
-    admission::{AdmittedRequest, ReplySender, RequestAdmission},
+    admission::RequestRecv,
+    admission::{reply::ReplySender, AdmittedRequest, RequestAdmission},
+    pending::PendingRequests,
     state::SecureChannelState,
     tcp::TransportConfiguration,
-    RequestRecv,
 };
 
 #[cfg(test)]
@@ -32,30 +30,36 @@ mod response_tests;
 /// In-flight response ownership and the exact request that may consume it.
 pub(crate) struct MessageState {
     /// The one waiting service owner; closure does not cancel channel-key maintenance.
-    callback: Option<ReplySender>,
+    pub(super) callback: Option<ReplySender>,
     /// Verified chunks in arrival order, including legitimate sequence wrap.
-    chunks: Vec<MessageChunk>,
+    chunks: ReceivedChunks,
     /// Complete unencrypted Message body bytes accumulated before decoding.
     body_bytes: usize,
     /// Exact original common-header correlation, independent of transport RequestId.
     request_handle: u32,
+    /// Exact native transport identifier assigned once by this association.
+    request_id: u32,
     /// Only an original OpenSecureChannel request may update native keys.
     security_token_request: bool,
     /// The caller's original absolute deadline.
-    deadline: Instant,
+    pub(super) deadline: Instant,
     /// Count charge shared with any native send buffer still carrying this request.
-    admission: Arc<RequestAdmission>,
+    admission: RequestAdmission,
 }
 
 impl MessageState {
     /// Discard partial bytes before the reply becomes observable or credit is released.
-    fn finish(self, result: Result<ResponseMessage, StatusCode>) {
+    pub(super) fn finish(self, result: Result<Decoded<ResponseMessage>, Error>) {
         let Self {
             callback,
             chunks,
             admission,
+            request_id,
+            request_handle,
             ..
         } = self;
+        let result =
+            result.map_err(|error| error.with_context(Some(request_id), Some(request_handle)));
         drop(chunks);
         if let Some(callback) = callback {
             drop(admission);
@@ -70,9 +74,9 @@ impl MessageState {
 /// Internal state of a transport implementation.
 pub struct TransportState {
     /// Requests awaiting sequence assignment by the transport owner.
-    outgoing_recv: tokio::sync::mpsc::Receiver<OutgoingMessage>,
+    outgoing_recv: RequestRecv,
     /// State of pending requests
-    message_states: HashMap<u32, MessageState>,
+    message_states: PendingRequests,
     /// Next identifier for this association; exhaustion requires retirement.
     next_request_id: Option<NonZeroU32>,
     /// Secure channel
@@ -82,7 +86,9 @@ pub struct TransportState {
     /// Maximum complete unencrypted response body, rather than a per-chunk bound.
     max_message_size: usize,
     /// Last decoded sequence number
-    sequence_numbers: SequenceNumberHandle,
+    sequence_numbers: Option<SequenceNumberHandle>,
+    /// The original pending OPN blocks further sequence assignment until its response.
+    security_token_request: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,36 +118,50 @@ pub enum TransportPollResult {
 /// An outgoing message to be sent by the transport.
 pub struct OutgoingMessage {
     /// The actual request message to send.
-    pub request: RequestMessage,
+    pub request: opcua_core::messages::body::MessageBody,
     /// A callback that should be called when a response is received.
     pub callback: Option<ReplySender>,
     /// Deadline for the request.
     pub deadline: Instant,
     /// Admission follows the native owner even when its caller has been cancelled.
-    pub(crate) admission: Arc<RequestAdmission>,
+    pub(crate) admission: RequestAdmission,
 }
 
 impl TransportState {
     /// Create a new transport state.
     pub fn new(
         channel_state: Arc<SecureChannelState>,
-        outgoing_recv: RequestRecv,
+        mut outgoing_recv: RequestRecv,
         config: &TransportConfiguration,
-    ) -> Self {
+    ) -> Result<Self, StatusCode> {
+        let message_states = outgoing_recv
+            .pending
+            .take()
+            .ok_or(StatusCode::BadInvalidState)?;
+        if !message_states.is_admitted_by(
+            channel_state
+                .secure_channel()
+                .read()
+                .context()
+                .allocation_budget(),
+        ) {
+            return Err(StatusCode::BadInvalidArgument);
+        }
         let legacy_sequence_numbers = channel_state
             .secure_channel()
             .read()
             .security_policy()
             .legacy_sequence_numbers();
-        Self {
+        Ok(Self {
             channel_state,
             outgoing_recv,
-            message_states: HashMap::new(),
+            message_states,
             next_request_id: Some(NonZeroU32::MIN),
-            sequence_numbers: SequenceNumberHandle::new(legacy_sequence_numbers),
+            sequence_numbers: Some(SequenceNumberHandle::new(legacy_sequence_numbers)),
+            security_token_request: None,
             max_chunk_count: config.max_chunk_count,
             max_message_size: config.max_message_size,
-        }
+        })
     }
 
     /// Wait for an outgoing message and retire timed-out response owners.
@@ -150,20 +170,39 @@ impl TransportState {
         &mut self,
     ) -> Result<Option<AdmittedRequest>, StatusCode> {
         loop {
-            let timeout = match self.next_timeout() {
+            if let Some(id) = self.security_token_request {
+                let deadline = self
+                    .message_states
+                    .get(&id)
+                    .ok_or(StatusCode::BadInvalidState)?
+                    .deadline;
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(StatusCode::BadTimeout);
+                }
+                // Keep other original response deadlines progressing while OPN gates new encoding.
+                let wake_at = self
+                    .message_states
+                    .retire_expired(now)
+                    .map_or(deadline, |next| next.min(deadline));
+                // The incoming branch keeps progressing; cancellation of this wait loses no state.
+                tokio::time::sleep_until(wake_at.into()).await;
+                continue;
+            }
+            let timeout = match self.message_states.retire_expired(Instant::now()) {
                 Some(deadline) => Either::Left(tokio::time::sleep_until(deadline.into())),
                 None => Either::Right(futures::future::pending::<()>()),
             };
             tokio::select! {
                 _ = timeout => continue,
                 outgoing = self.outgoing_recv.recv() => {
-                    let Some(OutgoingMessage { request, callback, deadline, admission }) = outgoing else {
+                    let Some(OutgoingMessage { request, mut callback, deadline, admission }) = outgoing else {
                         return Ok(None);
                     };
                     if Instant::now() >= deadline {
                         drop(request);
                         drop(admission);
-                        if let Some(callback) = callback { callback.complete(Err(StatusCode::BadTimeout)); }
+                        if let Some(callback) = callback { callback.complete(Err(StatusCode::BadTimeout.into())); }
                         continue;
                     }
                     if callback.as_ref().is_some_and(ReplySender::is_closed) {
@@ -175,29 +214,29 @@ impl TransportState {
                     let Some(identifier) = self.next_request_id else {
                         drop(request);
                         drop(admission);
-                        if let Some(callback) = callback { callback.complete(Err(StatusCode::BadTcpNotEnoughResources)); }
+                        if let Some(callback) = callback { callback.complete(Err(StatusCode::BadTcpNotEnoughResources.into())); }
                         // Late replies cannot alias a new operation after UInt32 exhaustion.
                         return Err(StatusCode::BadTcpNotEnoughResources);
                     };
                     let request_id = identifier.get();
                     self.next_request_id = identifier.checked_add(1);
-                    match self.message_states.entry(request_id) {
-                        Entry::Vacant(entry) => {
-                            entry.insert(MessageState {
-                                callback, chunks: Vec::new(), body_bytes: 0,
-                                request_handle: request.request_header().request_handle,
-                                security_token_request: matches!(&request, RequestMessage::OpenSecureChannel(_)),
-                                deadline, admission: Arc::clone(&admission),
-                            });
-                            return Ok(Some(AdmittedRequest { request, request_id, deadline, admission }));
-                        },
-                        Entry::Occupied(_) => {
-                            drop(request);
-                            drop(admission);
-                            if let Some(callback) = callback { callback.complete(Err(StatusCode::BadInvalidState)); }
-                            return Err(StatusCode::BadInvalidState);
-                        },
+                    let allocation_budget = self.channel_state.secure_channel().read().context().allocation_budget().clone();
+                    let result = self.message_states.insert_with(request_id, || MessageState {
+                        callback: callback.take(), chunks: ReceivedChunks::new(&allocation_budget), body_bytes: 0,
+                        request_handle: request.request_handle(), request_id,
+                        security_token_request: request.message_type() == opcua_core::comms::message_chunk::MessageChunkType::OpenSecureChannel,
+                        deadline, admission: admission.clone(),
+                    });
+                    if let Err(status) = result {
+                        drop(request);
+                        drop(admission);
+                        if let Some(callback) = callback { callback.complete(Err(status.into())); }
+                        return Err(status);
                     }
+                    if request.message_type() == opcua_core::comms::message_chunk::MessageChunkType::OpenSecureChannel {
+                        self.security_token_request = Some(request_id);
+                    }
+                    return Ok(Some(AdmittedRequest { request, request_id, deadline, admission }));
                 }
             }
         }
@@ -208,7 +247,7 @@ impl TransportState {
         if self
             .message_states
             .get(&request_id)
-            .is_some_and(|state| state.callback.is_none())
+            .is_some_and(|state| state.callback.is_none() && !state.security_token_request)
         {
             self.message_states.remove(&request_id);
         }
@@ -253,75 +292,39 @@ impl TransportState {
     }
 
     /// Store incoming messages in the message state.
-    pub fn handle_incoming_message(&mut self, message: Message) -> Result<(), StatusCode> {
-        let status = match message {
-            Message::Acknowledge(ack) => {
-                debug!("Reader got an unexpected ack {:?}", ack);
-                StatusCode::BadUnexpectedError
-            }
-            Message::Chunk(chunk) => self.process_chunk(chunk).err().unwrap_or(StatusCode::Good),
-            Message::Error(error) => {
-                error!(
-                    "Received error {} from server. Reason: {}",
-                    error.error, error.reason
-                );
-                error.error
-            }
-            m => {
-                error!("Expected a recognized message, got {:?}", m);
-                StatusCode::BadUnexpectedError
-            }
-        };
-
-        if status.is_good() {
-            Ok(())
-        } else {
-            Err(status)
+    pub fn handle_incoming_message(&mut self, message: Message) -> Result<(), Error> {
+        match message {
+            Message::Acknowledge(_) => Err(Error::new(
+                StatusCode::BadUnexpectedError,
+                "Unexpected UA TCP ACK after connection establishment",
+            )),
+            Message::Chunk(chunk) => self
+                .process_chunk(chunk)
+                .map_err(|status| Error::new(status, "Authenticated reply chunk rejected")),
+            Message::Error(error) => Err(Error::new(error.error, "Peer sent a UA TCP Error")),
+            _ => Err(Error::new(
+                StatusCode::BadUnexpectedError,
+                "Unexpected UA TCP message during service exchange",
+            )),
         }
     }
 
-    /// Call this if sending a message fails. This will notify the waiting request
-    /// that the message could not be sent.
-    pub fn message_send_failed(&mut self, request_id: u32, err: StatusCode) {
+    /// Complete the exact original request with the native failure and its correlation.
+    pub fn message_send_failed(&mut self, request_id: u32, error: Error) {
+        if self.security_token_request == Some(request_id) {
+            self.security_token_request = None;
+        }
         if let Some(message_state) = self.message_states.remove(&request_id) {
-            message_state.finish(Err(err));
+            message_state.finish(Err(error));
         }
     }
 
-    fn next_timeout(&mut self) -> Option<Instant> {
-        let now = Instant::now();
-        let mut next_timeout = None;
-        let mut timed_out = Vec::new();
-        for (id, state) in &self.message_states {
-            if state.deadline <= now {
-                timed_out.push(*id);
-            } else {
-                match &next_timeout {
-                    Some(t) if *t > state.deadline => next_timeout = Some(state.deadline),
-                    None => next_timeout = Some(state.deadline),
-                    _ => {}
-                }
-            }
-        }
-        for id in timed_out {
-            if let Some(state) = self.message_states.remove(&id) {
-                debug!("Message {} timed out", id);
-                state.finish(Err(StatusCode::BadTimeout));
-            }
-        }
-        next_timeout
-    }
-
-    fn process_chunk(&mut self, chunk: MessageChunk) -> Result<(), StatusCode> {
-        let secure_channel = trace_read_lock!(self.channel_state.secure_channel());
-        let chunk = secure_channel.verify_and_remove_security(chunk.data)?;
-
-        let chunk_info = chunk.chunk_info(&secure_channel)?;
+    fn process_chunk(&mut self, chunk: ReceivedChunk) -> Result<(), StatusCode> {
+        let mut secure_channel = trace_write_lock!(self.channel_state.secure_channel());
+        let (chunk, chunk_info) =
+            secure_channel.receive_chunk(chunk, &mut self.sequence_numbers)?;
         drop(secure_channel);
         let req_id = chunk_info.sequence_header.request_id;
-
-        self.sequence_numbers
-            .validate_and_increment(chunk_info.sequence_header.sequence_number)?;
 
         // We do not care at all about incoming messages without a
         // corresponding request.
@@ -349,19 +352,22 @@ impl TransportState {
         {
             self.message_send_failed(
                 req_id,
-                if expired {
+                Error::from(if expired {
                     StatusCode::BadTimeout
                 } else {
                     StatusCode::BadRequestCancelledByClient
-                },
+                }),
             );
             return Ok(());
         }
 
         match chunk_info.message_header.is_final {
             MessageIsFinalType::FinalError => {
-                warn!("Discarding chunk marked in as final error");
-                self.message_send_failed(req_id, StatusCode::BadCommunicationError);
+                let error = {
+                    let channel = self.channel_state.secure_channel().read();
+                    chunk.abort_error(&chunk_info, &channel.decoding_options())
+                };
+                self.message_send_failed(req_id, error.unwrap_or_else(std::convert::identity));
             }
             MessageIsFinalType::Intermediate | MessageIsFinalType::Final => {
                 trace!(
@@ -373,7 +379,7 @@ impl TransportState {
 
                 let Some(body_bytes) = message_state.body_bytes.checked_add(chunk_info.body_length)
                 else {
-                    self.message_send_failed(req_id, StatusCode::BadEncodingLimitsExceeded);
+                    self.message_send_failed(req_id, StatusCode::BadEncodingLimitsExceeded.into());
                     return Ok(());
                 };
                 // Part 6 limits include the final chunk. Check before retaining
@@ -381,11 +387,14 @@ impl TransportState {
                 if (self.max_chunk_count > 0 && message_state.chunks.len() >= self.max_chunk_count)
                     || (self.max_message_size > 0 && body_bytes > self.max_message_size)
                 {
-                    self.message_send_failed(req_id, StatusCode::BadEncodingLimitsExceeded);
+                    self.message_send_failed(req_id, StatusCode::BadEncodingLimitsExceeded.into());
                     return Ok(());
                 }
                 message_state.body_bytes = body_bytes;
-                message_state.chunks.push(chunk);
+                if let Err(error) = message_state.chunks.push(chunk) {
+                    self.message_send_failed(req_id, error.status().into());
+                    return Err(error.status());
+                }
                 if matches!(
                     chunk_info.message_header.is_final,
                     MessageIsFinalType::Intermediate
@@ -400,24 +409,33 @@ impl TransportState {
                     Ok(message) => message,
                     Err(error) => {
                         let status = error.status();
-                        message_state.finish(Err(status));
+                        message_state.finish(Err(error));
                         return Err(status);
                     }
                 };
 
-                if message.response_header().request_handle != message_state.request_handle
-                    || (matches!(&message, ResponseMessage::OpenSecureChannel(_))
+                if message.as_ref().response_header().request_handle != message_state.request_handle
+                    || (matches!(message.as_ref(), ResponseMessage::OpenSecureChannel(_))
                         && !message_state.security_token_request)
                 {
-                    message_state.finish(Err(StatusCode::BadUnknownResponse));
+                    message_state.finish(Err(StatusCode::BadUnknownResponse.into()));
                     return Err(StatusCode::BadUnknownResponse);
                 }
 
                 // If the message is a response to opening a secure channel, we need to update encryption keys
                 // right now. If we wait, we risk new messages using the new encryption keys arriving before
                 // we've updated the secure channel.
-                if let ResponseMessage::OpenSecureChannel(msg) = &message {
+                if let ResponseMessage::OpenSecureChannel(msg) = message.as_ref() {
                     self.channel_state.end_issue_or_renew_secure_channel(msg)?;
+                    self.security_token_request = None;
+                } else if message_state.security_token_request {
+                    let status = message.response_header().service_result;
+                    message_state.finish(Err(status.into()));
+                    return Err(if status.is_bad() {
+                        status
+                    } else {
+                        StatusCode::BadUnknownResponse
+                    });
                 }
 
                 message_state.finish(Ok(message));
@@ -428,13 +446,13 @@ impl TransportState {
 
     fn turn_received_chunks_into_message(
         &mut self,
-        chunks: &[MessageChunk],
-    ) -> Result<ResponseMessage, Error> {
+        chunks: &ReceivedChunks,
+    ) -> Result<Decoded<ResponseMessage>, Error> {
         // Validate that all chunks have incrementing sequence numbers and valid chunk types
         let secure_channel = trace_read_lock!(self.channel_state.secure_channel());
-        Chunker::validate_chunks(&secure_channel, chunks)?;
+        Chunker::validate_chunks(&secure_channel, chunks.iter())?;
         // Now decode
-        Chunker::decode(chunks, &secure_channel, None)
+        Chunker::decode(chunks.iter(), &secure_channel, None)
     }
 
     /// Close the transport, aborting any pending requests.
@@ -449,8 +467,9 @@ impl TransportState {
             status
         };
 
+        self.security_token_request = None;
         for (_, pending) in self.message_states.drain() {
-            pending.finish(Err(request_status));
+            pending.finish(Err(request_status.into()));
         }
 
         // Make sure we also send a bad status for any remaining messages in the queue
@@ -468,7 +487,7 @@ impl TransportState {
             drop(request);
             drop(admission);
             if let Some(callback) = callback {
-                callback.complete(Err(request_status));
+                callback.complete(Err(request_status.into()));
             }
         }
 

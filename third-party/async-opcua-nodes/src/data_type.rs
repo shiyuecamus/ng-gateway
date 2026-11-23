@@ -2,45 +2,41 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock
 
-//! Contains the implementation of `Method` and `MethodBuilder`.
+//! DataType nodes retain the original typed schema body instead of copying raw definitions.
 
-use opcua_types::numeric_range::NumericRange;
-use opcua_types::{
-    AttributeId, AttributesMask, DataEncoding, DataTypeAttributes, DataTypeDefinition, DataValue,
-    StatusCode, TimestampsToReturn, Variant,
+use super::{
+    base::Base,
+    node::{Node, NodeBase},
 };
-use tracing::error;
-
-use crate::FromAttributesError;
-
-use super::{base::Base, node::Node, node::NodeBase};
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    numeric_range::NumericRange,
+    AttributeId, DataEncoding, DataTypeDefinition, DataValue, EncodingResult, Error, StatusCode,
+    TimestampsToReturn, Variant,
+};
 
 node_builder_impl!(DataTypeBuilder, DataType);
 node_builder_impl_subtype!(DataTypeBuilder);
 
 impl DataTypeBuilder {
-    /// Set whether the data type is abstract, meaning
-    /// it cannot be used by nodes in the instance hierarchy.
-    pub fn is_abstract(mut self, is_abstract: bool) -> Self {
-        self.node.set_is_abstract(is_abstract);
+    /// Set the fixed-size abstract flag.
+    pub fn is_abstract(mut self, value: bool) -> Self {
+        self.node.set_is_abstract(value);
         self
     }
-
-    /// Set the data type write mask.
-    pub fn write_mask(mut self, write_mask: WriteMask) -> Self {
-        self.node.set_write_mask(write_mask);
+    /// Set the fixed-size write mask.
+    pub fn write_mask(mut self, value: WriteMask) -> Self {
+        self.node.set_write_mask(value);
         self
     }
-
-    /// Set the data type definition.
-    pub fn data_type_definition(mut self, data_type_definition: DataTypeDefinition) -> Self {
-        self.node
-            .set_data_type_definition(Some(data_type_definition));
-        self
+    /// Retain the actual already admitted schema body in this node's original domain.
+    pub fn data_type_definition(mut self, value: DataTypeDefinition) -> EncodingResult<Self> {
+        self.node.set_data_type_definition(Some(value))?;
+        Ok(self)
     }
 }
 
-/// A `DataType` is a type of node within the `AddressSpace`.
+/// A DataType owns common properties and an optional original typed definition body.
 #[derive(Debug)]
 pub struct DataType {
     pub(super) base: Base,
@@ -48,17 +44,78 @@ pub struct DataType {
     pub(super) data_type_definition: Option<DataTypeDefinition>,
 }
 
-impl Default for DataType {
-    fn default() -> Self {
-        Self {
-            base: Base::new(NodeClass::DataType, &NodeId::null(), "", ""),
-            is_abstract: false,
-            data_type_definition: None,
+node_base_impl!(DataType);
+
+impl DataType {
+    /// Validate the class and original schema domain before publication.
+    pub fn new(
+        base: Base,
+        is_abstract: bool,
+        definition: Option<DataTypeDefinition>,
+    ) -> EncodingResult<Self> {
+        if base.node_class() != NodeClass::DataType {
+            return Err(Error::new(
+                StatusCode::BadNodeClassInvalid,
+                "Common properties have a different data type class",
+            ));
         }
+        let mut node = Self {
+            base,
+            is_abstract,
+            data_type_definition: None,
+        };
+        node.set_data_type_definition(definition)?;
+        Ok(node)
+    }
+
+    /// Check this complete node before publication.
+    pub fn is_valid(&self) -> bool {
+        self.base.is_valid() && self.base.node_class() == NodeClass::DataType
+    }
+    /// Read the fixed-size abstract flag.
+    pub fn is_abstract(&self) -> bool {
+        self.is_abstract
+    }
+    /// Update the fixed-size abstract flag.
+    pub fn set_is_abstract(&mut self, value: bool) {
+        self.is_abstract = value;
+    }
+    /// Borrow the original typed schema body without cloning its backing.
+    pub fn data_type_definition(&self) -> Option<&DataTypeDefinition> {
+        self.data_type_definition.as_ref()
+    }
+
+    /// Replace the original typed schema body, retiring only the previous observer.
+    pub fn set_data_type_definition(
+        &mut self,
+        value: Option<DataTypeDefinition>,
+    ) -> EncodingResult<()> {
+        if let Some(value) = &value {
+            let budget = match value {
+                DataTypeDefinition::Structure(body) => body.allocation_budget(),
+                DataTypeDefinition::Enum(body) => body.allocation_budget(),
+            };
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                self.allocation_budget(),
+                budget,
+            ) {
+                return Err(Error::new(
+                    StatusCode::BadInvalidArgument,
+                    "Schema definition belongs to another allocation domain",
+                ));
+            }
+        }
+        self.data_type_definition = value;
+        Ok(())
     }
 }
 
-node_base_impl!(DataType);
+impl TryFrom<Base> for DataType {
+    type Error = Error;
+    fn try_from(base: Base) -> EncodingResult<Self> {
+        Self::new(base, false, None)
+    }
+}
 
 impl Node for DataType {
     fn get_attribute_max_age(
@@ -68,13 +125,23 @@ impl Node for DataType {
         index_range: &NumericRange,
         data_encoding: &DataEncoding,
         max_age: f64,
-    ) -> Option<DataValue> {
+    ) -> EncodingResult<Option<Decoded<DataValue>>> {
         match attribute_id {
-            AttributeId::IsAbstract => Some(self.is_abstract().into()),
-            AttributeId::DataTypeDefinition => self.data_type_definition.as_ref().map(|dt| {
-                let v: Variant = dt.clone().into();
-                v.into()
-            }),
+            AttributeId::IsAbstract => {
+                let value: Decoded<Variant> = DecodeScope::new(self.allocation_budget())
+                    .finish(self.is_abstract)
+                    .into();
+                Ok(Some(value.into()))
+            }
+            AttributeId::DataTypeDefinition => {
+                let Some(value) = &self.data_type_definition else {
+                    return Ok(None);
+                };
+                // The immutable typed body already retains every actual payload allocation.
+                let result =
+                    DecodeScope::new(self.allocation_budget()).finish(Variant::from(value.clone()));
+                Ok(Some(result.into()))
+            }
             _ => self.base.get_attribute_max_age(
                 timestamps_to_return,
                 attribute_id,
@@ -88,116 +155,24 @@ impl Node for DataType {
     fn set_attribute(
         &mut self,
         attribute_id: AttributeId,
-        value: Variant,
+        value: &Variant,
     ) -> Result<(), StatusCode> {
-        match attribute_id {
-            AttributeId::IsAbstract => {
-                if let Variant::Boolean(v) = value {
-                    self.set_is_abstract(v);
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+        match (attribute_id, value) {
+            (AttributeId::IsAbstract, Variant::Boolean(value)) => {
+                self.is_abstract = *value;
+                Ok(())
             }
-            AttributeId::DataTypeDefinition => {
-                if matches!(value, Variant::Empty) {
-                    self.set_data_type_definition(None);
-                    Ok(())
-                } else if let Variant::ExtensionObject(v) = value {
-                    let def = DataTypeDefinition::from_extension_object(v)?;
-                    self.set_data_type_definition(Some(def));
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::IsAbstract, _) => Err(StatusCode::BadTypeMismatch),
+            (AttributeId::DataTypeDefinition, Variant::Empty) => self
+                .set_data_type_definition(None)
+                .map_err(|error| error.status()),
+            (AttributeId::DataTypeDefinition, Variant::ExtensionObject(value)) => {
+                let definition = DataTypeDefinition::try_from(value.clone())?;
+                self.set_data_type_definition(Some(definition))
+                    .map_err(|error| error.status())
             }
+            (AttributeId::DataTypeDefinition, _) => Err(StatusCode::BadTypeMismatch),
             _ => self.base.set_attribute(attribute_id, value),
         }
-    }
-}
-
-impl DataType {
-    /// Create a new data type.
-    pub fn new(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        display_name: impl Into<LocalizedText>,
-        is_abstract: bool,
-    ) -> DataType {
-        DataType {
-            base: Base::new(NodeClass::DataType, node_id, browse_name, display_name),
-            is_abstract,
-            data_type_definition: None,
-        }
-    }
-
-    /// Create a new data type with all attributes, may change if
-    /// new attributes are added to the OPC-UA standard.
-    pub fn new_full(
-        base: Base,
-        is_abstract: bool,
-        data_type_definition: Option<DataTypeDefinition>,
-    ) -> Self {
-        Self {
-            base,
-            is_abstract,
-            data_type_definition,
-        }
-    }
-
-    /// Create a new data type from [DataTypeAttributes].
-    pub fn from_attributes(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        attributes: DataTypeAttributes,
-    ) -> Result<Self, FromAttributesError> {
-        let mask = AttributesMask::from_bits(attributes.specified_attributes)
-            .ok_or(FromAttributesError::InvalidMask)?;
-        if mask.contains(AttributesMask::DISPLAY_NAME | AttributesMask::IS_ABSTRACT) {
-            let mut node = Self::new(
-                node_id,
-                browse_name,
-                attributes.display_name,
-                attributes.is_abstract,
-            );
-            if mask.contains(AttributesMask::DESCRIPTION) {
-                node.set_description(attributes.description);
-            }
-            if mask.contains(AttributesMask::WRITE_MASK) {
-                node.set_write_mask(WriteMask::from_bits_truncate(attributes.write_mask));
-            }
-            if mask.contains(AttributesMask::USER_WRITE_MASK) {
-                node.set_user_write_mask(WriteMask::from_bits_truncate(attributes.user_write_mask));
-            }
-            Ok(node)
-        } else {
-            error!("DataType cannot be created from attributes - missing mandatory values");
-            Err(FromAttributesError::MissingMandatoryValues)
-        }
-    }
-
-    /// Get whether this data type is valid.
-    pub fn is_valid(&self) -> bool {
-        self.base.is_valid()
-    }
-
-    /// Get the `IsAbstract` attribute for this data type.
-    pub fn is_abstract(&self) -> bool {
-        self.is_abstract
-    }
-
-    /// Set the `IsAbstract` attribute for this data type.
-    pub fn set_is_abstract(&mut self, is_abstract: bool) {
-        self.is_abstract = is_abstract;
-    }
-
-    /// Set the data type definition of this data type.
-    pub fn set_data_type_definition(&mut self, data_type_definition: Option<DataTypeDefinition>) {
-        self.data_type_definition = data_type_definition;
-    }
-
-    /// Get the data type definition of this data type.
-    pub fn data_type_definition(&self) -> Option<&DataTypeDefinition> {
-        self.data_type_definition.as_ref()
     }
 }

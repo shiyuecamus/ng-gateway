@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.3.2/#6.3.2.4.3
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct JsonDataSetReaderMessageDataType {
     pub network_message_content_mask: super::enums::JsonNetworkMessageContentMask,
     pub data_set_message_content_mask: super::enums::JsonDataSetMessageContentMask,
 }
-impl opcua::types::MessageInfo for JsonDataSetReaderMessageDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::JsonDataSetReaderMessageDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for JsonDataSetReaderMessageDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::JsonDataSetReaderMessageDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::JsonDataSetReaderMessageDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::JsonDataSetReaderMessageDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::JsonDataSetReaderMessageDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::JsonDataSetReaderMessageDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::JsonDataSetReaderMessageDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::JsonDataSetReaderMessageDataType
     }
 }

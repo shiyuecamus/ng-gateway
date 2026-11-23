@@ -2,7 +2,7 @@
 
 use crate::{
     bin_inspect::BinaryOsType,
-    southward::capability::{Definition, ResourcePermission},
+    capability::{Definition, ResourcePermission},
 };
 use serde::{Deserialize, Serialize};
 

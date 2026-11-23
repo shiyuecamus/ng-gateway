@@ -15,7 +15,6 @@ pub(crate) struct AdvancedEnum {
     pub variants: Vec<AdvancedEnumVariant>,
     pub ident: Ident,
     pub null_variant: Option<Ident>,
-    #[allow(unused)]
     pub attr: EncodingItemAttribute,
 }
 
@@ -32,6 +31,15 @@ impl AdvancedEnumVariant {
             {
                 let data: EncodingVariantAttribute = attr.parse_args()?;
                 final_attr.combine(data);
+            }
+        }
+        for field in &variant.fields {
+            field.modifiers.require_empty()?;
+            if let Some((_, expression)) = &field.default {
+                return Err(syn::Error::new_spanned(
+                    expression,
+                    "OPC UA derives do not accept Rust field default expressions",
+                ));
             }
         }
         if variant.fields.len() > 1 {

@@ -18,7 +18,7 @@ async fn operator(
     let now = Utc::now().timestamp();
     let expires = now + 3600;
     let session = Uuid::new_v4();
-    db.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"INSERT INTO auth_session(session_id,request_id,user_id,credential_generation,created_at,expires_at) VALUES(?,?,42,1,?,?)",[session.to_string().into(),Uuid::new_v4().to_string().into(),now.into(),expires.into()])).await?;
+    db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"INSERT INTO auth_session(session_id,request_id,user_id,credential_generation,created_at,expires_at) VALUES(?,?,42,1,?,?)",[session.to_string().into(),Uuid::new_v4().to_string().into(),now.into(),expires.into()])).await?;
     let principal = AuthenticatedPrincipal {
         user_id: 42,
         credential_generation: 1,
@@ -72,10 +72,17 @@ fn cancellation(operation: &ControlOperation, key: &str) -> CancelControlRequest
 async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let (principal, witness) = operator(&db).await?;
     let original = operation(
-        Repository::register(&db, human_request(&principal, "queued")?, &limits()).await?,
+        Repository::register(
+            &db,
+            &human_request(&principal, "queued")?,
+            &limits(),
+            &receiving,
+        )
+        .await?,
     );
     let request = cancellation(&original, "cancel-queued");
     let cancelled = Repository::request_cancellation(
@@ -84,6 +91,7 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
         &request,
         &principal,
         witness.policy_revision,
+        &receiving,
     )
     .await?;
     assert_eq!(cancelled.state, State::Cancelled);
@@ -99,7 +107,8 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
             original.operation_id,
             &request,
             &principal,
-            witness.policy_revision
+            witness.policy_revision,
+            &receiving
         )
         .await?
         .event_count,
@@ -132,7 +141,8 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
         State::Cancelled,
         None,
         Phase::Operate,
-        Some(witness)
+        Some(witness),
+        &receiving
     )
     .await
     .is_err());
@@ -144,7 +154,8 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
             original.operation_id,
             &changed,
             &principal,
-            witness.policy_revision
+            witness.policy_revision,
+            &receiving
         )
         .await,
         Err(ControlError::IdempotencyConflict)
@@ -155,7 +166,13 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
             .is_err()
     );
     let other = operation(
-        Repository::register(&db, human_request(&principal, "another-target")?, &limits()).await?,
+        Repository::register(
+            &db,
+            &human_request(&principal, "another-target")?,
+            &limits(),
+            &receiving,
+        )
+        .await?,
     );
     let other_cancel = cancellation(&other, "cancel-queued");
     assert!(matches!(
@@ -164,7 +181,8 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
             other.operation_id,
             &other_cancel,
             &principal,
-            witness.policy_revision
+            witness.policy_revision,
+            &receiving
         )
         .await,
         Err(ControlError::IdempotencyConflict)
@@ -177,10 +195,17 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
 ) -> Result<(), Box<dyn Error>> {
     for select in [Phase::Select, Phase::SelectWithValue] {
         let fixture = database().await?;
+        let receiving = fixture.receiving.clone();
         let db = fixture.connection();
         let (principal, witness) = operator(&db).await?;
         let original = operation(
-            Repository::register(&db, human_request(&principal, "selected")?, &limits()).await?,
+            Repository::register(
+                &db,
+                &human_request(&principal, "selected")?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
         );
         Repository::record_dispatch(
             &db,
@@ -189,6 +214,7 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
             None,
             select,
             Some(witness),
+            &receiving,
         )
         .await?;
         let requested = Repository::request_cancellation(
@@ -197,6 +223,7 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
             &cancellation(&original, "cancel-selected"),
             &principal,
             witness.policy_revision,
+            &receiving,
         )
         .await?;
         assert_eq!(requested.state, State::Dispatching);
@@ -211,6 +238,7 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
                 reason: "correlated selection".into(),
                 evidence: Some(json!({"selection":true})),
             },
+            &receiving,
         )
         .await?;
         assert!(matches!(
@@ -220,7 +248,8 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
                 State::Selected,
                 Some(select),
                 Phase::Operate,
-                Some(witness)
+                Some(witness),
+                &receiving
             )
             .await,
             Err(ControlError::CancellationUnavailable(_))
@@ -241,6 +270,7 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
             Some(select),
             Phase::Cancel,
             Some(witness),
+            &receiving,
         )
         .await?;
         assert_eq!(
@@ -262,6 +292,7 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
                 reason: "correlated cancel".into(),
                 evidence: Some(json!({"service":"CancelAccepted"})),
             },
+            &receiving,
         )
         .await?;
         assert!(confirmed.cancellation.is_some());
@@ -284,11 +315,18 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
 {
     for iteration in 0..8 {
         let fixture = database().await?;
+        let receiving = fixture.receiving.clone();
         let db = fixture.connection();
         let other = connection(&fixture.directory().path().join("control.db")).await?;
         let (principal, witness) = operator(&db).await?;
         let original = operation(
-            Repository::register(&db, human_request(&principal, "race")?, &limits()).await?,
+            Repository::register(
+                &db,
+                &human_request(&principal, "race")?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
         );
         Repository::record_dispatch(
             &db,
@@ -297,6 +335,7 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
             None,
             Phase::Select,
             Some(witness),
+            &receiving,
         )
         .await?;
         Repository::record_transition(
@@ -309,6 +348,7 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
                 reason: "correlated selection".into(),
                 evidence: Some(json!({"selection":true})),
             },
+            &receiving,
         )
         .await?;
         let cancel = cancellation(&original, "race-cancel");
@@ -318,7 +358,8 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
                 original.operation_id,
                 &cancel,
                 &principal,
-                witness.policy_revision
+                witness.policy_revision,
+                &receiving
             ),
             Repository::record_dispatch(
                 &other,
@@ -326,7 +367,8 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
                 State::Selected,
                 Some(Phase::Select),
                 Phase::Operate,
-                Some(witness)
+                Some(witness),
+                &receiving
             )
         );
         assert_ne!(
@@ -351,10 +393,17 @@ async fn revoked_session_stale_policy_and_late_request_append_no_cancel_intent(
 ) -> Result<(), Box<dyn Error>> {
     for reason in ["logout", "policy", "late"] {
         let fixture = database().await?;
+        let receiving = fixture.receiving.clone();
         let db = fixture.connection();
         let (principal, witness) = operator(&db).await?;
         let original = operation(
-            Repository::register(&db, human_request(&principal, "reject")?, &limits()).await?,
+            Repository::register(
+                &db,
+                &human_request(&principal, "reject")?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
         );
         match reason {
             "logout" => execute(&db, "UPDATE auth_session SET revoked_at=unixepoch()").await?,
@@ -373,6 +422,7 @@ async fn revoked_session_stale_policy_and_late_request_append_no_cancel_intent(
                     None,
                     Phase::Operate,
                     Some(witness),
+                    &receiving,
                 )
                 .await?;
             }
@@ -383,6 +433,7 @@ async fn revoked_session_stale_policy_and_late_request_append_no_cancel_intent(
             &cancellation(&original, "reject-cancel"),
             &principal,
             witness.policy_revision,
+            &receiving,
         )
         .await;
         assert!(result.is_err(), "{reason}");

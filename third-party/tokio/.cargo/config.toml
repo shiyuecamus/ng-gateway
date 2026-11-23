@@ -1,0 +1,3 @@
+# Keep the standalone test dependency graph on the maintained Tokio owner.
+[patch.crates-io]
+tokio = { path = "." }

@@ -9,14 +9,21 @@ use crate::bin_inspect::{
     ensure_current_platform_from_bytes, inspect_binary, BinaryArch, BinaryOsType,
 };
 use libloading::Library;
+use ng_gateway_runtime::admission::{
+    blocking::{BlockingCompletion, BlockingJob, BlockingWork},
+    ByteBudget,
+};
+use ng_gateway_runtime::allocation::Shared;
 use once_cell::sync::OnceCell;
 use sha2::{Digest, Sha256};
 use std::{
     any::Any,
     collections::HashMap,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     mem::ManuallyDrop,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
 };
@@ -29,7 +36,11 @@ use std::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    runtime::PreparedBlockingTask,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
+use uuid::Uuid;
 
 /// Explicit startup policy shared by discovery, registration and both directions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +107,9 @@ impl TryFrom<(&str, i64)> for ExpectedImage {
 /// Typed failure before or during a retained native image operation.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum NativeImageError {
+    /// The original process domain refused actual native-path or worker storage.
+    #[error("native image original-domain resource refusal: {0:?}")]
+    Resource(std::io::ErrorKind),
     /// Startup policy or platform does not support the requested operation.
     #[error("native image configuration: {0}")]
     Configuration(String),
@@ -105,6 +119,9 @@ pub enum NativeImageError {
     /// Persisted identity, mapped origin or immutable runtime binding differs.
     #[error("native image identity: {0}")]
     Identity(String),
+    /// The binary format or architecture is incompatible with the current host.
+    #[error("native image platform mismatch: {0}")]
+    PlatformMismatch(String),
     /// Reading or managing the host-owned artifact snapshot failed.
     #[error("native image IO: {0}")]
     Io(String),
@@ -341,6 +358,13 @@ struct RegistryState {
     images: HashMap<String, Arc<ImageCell>>,
     bytes: u64,
     ids: HashMap<RegistrationKey, String>,
+    peak_images: usize,
+    peak_bytes: u64,
+    peak_loads: usize,
+    refused_count: u64,
+    refused_total_bytes: u64,
+    refused_image_bytes: u64,
+    refused_loads: u64,
 }
 
 /// Artifact accounting includes mapped images and reserved mapping jobs.
@@ -354,8 +378,38 @@ pub struct NativeImageStats {
     pub active_loads: usize,
 }
 
+/// Observation of the process owner used for both native directions and metadata probes.
+#[derive(Clone, Debug)]
+pub struct NativeImageObservation {
+    /// Exact running owner identity.
+    pub owner_id: Uuid,
+    /// Policy captured by the original owner at startup.
+    pub limits: NativeImageLimits,
+    /// Original lease and file reservation readings.
+    pub active: NativeImageStats,
+    /// Peak distinct native artifacts admitted for mapping.
+    pub peak_images: usize,
+    /// Peak aggregate admitted artifact file lengths.
+    pub peak_bytes: u64,
+    /// Peak admitted original blocking jobs.
+    pub peak_loads: usize,
+    /// Distinct mapping reservations refused at the image count limit.
+    pub refused_count: u64,
+    /// Mapping reservations refused at the aggregate byte limit.
+    pub refused_total_bytes: u64,
+    /// Original file fingerprints refused at the per-image size limit.
+    pub refused_image_bytes: u64,
+    /// Loads or probes refused before accepting a native job.
+    pub refused_loads: u64,
+}
+
 /// One process-wide native image owner; there is deliberately no unload operation.
 pub struct NativeImageRegistry {
+    owner_id: Uuid,
+    /// Actual process authority shared by load tasks and all initialized libraries.
+    original: ByteBudget,
+    /// Applied worker topology of the admitted host runtime, frozen with its domain.
+    worker_threads: NonZeroUsize,
     limits: NativeImageLimits,
     slots: Arc<Semaphore>,
     state: Mutex<RegistryState>,
@@ -365,12 +419,35 @@ pub struct NativeImageRegistry {
 }
 static PROCESS_IMAGES: OnceCell<Arc<NativeImageRegistry>> = OnceCell::new();
 
+/// Preserve the original permit through the actual native job, even after a waiter leaves.
+struct LoadPermit {
+    registry: Arc<NativeImageRegistry>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for LoadPermit {
+    fn drop(&mut self) {
+        let _observation = self.registry.state.lock();
+        drop(self.permit.take());
+    }
+}
+
 impl NativeImageRegistry {
     /// Freeze explicit startup limits. All subsequent callers must present the same policy.
-    pub fn process(limits: NativeImageLimits) -> Result<Arc<Self>, NativeImageError> {
+    pub fn process(
+        limits: NativeImageLimits,
+        original: &ByteBudget,
+        worker_threads: usize,
+    ) -> Result<Arc<Self>, NativeImageError> {
         limits.validate()?;
+        let worker_threads = NonZeroUsize::new(worker_threads).ok_or_else(|| {
+            NativeImageError::Configuration("native worker count must be positive".into())
+        })?;
         let registry = PROCESS_IMAGES.get_or_try_init(|| {
             Ok::<_, NativeImageError>(Arc::new(Self {
+                owner_id: Uuid::new_v4(),
+                original: original.clone(),
+                worker_threads,
                 slots: Arc::new(Semaphore::new(limits.max_concurrent_loads)),
                 limits: limits.clone(),
                 state: Mutex::new(RegistryState::default()),
@@ -379,12 +456,28 @@ impl NativeImageRegistry {
                 northward_registration: Arc::new(tokio::sync::Mutex::new(())),
             }))
         })?;
-        if registry.limits != limits {
+        if registry.limits != limits
+            || !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                &registry.original,
+                original,
+            )
+            || registry.worker_threads != worker_threads
+        {
             return Err(NativeImageError::Configuration(
-                "native limits are frozen until process restart".into(),
+                "native policy, applied workers and original process owner are frozen until process restart".into(),
             ));
         }
         Ok(Arc::clone(registry))
+    }
+
+    /// Borrow the exact original owner before handing resources to verified code.
+    pub fn allocation_budget(&self) -> &ByteBudget {
+        &self.original
+    }
+
+    /// Borrow the already-applied host topology without a new environment read or authority.
+    pub const fn worker_threads(&self) -> NonZeroUsize {
+        self.worker_threads
     }
 
     /// Return current admission accounting without inspecting foreign runtime state.
@@ -393,10 +486,51 @@ impl NativeImageRegistry {
             .state
             .lock()
             .map_err(|_| NativeImageError::Owner("native registry lock poisoned".into()))?;
-        Ok(NativeImageStats {
+        Ok(self.stats_from(&state))
+    }
+
+    fn stats_from(&self, state: &RegistryState) -> NativeImageStats {
+        NativeImageStats {
             images: state.images.len(),
             artifact_bytes: state.bytes,
             active_loads: self.limits.max_concurrent_loads - self.slots.available_permits(),
+        }
+    }
+
+    /// Read policy, original usage and categorized refusals in one sample.
+    pub fn observation(&self) -> Result<NativeImageObservation, NativeImageError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| NativeImageError::Owner("native registry lock poisoned".into()))?;
+        Ok(NativeImageObservation {
+            owner_id: self.owner_id,
+            limits: self.limits.clone(),
+            active: self.stats_from(&state),
+            peak_images: state.peak_images,
+            peak_bytes: state.peak_bytes,
+            peak_loads: state.peak_loads,
+            refused_count: state.refused_count,
+            refused_total_bytes: state.refused_total_bytes,
+            refused_image_bytes: state.refused_image_bytes,
+            refused_loads: state.refused_loads,
+        })
+    }
+
+    fn admit_load(self: &Arc<Self>) -> Result<LoadPermit, NativeImageError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| NativeImageError::Owner("native registry lock poisoned".into()))?;
+        let permit = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
+            state.refused_loads = state.refused_loads.saturating_add(1);
+            NativeImageError::Limit("native loading/probing concurrency is exhausted".into())
+        })?;
+        let active = self.limits.max_concurrent_loads - self.slots.available_permits();
+        state.peak_loads = state.peak_loads.max(active);
+        Ok(LoadPermit {
+            registry: Arc::clone(self),
+            permit: Some(permit),
         })
     }
 
@@ -421,26 +555,42 @@ impl NativeImageRegistry {
                 "native mapped-origin verification is not implemented for this platform".into(),
             ));
         }
-        let permit = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
-            NativeImageError::Limit("native loading/probing concurrency is exhausted".into())
-        })?;
+        let permit = self.admit_load()?;
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|error| NativeImageError::Owner(error.to_string()))?;
-        let registry = Arc::clone(self);
-        let source = source.to_path_buf();
-        runtime
-            .spawn_blocking(move || {
+        let source =
+            Shared::<[u8]>::try_from_slice(&self.original, source.as_os_str().as_encoded_bytes())
+                .map_err(|error| NativeImageError::Resource(error.kind()))?;
+        let (work, result) = BlockingWork::new(&self.original, move || {
+            move || {
                 let load_permit = permit;
-                let result = registry
-                    .load_snapshot(&source, expected.as_ref())
+                // SAFETY: These are unchanged as_encoded_bytes from one live OsStr
+                // in this same process/platform; no transcoding or mutation occurs.
+                let source = Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(&source) });
+                let result = load_permit
+                    .registry
+                    .load_snapshot(source, expected.as_ref())
                     .and_then(use_image);
                 drop(load_permit);
-                result
-            })
+                Ok(result)
+            }
+        })
+        .map_err(|error| NativeImageError::Resource(error.kind()))?;
+        let (job, completed): (BlockingJob, BlockingCompletion) = work.into();
+        PreparedBlockingTask::new(&runtime, move || job.run_to_completion())
+            .try_spawn()
+            .map_err(|(error, refused)| {
+                drop(refused);
+                NativeImageError::Resource(error.kind())
+            })?
             .await
             .map_err(|error| {
                 NativeImageError::Owner(format!("native load owner failed: {error}"))
-            })?
+            })?;
+        completed.finish();
+        result
+            .await
+            .map_err(|error| NativeImageError::Resource(error.kind()))?
     }
 
     /// Bind a validated native runtime once, under the process identity fence.
@@ -515,7 +665,14 @@ impl NativeImageRegistry {
                 "native source is not a regular file".into(),
             ));
         }
-        let (checksum, size) = fingerprint(&mut input, self.limits.max_image_bytes, None)?;
+        let (checksum, size) = fingerprint(&mut input, self.limits.max_image_bytes, None)
+            .inspect_err(|error| {
+                if matches!(error, NativeImageError::Limit(_)) {
+                    if let Ok(mut state) = self.state.lock() {
+                        state.refused_image_bytes = state.refused_image_bytes.saturating_add(1);
+                    }
+                }
+            })?;
         if let Some(expected) = expected {
             if expected.checksum != checksum || expected.size != size {
                 return Err(NativeImageError::Identity(
@@ -531,14 +688,19 @@ impl NativeImageRegistry {
             if let Some(cell) = state.images.get(&checksum) {
                 (Arc::clone(cell), false)
             } else {
-                if state.images.len() >= self.limits.max_images
-                    || size > self.limits.max_total_bytes.saturating_sub(state.bytes)
-                {
+                if state.images.len() >= self.limits.max_images {
+                    state.refused_count = state.refused_count.saturating_add(1);
+                    return Err(NativeImageError::Limit("resident native image count or artifact bytes exhausted; deletion does not free loaded images".into()));
+                }
+                if size > self.limits.max_total_bytes.saturating_sub(state.bytes) {
+                    state.refused_total_bytes = state.refused_total_bytes.saturating_add(1);
                     return Err(NativeImageError::Limit("resident native image count or artifact bytes exhausted; deletion does not free loaded images".into()));
                 }
                 let cell = Arc::new(ImageCell::new());
                 state.images.insert(checksum.clone(), Arc::clone(&cell));
                 state.bytes += size;
+                state.peak_images = state.peak_images.max(state.images.len());
+                state.peak_bytes = state.peak_bytes.max(state.bytes);
                 (cell, true)
             }
         };
@@ -603,7 +765,7 @@ impl NativeImageRegistry {
         );
         snapshot.read_to_end(&mut bytes)?;
         ensure_current_platform_from_bytes(&bytes)
-            .map_err(|error| NativeImageError::Identity(error.to_string()))?;
+            .map_err(|error| NativeImageError::PlatformMismatch(error.to_string()))?;
         let platform = inspect_binary(&bytes);
         drop(bytes);
         let mut permissions = snapshot.metadata()?.permissions();

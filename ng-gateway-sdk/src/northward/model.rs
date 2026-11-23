@@ -7,7 +7,10 @@ use crate::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use sea_orm::FromJsonQueryResult;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, DataLease},
+    allocation::Shared,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
 use uuid::Uuid;
@@ -41,6 +44,9 @@ pub struct Command {
     pub timeout_ms: Option<u64>,
     /// Timestamp when command was issued
     pub timestamp: DateTime<Utc>,
+    /// Original decoded-input work capacity; wire input cannot mint a local receipt.
+    #[serde(skip)]
+    pub receiving: Option<Shared<DataLease>>,
 }
 
 impl Command {
@@ -65,6 +71,7 @@ impl Command {
             params: Some(params),
             timeout_ms: None,
             timestamp: Utc::now(),
+            receiving: None,
         }
     }
 
@@ -170,7 +177,7 @@ impl<'de> Deserialize<'de> for WritePoint {
                     "binary write value must be its default hexadecimal JSON encoding",
                 )
             })?;
-            NGValue::Binary(Bytes::from(
+            NGValue::Binary(crate::value::binary::BinaryValue::from(
                 hex::decode(encoded).map_err(serde::de::Error::custom)?,
             ))
         } else {
@@ -190,8 +197,23 @@ impl<'de> Deserialize<'de> for WritePoint {
     }
 }
 
+/// Already received response identity, moved into one native reply without cloning.
+#[derive(Debug)]
+pub struct WritePointResponseTarget {
+    /// Original caller correlation identifier.
+    pub request_id: String,
+    /// Target point identifier.
+    pub point_id: i32,
+    /// Resolved device identifier, or zero for a rejection before resolution.
+    pub device_id: i32,
+    /// Already admitted immutable device label.
+    pub device_name: Arc<str>,
+    /// Already admitted immutable point label.
+    pub point_key: Arc<str>,
+}
+
 /// Write-point response (Gateway -> northward plugin).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WritePointResponse {
     /// Correlates to `WritePoint.request_id`.
@@ -219,6 +241,10 @@ pub struct WritePointResponse {
     pub result: WritePointResult,
     /// Time of the response snapshot, not a claim of field completion.
     pub completed_at: DateTime<Utc>,
+    /// Actual native receiving responsibility retires after every response field.
+    /// Wire deserialization yields None and cannot mint a local allocation owner.
+    #[serde(skip)]
+    receiving: Option<Shared<DataLease>>,
 }
 
 /// Registration failures and protocol outcomes are disjoint representations.
@@ -234,25 +260,54 @@ pub enum WritePointResult {
 }
 
 impl WritePointResponse {
-    /// Report an admission failure; no operation or successful field value is invented.
-    pub fn rejected(
-        request_id: String,
-        point_id: i32,
-        device_id: i32,
-        device_name: Arc<str>,
-        point_key: Arc<str>,
-        error: WritePointError,
+    /// Move complete admitted durable evidence into the final native response owner.
+    pub fn operation(
+        target: WritePointResponseTarget,
+        receipt: crate::control_operation::ControlReceipt,
         completed_at: DateTime<Utc>,
+        receiving: Shared<DataLease>,
     ) -> Self {
         Self {
-            request_id,
-            point_id,
-            device_id,
-            device_name,
-            point_key,
+            request_id: target.request_id,
+            point_id: target.point_id,
+            device_id: target.device_id,
+            device_name: target.device_name,
+            point_key: target.point_key,
+            result: WritePointResult::Operation { receipt },
+            completed_at,
+            receiving: Some(receiving),
+        }
+    }
+
+    /// Report an admitted failure without inventing an operation or successful field value.
+    pub fn rejected(
+        target: WritePointResponseTarget,
+        error: WritePointError,
+        completed_at: DateTime<Utc>,
+        receiving: Shared<DataLease>,
+    ) -> Self {
+        Self {
+            request_id: target.request_id,
+            point_id: target.point_id,
+            device_id: target.device_id,
+            device_name: target.device_name,
+            point_key: target.point_key,
             result: WritePointResult::Rejected { error },
             completed_at,
+            receiving: Some(receiving),
         }
+    }
+
+    /// Borrow the native receipt; a wire-decoded value has no allocation authority.
+    pub fn receiving(&self) -> Option<&Shared<DataLease>> {
+        self.receiving.as_ref()
+    }
+
+    /// Admit only responses carrying this actual host domain, never an equal numeric quota.
+    pub fn is_admitted_by(&self, original: &ByteBudget) -> bool {
+        self.receiving.as_ref().is_some_and(|owner| {
+            owner.is_admitted_by(original) && DataLease::is_admitted_by(owner, original)
+        })
     }
 }
 
@@ -278,11 +333,16 @@ impl WritePointError {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WritePointErrorKind {
-    // ===== Gateway validation =====
+    /// The original write target does not exist.
     NotFound,
-    NotWriteable,
+    /// The target does not support writing its value.
+    NotWritable,
+    /// The calling principal has no authority to write this target.
+    AccessDenied,
     TypeMismatch,
     OutOfRange,
+    /// The target's current configuration cannot admit control.
+    InvalidState,
     NotConnected,
     // ===== Queueing/serialization =====
     QueueTimeout,
@@ -515,6 +575,12 @@ pub struct ClientRpcResponse {
     pub error: Option<String>,
     /// Timestamp of the response
     pub timestamp: DateTime<Utc>,
+    /// Original command backing transferred through queueing and response ownership.
+    #[serde(skip)]
+    input_receiving: Option<Shared<DataLease>>,
+    /// Independently admitted native result/error data, retained beyond submission.
+    #[serde(skip)]
+    output_receiving: Option<Shared<DataLease>>,
 }
 
 impl ClientRpcResponse {
@@ -534,6 +600,8 @@ impl ClientRpcResponse {
             result: Some(result),
             error: None,
             timestamp: Utc::now(),
+            input_receiving: None,
+            output_receiving: None,
         }
     }
 
@@ -553,7 +621,21 @@ impl ClientRpcResponse {
             result: None,
             error: Some(error),
             timestamp: Utc::now(),
+            input_receiving: None,
+            output_receiving: None,
         }
+    }
+
+    /// Transfer original input and output responsibility into the actual queued response.
+    /// Serialization omits both receipts; a wire-decoded response has no local authority.
+    pub fn with_receiving(
+        mut self,
+        input: Option<Shared<DataLease>>,
+        output: Option<Shared<DataLease>>,
+    ) -> Self {
+        self.input_receiving = input;
+        self.output_receiving = output;
+        self
     }
 
     pub fn is_success(&self) -> bool {
@@ -622,8 +704,8 @@ impl AlarmData {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, FromJsonQueryResult)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "queue_policy_wire::QueuePolicy")]
 pub struct QueuePolicy {
     #[serde(default = "QueuePolicy::default_capacity")]
     pub capacity: u32,
@@ -644,7 +726,7 @@ pub struct QueuePolicy {
     pub latest_capacity: u32,
     /// Maximum retained latest-state bytes for this destination.
     pub latest_max_bytes: u64,
-    /// Maximum deliveries awaiting final confirmation.
+    /// Maximum ordinary latest/lifecycle/alarm deliveries awaiting final confirmation.
     pub delivery_max_in_flight: u32,
     /// Maximum encoded bytes in one delivery (including all fragments).
     pub delivery_max_payload_bytes: u64,
@@ -652,6 +734,102 @@ pub struct QueuePolicy {
     pub delivery_timeout_ms: u64,
     /// Delay before retrying an unconfirmed latest state.
     pub delivery_retry_ms: u64,
+    /// Maximum retained RPC/write replies across connected/disconnected queues and attempts.
+    #[serde(default = "QueuePolicy::default_reply_capacity")]
+    pub reply_capacity: u32,
+    /// Independent reply byte budget including retained data and encoding headroom.
+    #[serde(default = "QueuePolicy::default_reply_max_bytes")]
+    pub reply_max_bytes: u64,
+    /// Reply attempts added to, rather than taken from, the ordinary delivery window.
+    #[serde(default = "QueuePolicy::default_reply_max_in_flight")]
+    pub reply_max_in_flight: u32,
+}
+
+/// Wire-only native field decoder; its Rust type name preserves public serde diagnostics.
+mod queue_policy_wire {
+    use serde::Deserialize;
+    /// Native policy field decoding, with explicit inheritance only for omitted reply settings.
+    #[derive(Deserialize)]
+    #[serde(rename = "QueuePolicy", rename_all = "camelCase")]
+    pub(super) struct QueuePolicy {
+        #[serde(default = "super::QueuePolicy::default_capacity")]
+        pub(super) capacity: u32,
+        #[serde(default = "super::QueuePolicy::default_drop_policy")]
+        pub(super) drop_policy: super::DropPolicy,
+        #[serde(default = "super::QueuePolicy::default_block_duration_ms")]
+        pub(super) block_duration: u64,
+        /// Enable buffer queue for unconnected state
+        #[serde(default = "super::QueuePolicy::default_buffer_enabled")]
+        pub(super) buffer_enabled: bool,
+        /// Buffer queue capacity (max number of items to buffer)
+        #[serde(default = "super::QueuePolicy::default_buffer_capacity")]
+        pub(super) buffer_capacity: u32,
+        /// Buffer expiration time in milliseconds (0 means no expiration)
+        #[serde(default = "super::QueuePolicy::default_buffer_expire_ms")]
+        pub(super) buffer_expire_ms: u64,
+        /// Maximum point identities retained for this destination.
+        pub(super) latest_capacity: u32,
+        /// Maximum retained latest-state bytes for this destination.
+        pub(super) latest_max_bytes: u64,
+        /// Maximum ordinary latest/lifecycle/alarm deliveries awaiting final confirmation.
+        pub(super) delivery_max_in_flight: u32,
+        /// Maximum encoded bytes in one delivery (including all fragments).
+        pub(super) delivery_max_payload_bytes: u64,
+        /// Admission and completion share this overall time budget.
+        pub(super) delivery_timeout_ms: u64,
+        /// Delay before retrying an unconfirmed latest state.
+        pub(super) delivery_retry_ms: u64,
+        /// Maximum retained RPC/write replies across connected/disconnected queues and attempts.
+        #[serde(default, deserialize_with = "super::explicit_reply_count")]
+        pub(super) reply_capacity: Option<u32>,
+        /// Independent reply byte budget including retained data and encoding headroom.
+        #[serde(default, deserialize_with = "super::explicit_reply_bytes")]
+        pub(super) reply_max_bytes: Option<u64>,
+        /// Reply attempts added to, rather than taken from, the ordinary delivery window.
+        #[serde(default, deserialize_with = "super::explicit_reply_count")]
+        pub(super) reply_max_in_flight: Option<u32>,
+    }
+}
+
+/// Missing reply values inherit policy; an explicit null keeps native u32 rejection semantics.
+fn explicit_reply_count<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
+}
+
+/// Explicit byte limits must be native non-null u64 values.
+fn explicit_reply_bytes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
+}
+
+impl From<queue_policy_wire::QueuePolicy> for QueuePolicy {
+    fn from(fields: queue_policy_wire::QueuePolicy) -> Self {
+        let reply_max_in_flight = fields.reply_max_in_flight.unwrap_or_else(|| {
+            Self::default_reply_max_in_flight().min(fields.delivery_max_in_flight)
+        });
+        Self {
+            capacity: fields.capacity,
+            drop_policy: fields.drop_policy,
+            block_duration: fields.block_duration,
+            buffer_enabled: fields.buffer_enabled,
+            buffer_capacity: fields.buffer_capacity,
+            buffer_expire_ms: fields.buffer_expire_ms,
+            latest_capacity: fields.latest_capacity,
+            latest_max_bytes: fields.latest_max_bytes,
+            delivery_max_in_flight: fields.delivery_max_in_flight,
+            delivery_max_payload_bytes: fields.delivery_max_payload_bytes,
+            delivery_timeout_ms: fields.delivery_timeout_ms,
+            delivery_retry_ms: fields.delivery_retry_ms,
+            reply_capacity: fields
+                .reply_capacity
+                .unwrap_or_else(|| Self::default_reply_capacity().max(reply_max_in_flight)),
+            reply_max_bytes: fields.reply_max_bytes.unwrap_or(fields.latest_max_bytes),
+            reply_max_in_flight,
+        }
+    }
 }
 
 impl Default for QueuePolicy {
@@ -669,6 +847,9 @@ impl Default for QueuePolicy {
             delivery_max_payload_bytes: 256 * 1024,
             delivery_timeout_ms: 30_000,
             delivery_retry_ms: 1000,
+            reply_capacity: Self::default_reply_capacity(),
+            reply_max_bytes: Self::default_reply_max_bytes(),
+            reply_max_in_flight: Self::default_reply_max_in_flight(),
         }
     }
 }
@@ -698,8 +879,36 @@ impl QueuePolicy {
                 message: "invalid latest-state delivery budget: positive limits, at least two delivery slots, and in-flight payloads within the byte budget are required".into(),
             });
         }
+        let reply_flight_bytes = self
+            .delivery_max_payload_bytes
+            .checked_mul(u64::from(self.reply_max_in_flight))
+            .and_then(|bytes| bytes.checked_mul(2));
+        if self.reply_capacity == 0
+            || self.reply_capacity > 1_000_000
+            || self.reply_max_in_flight == 0
+            || self.reply_max_in_flight > 1024
+            || self.reply_max_in_flight > self.reply_capacity
+            || self.reply_max_bytes == 0
+            || self.reply_max_bytes > 1024 * 1024 * 1024
+            || reply_flight_bytes.is_none_or(|bytes| bytes >= self.reply_max_bytes)
+        {
+            return Err(crate::error::NorthwardError::ConfigurationError {message:"invalid independent reply budget: positive retained counts and bytes, reply flight within count, and in-flight reply payloads within reply bytes are required".into()});
+        }
         Ok(())
     }
+    /// Keep a finite reply backlog independent of ordinary event saturation.
+    fn default_reply_capacity() -> u32 {
+        64
+    }
+    /// Reserve logical retained/encoded reply headroom independently of latest-state bytes.
+    fn default_reply_max_bytes() -> u64 {
+        32 * 1024 * 1024
+    }
+    /// Match the plugin's ordinary default reply concurrency while preserving data throughput.
+    fn default_reply_max_in_flight() -> u32 {
+        16
+    }
+
     fn default_capacity() -> u32 {
         1000
     }
@@ -722,12 +931,6 @@ impl QueuePolicy {
 
     fn default_buffer_expire_ms() -> u64 {
         300_000 // 5 minutes
-    }
-}
-
-impl sea_orm::IntoActiveValue<QueuePolicy> for QueuePolicy {
-    fn into_active_value(self) -> sea_orm::ActiveValue<QueuePolicy> {
-        sea_orm::ActiveValue::Set(self)
     }
 }
 
@@ -786,7 +989,7 @@ mod arc_str_serde {
 /// - **Stable** across core internal refactors
 ///
 /// All strings are stored as `Arc<str>` to reduce cloning cost.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointMeta {
     /// Point identifier (primary key).
     pub point_id: i32,
@@ -877,7 +1080,7 @@ mod control_json_tests {
             NGValue::Int128(i128::MAX),
             NGValue::String(Arc::from("18446744073709551615")),
             NGValue::Int16(-7),
-            NGValue::Binary(Bytes::from_static(&[0, 1, 255])),
+            NGValue::Binary(crate::value::binary::BinaryValue::from(&[0, 1, 255])),
             NGValue::Float32(1.25),
             NGValue::Timestamp(1_700_000_000_000),
         ] {

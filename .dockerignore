@@ -74,3 +74,17 @@ tests/output/
 # Optional: exclude Cargo.lock if building library crates
 # ─────────────────────────────────────────────
 # Cargo.lock
+
+# Local private runtime inputs are never container build inputs.
+/gateway.toml
+/.env
+/deploy/env/.env
+/certs/
+/pki/
+/*.key
+/*.pem
+/*.crt
+/*.p12
+/*.pfx
+# Generated stores are rebuilt from the frontend stage inside the builder.
+/ng-gateway-web/ui-dist/

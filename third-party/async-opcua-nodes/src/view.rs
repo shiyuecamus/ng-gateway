@@ -5,12 +5,10 @@
 //! Contains the implementation of `View` and `ViewBuilder`.
 use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
-    AttributeId, AttributesMask, DataEncoding, DataValue, StatusCode, TimestampsToReturn, Variant,
-    ViewAttributes,
+    admission::{DecodeScope, Decoded},
+    EncodingResult, Error,
 };
-use tracing::error;
-
-use crate::FromAttributesError;
+use opcua_types::{AttributeId, DataEncoding, DataValue, StatusCode, TimestampsToReturn, Variant};
 
 use super::{base::Base, node::Node, node::NodeBase, EventNotifier};
 
@@ -38,7 +36,7 @@ impl ViewBuilder {
     }
 }
 
-/// A `View` is a type of node within the `AddressSpace`.
+/// A concrete View retains guarded common properties and fixed-size class state.
 #[derive(Debug)]
 pub struct View {
     pub(super) base: Base,
@@ -46,17 +44,60 @@ pub struct View {
     pub(super) contains_no_loops: bool,
 }
 
-impl Default for View {
-    fn default() -> Self {
-        Self {
-            base: Base::new(NodeClass::View, &NodeId::null(), "", ""),
-            event_notifier: EventNotifier::empty(),
-            contains_no_loops: true,
+node_base_impl!(View);
+
+impl View {
+    /// Validate the concrete class before it can become an admitted node.
+    pub fn new(
+        base: Base,
+        event_notifier: EventNotifier,
+        contains_no_loops: bool,
+    ) -> EncodingResult<Self> {
+        if base.node_class() != NodeClass::View {
+            return Err(Error::new(
+                StatusCode::BadNodeClassInvalid,
+                "Common properties have a different concrete node class",
+            ));
         }
+        Ok(Self {
+            base,
+            event_notifier,
+            contains_no_loops,
+        })
+    }
+
+    /// Check the complete node before publication.
+    pub fn is_valid(&self) -> bool {
+        self.base.is_valid() && self.base.node_class() == NodeClass::View
+    }
+
+    /// Read the fixed-size event notifier property.
+    pub fn event_notifier(&self) -> EventNotifier {
+        self.event_notifier
+    }
+
+    /// Update the fixed-size event notifier property.
+    pub fn set_event_notifier(&mut self, value: EventNotifier) {
+        self.event_notifier = value;
+    }
+
+    /// Read the fixed-size contains no loops property.
+    pub fn contains_no_loops(&self) -> bool {
+        self.contains_no_loops
+    }
+
+    /// Update the fixed-size contains no loops property.
+    pub fn set_contains_no_loops(&mut self, value: bool) {
+        self.contains_no_loops = value;
     }
 }
 
-node_base_impl!(View);
+impl TryFrom<Base> for View {
+    type Error = Error;
+    fn try_from(base: Base) -> EncodingResult<Self> {
+        Self::new(base, EventNotifier::empty(), true)
+    }
+}
 
 impl Node for View {
     fn get_attribute_max_age(
@@ -66,10 +107,20 @@ impl Node for View {
         index_range: &NumericRange,
         data_encoding: &DataEncoding,
         max_age: f64,
-    ) -> Option<DataValue> {
+    ) -> EncodingResult<Option<Decoded<DataValue>>> {
         match attribute_id {
-            AttributeId::EventNotifier => Some(Variant::from(self.event_notifier().bits()).into()),
-            AttributeId::ContainsNoLoops => Some(Variant::from(self.contains_no_loops()).into()),
+            AttributeId::EventNotifier => {
+                let value: Decoded<Variant> = DecodeScope::new(self.allocation_budget())
+                    .finish(self.event_notifier.bits())
+                    .into();
+                Ok(Some(value.into()))
+            }
+            AttributeId::ContainsNoLoops => {
+                let value: Decoded<Variant> = DecodeScope::new(self.allocation_budget())
+                    .finish(self.contains_no_loops)
+                    .into();
+                Ok(Some(value.into()))
+            }
             _ => self.base.get_attribute_max_age(
                 timestamps_to_return,
                 attribute_id,
@@ -83,112 +134,21 @@ impl Node for View {
     fn set_attribute(
         &mut self,
         attribute_id: AttributeId,
-        value: Variant,
+        value: &Variant,
     ) -> Result<(), StatusCode> {
-        match attribute_id {
-            AttributeId::EventNotifier => {
-                if let Variant::Byte(v) = value {
-                    self.set_event_notifier(EventNotifier::from_bits_truncate(v));
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+        match (attribute_id, value) {
+            (AttributeId::EventNotifier, Variant::Byte(value)) => {
+                self.event_notifier =
+                    EventNotifier::from_bits(*value).ok_or(StatusCode::BadOutOfRange)?;
+                Ok(())
             }
-            AttributeId::ContainsNoLoops => {
-                if let Variant::Boolean(v) = value {
-                    self.set_contains_no_loops(v);
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::EventNotifier, _) => Err(StatusCode::BadTypeMismatch),
+            (AttributeId::ContainsNoLoops, Variant::Boolean(value)) => {
+                self.contains_no_loops = *value;
+                Ok(())
             }
+            (AttributeId::ContainsNoLoops, _) => Err(StatusCode::BadTypeMismatch),
             _ => self.base.set_attribute(attribute_id, value),
         }
-    }
-}
-
-impl View {
-    /// Create a new view.
-    pub fn new(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        display_name: impl Into<LocalizedText>,
-        event_notifier: EventNotifier,
-        contains_no_loops: bool,
-    ) -> View {
-        View {
-            base: Base::new(NodeClass::View, node_id, browse_name, display_name),
-            event_notifier,
-            contains_no_loops,
-        }
-    }
-
-    /// Create a new view from the full `Base` node.
-    pub fn new_full(base: Base, event_notifier: EventNotifier, contains_no_loops: bool) -> Self {
-        Self {
-            base,
-            event_notifier,
-            contains_no_loops,
-        }
-    }
-
-    /// Create a new view from [ViewAttributes].
-    pub fn from_attributes(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        attributes: ViewAttributes,
-    ) -> Result<Self, FromAttributesError> {
-        let mandatory_attributes = AttributesMask::DISPLAY_NAME
-            | AttributesMask::EVENT_NOTIFIER
-            | AttributesMask::CONTAINS_NO_LOOPS;
-        let mask = AttributesMask::from_bits_truncate(attributes.specified_attributes);
-        if mask.contains(mandatory_attributes) {
-            let event_notifier = EventNotifier::from_bits_truncate(attributes.event_notifier);
-            let mut node = Self::new(
-                node_id,
-                browse_name,
-                attributes.display_name,
-                event_notifier,
-                attributes.contains_no_loops,
-            );
-            if mask.contains(AttributesMask::DESCRIPTION) {
-                node.set_description(attributes.description);
-            }
-            if mask.contains(AttributesMask::WRITE_MASK) {
-                node.set_write_mask(WriteMask::from_bits_truncate(attributes.write_mask));
-            }
-            if mask.contains(AttributesMask::USER_WRITE_MASK) {
-                node.set_user_write_mask(WriteMask::from_bits_truncate(attributes.user_write_mask));
-            }
-            Ok(node)
-        } else {
-            error!("View cannot be created from attributes - missing mandatory values");
-            Err(FromAttributesError::MissingMandatoryValues)
-        }
-    }
-
-    /// Check whether this node is valid.
-    pub fn is_valid(&self) -> bool {
-        self.base.is_valid()
-    }
-
-    /// Get the event notifier of this view.
-    pub fn event_notifier(&self) -> EventNotifier {
-        self.event_notifier
-    }
-
-    /// Set the event notifier of this view.
-    pub fn set_event_notifier(&mut self, event_notifier: EventNotifier) {
-        self.event_notifier = event_notifier;
-    }
-
-    /// Get the `ContainsNoLoops` attribute of this view.
-    pub fn contains_no_loops(&self) -> bool {
-        self.contains_no_loops
-    }
-
-    /// Set the `ContainsNoLoops` attribute on this view.
-    pub fn set_contains_no_loops(&mut self, contains_no_loops: bool) {
-        self.contains_no_loops = contains_no_loops
     }
 }

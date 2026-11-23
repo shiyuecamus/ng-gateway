@@ -302,6 +302,10 @@ mod tests {
         app::Variation,
         master::control::{CommandItemStatus, CommandOutcome},
     };
+    use ng_gateway_runtime::{
+        admission::{ByteBudget, ByteLease, DataLease},
+        allocation::Shared,
+    };
     use ng_gateway_sdk::{
         control::{ControlIdentity, ControlProgress, ControlTarget},
         ingress::IngressGeneration,
@@ -454,6 +458,11 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let operation_id = Uuid::new_v4();
         let journal = Arc::new(Journal::default());
+        // This standalone fixture owns its receiving domain; it is not a host identity witness.
+        let fixture_original = ByteBudget::try_new(1024 * 1024)?;
+        let receiving = Shared::try_new(&fixture_original, || {
+            DataLease::from(ByteLease::new(fixture_original.clone()))
+        })?;
         let context = ControlContext::new(
             ControlIdentity {
                 operation_id,
@@ -480,6 +489,7 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
             CancellationToken::new(),
             Arc::clone(&journal) as Arc<dyn ControlProgress>,
+            receiving,
         );
         let mut gate = Dnp3ControlGate::new(context);
         gate.record(ControlEvent::BeforeSend(FunctionCode::Select))

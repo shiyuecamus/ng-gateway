@@ -1,7 +1,10 @@
 //! Immutable two-source diagnostics share native presentation and host output admission.
 
-use super::view::PageBudget;
-use ng_engineering_iec61850::{Applicability, ApplicabilityInput};
+use super::{
+    quota_meter::{ComparisonRefusal, EngineeringQuotaMeter},
+    view::PageBudget,
+};
+use ng_engineering_iec61850::{Applicability, ApplicabilityError, ApplicabilityInput};
 use ng_gateway_error::engineering::EngineeringError;
 use ng_gateway_models::{
     domain::engineering::{
@@ -13,7 +16,7 @@ use ng_gateway_models::{
 };
 use ng_gateway_sdk::engineering::{CapturedDeclarationProvenance, DeclarationSource};
 use ng_proto_iec61850::engineering::{
-    comparison::{Comparison, Error, Evidence, Input, Limits, Reason, Status},
+    comparison::{Comparison, Error, Evidence, Input, Limit, Limits, Reason, Status},
     DataNode, FunctionalConstraint, Model, NodeKind, ReportControl, ValueKind,
 };
 use std::{collections::BTreeSet, mem::size_of};
@@ -31,11 +34,47 @@ pub(super) struct Sources<'a> {
 /// Configured descriptor/work scratch admission and separately bounded DTO output.
 pub(super) struct Comparer<'a> {
     settings: &'a EngineeringSettings,
+    quota: &'a EngineeringQuotaMeter,
 }
 
 impl<'a> Comparer<'a> {
-    pub fn new(settings: &'a EngineeringSettings) -> Self {
-        Self { settings }
+    pub fn new(settings: &'a EngineeringSettings, quota: &'a EngineeringQuotaMeter) -> Self {
+        Self { settings, quota }
+    }
+
+    fn refuse(&self, reason: ComparisonRefusal) -> EngineeringError {
+        self.quota.refuse_comparison(reason);
+        EngineeringError::Capacity(match reason {
+            ComparisonRefusal::Descriptors => {
+                "comparison descriptors (general.engineering.max_comparison_items)"
+            }
+            ComparisonRefusal::ScratchBytes => {
+                "comparison scratch bytes (general.engineering.max_comparison_bytes)"
+            }
+            ComparisonRefusal::Work => "comparison work (general.engineering.max_comparison_work)",
+        })
+    }
+
+    /// The following phase needs a nonempty portion of the original job allowance.
+    fn remaining(
+        &self,
+        capacity: usize,
+        used: usize,
+        reason: ComparisonRefusal,
+    ) -> Result<usize, EngineeringError> {
+        capacity
+            .checked_sub(used)
+            .filter(|remaining| *remaining > 0)
+            .ok_or_else(|| self.refuse(reason))
+    }
+
+    /// Report caller retirement without entering a capacity refusal lane.
+    fn checkpoint_error(error: Error) -> EngineeringError {
+        match error {
+            Error::Cancelled => EngineeringError::Stopping,
+            Error::Deadline => EngineeringError::Deadline,
+            _ => EngineeringError::Integrity("comparison checkpoint contract"),
+        }
     }
 
     /// Validate before loading either resident model; no silent role or domain substitution.
@@ -137,35 +176,36 @@ impl<'a> Comparer<'a> {
             .servers()
             .get(request.observation.server)
             .ok_or_else(|| invalid("observed server selection is out of range"))?;
-        let domains = request
-            .domains
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let selection_bytes = domains
-            .len()
+        checkpoint().map_err(Self::checkpoint_error)?;
+        let domain_count = request.domains.len();
+        let selection_bytes = domain_count
             .checked_mul(
                 size_of::<&str>()
                     + size_of::<Option<ng_proto_iec61850::engineering::mapping::Rules>>(),
             )
-            .ok_or(EngineeringError::Capacity("comparison selection bytes"))?;
-        let mut prior_work = domains.len();
-        let mut prior_bytes = selection_bytes;
+            .ok_or_else(|| self.refuse(ComparisonRefusal::ScratchBytes))?;
+        let mut remaining_bytes = self.remaining(
+            self.settings.max_comparison_bytes,
+            selection_bytes,
+            ComparisonRefusal::ScratchBytes,
+        )?;
+        let mut remaining_work = self.remaining(
+            self.settings.max_comparison_work,
+            domain_count,
+            ComparisonRefusal::Work,
+        )?;
+        let mut domains = Vec::new();
+        domains
+            .try_reserve_exact(domain_count)
+            .map_err(|_| EngineeringError::Capacity("comparison selection allocation"))?;
+        domains.extend(request.domains.iter().map(String::as_str));
         let mut applicability = None;
         if let Some(contract) = contract {
             let mut interruption = None;
             let value = Applicability::try_from(ApplicabilityInput {
                 contract,
-                maximum_bytes: self
-                    .settings
-                    .max_comparison_bytes
-                    .checked_sub(prior_bytes)
-                    .ok_or(EngineeringError::Capacity("comparison documentary scratch"))?,
-                maximum_work: self
-                    .settings
-                    .max_comparison_work
-                    .checked_sub(prior_work)
-                    .ok_or(EngineeringError::Capacity("comparison documentary work"))?,
+                maximum_bytes: remaining_bytes,
+                maximum_work: remaining_work,
                 checkpoint: &mut || {
                     checkpoint().map_err(|error| {
                         interruption = Some(error);
@@ -174,45 +214,38 @@ impl<'a> Comparer<'a> {
                 },
             })
             .map_err(|error| match interruption {
-                Some(Error::Cancelled) => EngineeringError::Stopping,
-                Some(Error::Deadline) => EngineeringError::Deadline,
-                Some(_) => EngineeringError::Integrity("comparison checkpoint contract"),
+                Some(error) => Self::checkpoint_error(error),
                 None => match error {
-                    ng_gateway_sdk::error::DriverError::ResourceExhausted { .. } => {
-                        EngineeringError::Capacity("comparison documentary applicability")
+                    ApplicabilityError::Work => self.refuse(ComparisonRefusal::Work),
+                    ApplicabilityError::ScratchBytes => {
+                        self.refuse(ComparisonRefusal::ScratchBytes)
                     }
-                    error => EngineeringError::InvalidInput(error.to_string()),
+                    error => EngineeringError::InvalidInput(
+                        ng_gateway_sdk::error::DriverError::from(error).to_string(),
+                    ),
                 },
             })?;
-            prior_work = prior_work
-                .checked_add(value.work_used())
-                .ok_or(EngineeringError::Capacity("comparison documentary work"))?;
-            prior_bytes = prior_bytes
-                .checked_add(value.reserved_bytes())
-                .ok_or(EngineeringError::Capacity("comparison documentary scratch"))?;
+            remaining_work =
+                self.remaining(remaining_work, value.work_used(), ComparisonRefusal::Work)?;
+            remaining_bytes = self.remaining(
+                remaining_bytes,
+                value.reserved_bytes(),
+                ComparisonRefusal::ScratchBytes,
+            )?;
             applicability = Some(value);
         }
-        let maximum_bytes = self
-            .settings
-            .max_comparison_bytes
-            .checked_sub(prior_bytes)
-            .filter(|remaining| *remaining > 0)
-            .ok_or(EngineeringError::Capacity("comparison documentary scratch"))?;
         let mut mappings = Vec::new();
         mappings
             .try_reserve_exact(domains.len())
             .map_err(|_| EngineeringError::Capacity("comparison mapping allocation"))?;
         for domain in &domains {
-            checkpoint().map_err(|error| match error {
-                Error::Cancelled => EngineeringError::Stopping,
-                Error::Deadline => EngineeringError::Deadline,
-                _ => EngineeringError::Integrity("comparison checkpoint contract"),
-            })?;
+            checkpoint().map_err(Self::checkpoint_error)?;
             if let Some(contract) = contract {
-                prior_work = prior_work
-                    .checked_add(contract.domains.len() * (domain.len() + 1) * 2)
-                    .filter(|work| *work < self.settings.max_comparison_work)
-                    .ok_or(EngineeringError::Capacity("comparison documentary work"))?;
+                remaining_work = self.remaining(
+                    remaining_work,
+                    contract.domains.len() * (domain.len() + 1) * 2,
+                    ComparisonRefusal::Work,
+                )?;
             }
             let mapping = match contract {
                 Some(contract) if contract.domains.iter().any(|name| name == domain) => {
@@ -237,29 +270,22 @@ impl<'a> Comparer<'a> {
             },
             Limits {
                 max_items: self.settings.max_comparison_items,
-                max_bytes: maximum_bytes,
-                max_work: self
-                    .settings
-                    .max_comparison_work
-                    .checked_sub(prior_work)
-                    .filter(|remaining| *remaining > 0)
-                    .ok_or(EngineeringError::Capacity("comparison documentary work"))?,
+                max_bytes: remaining_bytes,
+                max_work: remaining_work,
                 max_depth: 64,
             },
             checkpoint,
         )
         .map_err(|error| match error {
             Error::Invalid(reason) => invalid(reason),
-            Error::Limit("descriptors" | "result capacity") => EngineeringError::Capacity(
-                "comparison descriptors (general.engineering.max_comparison_items)",
-            ),
-            Error::Limit("bytes") => EngineeringError::Capacity(
-                "comparison scratch bytes (general.engineering.max_comparison_bytes)",
-            ),
-            Error::Limit("work") => EngineeringError::Capacity(
-                "comparison work (general.engineering.max_comparison_work)",
-            ),
-            Error::Limit(_) => EngineeringError::Capacity("comparison native depth"),
+            Error::Limit(Limit::Descriptors | Limit::Results) => {
+                self.refuse(ComparisonRefusal::Descriptors)
+            }
+            Error::Limit(Limit::ScratchBytes) => self.refuse(ComparisonRefusal::ScratchBytes),
+            Error::Limit(Limit::Work) => self.refuse(ComparisonRefusal::Work),
+            Error::Limit(Limit::NativeAccessDepth | Limit::PathDepth) => {
+                EngineeringError::Capacity("comparison native depth")
+            }
             Error::Allocation => EngineeringError::Capacity("comparison allocation"),
             Error::Cancelled => EngineeringError::Stopping,
             Error::Deadline => EngineeringError::Deadline,
@@ -572,7 +598,7 @@ fn invalid(reason: &'static str) -> EngineeringError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Comparer, Sources};
+    use super::{Comparer, EngineeringQuotaMeter, Sources};
     use chrono::Utc;
     use ng_gateway_error::engineering::EngineeringError;
     use ng_gateway_models::{
@@ -606,6 +632,7 @@ mod tests {
         declaration_info: AssetInfo,
         observation_info: AssetInfo,
         declarations: ng_gateway_sdk::engineering::DeclarationSource,
+        quota: EngineeringQuotaMeter,
     }
     impl Fixture {
         fn new() -> Result<Self, Box<dyn Error>> {
@@ -693,6 +720,7 @@ mod tests {
                 declaration_info,
                 observation_info,
                 declarations: ng_gateway_sdk::engineering::DeclarationSource::Unrecorded,
+                quota: EngineeringQuotaMeter::new(),
             })
         }
         fn request(&self) -> ComparisonRequest {
@@ -838,7 +866,7 @@ mod tests {
                 let settings = EngineeringSettings::default();
                 let mut request = fixture.request();
                 request.limit = 64;
-                let page = Comparer::new(&settings).page(
+                let page = Comparer::new(&settings, &fixture.quota).page(
                     fixture.sources(),
                     request.clone(),
                     &mut || Ok(()),
@@ -853,21 +881,33 @@ mod tests {
                     .ok_or("captured mapping fact")?;
                 assert_eq!(fact.status, expected);
                 let limited_bytes = EngineeringSettings {
-                    max_comparison_bytes: 1024,
+                    max_comparison_bytes: 4096,
                     ..settings.clone()
                 };
+                let refusals = fixture.quota.snapshot();
                 assert!(matches!(
-                    Comparer::new(&limited_bytes).page(
+                    Comparer::new(&limited_bytes, &fixture.quota).page(
                         fixture.sources(),
                         request.clone(),
                         &mut || Ok(())
                     ),
                     Err(EngineeringError::Capacity(_))
                 ));
+                let metered = fixture.quota.snapshot();
+                assert_eq!(
+                    metered.refused_comparison_scratch,
+                    refusals.refused_comparison_scratch + 1
+                );
+                assert_eq!(
+                    metered.refused_comparison_work,
+                    refusals.refused_comparison_work
+                );
                 assert!(matches!(
-                    Comparer::new(&settings).page(fixture.sources(), request.clone(), &mut || Err(
-                        ng_proto_iec61850::engineering::comparison::Error::Cancelled
-                    )),
+                    Comparer::new(&settings, &fixture.quota).page(
+                        fixture.sources(),
+                        request.clone(),
+                        &mut || Err(ng_proto_iec61850::engineering::comparison::Error::Cancelled)
+                    ),
                     Err(EngineeringError::Stopping)
                 ));
                 let limited = EngineeringSettings {
@@ -875,7 +915,7 @@ mod tests {
                     ..settings.clone()
                 };
                 assert!(matches!(
-                    Comparer::new(&limited).page(
+                    Comparer::new(&limited, &fixture.quota).page(
                         fixture.sources(),
                         request.clone(),
                         &mut || Ok(())
@@ -890,7 +930,11 @@ mod tests {
                 };
                 *snapshot_digest = AssetDigest::from([5; 32]);
                 assert!(matches!(
-                    Comparer::new(&settings).page(fixture.sources(), request, &mut || Ok(())),
+                    Comparer::new(&settings, &fixture.quota).page(
+                        fixture.sources(),
+                        request,
+                        &mut || Ok(())
+                    ),
                     Err(EngineeringError::Integrity(
                         "comparison captured declaration mismatch"
                     ))
@@ -906,7 +950,7 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let fixture = Fixture::new()?;
         let settings = EngineeringSettings::default();
-        let comparer = Comparer::new(&settings);
+        let comparer = Comparer::new(&settings, &fixture.quota);
         let all = comparer.page(fixture.sources(), fixture.request(), &mut || Ok(()))?;
         assert_eq!(all.findings.len(), 2);
         assert!(all.total_facts > all.findings.len());
@@ -946,12 +990,20 @@ mod tests {
                 ..EngineeringSettings::default()
             },
             EngineeringSettings {
+                max_comparison_items: 1,
+                ..EngineeringSettings::default()
+            },
+            EngineeringSettings {
                 max_browse_bytes: 4096,
                 ..EngineeringSettings::default()
             },
         ] {
             assert!(matches!(
-                Comparer::new(&settings).page(fixture.sources(), fixture.request(), &mut || Ok(())),
+                Comparer::new(&settings, &fixture.quota).page(
+                    fixture.sources(),
+                    fixture.request(),
+                    &mut || Ok(())
+                ),
                 Err(EngineeringError::Capacity(_))
             ));
         }
@@ -964,13 +1016,23 @@ mod tests {
         let mut sources = fixture.sources();
         sources.observation_info.source = sources.declaration_info.source.clone();
         assert!(matches!(
-            Comparer::new(&EngineeringSettings::default()).page(
+            Comparer::new(&EngineeringSettings::default(), &fixture.quota).page(
                 sources,
                 fixture.request(),
                 &mut || Ok(())
             ),
             Err(EngineeringError::InvalidInput(_))
         ));
+        let sample = fixture.quota.snapshot();
+        assert_eq!(sample.refused_comparison_descriptors, 1);
+        assert_eq!(sample.refused_comparison_scratch, 1);
+        assert_eq!(sample.refused_comparison_work, 1);
+        let page = Comparer::new(&EngineeringSettings::default(), &fixture.quota).page(
+            fixture.sources(),
+            fixture.request(),
+            &mut || Ok(()),
+        )?;
+        assert_eq!(page.findings.len(), 2);
         Ok(())
     }
 
@@ -980,7 +1042,7 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let fixture = Fixture::new()?;
         let settings = EngineeringSettings::default();
-        let comparer = Comparer::new(&settings);
+        let comparer = Comparer::new(&settings, &fixture.quota);
         let mut request = fixture.request();
         request.limit = 64;
         request.statuses = vec![ComparisonStatus::Unknown];
@@ -1116,7 +1178,7 @@ mod tests {
                 let mut checkpoints = 0;
                 for _ in 0..5 {
                     let started = Instant::now();
-                    let result = Comparer::new(&settings).page(
+                    let result = Comparer::new(&settings, &fixture.quota).page(
                         fixture.sources(),
                         request.clone(),
                         &mut || {

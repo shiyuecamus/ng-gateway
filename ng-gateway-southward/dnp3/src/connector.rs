@@ -8,6 +8,7 @@ use super::{
     handle::Dnp3Handle,
     handler::Dnp3SoeHandler,
     session::Dnp3Session,
+    tls::PreparedTls,
     types::{Dnp3Channel, Dnp3Connection},
 };
 use dnp3::{
@@ -15,16 +16,19 @@ use dnp3::{
     link::{EndpointAddress, LinkErrorMode, LinkReadMode},
     master::{
         control::OwnedMaster, AssociationConfig, AssociationHandle, AssociationHandler,
-        AssociationInformation, EventClasses, MasterChannelConfig,
+        AssociationInformation, EventClasses, MasterBuilder, MasterChannelConfig, UdpMasterBuilder,
     },
-    serial::{spawn_master_serial, PortState, SerialSettings},
-    tcp::{spawn_master_tcp_client, ClientState, EndpointList},
-    udp::spawn_master_udp,
+    serial::{PortState, SerialSettings},
+    tcp::{ClientState, ConnectOptions, EndpointList},
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    southward::model::SouthwardInitContext,
-    southward::transport::SouthwardTransportMeter,
+    southward::{
+        model::SouthwardInitContext,
+        preparation::{self, Prepared, Resources},
+        transport::SouthwardTransportMeter,
+        RuntimeChannel,
+    },
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
@@ -72,15 +76,16 @@ impl Listener<PortState> for NoopPortListener {
 pub struct Dnp3Connector {
     channel: Arc<Dnp3Channel>,
     handle: Arc<Dnp3Handle>,
-    staging: Arc<ng_gateway_sdk::ingress::PendingIngressBudget>,
+    staging: ng_gateway_runtime::admission::ByteBudget,
     meter: Arc<dyn SouthwardTransportMeter>,
+    tls: Option<Arc<Prepared>>,
 }
 
 impl Dnp3Connector {
-    async fn connect_once(
-        &self,
-        ctx: &SessionContext,
-    ) -> DriverResult<(AssociationHandle, OwnedMaster)> {
+    fn connect_once(&self, ctx: &SessionContext) -> DriverResult<(AssociationHandle, OwnedMaster)> {
+        if ctx.cancel.is_cancelled() {
+            return Err(DriverError::ServiceUnavailable);
+        }
         let cfg = &self.channel.config;
 
         let master_addr = EndpointAddress::try_new(cfg.local_addr).map_err(|e| {
@@ -113,7 +118,7 @@ impl Dnp3Connector {
                 .ingress
                 .generation()
                 .map_err(|error| DriverError::ExecutionError(error.to_string()))?,
-            Arc::clone(&self.staging),
+            self.staging.clone(),
             cfg.max_fragment_objects,
             cfg.max_fragment_bytes,
         ));
@@ -123,13 +128,10 @@ impl Dnp3Connector {
             ..MasterChannelConfig::new(master_addr)
         };
 
-        match &cfg.connection {
-            Dnp3Connection::Tcp { host, port } => {
-                let endpoint = format!("{}:{}", host, port);
+        let (association, channel, task) = match &cfg.connection {
+            Dnp3Connection::Tcp { host, port } | Dnp3Connection::Tls { host, port, .. } => {
                 let policy = &self.channel.connection_policy;
-                let endpoints = EndpointList::single(endpoint);
-
-                let connect_strategy = ConnectStrategy::new(
+                let strategy = ConnectStrategy::new(
                     Duration::from_millis(policy.backoff.initial_interval_ms.max(1)),
                     Duration::from_millis(
                         policy
@@ -139,67 +141,77 @@ impl Dnp3Connector {
                     ),
                     Duration::from_millis(policy.backoff.initial_interval_ms.max(1)),
                 );
-
-                let mut master = spawn_master_tcp_client(
-                    LinkErrorMode::Close,
-                    master_config,
-                    endpoints,
-                    connect_strategy,
-                    Box::new(NoopStateListener),
-                );
-
-                let setup = async {
-                    tokio::select! {
-                        _ = ctx.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-                        result = master.channel_mut().enable() => result.map_err(|error| {
-                            DriverError::SessionError(format!("Failed to enable TCP master channel: {error:?}"))
-                        }),
-                    }?;
-                    master.channel_mut().add_association(
+                let encrypted = matches!(cfg.connection, Dnp3Connection::Tls { .. });
+                let transport = if encrypted { "TLS" } else { "TCP" };
+                let (mut builder, channel) = MasterBuilder::new(master_config);
+                builder.enable();
+                let association = builder
+                    .add_association(
                         remote_addr,
                         association_config,
                         read_handler,
                         Box::new(NoOpAssociationHandler),
                         Box::new(NoOpAssociationInformation),
                     )
-                    .await
-                    .map_err(|e| {
+                    .map_err(|error| {
                         DriverError::SessionError(format!(
-                            "Failed to add DNP3 TCP association: {:?}",
-                            e
+                            "Failed to configure {transport} association: {error}"
                         ))
-                    })
-                }
-                .await;
-                Self::finish_setup(master, setup).await
+                    })?
+                    .into_handle();
+                let task = if encrypted {
+                    let material = self.tls.as_ref().ok_or_else(|| {
+                        DriverError::ConfigurationError(
+                            "prepared DNP3 TLS material is absent".into(),
+                        )
+                    })?;
+                    let compiled = material
+                        .resources()
+                        .downcast_ref::<PreparedTls>()
+                        .ok_or_else(|| {
+                            DriverError::ConfigurationError("invalid DNP3 TLS material".into())
+                        })?;
+                    let endpoint = match host.parse::<IpAddr>() {
+                        Ok(ip) => SocketAddr::new(ip, *port).to_string(),
+                        Err(_) => format!("{host}:{port}"),
+                    };
+                    let mut options = ConnectOptions::default();
+                    options.set_connect_timeout(Duration::from_millis(policy.connect_timeout_ms));
+                    let owner = Arc::clone(material);
+                    builder.into_tls(
+                        LinkErrorMode::Close,
+                        EndpointList::single(endpoint)
+                            .into_connect_handler_with_options(strategy, options),
+                        Box::new(NoopStateListener),
+                        compiled.for_attempt(owner),
+                    )
+                } else {
+                    builder.into_tcp(
+                        LinkErrorMode::Close,
+                        EndpointList::single(format!("{host}:{port}"))
+                            .into_connect_handler(strategy),
+                        Box::new(NoopStateListener),
+                    )
+                };
+                (association, channel, task)
             }
             Dnp3Connection::Udp {
                 host,
                 port,
                 local_port,
             } => {
-                let local_ip: IpAddr = IpAddr::from([0, 0, 0, 0]);
-                let bind_port = local_port.unwrap_or(0);
-                let local_endpoint = SocketAddr::new(local_ip, bind_port);
+                let local_endpoint =
+                    SocketAddr::new(IpAddr::from([0, 0, 0, 0]), local_port.unwrap_or(0));
                 let remote_endpoint: SocketAddr =
-                    format!("{}:{}", host, port).parse().map_err(|e| {
+                    format!("{host}:{port}").parse().map_err(|error| {
                         DriverError::ConfigurationError(format!(
-                            "Invalid UDP remote endpoint {}:{}: {}",
-                            host, port, e
+                            "Invalid UDP endpoint {host}:{port}: {error}"
                         ))
                     })?;
-
-                let mut master =
-                    spawn_master_udp(local_endpoint, LinkReadMode::Datagram, master_config);
-
-                let setup = async {
-                    tokio::select! {
-                        _ = ctx.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-                        result = master.channel_mut().enable() => result.map_err(|error| {
-                            DriverError::SessionError(format!("Failed to enable UDP master channel: {error:?}"))
-                        }),
-                    }?;
-                    master.channel_mut().add_udp_association(
+                let (mut builder, channel) = UdpMasterBuilder::new(master_config);
+                builder.enable();
+                let association = builder
+                    .add_association(
                         remote_addr,
                         remote_endpoint,
                         association_config,
@@ -207,16 +219,14 @@ impl Dnp3Connector {
                         Box::new(NoOpAssociationHandler),
                         Box::new(NoOpAssociationInformation),
                     )
-                    .await
-                    .map_err(|e| {
+                    .map_err(|error| {
                         DriverError::SessionError(format!(
-                            "Failed to add DNP3 UDP association: {:?}",
-                            e
+                            "Failed to configure UDP association: {error}"
                         ))
-                    })
-                }
-                .await;
-                Self::finish_setup(master, setup).await
+                    })?
+                    .into_handle();
+                let task = builder.into_udp(local_endpoint, LinkReadMode::Datagram);
+                (association, channel, task)
             }
             Dnp3Connection::Serial {
                 path,
@@ -232,55 +242,28 @@ impl Dnp3Connector {
                     parity: (*parity).into(),
                     flow_control: dnp3::serial::FlowControl::None,
                 };
-
-                let mut master =
-                    spawn_master_serial(master_config, path, settings, Box::new(NoopPortListener));
-
-                let setup = async {
-                    tokio::select! {
-                        _ = ctx.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-                        result = master.channel_mut().enable() => result.map_err(|error| {
-                            DriverError::SessionError(format!("Failed to enable Serial master channel: {error:?}"))
-                        }),
-                    }?;
-                    master.channel_mut().add_association(
+                let (mut builder, channel) = MasterBuilder::new(master_config);
+                builder.enable();
+                let association = builder
+                    .add_association(
                         remote_addr,
                         association_config,
                         read_handler,
                         Box::new(NoOpAssociationHandler),
                         Box::new(NoOpAssociationInformation),
                     )
-                    .await
-                    .map_err(|e| {
+                    .map_err(|error| {
                         DriverError::SessionError(format!(
-                            "Failed to add DNP3 Serial association: {:?}",
-                            e
+                            "Failed to configure serial association: {error}"
                         ))
-                    })
-                }
-                .await;
-                Self::finish_setup(master, setup).await
+                    })?
+                    .into_handle();
+                let task = builder.into_serial(path, settings, Box::new(NoopPortListener));
+                (association, channel, task)
             }
-        }
-    }
-
-    async fn finish_setup(
-        mut master: OwnedMaster,
-        setup: DriverResult<AssociationHandle>,
-    ) -> DriverResult<(AssociationHandle, OwnedMaster)> {
-        match setup {
-            Ok(association) => Ok((association, master)),
-            Err(error) => {
-                master.shutdown().await.map_err(|shutdown| {
-                    DriverError::ShutdownIncomplete {
-                        reason: format!(
-                            "DNP3 association setup failed: {error}; native shutdown failed: {shutdown}"
-                        ),
-                    }
-                })?;
-                Err(error)
-            }
-        }
+        };
+        let span = tracing::info_span!("dnp3-master", remote = cfg.remote_addr);
+        Ok((association, OwnedMaster::spawn_task(channel, task, span)))
     }
 }
 
@@ -290,7 +273,31 @@ impl Connector for Dnp3Connector {
     type Handle = Dnp3Handle;
     type Session = Dnp3Session;
 
-    async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
+    fn preparation_bytes(channel: &dyn RuntimeChannel) -> DriverResult<usize> {
+        let channel = channel
+            .downcast_ref::<Dnp3Channel>()
+            .ok_or_else(|| DriverError::ConfigurationError("Invalid Dnp3Channel".into()))?;
+        channel.config.validate()?;
+        Ok(
+            if matches!(channel.config.connection, Dnp3Connection::Tls { .. }) {
+                PreparedTls::preparation_bytes()
+            } else {
+                0
+            },
+        )
+    }
+
+    async fn prepare_configuration(
+        context: preparation::Context,
+    ) -> DriverResult<Option<Arc<dyn Resources>>> {
+        context.check()?;
+        if Self::preparation_bytes(context.channel.as_ref())? == 0 {
+            return Ok(None);
+        }
+        PreparedTls::load(context).await.map(Some)
+    }
+
+    async fn new(mut ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,
     {
@@ -303,6 +310,27 @@ impl Connector for Dnp3Connector {
                 "DNP3 maxFragmentBytes exceeds the host pending-ingress capacity".into(),
             ));
         }
+        let tls = if matches!(channel.config.connection, Dnp3Connection::Tls { .. }) {
+            if ctx.runtime_channel.connection_policy().connect_timeout_ms == 0 {
+                return Err(DriverError::ConfigurationError(
+                    "DNP3 TLS connect timeout must be positive".into(),
+                ));
+            }
+            let prepared = ctx.prepared.take().ok_or_else(|| {
+                DriverError::ConfigurationError("DNP3 TLS requires prepared material".into())
+            })?;
+            let resources = prepared.resources();
+            if resources.downcast_ref::<PreparedTls>().is_none()
+                || !resources.accepts(channel.as_ref())
+            {
+                return Err(DriverError::ConfigurationError(
+                    "prepared DNP3 TLS material does not match the channel".into(),
+                ));
+            }
+            Some(Arc::new(prepared))
+        } else {
+            None
+        };
         let points = Arc::new(crate::points::Points::from_context(
             &ctx,
             channel.config.max_points,
@@ -317,6 +345,7 @@ impl Connector for Dnp3Connector {
             handle,
             staging: ctx.pending_ingress,
             meter: ctx.transport_meter,
+            tls,
         })
     }
 
@@ -324,7 +353,7 @@ impl Connector for Dnp3Connector {
         &self,
         ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
-        let (association, master) = self.connect_once(&ctx).await?;
+        let (association, master) = self.connect_once(&ctx)?;
         Ok(Dnp3Session::new(
             Arc::clone(&self.handle),
             association,

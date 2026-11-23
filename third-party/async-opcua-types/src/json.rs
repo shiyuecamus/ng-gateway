@@ -15,6 +15,7 @@ use struson::{
     writer::{JsonNumberError, StringValueWriter},
 };
 
+use crate::admission::buffer::{ByteBuffer, StagedVec};
 use crate::{EncodingResult, Error, UaNullable};
 
 /// Trait for OPC-UA json encoding.
@@ -125,9 +126,23 @@ where
             return Ok(Vec::new());
         }
 
-        let mut res = Vec::new();
         stream.begin_array()?;
+        if let Some(scope) = ctx.options().allocation {
+            let mut values = StagedVec::new(scope, ctx.options().max_array_length)?;
+            while stream.has_next()? {
+                values.push_with(|| T::decode(stream, ctx))?;
+            }
+            stream.end_array()?;
+            return scope.adopt(values.finish()?);
+        }
+        let mut res = Vec::new();
         while stream.has_next()? {
+            if res.len() >= ctx.options().max_array_length {
+                return Err(Error::new(
+                    crate::StatusCode::BadEncodingLimitsExceeded,
+                    "JSON array exceeds its element limit",
+                ));
+            }
             res.push(T::decode(stream, ctx)?);
         }
         stream.end_array()?;
@@ -301,9 +316,29 @@ impl JsonEncodable for String {
 impl JsonDecodable for String {
     fn decode(
         stream: &mut JsonStreamReader<&mut dyn Read>,
-        _ctx: &Context<'_>,
+        ctx: &Context<'_>,
     ) -> EncodingResult<Self> {
-        Ok(stream.next_string()?)
+        if let Some(scope) = ctx.options().allocation {
+            let mut bytes = ByteBuffer::new(scope, ctx.options().max_string_length)?;
+            let parsed = {
+                let mut input = stream.next_string_reader()?;
+                std::io::copy(&mut input, &mut bytes)
+            };
+            if let Some(status) = bytes.failure() {
+                return Err(Error::new(status, "JSON string exceeds original admission"));
+            }
+            parsed?;
+            return String::from_utf8(scope.adopt(bytes.finish()?)?)
+                .map_err(|_| Error::decoding("JSON string reader returned invalid UTF-8"));
+        }
+        let value = stream.next_str()?;
+        if value.len() > ctx.options().max_string_length {
+            return Err(Error::new(
+                crate::StatusCode::BadEncodingLimitsExceeded,
+                "JSON string exceeds its byte limit",
+            ));
+        }
+        Ok(value.to_owned())
     }
 }
 
@@ -331,13 +366,21 @@ impl JsonDecodable for bool {
 /// and return it as a vector that can be parsed later.
 pub fn consume_raw_value(
     r: &mut JsonStreamReader<&mut dyn std::io::Read>,
-) -> EncodingResult<Vec<u8>> {
-    let mut res = Vec::new();
-    let cursor = Cursor::new(&mut res);
-    let mut writer = JsonStreamWriter::new(cursor);
-    r.transfer_to(&mut writer)?;
-    writer.finish_document()?;
-    Ok(res)
+    ctx: &Context<'_>,
+) -> EncodingResult<crate::admission::Decoded<Vec<u8>>> {
+    let scope = ctx.allocation_scope()?;
+    let mut bytes = ByteBuffer::new(&scope, ctx.options().max_byte_string_length)?;
+    let parsed = (|| {
+        let mut writer = JsonStreamWriter::new(&mut bytes);
+        r.transfer_to(&mut writer)?;
+        writer.finish_document()?;
+        Ok::<(), Error>(())
+    })();
+    if let Some(status) = bytes.failure() {
+        return Err(Error::new(status, "Raw JSON exceeds original admission"));
+    }
+    parsed?;
+    bytes.finish()
 }
 
 /// Utility method to write a stream of raw JSON bytes to the stream.
@@ -355,4 +398,117 @@ pub fn write_raw_value(
     );
     reader.transfer_to(r)?;
     Ok(())
+}
+
+/// Utility method to encode an OPC-UA encodable type to a JSON string as UTF-8.
+///
+/// `ctx` can be obtained by constructing a [ContextOwned](crate::ContextOwned),
+/// and calling [context](crate::ContextOwned::context) on it.
+pub fn to_bytes<T: JsonEncodable>(
+    value: &T,
+    ctx: &Context<'_>,
+) -> EncodingResult<crate::admission::Decoded<Vec<u8>>> {
+    let scope = ctx.allocation_scope()?;
+    let mut output = ByteBuffer::new(&scope, ctx.options().max_message_size)?;
+    let result = {
+        let mut writer = JsonStreamWriter::new(&mut output as &mut dyn Write);
+        value
+            .encode(&mut writer, ctx)
+            .and_then(|()| writer.finish_document().map(|_| ()).map_err(Error::from))
+    };
+    if output.failure().is_some() {
+        return output.finish();
+    }
+    result?;
+    output.finish()
+}
+
+/// Utility method to encode an OPC-UA encodable type to a JSON string.
+///
+/// `ctx` can be obtained by constructing a [ContextOwned](crate::ContextOwned),
+/// and calling [context](crate::ContextOwned::context) on it.
+pub fn to_string<T: JsonEncodable>(
+    value: &T,
+    ctx: &Context<'_>,
+) -> EncodingResult<crate::admission::Decoded<String>> {
+    to_bytes(value, ctx)?
+        .try_map(|bytes| String::from_utf8(bytes).map_err(|_| crate::StatusCode::BadDecodingError))
+        .map_err(|status| Error::new(status, "Encoded JSON is not UTF-8"))
+}
+
+/// Utility method to decode an OPC-UA decodable type from a JSON string as UTF-8.
+///
+/// `ctx` can be obtained by constructing a [ContextOwned](crate::ContextOwned),
+/// and calling [context](crate::ContextOwned::context) on it.
+pub fn from_bytes<T: JsonDecodable>(
+    data: &[u8],
+    ctx: &Context<'_>,
+) -> EncodingResult<crate::admission::Decoded<T>> {
+    let scope = ctx.allocation_scope()?;
+    let mut cursor = Cursor::new(data);
+    let mut reader = JsonStreamReader::new_custom(
+        &mut cursor as &mut dyn Read,
+        ReaderSettings {
+            restrict_number_values: false,
+            ..ReaderSettings::default()
+        },
+    );
+    let value = T::decode(&mut reader, &ctx.with_decode_scope(&scope))?;
+    Ok(scope.finish(value))
+}
+
+#[cfg(test)]
+mod utility_contracts {
+    use super::{from_bytes, to_bytes, to_string};
+    use crate::{ContextOwned, DecodingOptions, StatusCode, UAString};
+    use ng_gateway_runtime::admission::ByteLease;
+    use std::error::Error;
+
+    #[test]
+    fn json_utilities_keep_original_data_credit_and_full_double_range() -> Result<(), Box<dyn Error>>
+    {
+        let context = ContextOwned::new_default(
+            crate::namespaces::NamespaceMap::try_default()?,
+            DecodingOptions::default(),
+        );
+        let budget = context.allocation_budget();
+        let baseline = budget.used_bytes();
+        let input = UAString::from("  水<&>  ");
+        let encoded = to_string(&input, &context.context())?;
+        assert!(encoded.is_admitted_by(budget));
+        assert!(budget.used_bytes() > baseline);
+        let decoded = from_bytes::<UAString>(encoded.as_bytes(), &context.context())?;
+        assert_eq!(decoded.as_ref(), &input);
+        assert!(decoded.is_admitted_by(budget));
+        drop(encoded);
+        assert!(budget.used_bytes() > baseline);
+        drop(decoded);
+        assert_eq!(budget.used_bytes(), baseline);
+        let double = from_bytes::<f64>(b"1e308", &context.context())?;
+        assert_eq!(*double, 1e308);
+        drop(double);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn json_utilities_preserve_first_output_refusal_and_recover() -> Result<(), Box<dyn Error>> {
+        let context = ContextOwned::new_default(
+            crate::namespaces::NamespaceMap::try_default()?,
+            DecodingOptions::default(),
+        );
+        let budget = context.allocation_budget();
+        let baseline = budget.used_bytes();
+        let mut pressure = ByteLease::new(budget.clone());
+        assert!(pressure.grow(budget.limit() - baseline));
+        assert!(
+            matches!(to_bytes(&UAString::from("value"), &context.context()),
+            Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+        );
+        assert_eq!(budget.used_bytes(), budget.limit());
+        drop(pressure);
+        drop(to_bytes(&UAString::from("value"), &context.context())?);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
 }

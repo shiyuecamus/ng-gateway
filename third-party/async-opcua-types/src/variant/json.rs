@@ -4,10 +4,11 @@ use crate::array::values::Values;
 use std::io::{Cursor, Read};
 use struson::reader::ReaderSettings;
 
+use crate::extension_object::ExtensionObject;
 use crate::{
     json::*, ByteString, DataValue, DateTime, DiagnosticInfo, EncodingResult, Error,
-    ExpandedNodeId, ExtensionObject, Guid, LocalizedText, NodeId, QualifiedName, StatusCode,
-    UAString, Variant, VariantScalarTypeId, XmlElement,
+    ExpandedNodeId, Guid, LocalizedText, NodeId, QualifiedName, StatusCode, UAString, Variant,
+    VariantScalarTypeId, XmlElement,
 };
 
 impl Variant {
@@ -21,6 +22,9 @@ impl Variant {
         ctx: &crate::Context<'_>,
     ) -> crate::EncodingResult<()> {
         match self {
+            Variant::Reserved(_) => {
+                return Err(Error::encoding("reserved Variant IDs cannot be encoded"))
+            }
             Variant::Empty => stream.null_value()?,
             Variant::Boolean(v) => JsonEncodable::encode(v, stream, ctx)?,
             Variant::SByte(v) => JsonEncodable::encode(v, stream, ctx)?,
@@ -60,6 +64,9 @@ impl JsonEncodable for Variant {
         ctx: &crate::Context<'_>,
     ) -> crate::EncodingResult<()> {
         let type_id = match self.type_id() {
+            crate::VariantTypeId::ReservedScalar(_) | crate::VariantTypeId::ReservedArray(_, _) => {
+                return Err(Error::encoding("reserved Variant IDs cannot be encoded"))
+            }
             crate::VariantTypeId::Empty => {
                 stream.null_value()?;
                 return Ok(());
@@ -205,7 +212,7 @@ impl JsonDecodable for Variant {
                     if let Some(type_id) = type_id {
                         value = Some(dec_body_dyn(stream, ctx, type_id)?);
                     } else {
-                        raw_value = Some(consume_raw_value(stream)?);
+                        raw_value = Some(consume_raw_value(stream, ctx)?);
                     }
                 }
                 "Dimensions" => {
@@ -223,7 +230,7 @@ impl JsonDecodable for Variant {
         };
 
         if let Some(raw_value) = raw_value {
-            let mut cursor = Cursor::new(raw_value);
+            let mut cursor = Cursor::new(raw_value.as_slice());
             let mut inner_stream = JsonStreamReader::new_custom(
                 &mut cursor as &mut dyn Read,
                 ReaderSettings {

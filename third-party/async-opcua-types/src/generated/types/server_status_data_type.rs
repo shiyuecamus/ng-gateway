@@ -5,32 +5,30 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.10
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ServerStatusDataType {
-    pub start_time: opcua::types::data_types::UtcTime,
-    pub current_time: opcua::types::data_types::UtcTime,
+    pub start_time: crate::data_types::UtcTime,
+    pub current_time: crate::data_types::UtcTime,
     pub state: super::enums::ServerState,
     pub build_info: super::build_info::BuildInfo,
     pub seconds_till_shutdown: u32,
-    pub shutdown_reason: opcua::types::localized_text::LocalizedText,
+    pub shutdown_reason: crate::localized_text::LocalizedText,
 }
-impl opcua::types::MessageInfo for ServerStatusDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerStatusDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for ServerStatusDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerStatusDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerStatusDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerStatusDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerStatusDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerStatusDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ServerStatusDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ServerStatusDataType
     }
 }

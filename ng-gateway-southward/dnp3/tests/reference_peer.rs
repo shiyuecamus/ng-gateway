@@ -19,9 +19,9 @@ use ng_gateway_sdk::{
         codec::ValueCodec,
         supervised::SupervisedDriver,
         transport::SouthwardTransportMeter,
-        types::{AccessMode, DataType},
+        types::{AccessMode, DataPointType, DataType},
         validation::{ActionInputLimits, ActionInputs},
-        Driver, RuntimeAction, RuntimeParameter,
+        Driver, RuntimeAction, RuntimePoint,
     },
     supervision::{
         protocol::Connector,
@@ -55,41 +55,48 @@ impl SouthwardTransportMeter for Meter {
     }
 }
 fn latest(ingress: &CapturingIngress, key: &str) -> Option<ng_gateway_sdk::sample::PointSample> {
-    ingress.get_data().iter().rev().find_map(|data| match data {
-        NorthwardData::Telemetry(data) => data
-            .values
+    ingress.get_data().iter().rev().find_map(|data| {
+        let values = match data {
+            NorthwardData::Telemetry(data) => &data.values,
+            NorthwardData::Attributes(data) => &data.client_attributes,
+            _ => return None,
+        };
+        values
             .iter()
             .rev()
             .find(|sample| sample.point_key.as_ref() == key)
-            .cloned(),
-        _ => None,
+            .cloned()
     })
 }
 fn normalized_inputs(
     action: &Dnp3Action,
     value: serde_json::Value,
-) -> DriverResult<Vec<(Arc<dyn RuntimeParameter>, NGValue)>> {
-    ActionInputs::new(
+    receiving: &ng_gateway_runtime::admission::DataLease,
+) -> DriverResult<ng_gateway_sdk::southward::validation::ResolvedActionInputs> {
+    let logical = ActionInputs::new(
         action.input_parameters(),
         Some(&value),
         ActionInputLimits::new(64, 64 * 1024)?,
     )?
-    .resolve()?
-    .into_iter()
-    .map(|(parameter, logical)| {
-        let wire = ValueCodec::logical_to_wire_value(
-            &logical,
-            parameter.logical_data_type(),
-            parameter.wire_data_type(),
-            parameter.transform(),
-        )?;
-        Ok((parameter, wire))
-    })
-    .collect()
+    .resolve(receiving)?;
+    let mut wire = logical
+        .iter()
+        .map(|(parameter, value)| {
+            ValueCodec::logical_to_wire_value(
+                value,
+                parameter.logical_data_type(),
+                parameter.wire_data_type(),
+                parameter.transform(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    logical.apply_wire(&mut wire)
 }
+
 #[tokio::test]
 #[ignore = "requires the pinned independent native OpenDNP3 reference peer"]
 async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> TestResult {
+    let control_input = journal::Input::new().expect("original input/context receiving fixture");
     common::init_tracing();
     let path = std::env::var("NG_DNP3_REFERENCE_PEER")?;
     let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -136,6 +143,20 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     binary.key = "bo_status".into();
     binary.group = Dnp3PointGroup::BinaryOutput;
     points.push(binary);
+    let mut attribute = points[1].clone();
+    attribute.id = 7;
+    attribute.key = "ai_attribute".into();
+    attribute.r#type = DataPointType::Attribute;
+    attribute.transform.transform_scale = Some(4.0);
+    points.push(attribute);
+    let mut second_device = device.clone();
+    second_device.id = 42;
+    second_device.device_name = "secondary native outstation".into();
+    let mut second_point = points[1].clone();
+    second_point.id = 8;
+    second_point.device_id = second_device.id;
+    second_point.key = "ai_secondary".into();
+    second_point.transform.transform_scale = Some(5.0);
     let ingress = Arc::new(CapturingIngress::new());
     let (mut context, device, _) = build_init_context(
         channel,
@@ -143,6 +164,11 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         points,
         Arc::clone(&ingress) as Arc<dyn ng_gateway_sdk::ingress::SampleIngress>,
     );
+    context.points_by_device.insert(
+        second_device.id,
+        vec![Arc::new(second_point) as Arc<dyn RuntimePoint>],
+    );
+    context.devices.push(Arc::new(second_device));
     let meter = Arc::new(Meter::default());
     context.transport_meter = Arc::clone(&meter) as Arc<dyn SouthwardTransportMeter>;
     let supervisor_ingress = Arc::clone(&context.ingress);
@@ -166,7 +192,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     .inspect_err(|_| eprintln!("independent native connection state: {:?}", state.borrow()))??;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if latest(&ingress, "ai_0").is_some() && latest(&ingress, "ai_alias").is_some() {
+            if ["ai_0", "ai_alias", "ai_attribute", "ai_secondary"]
+                .iter()
+                .all(|key| latest(&ingress, key).is_some())
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -178,6 +207,18 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     assert_eq!(original.value, Some(NGValue::Float64(24.68)));
     assert_eq!(alias.value, Some(NGValue::Float64(12.34 * 3.0)));
     assert_eq!(original.received_time, alias.received_time);
+    let attribute = latest(&ingress, "ai_attribute").ok_or("missing attribute alias")?;
+    let secondary = latest(&ingress, "ai_secondary").ok_or("missing secondary device alias")?;
+    assert_eq!(attribute.value, Some(NGValue::Float64(12.34 * 4.0)));
+    assert_eq!(secondary.value, Some(NGValue::Float64(12.34 * 5.0)));
+    assert_eq!(original.received_time, attribute.received_time);
+    assert_eq!(original.received_time, secondary.received_time);
+    assert!(ingress.get_data().iter().any(|envelope| matches!(envelope,
+        NorthwardData::Attributes(data) if data.device_id == device.id()
+            && data.client_attributes.iter().any(|sample| sample.point_key.as_ref() == "ai_attribute"))));
+    assert!(ingress.get_data().iter().any(|envelope| matches!(envelope,
+        NorthwardData::Telemetry(data) if data.device_id == 42
+            && data.values.iter().any(|sample| sample.point_key.as_ref() == "ai_secondary"))));
     assert_eq!(
         original.source_quality.validity,
         QualityValidity::Questionable
@@ -202,6 +243,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         let parameters = normalized_inputs(
             &action,
             serde_json::json!(u8::from(ControlCode::LatchOnNul)),
+            control_input.receiving(),
         )?;
         let binding = driver.resolve_control_binding(
             authority,
@@ -216,8 +258,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             .execute_action(
                 Arc::clone(&device),
                 Arc::new(action.clone()),
-                parameters,
-                journal::context(binding, Arc::clone(&audit)),
+                parameters
+                    .transfer(control_input.receiving())
+                    .expect("actual driver input receiving domain"),
+                control_input.context(binding, Arc::clone(&audit)),
             )
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
@@ -276,7 +320,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             parameter.transform.transform_data_type = logical;
             parameter.transform.transform_scale = if logical.is_some() { Some(2.0) } else { None };
             analog.input_parameters[0] = Arc::new(parameter);
-            let parameters = normalized_inputs(&analog, value.clone())?;
+            let parameters = normalized_inputs(&analog, value.clone(), control_input.receiving())?;
             let binding = driver.resolve_control_binding(
                 authority,
                 ControlBindingRequest::Action {
@@ -290,8 +334,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                 .execute_action(
                     Arc::clone(&device),
                     Arc::new(analog.clone()),
-                    parameters,
-                    journal::context(binding, Arc::clone(&audit)),
+                    parameters
+                        .transfer(control_input.receiving())
+                        .expect("actual driver input receiving domain"),
+                    control_input.context(binding, Arc::clone(&audit)),
                 )
                 .await?;
             assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
@@ -331,6 +377,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     let parameters = normalized_inputs(
         &action,
         serde_json::json!(u8::from(ControlCode::LatchOnNul)),
+        control_input.receiving(),
     )?;
     let binding = driver.resolve_control_binding(
         authority,
@@ -345,8 +392,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             .execute_action(
                 Arc::clone(&device),
                 Arc::new(action.clone()),
-                parameters,
-                journal::context(binding, Arc::new(journal::Journal::default()))
+                parameters
+                    .transfer(control_input.receiving())
+                    .expect("actual driver input receiving domain"),
+                control_input.context(binding, Arc::new(journal::Journal::default()))
             )
             .await?,
         ControlOutcome::ProtocolRejected { .. }
@@ -364,7 +413,11 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     rejected.index = 1;
     rejected.key = "rejected".into();
     analog.input_parameters.push(Arc::new(rejected));
-    let parameters = normalized_inputs(&analog, serde_json::json!({"value":42,"rejected":43}))?;
+    let parameters = normalized_inputs(
+        &analog,
+        serde_json::json!({"value":42,"rejected":43}),
+        control_input.receiving(),
+    )?;
     let binding = driver.resolve_control_binding(
         authority,
         ControlBindingRequest::Action {
@@ -378,8 +431,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             .execute_action(
                 Arc::clone(&device),
                 Arc::new(analog.clone()),
-                parameters,
-                journal::context(binding, Arc::new(journal::Journal::default()))
+                parameters
+                    .transfer(control_input.receiving())
+                    .expect("actual driver input receiving domain"),
+                control_input.context(binding, Arc::new(journal::Journal::default()))
             )
             .await?,
         ControlOutcome::PartialServiceAcceptance { .. }
@@ -403,7 +458,8 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             command: format!("{command:?}"),
             input_parameters: vec![Arc::new(parameter)],
         };
-        let parameters = normalized_inputs(&restart, serde_json::json!(true))?;
+        let parameters =
+            normalized_inputs(&restart, serde_json::json!(true), control_input.receiving())?;
         let binding = driver.resolve_control_binding(
             authority,
             ControlBindingRequest::Action {
@@ -416,8 +472,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             .execute_action(
                 Arc::clone(&device),
                 Arc::new(restart),
-                parameters,
-                journal::context(binding, Arc::new(journal::Journal::default())),
+                parameters
+                    .transfer(control_input.receiving())
+                    .expect("actual driver input receiving domain"),
+                control_input.context(binding, Arc::new(journal::Journal::default())),
             )
             .await?;
         assert!(
@@ -468,7 +526,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     assert_eq!(final_record["restarts"], 2);
     eprintln!(
         "independent OpenDNP3 original reports/native controls/stop: {}",
-        serde_json::json!({"records":records,"alias":alias,"original":original})
+        serde_json::json!({"records":records,"alias":alias,"original":original,"attribute":attribute,"secondary":secondary})
     );
     Ok(())
 }

@@ -1,8 +1,9 @@
-use crate::supervision::state::RetryBudgetSnapshot;
-use backoff::{backoff::Backoff, ExponentialBackoff};
-use sea_orm::FromJsonQueryResult;
+use crate::{
+    error::{DriverError, DriverResult},
+    supervision::state::RetryBudgetSnapshot,
+};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Unified retry policy configuration with exponential backoff and max attempts.
 ///
@@ -13,8 +14,8 @@ use std::time::Duration;
 /// - Unified: Single config type for all retry scenarios (drivers, northward, etc.)
 /// - Flexible: Supports both time-based (max_elapsed_time) and count-based (max_attempts) limits
 /// - Safe defaults: Reasonable values that work for most use cases
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetryPolicy {
     /// Maximum number of retry attempts.
     ///
@@ -23,22 +24,18 @@ pub struct RetryPolicy {
     /// - `Some(n)`: retry at most `n` times
     /// - `None`: unlimited retries (use with caution)
     #[serde(default = "RetryPolicy::default_max_attempts")]
-    #[serde(alias = "max_attempts")]
     pub max_attempts: Option<u32>,
 
     /// Initial retry interval in milliseconds
     #[serde(default = "RetryPolicy::default_initial_interval_ms")]
-    #[serde(alias = "initial_interval_ms")]
     pub initial_interval_ms: u64,
 
     /// Maximum retry interval cap in milliseconds
     #[serde(default = "RetryPolicy::default_max_interval_ms")]
-    #[serde(alias = "max_interval_ms")]
     pub max_interval_ms: u64,
 
     /// Randomization factor in range [0.0, 1.0]. Example: 0.2 means ±20% jitter
     #[serde(default = "RetryPolicy::default_randomization_factor")]
-    #[serde(alias = "randomization_factor")]
     pub randomization_factor: f64,
 
     /// Multiplicative factor for each retry step. Typically 2.0 for exponential backoff
@@ -49,7 +46,6 @@ pub struct RetryPolicy {
     ///
     /// Note: If both max_attempts and max_elapsed_time are set, whichever is reached first stops retries
     #[serde(default = "RetryPolicy::default_max_elapsed_time_ms")]
-    #[serde(alias = "max_elapsed_time_ms")]
     pub max_elapsed_time_ms: Option<u64>,
 }
 
@@ -67,6 +63,34 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
+    /// Reject invalid timing parameters before starting a retry owner.
+    pub fn validate(&self) -> DriverResult<()> {
+        if self.initial_interval_ms == 0 || self.max_interval_ms < self.initial_interval_ms {
+            return Err(DriverError::ConfigurationError(
+                "Retry intervals must be positive and ordered".into(),
+            ));
+        }
+        if !self.randomization_factor.is_finite()
+            || !(0.0..=1.0).contains(&self.randomization_factor)
+            || !self.multiplier.is_finite()
+            || self.multiplier < 1.0
+        {
+            return Err(DriverError::ConfigurationError(
+                "Retry jitter must be finite within [0, 1] and multiplier finite and at least 1"
+                    .into(),
+            ));
+        }
+        if Instant::now()
+            .checked_add(Duration::from_millis(self.max_interval_ms))
+            .is_none()
+        {
+            return Err(DriverError::ConfigurationError(
+                "Maximum retry interval exceeds the monotonic timer range".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn default_max_attempts() -> Option<u32> {
         None // Default to unlimited retries (explicit budgets are opt-in)
     }
@@ -117,109 +141,112 @@ impl RetryPolicy {
     }
 }
 
-impl sea_orm::IntoActiveValue<RetryPolicy> for RetryPolicy {
-    fn into_active_value(self) -> sea_orm::ActiveValue<RetryPolicy> {
-        sea_orm::ActiveValue::Set(self)
-    }
-}
-
-/// Build an ExponentialBackoff from RetryPolicy.
-///
-/// Safety & performance notes:
-/// - This is a one-time builder per retry loop, avoiding allocations on hot path
-/// - `max_elapsed_time` controls time-based retry limit
-/// - Caller must separately check `max_attempts` if needed
-pub fn build_exponential_backoff(policy: &RetryPolicy) -> ExponentialBackoff {
-    ExponentialBackoff {
-        initial_interval: Duration::from_millis(policy.initial_interval_ms.max(1)),
-        max_interval: Duration::from_millis(policy.max_interval_ms.max(policy.initial_interval_ms)),
-        randomization_factor: policy.randomization_factor.clamp(0.0, 1.0),
-        multiplier: policy.multiplier.max(1.0),
-        max_elapsed_time: policy.max_elapsed_time_ms.map(Duration::from_millis),
-        ..ExponentialBackoff::default()
-    }
-}
-
-/// A unified retry budget controller that enforces BOTH:
-/// - `max_attempts` (count-based budget)
-/// - `max_elapsed_time` (time-based budget via backoff's `next_backoff == None`)
-///
-/// This avoids subtle off-by-one mismatches across drivers.
-#[derive(Debug, Clone)]
+/// One checked retry owner for connection, read or consumer recovery.
+/// Count and monotonic elapsed budgets apply before scheduling each delay.
+#[derive(Debug)]
 pub struct RetryController {
-    backoff: ExponentialBackoff,
-    max_attempts: Option<u32>,
+    policy: RetryPolicy,
+    interval: Duration,
+    started: Instant,
     retries_used: u32,
+    exhausted: bool,
 }
 
+/// The next admitted retry, or a terminal exhausted budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryDecision {
     RetryAfter(Duration),
     Exhausted,
 }
 
-impl RetryController {
-    #[inline]
-    pub fn new(policy: &RetryPolicy) -> Self {
-        Self {
-            backoff: build_exponential_backoff(policy),
-            max_attempts: policy.max_attempts,
+impl TryFrom<&RetryPolicy> for RetryController {
+    type Error = DriverError;
+
+    fn try_from(policy: &RetryPolicy) -> DriverResult<Self> {
+        policy.validate()?;
+        Ok(Self {
+            policy: *policy,
+            interval: Duration::from_millis(policy.initial_interval_ms),
+            started: Instant::now(),
             retries_used: 0,
-        }
+            exhausted: false,
+        })
     }
+}
 
-    #[inline]
+impl RetryController {
+    /// Reset consecutive-failure credit after an actual healthy connection.
     pub fn reset(&mut self) {
-        self.backoff.reset();
+        self.interval = Duration::from_millis(self.policy.initial_interval_ms);
+        self.started = Instant::now();
         self.retries_used = 0;
+        self.exhausted = false;
     }
 
-    /// Call this once per failure to decide whether to retry.
-    ///
-    /// - If `max_attempts = Some(0)`, this returns `Exhausted` immediately.
-    /// - Otherwise, if the time budget is exhausted (`next_backoff == None`), returns `Exhausted`.
-    #[inline]
+    /// Admit one wait without exceeding the count, elapsed or complete delay cap.
     pub fn on_failure(&mut self) -> RetryDecision {
-        if let Some(max) = self.max_attempts {
-            if self.retries_used >= max {
+        if self.budget_snapshot().exhausted {
+            self.exhausted = true;
+            return RetryDecision::Exhausted;
+        }
+        let maximum = Duration::from_millis(self.policy.max_interval_ms);
+        let delay = if self.policy.randomization_factor == 0.0 {
+            self.interval
+        } else {
+            let jitter = self.policy.randomization_factor;
+            let factor = rand::random_range((1.0 - jitter)..=(1.0 + jitter));
+            let seconds = (self.interval.as_secs_f64() * factor).min(maximum.as_secs_f64());
+            match Duration::try_from_secs_f64(seconds) {
+                Ok(value) => value.min(maximum),
+                Err(_) => {
+                    self.exhausted = true;
+                    return RetryDecision::Exhausted;
+                }
+            }
+        };
+        let now = Instant::now();
+        if now.checked_add(delay).is_none()
+            || self.policy.max_elapsed_time_ms.is_some_and(|limit| {
+                now.saturating_duration_since(self.started)
+                    .checked_add(delay)
+                    .is_none_or(|elapsed| elapsed > Duration::from_millis(limit))
+            })
+        {
+            self.exhausted = true;
+            return RetryDecision::Exhausted;
+        }
+        let seconds =
+            (self.interval.as_secs_f64() * self.policy.multiplier).min(maximum.as_secs_f64());
+        let next = match Duration::try_from_secs_f64(seconds) {
+            Ok(value) => value.min(maximum),
+            Err(_) => {
+                self.exhausted = true;
                 return RetryDecision::Exhausted;
             }
-        }
-        match self.backoff.next_backoff() {
-            Some(dur) => {
-                self.retries_used = self.retries_used.saturating_add(1);
-                RetryDecision::RetryAfter(dur)
-            }
-            None => RetryDecision::Exhausted,
-        }
+        };
+        self.interval = next;
+        self.retries_used = self.retries_used.saturating_add(1);
+        RetryDecision::RetryAfter(delay)
     }
 
-    #[inline]
+    /// Consumed retry slots since reset; observability saturates for unlimited policies.
     pub fn retries_used(&self) -> u32 {
         self.retries_used
     }
 
-    /// Build a cheap retry budget snapshot for observability.
-    ///
-    /// # Semantics
-    /// - `remaining_hint` is best-effort and only reported for count-based budgets.
-    /// - For `max_attempts = None`, the budget is considered unbounded and hint is `None`.
-    #[inline]
+    /// Report terminal refusal, count exhaustion and the live monotonic time budget.
     pub fn budget_snapshot(&self) -> RetryBudgetSnapshot {
-        match self.max_attempts {
-            Some(max) => {
-                // `retries_used` counts failures that consumed a retry slot.
-                // Remaining is saturating to avoid underflow on edge cases.
-                let remaining = max.saturating_sub(self.retries_used);
-                RetryBudgetSnapshot {
-                    exhausted: remaining == 0,
-                    remaining_hint: Some(remaining),
-                }
-            }
-            None => RetryBudgetSnapshot {
-                exhausted: false,
-                remaining_hint: None,
-            },
+        let remaining_hint = self
+            .policy
+            .max_attempts
+            .map(|limit| limit.saturating_sub(self.retries_used));
+        let elapsed = self
+            .policy
+            .max_elapsed_time_ms
+            .is_some_and(|limit| self.started.elapsed() >= Duration::from_millis(limit));
+        RetryBudgetSnapshot {
+            exhausted: self.exhausted || remaining_hint == Some(0) || elapsed,
+            remaining_hint,
         }
     }
 }

@@ -12,7 +12,15 @@ use tracing::warn;
 /// Configure Prometheus metrics routes.
 #[inline]
 pub fn configure_metrics_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("/metrics", web::get().to(metrics_handler));
+    cfg.service(
+        web::resource("/metrics")
+            .wrap(actix_web::middleware::from_fn(crate::ingress::bind_output))
+            .wrap(actix_web::middleware::Compress::default())
+            .wrap(actix_web::middleware::from_fn(
+                crate::ingress::capture_arrival,
+            ))
+            .route(web::get().to(metrics_handler)),
+    );
 }
 
 /// Prometheus scrape handler.
@@ -21,7 +29,7 @@ pub fn configure_metrics_routes(cfg: &mut web::ServiceConfig) {
 /// - For Phase 0, system metrics are updated right before encoding.
 /// - All other metrics registered into the global registry will be included automatically.
 async fn metrics_handler(state: web::Data<Arc<AppState>>) -> HttpResponse {
-    match state.gateway.export_prometheus_metrics() {
+    match state.gateway.export_prometheus_metrics().await {
         Ok(payload) => HttpResponse::Ok()
             .content_type(payload.content_type)
             .body(payload.body),

@@ -12,13 +12,37 @@ fn runtime_owners_remain_charged_after_their_interface_closes(
     ));
     let capture = host.acquire(1, 16)?;
     assert_eq!(host.reserved_bytes()?, 64);
+    let active = host.observation()?;
+    assert_eq!((active.used_interfaces, active.peak_interfaces), (1, 1));
+    assert_eq!(
+        (
+            active.capture_bytes,
+            active.runtime_bytes,
+            active.peak_bytes
+        ),
+        (16, 48, 64)
+    );
+    assert_eq!(active.refused_capture_bytes, 1);
     capture.release()?;
     assert_eq!(host.reserved_bytes()?, 48);
     assert!(matches!(
         host.reserve_runtime(17),
         Err(DriverError::ResourceExhausted { .. })
     ));
+    let unfenced_interface = host.observation()?;
+    assert_eq!(unfenced_interface.owner_id, active.owner_id);
+    assert_eq!(unfenced_interface.used_interfaces, 0);
+    assert_eq!(
+        (
+            unfenced_interface.capture_bytes,
+            unfenced_interface.runtime_bytes
+        ),
+        (0, 48)
+    );
+    assert_eq!(unfenced_interface.refused_runtime_bytes, 1);
     model.release()?;
+    let retired = host.observation()?;
+    assert_eq!((retired.total_bytes, retired.peak_bytes), (0, 64));
     assert_eq!(host.reserved_bytes()?, 0);
     Ok(())
 }
@@ -74,6 +98,11 @@ fn shared_host_registry_retains_interface_and_byte_ownership() -> Result<(), Box
         host.acquire(5, 1),
         Err(DriverError::ResourceExhausted { .. })
     ));
+    let sample = host.observation()?;
+    assert_eq!((sample.used_interfaces, sample.peak_interfaces), (2, 2));
+    assert_eq!(sample.refused_occupied_interface, 1);
+    assert_eq!(sample.refused_interface_count, 1);
+    assert_eq!(sample.refused_capture_bytes, 1);
     retained_owner.release()?;
     let replacement = host.acquire(3, 60)?;
     other.release()?;
@@ -125,6 +154,10 @@ fn concurrent_driver_instances_cannot_acquire_two_owners_for_one_interface(
         );
     }
     assert_eq!(successes, 1);
+    let sample = host.observation()?;
+    assert_eq!(sample.peak_interfaces, 1);
+    assert_eq!(sample.refused_occupied_interface, 7);
+    assert_eq!((sample.used_interfaces, sample.total_bytes), (0, 0));
     host.acquire(9, 100)?.release()?;
     Ok(())
 }

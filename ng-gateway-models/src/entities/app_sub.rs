@@ -1,6 +1,5 @@
 //! `SeaORM` Entity definition for northward subscriptions
 
-use ng_gateway_macros::IntoActiveValue;
 use sea_orm::{entity::prelude::*, FromJsonQueryResult};
 use serde::{Deserialize, Serialize};
 
@@ -16,9 +15,7 @@ pub struct Model {
     pub priority: i16,
 }
 
-#[derive(
-    Clone, Debug, PartialEq, Eq, Serialize, IntoActiveValue, Deserialize, FromJsonQueryResult,
-)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, FromJsonQueryResult)]
 pub struct Ids(pub Vec<i32>);
 
 /// Relations for northward subscription

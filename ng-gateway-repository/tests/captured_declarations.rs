@@ -8,12 +8,12 @@ use ng_gateway_models::{
         engineering_publication::EngineeringPublicationRecord,
         ied_contract::CapturedDeclarations,
     },
-    settings::EngineeringSettings,
+    settings::{EngineeringPublicationQuotaLimits, EngineeringSettings},
 };
 use ng_gateway_repository::{
     channel_configuration::ChannelConfigurationRepository,
     engineering_asset::EngineeringAssetRepository,
-    engineering_publication::EngineeringPublicationRepository,
+    engineering_publication::{EngineeringPublicationRepository, PublicationInsert},
 };
 use ng_gateway_sdk::engineering::declarations::{
     DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
@@ -34,11 +34,11 @@ async fn database() -> Result<DatabaseConnection, Box<dyn Error>> {
     options.max_connections(1);
     let db = Database::connect(options).await?;
     ng_gateway_storage::boot::initialize(&db).await?;
-    db.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+    db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
         [SDK_BOOT_CONTRACT.into(), SDK_VERSION.into(), "a".repeat(64).into()],
     )).await?;
-    db.execute(Statement::from_string(DatabaseBackend::Sqlite, "INSERT INTO channel(id,driver_id,name,connection_policy,driver_config) VALUES(1,1,'fixture','{}','{}')")).await?;
+    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, "INSERT INTO channel(id,driver_id,name,connection_policy,driver_config) VALUES(1,1,'fixture','{}','{}')")).await?;
     ChannelConfigurationRepository::insert_initial(&db, 1).await?;
     for (digest, source) in [
         (AssetDigest::from([1; 32]), AssetSource::Document {}),
@@ -133,15 +133,35 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
         created_at: Utc::now(),
     };
     let tx = db.begin().await?;
-    EngineeringPublicationRepository::insert(
+    let limits = EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default());
+    let small = EngineeringPublicationQuotaLimits {
+        max_publication_bytes: EngineeringPublicationQuotaLimits::MIN_BYTES,
+        ..limits
+    };
+    let reviewed_body = serde_json::json!({ "review": "test evidence ".repeat(320) }).to_string();
+    assert_eq!(
+        EngineeringPublicationRepository::insert(
+            &tx,
+            &record,
+            &reviewed_body,
+            Some(&contract()),
+            &[],
+            &small,
+        )
+        .await?,
+        PublicationInsert::ByteLimit
+    );
+    assert_eq!(EngineeringPublicationRepository::usage(&tx).await?, (0, 0));
+    let inserted = EngineeringPublicationRepository::insert(
         &tx,
         &record,
         "{}",
         Some(&contract()),
         &[],
-        &EngineeringSettings::default(),
+        &limits,
     )
     .await?;
+    assert_eq!(inserted, PublicationInsert::Inserted);
     tx.commit().await?;
     let tx = db.begin().await?;
     let captured = EngineeringPublicationRepository::capture_declarations(
@@ -237,28 +257,29 @@ async fn namespace_citations_remain_standard_only_through_atomic_publication_and
                 "{}",
                 Some(&invalid),
                 &[],
-                &EngineeringSettings::default(),
+                &EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default()),
             )
             .await,
             Err(NGError::StorageError(_))
         ));
         tx.rollback().await?;
-        let quota = db.query_one(Statement::from_string(DatabaseBackend::Sqlite,
+        let quota = db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite,
             "SELECT used_count,used_bytes FROM engineering_publication_capacity WHERE singleton=1",
         )).await?.ok_or("publication quota missing")?;
         assert_eq!(quota.try_get::<i64>("", "used_count")?, 0);
         assert_eq!(quota.try_get::<i64>("", "used_bytes")?, 0);
     }
     let tx = db.begin().await?;
-    EngineeringPublicationRepository::insert(
+    let inserted = EngineeringPublicationRepository::insert(
         &tx,
         &record,
         "{}",
         Some(&reference),
         &[],
-        &EngineeringSettings::default(),
+        &EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default()),
     )
     .await?;
+    assert_eq!(inserted, PublicationInsert::Inserted);
     tx.commit().await?;
     let tx = db.begin().await?;
     let captured = EngineeringPublicationRepository::capture_declarations(
@@ -281,7 +302,7 @@ async fn namespace_citations_remain_standard_only_through_atomic_publication_and
         AssetSource::Nsd { .. }
     ));
     assert!(db
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "DELETE FROM engineering_asset WHERE digest=?",
             [namespace.to_string().into()],

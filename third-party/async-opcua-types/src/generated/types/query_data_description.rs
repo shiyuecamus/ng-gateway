@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.10.3/#5.10.3.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct QueryDataDescription {
     pub relative_path: super::relative_path::RelativePath,
-    pub attribute_id: opcua::types::IntegerId,
-    pub index_range: opcua::types::UAString,
+    pub attribute_id: crate::IntegerId,
+    pub index_range: crate::UAString,
 }
-impl opcua::types::MessageInfo for QueryDataDescription {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::QueryDataDescription_Encoding_DefaultBinary
+impl crate::MessageInfo for QueryDataDescription {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::QueryDataDescriptionEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::QueryDataDescription_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::QueryDataDescriptionEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::QueryDataDescription_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::QueryDataDescriptionEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::QueryDataDescription
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::QueryDataDescription
     }
 }

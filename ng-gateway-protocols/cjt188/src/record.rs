@@ -90,25 +90,37 @@ impl Schema {
         let family = meter_type.family();
         let fields = match (profile, family, di.0) {
             (Profile::YiduWaterV12, Family::Water, 0x901f) => WATER_901F,
-            (Profile::YiduWaterV12, _, _) => return Err(Error::Unsupported { feature: "Yidu V1.2 qualifies water 901F only" }),
+            (Profile::YiduWaterV12, _, _) => {
+                return Err(Error::Unsupported {
+                    feature: "Yidu V1.2 qualifies water 901F only",
+                });
+            }
             (_, Family::Water | Family::Gas | Family::Other, 0x901f) => WATER_901F,
             (_, Family::Heat, 0x901f) => HEAT_901F,
-            (Profile::Standard2018, Family::Water | Family::Gas | Family::Other, 0x911f) => WATER_911F,
+            (Profile::Standard2018, Family::Water | Family::Gas | Family::Other, 0x911f) => {
+                WATER_911F
+            }
             (Profile::Standard2018, Family::Heat, 0x911f) => HEAT_911F,
             (_, Family::Heat, 0xd120..=0xd12b) => HEAT_HISTORY_1,
             (_, _, 0xd120..=0xd12b) => WATER_HISTORY,
             (Profile::Standard2018, Family::Heat, 0xd200..=0xd2ff) => HEAT_HISTORY_2,
             (Profile::Standard2018, _, 0xd200..=0xd2ff) => WATER_HISTORY,
             (Profile::Standard2018, Family::Heat, 0xd300..=0xd4ff) => HEAT_FREEZE,
-            (Profile::Standard2018, _, 0xd300..=0xd3ff) => return Err(Error::Unsupported {
-                feature: "2018 table 10 water timed freeze L=14H conflicts with the complete 26-byte field list; qualification required",
-            }),
-            (Profile::Standard2018, _, 0xd400..=0xd4ff) => WATER_FREEZE,
+            // Table 10 L=1AH includes DI(2) and SER(1); the five native fields occupy 23 bytes.
+            (
+                Profile::Standard2018,
+                Family::Water | Family::Gas | Family::Other,
+                0xd300..=0xd4ff,
+            ) => WATER_FREEZE,
             (_, _, 0x8102) => PRICE,
             (_, _, 0x8103) => SETTLEMENT_DAY,
             (_, _, 0x8104) => READING_DAY,
             (_, _, 0x8105) => PURCHASE,
-            _ => return Err(Error::Unsupported { feature: "unqualified profile/type/DI schema" }),
+            _ => {
+                return Err(Error::Unsupported {
+                    feature: "unqualified profile/type/DI schema",
+                });
+            }
         };
         Ok(Self {
             profile,
@@ -163,16 +175,20 @@ impl Schema {
                     raw[..4] == [0; 4] && raw[4] == 0x2c
                 };
                 if !valid {
-                    return Err(Error::Unsupported { feature: "Yidu V1.2 reserved field does not match its documented zero/unit pattern" });
+                    return Err(Error::Unsupported {
+                        feature: "Yidu V1.2 reserved field does not match its documented zero/unit pattern",
+                    });
                 }
                 State::Unsupported
             } else if matches!(field.format, Format::Status | Format::Octet) {
                 // ST and binary octets are not BCD quantities; FFFF is a valid raw vendor ST.
-                State::Present(decode_field(field.format, &raw)?)
-            } else if let Some(marker) = State::<Value>::marker(&raw) {
+                State::Present(decode_field(self.profile, field.format, &raw)?)
+            } else if let Some(marker) =
+                State::<Value>::marker(&raw).filter(|_| self.profile != Profile::Standard2004)
+            {
                 marker
             } else {
-                State::Present(decode_field(field.format, &raw)?)
+                State::Present(decode_field(self.profile, field.format, &raw)?)
             };
             values.push(Observation { field, state, raw });
         }
@@ -227,16 +243,16 @@ impl Record {
         self.schema
     }
 }
-fn decode_field(format: Format, input: &[u8]) -> Result<Value, Error> {
+fn decode_field(profile: Profile, format: Format, input: &[u8]) -> Result<Value, Error> {
     match format {
         Format::Decimal {
             bytes,
             decimals,
             dimension,
         } => {
-            let number = Decimal::decode(&input[..usize::from(bytes)], decimals)?;
+            let number = wire_decimal(profile, &input[..usize::from(bytes)], decimals)?;
             let unit = if let Some(dimension) = dimension {
-                let unit = Unit::try_from(input[usize::from(bytes)])?;
+                let unit = Unit::from_wire(profile, input[usize::from(bytes)])?;
                 if unit.dimension() != dimension {
                     return Err(Error::Field {
                         field: "unit dimension",
@@ -250,7 +266,7 @@ fn decode_field(format: Format, input: &[u8]) -> Result<Value, Error> {
             Ok(Value::Decimal { number, unit })
         }
         Format::Money { bytes, decimals } => {
-            Decimal::decode(&input[..usize::from(bytes)], decimals).map(Value::Money)
+            wire_decimal(profile, &input[..usize::from(bytes)], decimals).map(Value::Money)
         }
         Format::Calendar => Calendar::decode(input).map(Value::Calendar),
         Format::Status => Ok(Value::Status(Status(u16::from_le_bytes([
@@ -268,6 +284,20 @@ fn decode_field(format: Format, input: &[u8]) -> Result<Value, Error> {
             Ok(Value::Octet(day as u8))
         }
     }
+}
+
+/// Table 12 in the 2004 edition uses BCD digits throughout the numeric field.
+fn wire_decimal(profile: Profile, input: &[u8], decimals: u8) -> Result<Decimal, Error> {
+    if let Some(&last) = input
+        .last()
+        .filter(|last| profile == Profile::Standard2004 && **last & 0xf0 == 0xf0)
+    {
+        return Err(Error::Field {
+            field: "CJ/T188-2004 Table 12 BCD high digit",
+            value: u64::from(last),
+        });
+    }
+    Decimal::decode(input, decimals)
 }
 const fn quantity(
     key: &'static str,

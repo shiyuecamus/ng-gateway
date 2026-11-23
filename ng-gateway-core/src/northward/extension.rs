@@ -1,15 +1,22 @@
 //! Bounded plugin storage bridge. Only the host actor touches the database or timers.
 //! Accepted work keeps its count/byte permits through execution and reply handover.
 //! Deadline expiry answers the waiter but never abandons an already-started SQL future.
+mod capacity;
+
 use async_trait::async_trait;
+use capacity::{Admission, Capacity};
 use futures::channel::oneshot;
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::settings::ExtensionStoreSettings;
+use ng_gateway_models::{
+    domain::resource_quota::{ExtensionStoreQuotaSnapshot, ExtensionStoreRefusalReason as Reason},
+    settings::ExtensionStoreSettings,
+};
 use ng_gateway_repository::app_ext::{AppExtRepository, ExtensionStoreError};
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::extension::ExtensionStore,
 };
+use parking_lot::Mutex as PolicyLock;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,39 +28,44 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::{
-    sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, Mutex},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info_span, Instrument};
+use uuid::Uuid;
 
 #[cfg(test)]
 #[path = "extension_tests.rs"]
 mod tests;
 
-struct Admission {
-    count: Option<OwnedSemaphorePermit>,
-    bytes: Option<OwnedSemaphorePermit>,
-}
-impl Drop for Admission {
-    fn drop(&mut self) {
-        drop(self.bytes.take());
-        drop(self.count.take());
-    }
-}
 struct State {
-    limits: ExtensionStoreSettings,
-    pending: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
+    capacity: PolicyLock<Capacity>,
     closing: AtomicBool,
+    ready: AtomicBool,
     cancel: CancellationToken,
     #[cfg(test)]
     started: tokio::sync::Notify,
     #[cfg(test)]
     reply_publication_pause: Mutex<Option<Arc<ReplyPublicationPause>>>,
+}
+
+impl State {
+    fn accepting(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        {
+            let _policy = self.capacity.lock();
+            self.ready.store(false, Ordering::Release);
+            self.closing.store(true, Ordering::Release);
+        }
+        self.cancel.cancel();
+    }
 }
 
 /// Deterministically hold the producer after publication while its observer runs.
@@ -63,9 +75,16 @@ struct ReplyPublicationPause {
     published: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
+/// Retain every constructor input without starting a task or accepting requests.
+struct PreparedActor {
+    database: DatabaseConnection,
+    runtime: tokio::runtime::Handle,
+    receiver: mpsc::Receiver<Message>,
+}
 struct Completion {
+    prepared: Option<PreparedActor>,
     join: Option<JoinHandle<()>>,
-    failure: Option<String>,
+    failure: Option<Arc<NGError>>,
 }
 struct Owner {
     state: Arc<State>,
@@ -73,8 +92,7 @@ struct Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.state.closing.store(true, Ordering::Release);
-        self.state.cancel.cancel();
+        self.state.close();
     }
 }
 
@@ -91,30 +109,91 @@ impl HostExtensionStoreHub {
         limits: ExtensionStoreSettings,
     ) -> NGResult<Self> {
         limits.validate()?;
-        let (tx, rx) = mpsc::channel(limits.max_pending);
+        // Every sender must hold the logical count lease first, so only the
+        // configured live limit can be queued. Tokio allocates blocks on send.
+        // Keeping the physical ceiling permits a later increase on this actor.
+        let (tx, rx) = mpsc::channel(ExtensionStoreSettings::MAX_PERMITS);
         let state = Arc::new(State {
-            pending: Arc::new(Semaphore::new(limits.max_pending)),
-            bytes: Arc::new(Semaphore::new(limits.max_bytes)),
-            limits,
+            capacity: PolicyLock::new(Capacity::new(limits)),
             closing: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             cancel: CancellationToken::new(),
             #[cfg(test)]
             started: tokio::sync::Notify::new(),
             #[cfg(test)]
             reply_publication_pause: Mutex::new(None),
         });
-        let join = runtime
-            .spawn(run(db, Arc::clone(&state), rx).instrument(info_span!("extension-store-actor")));
         Ok(Self {
             tx,
             owner: Arc::new(Owner {
                 state,
                 completion: Mutex::new(Completion {
-                    join: Some(join),
+                    prepared: Some(PreparedActor {
+                        database: db,
+                        runtime,
+                        receiver: rx,
+                    }),
+                    join: None,
                     failure: None,
                 }),
             }),
         })
+    }
+
+    /// Sample the same live budget used by all currently installed app clients.
+    pub(crate) fn quota_snapshot(&self) -> ExtensionStoreQuotaSnapshot {
+        let state = &self.owner.state;
+        state
+            .capacity
+            .lock()
+            .snapshot(state.accepting() && !self.tx.is_closed())
+    }
+
+    /// Compare and publish on the original admission owner after durable settings commit.
+    pub(crate) fn publish_quota(
+        &self,
+        expected_owner: Uuid,
+        expected_revision: u64,
+        limits: ExtensionStoreSettings,
+    ) -> NGResult<u64> {
+        limits.validate()?;
+        let state = &self.owner.state;
+        let mut owner = state.capacity.lock();
+        if !state.accepting() || self.tx.is_closed() {
+            return Err(NGError::ServiceUnavailable);
+        }
+        owner.publish(expected_owner, expected_revision, limits)
+    }
+
+    /// Start only after the enclosing gateway owner is retained by the process.
+    pub(crate) async fn start(
+        &self,
+        context: &ng_gateway_models::lifecycle::StartupContext,
+    ) -> NGResult<()> {
+        let mut completion = self.owner.completion.lock().await;
+        let _policy = self.owner.state.capacity.lock();
+        context.check()?;
+        if self.owner.state.closing.load(Ordering::Acquire) {
+            return Err(NGError::InvalidStateError(
+                "extension actor is already closed".into(),
+            ));
+        }
+        let prepared = completion.prepared.take().ok_or_else(|| {
+            NGError::InvalidStateError("extension actor has already been activated".into())
+        })?;
+        // There is no suspension between spawning and retention of the real task.
+        completion.join = Some(
+            prepared.runtime.spawn(
+                run(
+                    prepared.database,
+                    Arc::clone(&self.owner.state),
+                    prepared.receiver,
+                )
+                .instrument(info_span!("extension-store-actor")),
+            ),
+        );
+        self.owner.state.ready.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn client(&self, app_id: i32) -> Arc<dyn ExtensionStore> {
@@ -128,19 +207,20 @@ impl HostExtensionStoreHub {
     /// Reject queued/new work, settle started work and then join. A cancelled waiter
     /// leaves the same handle in place; a failed join can never become a successful retry.
     pub(crate) async fn shutdown(&self) -> NGResult<()> {
-        self.owner.state.closing.store(true, Ordering::Release);
-        self.owner.state.cancel.cancel();
+        self.owner.state.close();
         let mut completion = self.owner.completion.lock().await;
-        if let Some(reason) = &completion.failure {
-            return Err(NGError::ShutdownError(reason.clone()));
+        if let Some(error) = &completion.failure {
+            return Err(NGError::StdError(Box::new(Arc::clone(error))));
         }
+        // A never-started actor has no database future or task to abandon.
+        completion.prepared = None;
         if let Some(join) = completion.join.as_mut() {
             let result = join.await;
             completion.join = None;
             if let Err(error) = result {
-                let reason = format!("extension store shutdown is unconfirmed: {error}");
-                completion.failure = Some(reason.clone());
-                return Err(NGError::ShutdownError(reason));
+                let error = Arc::new(NGError::JoinError(error));
+                completion.failure = Some(Arc::clone(&error));
+                return Err(NGError::StdError(Box::new(error)));
             }
         }
         Ok(())
@@ -158,8 +238,10 @@ struct HostExtensionStore {
 impl ExtensionStore for HostExtensionStore {
     async fn delete(&self, key: &str) -> NorthwardResult<bool> {
         match self
-            .request(ExtensionStoreReq::Delete {
-                key: self.key(key)?,
+            .request(|admission| {
+                Ok(ExtensionStoreReq::Delete {
+                    key: Self::key(admission, key)?,
+                })
             })
             .await?
         {
@@ -170,8 +252,10 @@ impl ExtensionStore for HostExtensionStore {
 
     async fn exists(&self, key: &str) -> NorthwardResult<bool> {
         match self
-            .request(ExtensionStoreReq::Exists {
-                key: self.key(key)?,
+            .request(|admission| {
+                Ok(ExtensionStoreReq::Exists {
+                    key: Self::key(admission, key)?,
+                })
             })
             .await?
         {
@@ -181,21 +265,21 @@ impl ExtensionStore for HostExtensionStore {
     }
 
     async fn keys(&self) -> NorthwardResult<Vec<String>> {
-        match self.request(ExtensionStoreReq::Keys).await? {
+        match self.request(|_| Ok(ExtensionStoreReq::Keys)).await? {
             ExtensionStoreResp::Keys(v) => Ok(v),
             _ => Err(protocol_violation("keys")),
         }
     }
 
     async fn clear(&self) -> NorthwardResult<u64> {
-        match self.request(ExtensionStoreReq::Clear).await? {
+        match self.request(|_| Ok(ExtensionStoreReq::Clear)).await? {
             ExtensionStoreResp::U64(v) => Ok(v),
             _ => Err(protocol_violation("clear")),
         }
     }
 
     async fn len(&self) -> NorthwardResult<usize> {
-        match self.request(ExtensionStoreReq::Len).await? {
+        match self.request(|_| Ok(ExtensionStoreReq::Len)).await? {
             ExtensionStoreResp::Usize(v) => Ok(v),
             _ => Err(protocol_violation("len")),
         }
@@ -203,8 +287,10 @@ impl ExtensionStore for HostExtensionStore {
 
     async fn get_raw(&self, key: &str) -> NorthwardResult<Option<serde_json::Value>> {
         match self
-            .request(ExtensionStoreReq::GetRaw {
-                key: self.key(key)?,
+            .request(|admission| {
+                Ok(ExtensionStoreReq::GetRaw {
+                    key: Self::key(admission, key)?,
+                })
             })
             .await?
         {
@@ -215,9 +301,11 @@ impl ExtensionStore for HostExtensionStore {
 
     async fn set_raw(&self, key: &str, value: serde_json::Value) -> NorthwardResult<()> {
         match self
-            .request(ExtensionStoreReq::SetRaw {
-                key: self.key(key)?,
-                value,
+            .request(|admission| {
+                Ok(ExtensionStoreReq::SetRaw {
+                    key: Self::key(admission, key)?,
+                    value,
+                })
             })
             .await?
         {
@@ -230,17 +318,35 @@ impl ExtensionStore for HostExtensionStore {
         &self,
         keys: &[&str],
     ) -> NorthwardResult<HashMap<String, serde_json::Value>> {
-        if keys.len() > self.state.limits.max_keys
-            || keys.iter().any(|key| key.is_empty())
-            || keys
-                .iter()
-                .try_fold(0usize, |sum, key| sum.checked_add(key.len()))
-                .is_none_or(|bytes| bytes > self.state.limits.max_request_bytes)
+        match self
+            .request(|admission| {
+                let limits = admission.limits;
+                if keys.len() > limits.max_keys {
+                    return Err(admission.refuse(
+                        Reason::KeyCount,
+                        Some(keys.len()),
+                        Some(limits.max_keys),
+                    ));
+                }
+                if keys.iter().any(|key| key.is_empty()) {
+                    return Err(empty_key());
+                }
+                let bytes = keys
+                    .iter()
+                    .try_fold(0_usize, |sum, key| sum.checked_add(key.len()));
+                if bytes.is_none_or(|bytes| bytes > limits.max_request_bytes) {
+                    return Err(admission.refuse(
+                        Reason::RequestBytes,
+                        bytes,
+                        Some(limits.max_request_bytes),
+                    ));
+                }
+                Ok(ExtensionStoreReq::GetManyRaw {
+                    keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                })
+            })
+            .await?
         {
-            return Err(capacity());
-        }
-        let keys: Vec<String> = keys.iter().map(|key| (*key).to_string()).collect();
-        match self.request(ExtensionStoreReq::GetManyRaw { keys }).await? {
             ExtensionStoreResp::Map(v) => Ok(v),
             _ => Err(protocol_violation("get_many_raw")),
         }
@@ -248,42 +354,58 @@ impl ExtensionStore for HostExtensionStore {
 }
 
 impl HostExtensionStore {
-    fn key(&self, key: &str) -> NorthwardResult<String> {
-        if key.is_empty() || key.len() > self.state.limits.max_request_bytes {
-            return Err(capacity());
+    fn key(admission: &Admission, key: &str) -> NorthwardResult<String> {
+        if key.is_empty() {
+            return Err(empty_key());
+        }
+        let limit = admission.limits.max_request_bytes;
+        if key.len() > limit {
+            return Err(admission.refuse(Reason::RequestBytes, Some(key.len()), Some(limit)));
         }
         Ok(key.to_owned())
     }
 
-    async fn request(&self, req: ExtensionStoreReq) -> NorthwardResult<ExtensionStoreResp> {
-        let deadline = Instant::now() + Duration::from_millis(self.state.limits.request_timeout_ms);
-        if self.state.closing.load(Ordering::Acquire) {
+    async fn request(
+        &self,
+        build: impl FnOnce(&Admission) -> NorthwardResult<ExtensionStoreReq>,
+    ) -> NorthwardResult<ExtensionStoreResp> {
+        // The actor can exit before the manager observes its join. Check the real
+        // mailbox before charging or validating work that can no longer be sent.
+        if self.tx.is_closed() {
             return Err(NorthwardError::NotConnected);
         }
-        let count = Arc::clone(&self.state.pending)
-            .try_acquire_owned()
-            .map_err(|_| capacity())?;
-        let reserve = self.state.limits.max_request_bytes + self.state.limits.max_result_bytes;
-        let bytes = Arc::clone(&self.state.bytes)
-            .try_acquire_many_owned(u32::try_from(reserve).map_err(|_| capacity())?)
-            .map_err(|_| capacity())?;
+        let admission = Admission::acquire(&self.state, Instant::now())?;
+        let limits = admission.limits;
+        let deadline = admission.deadline();
+        let req = build(&admission)?;
         if let ExtensionStoreReq::SetRaw { value, .. } = &req {
-            let mut remaining_nodes = self.state.limits.max_request_bytes;
-            validate_json(
-                value,
-                self.state.limits.max_json_depth,
-                &mut remaining_nodes,
-            )?;
+            let mut remaining_nodes = limits.max_request_bytes;
+            if !validate_json(value, limits.max_json_depth, &mut remaining_nodes) {
+                return Err(admission.refuse(Reason::JsonWork, None, None));
+            }
         }
         let mut buffer = BoundedBuffer {
             bytes: Vec::new(),
-            limit: self.state.limits.max_request_bytes,
+            limit: limits.max_request_bytes,
+            attempted: None,
         };
-        serde_json::to_writer(&mut buffer, &req).map_err(|_| capacity())?;
+        serde_json::to_writer(&mut buffer, &req).map_err(|error| {
+            if buffer.attempted.is_some() {
+                admission.refuse(
+                    Reason::RequestBytes,
+                    buffer.attempted,
+                    Some(limits.max_request_bytes),
+                )
+            } else {
+                NorthwardError::SerializationError {
+                    reason: error.to_string(),
+                }
+            }
+        })?;
         // Retain only compact encoded input, not the plugin's spare allocation capacity.
         drop(req);
         if Instant::now() >= deadline {
-            return Err(expired(self.state.limits.request_timeout_ms, false));
+            return Err(expired(limits.request_timeout_ms, false));
         }
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -292,19 +414,23 @@ impl HostExtensionStore {
                 deadline,
                 bytes: buffer.bytes,
                 reply: Some(reply),
-                admission: Arc::new(Admission {
-                    count: Some(count),
-                    bytes: Some(bytes),
-                }),
+                admission: Arc::new(admission),
             })
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => capacity(),
+                mpsc::error::TrySendError::Full(message) => message.admission.refuse(
+                    Reason::QueueFull,
+                    Some(1),
+                    Some(ExtensionStoreSettings::MAX_PERMITS),
+                ),
                 mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
             })?;
         let reply = receive.await.map_err(|_| NorthwardError::RuntimeError {
             reason: "Extension store owner exited without a response".into(),
         })?;
         let Reply { result, admission } = reply;
+        if result.is_ok() {
+            admission.confirm_handoff();
+        }
         drop(admission);
         result
     }
@@ -379,21 +505,23 @@ async fn run(db: DatabaseConnection, state: Arc<State>, mut receiver: mpsc::Rece
             if stopping {
                 message.finish(Err(NorthwardError::NotConnected));
             } else if message.deadline <= now {
-                message.finish(Err(expired(state.limits.request_timeout_ms, false)));
+                let timeout = message.admission.limits.request_timeout_ms;
+                message.finish(Err(expired(timeout, false)));
             } else if !message.abandoned() {
                 queue.push_back(message);
             }
         }
         if let Some(active) = &mut active {
             if active.message.deadline <= now {
-                active
-                    .message
-                    .answer_while_running(Err(expired(state.limits.request_timeout_ms, true)));
+                active.message.answer_while_running(Err(expired(
+                    active.message.admission.limits.request_timeout_ms,
+                    true,
+                )));
             }
         } else if let Some(mut message) = queue.pop_front() {
             let input = std::mem::take(&mut message.bytes);
             let db = db.clone();
-            let limits = state.limits.clone();
+            let admission = Arc::clone(&message.admission);
             let app_id = message.app_id;
             #[cfg(test)]
             let execution_state = Arc::clone(&state);
@@ -403,7 +531,7 @@ async fn run(db: DatabaseConnection, state: Arc<State>, mut receiver: mpsc::Rece
                     async move {
                         #[cfg(test)]
                         execution_state.started.notify_one();
-                        handle_msg(&db, app_id, input, &limits).await
+                        handle_msg(&db, app_id, input, &admission).await
                     }
                     .instrument(info_span!("extension-store-request", app_id)),
                 ),
@@ -429,7 +557,7 @@ async fn run(db: DatabaseConnection, state: Arc<State>, mut receiver: mpsc::Rece
                 if let Some(completed) = active.take() {
                     let result = if Instant::now() >= completed.message.deadline {
                         drop(result);
-                        Err(expired(state.limits.request_timeout_ms, true))
+                        Err(expired(completed.message.admission.limits.request_timeout_ms, true))
                     } else { result };
                     let Active { message, work } = completed;
                     // A ready future can still own its decoded input and SQL
@@ -494,6 +622,11 @@ fn capacity() -> NorthwardError {
         resource: "extension store request or response budget".into(),
     }
 }
+fn empty_key() -> NorthwardError {
+    NorthwardError::ConfigurationError {
+        message: "Extension store keys must not be empty".into(),
+    }
+}
 fn expired(timeout_ms: u64, started: bool) -> NorthwardError {
     NorthwardError::Timeout {
         timeout_ms,
@@ -510,9 +643,9 @@ fn database_error(error: impl std::fmt::Display) -> NorthwardError {
         reason: error.to_string(),
     }
 }
-fn read_error(error: ExtensionStoreError) -> NorthwardError {
+fn read_error(error: ExtensionStoreError, admission: &Admission) -> NorthwardError {
     match error {
-        ExtensionStoreError::Capacity => capacity(),
+        ExtensionStoreError::Capacity => admission.refuse(Reason::ResultBounds, None, None),
         ExtensionStoreError::Database(error) => database_error(error),
     }
 }
@@ -521,8 +654,9 @@ async fn handle_msg(
     db: &DatabaseConnection,
     app_id: i32,
     input: Vec<u8>,
-    limits: &ExtensionStoreSettings,
+    admission: &Admission,
 ) -> NorthwardResult<ExtensionStoreResp> {
+    let limits = admission.limits;
     let request: ExtensionStoreReq =
         serde_json::from_slice(&input).map_err(|_| protocol_violation("decode"))?;
     let result = match request {
@@ -539,7 +673,7 @@ async fn handle_msg(
         ExtensionStoreReq::Keys => ExtensionStoreResp::Keys(
             AppExtRepository::keys(db, app_id, limits.max_keys, limits.max_result_bytes)
                 .await
-                .map_err(read_error)?,
+                .map_err(|error| read_error(error, admission))?,
         ),
         ExtensionStoreReq::Clear => ExtensionStoreResp::U64(
             AppExtRepository::clear(db, app_id)
@@ -563,7 +697,7 @@ async fn handle_msg(
                 limits.max_result_bytes,
             )
             .await
-            .map_err(read_error)?
+            .map_err(|error| read_error(error, admission))?
             .remove(&key),
         ),
         ExtensionStoreReq::SetRaw { key, value } => {
@@ -583,22 +717,44 @@ async fn handle_msg(
                     limits.max_result_bytes,
                 )
                 .await
-                .map_err(read_error)?,
+                .map_err(|error| read_error(error, admission))?,
             )
         }
     };
-    let mut size = ResultSize(limits.max_result_bytes);
-    serde_json::to_writer(&mut size, &result).map_err(|_| capacity())?;
+    let mut size = ResultSize {
+        used: 0,
+        limit: limits.max_result_bytes,
+        attempted: None,
+    };
+    serde_json::to_writer(&mut size, &result).map_err(|error| {
+        if size.attempted.is_some() {
+            admission.refuse(
+                Reason::ResultBytes,
+                size.attempted,
+                Some(limits.max_result_bytes),
+            )
+        } else {
+            NorthwardError::SerializationError {
+                reason: error.to_string(),
+            }
+        }
+    })?;
     Ok(result)
 }
 
-struct ResultSize(usize);
+struct ResultSize {
+    used: usize,
+    limit: usize,
+    attempted: Option<usize>,
+}
 impl Write for ResultSize {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("extension result exceeds byte budget"))?;
+        let next = self.used.saturating_add(bytes.len());
+        if next > self.limit {
+            self.attempted = Some(next);
+            return Err(io::Error::other("extension result exceeds byte budget"));
+        }
+        self.used = next;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -609,10 +765,13 @@ impl Write for ResultSize {
 struct BoundedBuffer {
     bytes: Vec<u8>,
     limit: usize,
+    attempted: Option<usize>,
 }
 impl Write for BoundedBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+        let next = self.bytes.len().saturating_add(bytes.len());
+        if next > self.limit {
+            self.attempted = Some(next);
             return Err(io::Error::other("extension JSON exceeds byte budget"));
         }
         self.bytes.extend_from_slice(bytes);
@@ -622,27 +781,18 @@ impl Write for BoundedBuffer {
         Ok(())
     }
 }
-fn validate_json(
-    value: &serde_json::Value,
-    depth: usize,
-    remaining: &mut usize,
-) -> NorthwardResult<()> {
+fn validate_json(value: &serde_json::Value, depth: usize, remaining: &mut usize) -> bool {
     if depth == 0 || *remaining == 0 {
-        return Err(capacity());
+        return false;
     }
     *remaining -= 1;
     match value {
-        serde_json::Value::Array(values) => {
-            for value in values {
-                validate_json(value, depth - 1, remaining)?;
-            }
-        }
-        serde_json::Value::Object(values) => {
-            for value in values.values() {
-                validate_json(value, depth - 1, remaining)?;
-            }
-        }
-        _ => {}
+        serde_json::Value::Array(values) => values
+            .iter()
+            .all(|value| validate_json(value, depth - 1, remaining)),
+        serde_json::Value::Object(values) => values
+            .values()
+            .all(|value| validate_json(value, depth - 1, remaining)),
+        _ => true,
     }
-    Ok(())
 }

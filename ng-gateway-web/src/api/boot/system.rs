@@ -1,39 +1,50 @@
-use crate::rbac::{has_any_role, has_scope};
+use crate::extractors::ValidatedJson;
+use crate::ingress::{input_error, RequestArrival, RequestJson};
+use crate::rbac::{has_any_role, has_permission, has_scope};
+use crate::AppState;
 use actix_web::{
+    body::{BodyStream, BoxBody},
     http::{header, Method, StatusCode},
     web::{self, ServiceConfig},
-    HttpResponse,
+    HttpRequest, HttpResponse, Responder,
 };
-use actix_web_validator::Json;
-use bytes::Bytes;
 use ng_gateway_common::{
     log::control, permission::NGPermChecker, settings::control as settings_control, NGAppContext,
 };
 use ng_gateway_error::{rbac::RBACError, web::WebError, NGResult, WebResult};
 use ng_gateway_models::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{
+    domain::system_settings::{
         ApplySystemSettingsResult, CleanupLogFilesRequest, CleanupLogFilesResponse,
-        CollectorSettingsView, DownloadLogFilesRequest, GlobalLogLevelView, LogFileInfo,
-        LogFilesListResponse, LogLevel, LoggingCleanupSettingsView, LoggingControlSettingsView,
-        LoggingOutputSettingsView, NorthwardSettingsView, PatchCollectorSettingsRequest,
-        PatchLoggingCleanupSettingsRequest, PatchLoggingControlSettingsRequest,
-        PatchLoggingOutputSettingsRequest, PatchNorthwardSettingsRequest,
-        PatchSouthwardSettingsRequest, SetGlobalLogLevelRequest, SouthwardSettingsView,
-        SystemSettingsOverviewView, TtlRange,
+        CollectorSettingsView, DownloadLogFilesRequest, EventLimitsView, GlobalLogLevelView,
+        IngressLimitsView, LogFileInfo, LogFilesListResponse, LogLevel, LoggingCleanupSettingsView,
+        LoggingControlSettingsView, LoggingOutputSettingsView, NorthwardSettingsView,
+        PatchCollectorSettingsRequest, PatchLoggingCleanupSettingsRequest,
+        PatchLoggingControlSettingsRequest, PatchLoggingOutputSettingsRequest,
+        PatchNorthwardSettingsRequest, PatchSouthwardSettingsRequest, SetGlobalLogLevelRequest,
+        SouthwardSettingsView, SystemSettingsOverviewView, TtlRange,
     },
     rbac::PermRule,
     web::WebResponse,
     PermChecker,
 };
+use ng_gateway_models::{settings::Settings, web::input::RequestInput};
 use ng_gateway_utils::{log_files, zip_stream};
-use once_cell::sync::Lazy;
-use std::{collections::HashSet, io, path::PathBuf};
-use tokio::sync::{mpsc, Mutex};
-use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+use std::{
+    alloc::Layout,
+    ffi::OsStr,
+    fmt,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+};
+use tokio::sync::Mutex;
+
 use tracing::instrument;
 
 pub(super) const ROUTER_PREFIX: &str = "/system";
+
+pub(crate) mod resource_quotas;
 
 /// Serialize system settings PATCH operations without blocking unrelated requests.
 ///
@@ -44,7 +55,60 @@ pub(super) const ROUTER_PREFIX: &str = "/system";
 ///
 /// This mutex keeps the "only one PATCH at a time" guarantee while allowing other APIs to keep
 /// serving (they only need a read lock on the global context).
-static SYSTEM_SETTINGS_PATCH_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static SYSTEM_SETTINGS_PATCH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Snapshot the original settings and run real synchronous persistence under its native owner.
+async fn persist_patch<T: Send + 'static>(
+    arrival: &RequestArrival,
+    context: &RequestInput<()>,
+    request: T,
+    apply: fn(&Settings, T) -> NGResult<ApplySystemSettingsResult>,
+) -> WebResult<(Settings, ApplySystemSettingsResult)> {
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings().clone();
+    drop(ctx);
+    let native_settings = settings.clone();
+    let result = arrival
+        .blocking(context.context(), request, move |request| {
+            apply(&native_settings, request)
+                .map_err(|error| WebError::InternalError(error.to_string()))
+        })
+        .await?;
+    Ok((settings, result))
+}
+
+pub(super) fn quota_mount_path(router_prefix: &str) -> String {
+    format!("{router_prefix}{ROUTER_PREFIX}{}", resource_quotas::PATH)
+}
+
+pub(super) fn configure_quota_routes(cfg: &mut ServiceConfig) {
+    cfg.route("", web::get().to(resource_quotas::snapshot));
+    resource_quotas::configure_policy_routes(cfg);
+    cfg.route(
+        resource_quotas::alarms::ALARMS,
+        web::get().to(resource_quotas::alarms::latest),
+    );
+    cfg.route(
+        resource_quotas::alarms::RULES,
+        web::get().to(resource_quotas::alarms::rules),
+    );
+    cfg.route(
+        resource_quotas::alarms::RULES,
+        web::put().to(resource_quotas::alarms::edit_rule),
+    );
+    cfg.route(
+        resource_quotas::alarms::ACK,
+        web::post().to(resource_quotas::alarms::acknowledge),
+    );
+    cfg.route(
+        resource_quotas::alarms::EVENTS,
+        web::get().to(resource_quotas::alarms::events),
+    );
+    cfg.route(
+        resource_quotas::alarms::RULE_EVENTS,
+        web::get().to(resource_quotas::alarms::rule_events),
+    );
+}
 
 pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.service(
@@ -99,7 +163,43 @@ pub(crate) async fn init_rbac_rules(
     router_prefix: &str,
     perm_checker: &NGPermChecker,
 ) -> NGResult<(), RBACError> {
-    let rules: [(Method, String, Box<dyn PermRule>); 20] = [
+    let quota_prefix = quota_mount_path(router_prefix);
+    let rules: [(Method, String, Box<dyn PermRule>); 27] = [
+        (
+            Method::GET,
+            format!("{quota_prefix}{}", resource_quotas::alarms::ALARMS),
+            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("resource-quota:read")?),
+        ),
+        (
+            Method::GET,
+            format!("{quota_prefix}{}", resource_quotas::alarms::RULES),
+            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("resource-quota:read")?),
+        ),
+        (
+            Method::PUT,
+            format!("{quota_prefix}{}", resource_quotas::alarms::RULES),
+            Box::new(has_permission(resource_quotas::alarms::manage_permission())),
+        ),
+        (
+            Method::POST,
+            format!("{quota_prefix}{}", resource_quotas::alarms::ACK),
+            Box::new(has_permission(resource_quotas::alarms::manage_permission())),
+        ),
+        (
+            Method::GET,
+            format!("{quota_prefix}{}", resource_quotas::alarms::EVENTS),
+            Box::new(has_permission(resource_quotas::audit_permission())),
+        ),
+        (
+            Method::GET,
+            format!("{quota_prefix}{}", resource_quotas::alarms::RULE_EVENTS),
+            Box::new(has_permission(resource_quotas::audit_permission())),
+        ),
+        (
+            Method::GET,
+            quota_prefix.clone(),
+            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("resource-quota:read")?),
+        ),
         (
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/settings/collector"),
@@ -202,6 +302,7 @@ pub(crate) async fn init_rbac_rules(
         ),
     ];
 
+    resource_quotas::register_policy_permissions(&quota_prefix, perm_checker).await?;
     for (method, path, rule) in rules {
         perm_checker.register(method, path, rule).await?;
     }
@@ -210,13 +311,21 @@ pub(crate) async fn init_rbac_rules(
 }
 
 #[instrument(name = "get-system-settings-overview", skip_all)]
-pub async fn get_system_settings_overview() -> WebResult<WebResponse<SystemSettingsOverviewView>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
+pub async fn get_system_settings_overview(
+    state: web::Data<Arc<AppState>>,
+) -> WebResult<WebResponse<SystemSettingsOverviewView>> {
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings();
 
     let collector = settings_control::build_collector_view(settings)?;
-    let northward = settings_control::build_northward_view(settings)?;
-    let southward = settings_control::build_southward_view(settings)?;
+    let events = EventLimitsView::try_from(&state.gateway.northward_events_quota())?;
+    let northward = settings_control::build_northward_view(
+        settings,
+        events,
+        state.gateway.northward_event_queue_quota().limit.0,
+    )?;
+    let retained = IngressLimitsView::try_from(&state.gateway.southward_retained_state_quota())?;
+    let southward = settings_control::build_southward_view(settings, retained)?;
     let logging_output = settings_control::build_logging_output_view(settings)?;
     let logging_cleanup = settings_control::build_logging_cleanup_view(settings)?;
 
@@ -258,111 +367,102 @@ async fn not_implemented() -> WebResult<WebResponse<()>> {
 
 #[instrument(name = "get-collector-settings", skip_all)]
 pub async fn get_collector_settings() -> WebResult<WebResponse<CollectorSettingsView>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings();
     let view = settings_control::build_collector_view(settings)?;
     Ok(WebResponse::ok(view))
 }
 
 #[instrument(name = "patch-collector-settings", skip_all)]
 pub async fn patch_collector_settings(
-    req: Json<PatchCollectorSettingsRequest>,
-) -> WebResult<WebResponse<ApplySystemSettingsResult>> {
-    let req = req.into_inner();
-
-    // Serialize apply + persist without blocking unrelated requests.
-    let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
-
-    let (gateway, max_concurrency, mut result) = {
-        let ctx = NGAppContext::instance().await;
-        let gateway = ctx.gateway()?;
-        let settings = ctx.settings()?;
-        let result = settings_control::apply_collector_settings(settings, req)
-            .map_err(|e| WebError::InternalError(e.to_string()))?;
-        let max_concurrency = settings.general.collector.max_concurrent_collections();
-        (gateway, max_concurrency, result)
-    };
-
-    // Apply runtime effects outside the global write lock to avoid lock inversion/deadlocks.
-    if !result.changed_keys.is_empty() {
-        if let Err(e) = gateway
-            .apply_collector_runtime_tuning(&result.changed_keys, max_concurrency)
-            .await
-        {
-            result.runtime_warning = Some(format!(
-                "Settings applied/persisted, but runtime effect hook failed (some changes may require a component restart to take effect): {e}"
-            ));
+    req: ValidatedJson<PatchCollectorSettingsRequest>,
+    arrival: RequestArrival,
+    state: web::Data<Arc<AppState>>,
+) -> RequestInput<WebResult<WebResponse<ApplySystemSettingsResult>>> {
+    let native = arrival.clone();
+    arrival.run_input(req.into_inner(), move |req, context| async move {
+        let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
+        let (settings, mut result) = persist_patch(&native, &context, req, settings_control::apply_collector_settings).await?;
+        if !result.changed_keys.is_empty() {
+            if let Err(error) = state.gateway.apply_collector_runtime_tuning(&result.changed_keys, settings.general.collector.max_concurrent_collections()).await {
+                result.runtime_warning = Some(format!("Settings applied/persisted, but runtime effect hook failed (some changes may require a component restart to take effect): {error}"));
+            }
         }
-    }
-
-    Ok(WebResponse::ok(result))
+        Ok(WebResponse::ok(result))
+    }).await
 }
 
 #[instrument(name = "get-northward-settings", skip_all)]
-pub async fn get_northward_settings() -> WebResult<WebResponse<NorthwardSettingsView>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
-    let view = settings_control::build_northward_view(settings)?;
+pub async fn get_northward_settings(
+    state: web::Data<Arc<AppState>>,
+) -> WebResult<WebResponse<NorthwardSettingsView>> {
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings();
+    let events = EventLimitsView::try_from(&state.gateway.northward_events_quota())?;
+    let view = settings_control::build_northward_view(
+        settings,
+        events,
+        state.gateway.northward_event_queue_quota().limit.0,
+    )?;
     Ok(WebResponse::ok(view))
 }
 
 #[instrument(name = "get-southward-settings", skip_all)]
-pub async fn get_southward_settings() -> WebResult<WebResponse<SouthwardSettingsView>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
-    let view = settings_control::build_southward_view(settings)?;
+pub async fn get_southward_settings(
+    state: web::Data<Arc<AppState>>,
+) -> WebResult<WebResponse<SouthwardSettingsView>> {
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings();
+    let retained = IngressLimitsView::try_from(&state.gateway.southward_retained_state_quota())?;
+    let view = settings_control::build_southward_view(settings, retained)?;
     Ok(WebResponse::ok(view))
 }
 
 #[instrument(name = "patch-northward-settings", skip_all)]
 pub async fn patch_northward_settings(
-    req: Json<PatchNorthwardSettingsRequest>,
-) -> WebResult<WebResponse<ApplySystemSettingsResult>> {
-    let req = req.into_inner();
-    let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
-    let (gateway, queue_capacity, mut result) = {
-        let ctx = NGAppContext::instance().await;
-        let gateway = ctx.gateway()?;
-        let settings = ctx.settings()?;
-        let result = settings_control::apply_northward_settings(settings, req)
-            .map_err(|e| WebError::InternalError(e.to_string()))?;
-        let queue_capacity = settings.general.northward.queue_capacity();
-        (gateway, queue_capacity, result)
-    };
-
-    // Apply runtime effects outside the global write lock.
-    if !result.changed_keys.is_empty() {
-        if let Err(e) = gateway
-            .apply_northward_runtime_tuning(&result.changed_keys, queue_capacity)
-            .await
-        {
-            result.runtime_warning = Some(format!(
-                "Settings applied/persisted, but runtime effect hook failed (some changes may require a component restart to take effect): {e}"
-            ));
-        }
-    }
-
-    Ok(WebResponse::ok(result))
+    req: ValidatedJson<PatchNorthwardSettingsRequest>,
+    arrival: RequestArrival,
+) -> RequestInput<WebResult<WebResponse<ApplySystemSettingsResult>>> {
+    let native = arrival.clone();
+    arrival
+        .run_input(req.into_inner(), move |req, context| async move {
+            let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
+            let (_settings, result) = persist_patch(
+                &native,
+                &context,
+                req,
+                settings_control::apply_northward_settings,
+            )
+            .await?;
+            Ok(WebResponse::ok(result))
+        })
+        .await
 }
 
 #[instrument(name = "patch-southward-settings", skip_all)]
 pub async fn patch_southward_settings(
-    req: Json<PatchSouthwardSettingsRequest>,
-) -> WebResult<WebResponse<ApplySystemSettingsResult>> {
-    let req = req.into_inner();
-    let result = {
-        let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
-        let ctx = NGAppContext::instance().await;
-        let settings = ctx.settings()?;
-        settings_control::apply_southward_settings(settings, req)
-            .map_err(|e| WebError::InternalError(e.to_string()))?
-    };
-    Ok(WebResponse::ok(result))
+    req: ValidatedJson<PatchSouthwardSettingsRequest>,
+    arrival: RequestArrival,
+) -> RequestInput<WebResult<WebResponse<ApplySystemSettingsResult>>> {
+    let native = arrival.clone();
+    arrival
+        .run_input(req.into_inner(), move |req, context| async move {
+            let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
+            let (_settings, result) = persist_patch(
+                &native,
+                &context,
+                req,
+                settings_control::apply_southward_settings,
+            )
+            .await?;
+            Ok(WebResponse::ok(result))
+        })
+        .await
 }
 
 #[instrument(name = "get-logging-runtime-settings", skip_all)]
 pub async fn get_logging_runtime() -> WebResult<WebResponse<GlobalLogLevelView>> {
-    let ctx = NGAppContext::instance().await;
+    let ctx = NGAppContext::instance().await?;
     let baseline = LogLevel::from(ctx.log_level());
 
     let rt = control::global().ok_or(WebError::InternalError(
@@ -384,18 +484,23 @@ pub async fn get_logging_runtime() -> WebResult<WebResponse<GlobalLogLevelView>>
 
 #[instrument(name = "patch-logging-runtime-settings", skip_all)]
 pub async fn patch_logging_runtime(
-    req: web::Json<SetGlobalLogLevelRequest>,
-) -> WebResult<WebResponse<GlobalLogLevelView>> {
-    let level = req.into_inner().level;
-    let ctx = NGAppContext::instance().await;
-    ctx.change_log_level(level.into());
-    get_logging_runtime().await
+    req: RequestJson<SetGlobalLogLevelRequest>,
+    arrival: RequestArrival,
+) -> RequestInput<WebResult<WebResponse<GlobalLogLevelView>>> {
+    arrival
+        .run_input(req.into_inner(), move |req, _context| async move {
+            let ctx = NGAppContext::instance().await?;
+            ctx.change_log_level(req.level.into());
+            drop(ctx);
+            get_logging_runtime().await
+        })
+        .await
 }
 
 #[instrument(name = "get-logging-control-settings", skip_all)]
 pub async fn get_logging_control_settings() -> WebResult<WebResponse<LoggingControlSettingsView>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings();
     let rt = control::global().ok_or(WebError::InternalError(
         "Log control runtime is not initialized".to_string(),
     ))?;
@@ -407,198 +512,698 @@ pub async fn get_logging_control_settings() -> WebResult<WebResponse<LoggingCont
 
 #[instrument(name = "patch-logging-control-settings", skip_all)]
 pub async fn patch_logging_control_settings(
-    req: Json<PatchLoggingControlSettingsRequest>,
-) -> WebResult<WebResponse<ApplySystemSettingsResult>> {
-    let req = req.into_inner();
-    let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
-    let result = settings_control::apply_logging_control_settings(settings, req)
-        .map_err(|e| WebError::InternalError(e.to_string()))?;
-    Ok(WebResponse::ok(result))
+    req: ValidatedJson<PatchLoggingControlSettingsRequest>,
+    arrival: RequestArrival,
+) -> RequestInput<WebResult<WebResponse<ApplySystemSettingsResult>>> {
+    let native = arrival.clone();
+    arrival
+        .run_input(req.into_inner(), move |req, context| async move {
+            let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
+            let (_settings, result) = persist_patch(
+                &native,
+                &context,
+                req,
+                settings_control::apply_logging_control_settings,
+            )
+            .await?;
+            Ok(WebResponse::ok(result))
+        })
+        .await
 }
 
 #[instrument(name = "get-logging-output-settings", skip_all)]
 pub async fn get_logging_output_settings() -> WebResult<WebResponse<LoggingOutputSettingsView>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings();
     let view = settings_control::build_logging_output_view(settings)?;
     Ok(WebResponse::ok(view))
 }
 
 #[instrument(name = "patch-logging-output-settings", skip_all)]
 pub async fn patch_logging_output_settings(
-    req: Json<PatchLoggingOutputSettingsRequest>,
-) -> WebResult<WebResponse<ApplySystemSettingsResult>> {
-    let req = req.into_inner();
-
-    let (output, mut result) = {
-        let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
-        let ctx = NGAppContext::instance().await;
-        let settings = ctx.settings()?;
-        let result = settings_control::apply_logging_output_settings(settings, req)
-            .map_err(|e| WebError::InternalError(e.to_string()))?;
-        let output = settings.logging.output.get();
-        (output, result)
-    };
-
-    // Reload logging output layer outside the global write lock.
-    let ctx = NGAppContext::instance().await;
-    if let Err(e) = ctx.logger().reload_output(&output) {
-        result.runtime_warning = Some(format!("Runtime applied, but failed to reload logger: {e}"));
-    }
-
-    Ok(WebResponse::ok(result))
+    req: ValidatedJson<PatchLoggingOutputSettingsRequest>,
+    arrival: RequestArrival,
+) -> RequestInput<WebResult<WebResponse<ApplySystemSettingsResult>>> {
+    let native = arrival.clone();
+    arrival
+        .run_input(req.into_inner(), move |req, context| async move {
+            let (output, mut result) = {
+                let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
+                let (settings, result) = persist_patch(
+                    &native,
+                    &context,
+                    req,
+                    settings_control::apply_logging_output_settings,
+                )
+                .await?;
+                (settings.logging.output.get(), result)
+            };
+            let ctx = NGAppContext::instance().await?;
+            if let Err(error) = native
+                .blocking(context, (ctx, output), move |(ctx, output)| {
+                    ctx.logger()
+                        .reload_output(&output)
+                        .map_err(|error| WebError::InternalError(error.to_string()))
+                })
+                .await
+            {
+                result.runtime_warning = Some(format!(
+                    "Runtime applied, but failed to reload logger: {error}"
+                ));
+            }
+            Ok(WebResponse::ok(result))
+        })
+        .await
 }
 
 #[instrument(name = "get-logging-cleanup-settings", skip_all)]
 pub async fn get_logging_cleanup_settings() -> WebResult<WebResponse<LoggingCleanupSettingsView>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
+    let ctx = NGAppContext::instance().await?;
+    let settings = ctx.settings();
     let view = settings_control::build_logging_cleanup_view(settings)?;
     Ok(WebResponse::ok(view))
 }
 
 #[instrument(name = "patch-logging-cleanup-settings", skip_all)]
 pub async fn patch_logging_cleanup_settings(
-    req: Json<PatchLoggingCleanupSettingsRequest>,
-) -> WebResult<WebResponse<ApplySystemSettingsResult>> {
-    let req = req.into_inner();
-
-    let result = {
-        let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
-        let ctx = NGAppContext::instance().await;
-        let settings = ctx.settings()?;
-        settings_control::apply_logging_cleanup_settings(settings, req)
-            .map_err(|e| WebError::InternalError(e.to_string()))?
-    };
-    Ok(WebResponse::ok(result))
+    req: ValidatedJson<PatchLoggingCleanupSettingsRequest>,
+    arrival: RequestArrival,
+) -> RequestInput<WebResult<WebResponse<ApplySystemSettingsResult>>> {
+    let native = arrival.clone();
+    arrival
+        .run_input(req.into_inner(), move |req, context| async move {
+            let _patch_guard = SYSTEM_SETTINGS_PATCH_LOCK.lock().await;
+            let (_settings, result) = persist_patch(
+                &native,
+                &context,
+                req,
+                settings_control::apply_logging_cleanup_settings,
+            )
+            .await?;
+            Ok(WebResponse::ok(result))
+        })
+        .await
 }
 
 #[instrument(name = "list-log-files", skip_all)]
-pub async fn list_log_files() -> WebResult<WebResponse<LogFilesListResponse>> {
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
-    let output = settings.logging.output.get();
-    let log_dir = PathBuf::from(output.file.dir);
-
-    let scan = log_files::scan_log_dir(&log_dir)
-        .map_err(|e| WebError::InternalError(format!("Failed to scan log directory: {e}")))?;
-
-    let mut files: Vec<LogFileInfo> = scan
-        .files
-        .into_iter()
-        .map(|f| LogFileInfo {
-            name: f.name,
-            size: f.size,
-            modified_at: f.modified_at_ms,
+pub async fn list_log_files(
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<LogFilesListResponse>>>> {
+    let input = arrival.fixed(())?;
+    let native = arrival.clone();
+    Ok(arrival
+        .run_input(input, move |(), context| async move {
+            let ctx = NGAppContext::instance().await?;
+            let log_dir = PathBuf::from(ctx.settings().logging.output.get().file.dir);
+            drop(ctx);
+            let accounting = context.context();
+            native
+                .blocking(context, log_dir, move |log_dir| {
+                    LogPreparation {
+                        context: &accounting,
+                    }
+                    .list(&log_dir)
+                })
+                .await
         })
-        .collect();
-
-    files.sort_by(|a, b| {
-        b.modified_at
-            .cmp(&a.modified_at)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    Ok(WebResponse::ok(LogFilesListResponse { files }))
+        .await)
 }
 
 #[instrument(name = "download-log-files", skip_all)]
 pub async fn download_log_files(
-    req: web::Json<DownloadLogFilesRequest>,
-) -> WebResult<HttpResponse> {
-    let requested = req.into_inner().files;
-    if requested.is_empty() {
-        return Err(WebError::BadRequest("files cannot be empty".to_string()));
+    req: RequestJson<DownloadLogFilesRequest>,
+    arrival: RequestArrival,
+    configured: Option<web::Data<Settings>>,
+) -> RequestInput<WebResult<ZipDownload>> {
+    let native = arrival.clone();
+    arrival
+        .run_input(req.into_inner(), move |req, context| async move {
+            // A service may bind its actual isolated settings; the normal host
+            // preserves the current process-selected (including hot log path) source.
+            // Request headers and payloads cannot choose this trusted binding.
+            let log_dir = match configured {
+                Some(settings) => PathBuf::from(settings.logging.output.get().file.dir),
+                None => {
+                    let ctx = NGAppContext::instance().await?;
+                    PathBuf::from(ctx.settings().logging.output.get().file.dir)
+                }
+            };
+            let accounting = context.context();
+            let (entries, filename) = native
+                .blocking(
+                    context.context(),
+                    (req.files, log_dir),
+                    move |(files, directory)| {
+                        LogPreparation {
+                            context: &accounting,
+                        }
+                        .prepare(files, directory)
+                    },
+                )
+                .await?;
+            let original = context.origin().allocation_budget().clone();
+            let output = context
+                .origin()
+                .output_owner()
+                .map_err(|_| WebError::TooManyRequests)?;
+            let (tx, receiver) = zip_stream::channel(output.clone(), native.runtime().clone())
+                .map_err(|_| WebError::TooManyRequests)?;
+            let input = context.map(|()| (entries, tx, output.clone()));
+            let (work, completed) =
+                ng_gateway_runtime::admission::blocking::BlockingWork::new(&original, move || {
+                    move || {
+                        Ok(input.map(|(entries, tx, owner)| {
+                            match zip_stream::stream_zip_stored(entries, &tx, owner) {
+                                Ok(()) => Ok(()),
+                                Err(error) => tx.blocking_send(Err(error)),
+                            }
+                        }))
+                    }
+                })
+                .map_err(|_| WebError::TooManyRequests)?;
+            output
+                .spawn_blocking(work)
+                .map_err(|_| WebError::TooManyRequests)?
+                .await
+                .map_err(|_| WebError::ServiceUnavailable)?;
+            Ok(ZipDownload {
+                filename,
+                receiver,
+                completed,
+            })
+        })
+        .await
+}
+
+#[cfg(test)]
+#[path = "system/log_download_tests.rs"]
+mod log_download_tests;
+
+/// The receiving storage belongs to the original accepted input through its consumers.
+struct LogPreparation<'a> {
+    context: &'a RequestInput<()>,
+}
+
+struct RequestedLog {
+    index: usize,
+    name: String,
+    path: Option<PathBuf>,
+}
+
+impl LogPreparation<'_> {
+    /// Move actual retained names into the existing input receipt without releasing their charge.
+    fn retain_names(
+        &self,
+        credit: &mut ng_gateway_runtime::admission::ByteLease,
+        bytes: usize,
+    ) -> WebResult<()> {
+        let mut names = credit.split(bytes).ok_or(WebError::ServiceUnavailable)?;
+        self.context
+            .storage_credit()
+            .merge(&mut names)
+            .map_err(input_error)
     }
 
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
-    let output = settings.logging.output.get();
-    let log_dir = PathBuf::from(output.file.dir);
-
-    let allowed_map = log_files::build_allowed_map(&log_dir)
-        .map_err(|e| WebError::InternalError(format!("Failed to scan log directory: {e}")))?;
-    if allowed_map.is_empty() {
-        return Err(WebError::NotFound("No log files found".to_string()));
+    /// Reuse admitted catalog storage and preserve discovery order for equal public sort keys.
+    fn list(&self, directory: &Path) -> WebResult<WebResponse<LogFilesListResponse>> {
+        let mut scan =
+            log_files::LogDirScan::read(directory, self.context.origin().allocation_budget())
+                .map_err(|error| self.scan_error(error))?;
+        scan.files.sort_unstable_by(|a, b| {
+            b.modified_at_ms
+                .cmp(&a.modified_at_ms)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.discovery_index.cmp(&b.discovery_index))
+        });
+        let bytes = scan.files.iter().map(|file| file.name.capacity()).sum();
+        self.retain_names(&mut scan.names, bytes)?;
+        let mut files = self
+            .array::<LogFileInfo>(scan.files.len())
+            .map_err(input_error)?;
+        for file in scan.files {
+            files.push(LogFileInfo {
+                name: file.name,
+                size: file.size,
+                modified_at: file.modified_at_ms,
+            });
+        }
+        Ok(WebResponse::ok(LogFilesListResponse { files }))
     }
 
-    // Security: validate requested names are safe and exist in log dir scan.
-    let mut unique: Vec<String> = Vec::with_capacity(requested.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(requested.len());
-    for name in requested.into_iter() {
-        let name = name.trim().to_string();
-        log_files::validate_safe_file_name(&name)
-            .map_err(|e| WebError::BadRequest(e.to_string()))?;
-        if seen.insert(name.clone()) {
-            unique.push(name);
+    /// Preserve the original limit/cancellation failure rather than allocating a new error string.
+    fn scan_error(&self, error: io::Error) -> WebError {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::OutOfMemory
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+        ) {
+            return input_error(error);
+        }
+        match self.message(format_args!("Failed to scan log directory: {error}")) {
+            Ok(message) => WebError::InternalError(message),
+            Err(error) => error,
         }
     }
 
-    // Resolve to absolute paths (under logs dir) using allowed set only.
-    let mut entries: Vec<(String, PathBuf)> = Vec::with_capacity(unique.len());
-    for name in unique.iter() {
-        let Some(path) = allowed_map.get(name) else {
-            return Err(WebError::NotFound(format!("Log file not found: {name}")));
+    /// Admit receiving DTO arrays before moves while actual cleanup owns its native result.
+    fn cleanup(
+        &self,
+        settings: &Settings,
+        dry_run: bool,
+    ) -> WebResult<WebResponse<CleanupLogFilesResponse>> {
+        let original = self.context.origin().allocation_budget();
+        let (mut report, (mut deleted, mut protected_active)) =
+            ng_gateway_common::log::cleanup::cleanup_logs_once(
+                settings,
+                dry_run,
+                original,
+                |deleted_count, protected_count| {
+                    Ok((
+                        self.array::<LogFileInfo>(deleted_count)?,
+                        self.array::<String>(protected_count)?,
+                    ))
+                },
+            )
+            .map_err(|error| match error {
+                ng_gateway_error::NGError::IoError(error) => self.scan_error(error),
+                error => match self.message(format_args!("{error}")) {
+                    Ok(message) => WebError::InternalError(message),
+                    Err(error) => error,
+                },
+            })?;
+        let bytes = report
+            .deleted
+            .iter()
+            .map(|file| file.name.capacity())
+            .sum::<usize>()
+            + report
+                .protected_active
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
+        self.retain_names(&mut report.names, bytes)?;
+        for file in report.deleted {
+            deleted.push(LogFileInfo {
+                name: file.name,
+                size: file.size,
+                modified_at: file.modified_at_ms,
+            });
+        }
+        for name in report.protected_active {
+            protected_active.push(name);
+        }
+        Ok(WebResponse::ok(CleanupLogFilesResponse {
+            deleted,
+            freed_bytes: report.freed_bytes,
+            protected_active,
+        }))
+    }
+
+    fn array<T>(&self, count: usize) -> io::Result<Vec<T>> {
+        let layout = Layout::array::<T>(count).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        self.context.reserve(layout.size())?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        if std::mem::size_of::<T>() != 0 && values.capacity() != count {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        Ok(values)
+    }
+
+    fn path(&self, directory: &Path, name: &OsStr) -> io::Result<PathBuf> {
+        let capacity = directory
+            .as_os_str()
+            .as_encoded_bytes()
+            .len()
+            .checked_add(1)
+            .and_then(|count| count.checked_add(name.as_encoded_bytes().len()))
+            .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+        self.context.reserve(capacity)?;
+        let mut path = PathBuf::new();
+        path.try_reserve_exact(capacity)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        if path.capacity() != capacity {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        path.push(directory);
+        path.push(name);
+        Ok(path)
+    }
+
+    fn message(&self, arguments: fmt::Arguments<'_>) -> WebResult<String> {
+        let owner = self.context.origin().output_owner().map_err(input_error)?;
+        let mut bytes =
+            ng_gateway_runtime::admission::output::Buffer::new(owner).map_err(input_error)?;
+        bytes.write_fmt(arguments).map_err(input_error)?;
+        let value =
+            std::str::from_utf8(bytes.as_ref()).map_err(|_| WebError::ServiceUnavailable)?;
+        self.context.reserve(value.len()).map_err(input_error)?;
+        let mut message = String::new();
+        message
+            .try_reserve_exact(value.len())
+            .map_err(|_| WebError::TooManyRequests)?;
+        if message.capacity() != value.len() {
+            return Err(WebError::TooManyRequests);
+        }
+        message.push_str(value);
+        Ok(message)
+    }
+
+    fn prepare(
+        &self,
+        requested: Vec<String>,
+        log_dir: PathBuf,
+    ) -> WebResult<(Vec<(String, PathBuf)>, String)> {
+        if requested.is_empty() {
+            return Err(WebError::BadRequest(
+                self.message(format_args!("files cannot be empty"))?,
+            ));
+        }
+        let mut names = self
+            .array::<RequestedLog>(requested.len())
+            .map_err(input_error)?;
+        for (index, mut name) in requested.into_iter().enumerate() {
+            let start = name.len() - name.trim_start().len();
+            let length = name.trim().len();
+            name.truncate(start + length);
+            drop(name.drain(..start));
+            names.push(RequestedLog {
+                index,
+                name,
+                path: None,
+            });
+        }
+        names.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.index.cmp(&b.index)));
+        names.dedup_by(|a, b| a.name == b.name);
+        let allowed = log_files::visit_allowed_logs(&log_dir, |display, native| {
+            if let Ok(index) = names.binary_search_by(|entry| entry.name.as_str().cmp(display)) {
+                names[index].path = Some(self.path(&log_dir, native)?);
+            }
+            Ok(())
+        });
+        let allowed = match allowed {
+            Ok(count) => count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::OutOfMemory
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Err(input_error(error))
+            }
+            Err(error) => {
+                return Err(WebError::InternalError(
+                    self.message(format_args!("Failed to scan log directory: {error}"))?,
+                ))
+            }
         };
-        entries.push((name.clone(), path.clone()));
-    }
-
-    // Generate filename with timestamp
-    let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
-    let zip_filename = format!("ng-gateway-logs_{timestamp}.zip");
-
-    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(32);
-    tokio::task::spawn_blocking(move || {
-        match zip_stream::stream_zip_stored(entries, tx.clone()) {
-            Ok(()) => {
-                tracing::debug!("Log ZIP streaming finished successfully");
-            }
-            Err(e) => {
-                tracing::error!(error=%e, "Log ZIP streaming failed");
-                let _ = tx.blocking_send(Err(e));
+        if allowed == 0 {
+            return Err(WebError::NotFound(
+                self.message(format_args!("No log files found"))?,
+            ));
+        }
+        names.sort_unstable_by_key(|entry| entry.index);
+        for entry in &names {
+            if !log_files::is_safe_file_name(&entry.name) {
+                let message = if entry.name.is_empty() {
+                    self.message(format_args!("empty file name"))?
+                } else {
+                    self.message(format_args!("invalid file name: {}", entry.name))?
+                };
+                return Err(WebError::BadRequest(message));
             }
         }
-        drop(tx);
-    });
+        let mut entries = self
+            .array::<(String, PathBuf)>(names.len())
+            .map_err(input_error)?;
+        for entry in names {
+            let Some(path) = entry.path else {
+                return Err(WebError::NotFound(
+                    self.message(format_args!("Log file not found: {}", entry.name))?,
+                ));
+            };
+            entries.push((entry.name, path));
+        }
+        let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let filename = self.message(format_args!("ng-gateway-logs_{timestamp}.zip"))?;
+        Ok((entries, filename))
+    }
+}
 
-    let stream =
-        ReceiverStream::new(rx).map(|r| r.map_err(actix_web::error::ErrorInternalServerError));
-    Ok(HttpResponse::build(StatusCode::OK)
-        .insert_header((header::CONTENT_TYPE, "application/zip"))
-        .insert_header((header::CONTENT_ENCODING, "identity"))
-        .insert_header((header::CACHE_CONTROL, "no-transform"))
-        .insert_header((
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{zip_filename}\""),
-        ))
-        .streaming(stream))
+/// A Send response descriptor keeps the actual native completion observation alive.
+pub(crate) struct ZipDownload {
+    /// Existing download attachment name.
+    filename: String,
+    /// The original fixed-count admitted chunk queue.
+    receiver: zip_stream::ZipReceiver,
+    /// Native result publication waits for the host's real join.
+    completed:
+        ng_gateway_runtime::admission::blocking::BlockingResult<RequestInput<io::Result<()>>>,
+}
+impl Responder for ZipDownload {
+    type Body = BoxBody;
+    fn respond_to(self, _: &HttpRequest) -> HttpResponse<Self::Body> {
+        let Self {
+            filename,
+            receiver,
+            completed,
+        } = self;
+        let stream =
+            futures_util::stream::unfold(Some((receiver, completed)), |state| async move {
+                let (receiver, completed) = state?;
+                if let Some(chunk) = receiver.recv().await {
+                    return Some((chunk, Some((receiver, completed))));
+                }
+                match completed.await {
+                    Ok(value) => match value.into_parts().value {
+                        Ok(()) => None,
+                        Err(error) => Some((Err(error), None)),
+                    },
+                    Err(error) => Some((Err(error), None)),
+                }
+            });
+        let output = match ng_gateway_runtime::admission::output::Output::current() {
+            Ok(output) => output,
+            Err(error) => return ng_gateway_error::web::output_failure(error),
+        };
+        let body = match BoxBody::try_new(BodyStream::new(stream), output.allocation_budget()) {
+            Ok(body) => body,
+            Err(error) => return ng_gateway_error::web::output_failure(error),
+        };
+        let mut response = HttpResponse::build(StatusCode::OK)
+            .insert_header((header::CONTENT_TYPE, "application/zip"))
+            .insert_header((header::CONTENT_ENCODING, "identity"))
+            .insert_header((header::CACHE_CONTROL, "no-transform"))
+            .insert_header((
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ))
+            .body(body);
+        response.head_mut().output_owner = Some(output);
+        response
+    }
 }
 
 #[instrument(name = "cleanup-log-files", skip_all)]
 pub async fn cleanup_log_files(
-    req: web::Json<CleanupLogFilesRequest>,
-) -> WebResult<WebResponse<CleanupLogFilesResponse>> {
-    let dry_run = req.into_inner().dry_run;
-    let ctx = NGAppContext::instance().await;
-    let settings = ctx.settings()?;
-    let report = ng_gateway_common::log::cleanup_logs_once(settings, dry_run)
-        .map_err(|e| WebError::InternalError(e.to_string()))?;
-
-    let deleted: Vec<LogFileInfo> = report
-        .deleted
-        .into_iter()
-        .map(|f| LogFileInfo {
-            name: f.name,
-            size: f.size,
-            modified_at: f.modified_at_ms,
+    req: RequestJson<CleanupLogFilesRequest>,
+    arrival: RequestArrival,
+) -> RequestInput<WebResult<WebResponse<CleanupLogFilesResponse>>> {
+    let native = arrival.clone();
+    arrival
+        .run_input(req.into_inner(), move |req, context| async move {
+            let ctx = NGAppContext::instance().await?;
+            let settings = ctx.settings().clone();
+            drop(ctx);
+            let accounting = context.context();
+            native
+                .blocking(context, req.dry_run, move |dry_run| {
+                    LogPreparation {
+                        context: &accounting,
+                    }
+                    .cleanup(&settings, dry_run)
+                })
+                .await
         })
-        .collect();
+        .await
+}
 
-    Ok(WebResponse::ok(CleanupLogFilesResponse {
-        deleted,
-        freed_bytes: report.freed_bytes,
-        protected_active: report.protected_active,
-    }))
+#[cfg(test)]
+mod log_preparation_tests {
+    use super::*;
+    use crate::ingress::owner::{Origin, Owner};
+    use ng_gateway_runtime::execution::{RuntimeContext, RuntimeOwner};
+    use ng_gateway_runtime::{
+        admission::{ByteBudget, ByteLease},
+        cancellation::Authority,
+    };
+    use std::{error::Error, fs, time::Instant};
+
+    fn with_input(
+        check: impl FnOnce(&ByteBudget, &RequestInput<()>) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
+            tokio::runtime::Builder::new_current_thread().enable_all(),
+            original.clone(),
+        )?
+        .into();
+        let authority = Authority::new(original.clone())?;
+        let owner = Owner::new(execution.clone(), authority.clone().into(), 1, 1)?;
+        let origin = Owner::arrive(&owner, Instant::now())?;
+        let context = RequestInput::new(Origin::business(&origin)?, || {
+            Ok(((), ByteLease::new(original.clone())))
+        })?;
+        check(&original, &context)?;
+        drop(context);
+        drop(origin);
+        runtime.block_on(owner.stop())?;
+        assert!(owner.is_retired());
+        drop(owner);
+        drop(authority);
+        drop(runtime);
+        assert_eq!(original.used_bytes(), 24);
+        Ok(())
+    }
+
+    #[test]
+    fn log_preparation_refuses_exhausted_original_domain_and_recovers() -> Result<(), Box<dyn Error>>
+    {
+        with_input(|original, context| {
+            let directory = tempfile::tempdir()?;
+            fs::write(directory.path().join("one.log"), b"data")?;
+            let other = original
+                .reserve(original.limit() - original.used_bytes())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            let result = LogPreparation { context }
+                .prepare(vec!["one.log".to_owned()], directory.path().to_path_buf());
+            assert!(result.is_err_and(|error| matches!(error, WebError::TooManyRequests)));
+            drop(other);
+            let before = original.used_bytes();
+            let (entries, filename) = LogPreparation { context }
+                .prepare(vec!["one.log".to_owned()], directory.path().to_path_buf())?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, "one.log");
+            let actual = entries.capacity() * std::mem::size_of::<(String, PathBuf)>()
+                + entries
+                    .iter()
+                    .map(|(name, path)| name.capacity() + path.capacity())
+                    .sum::<usize>()
+                + filename.capacity();
+            assert!(original.used_bytes() - before >= actual - entries[0].0.capacity());
+            assert!(filename.starts_with("ng-gateway-logs_") && filename.ends_with(".zip"));
+            drop(entries);
+            drop(filename);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn log_preparation_preserves_trim_first_duplicate_order_and_errors(
+    ) -> Result<(), Box<dyn Error>> {
+        with_input(|_, context| {
+            let directory = tempfile::tempdir()?;
+            for name in [
+                "first.log",
+                "second.log",
+                "unrequested.log",
+                ".hidden.log",
+                "plain.txt",
+            ] {
+                fs::write(directory.path().join(name), b"data")?;
+            }
+            fs::create_dir(directory.path().join("folder.log"))?;
+            let (entries, _) = LogPreparation { context }.prepare(
+                vec![
+                    " second.log	".to_owned(),
+                    "first.log".to_owned(),
+                    "second.log".to_owned(),
+                ],
+                directory.path().to_path_buf(),
+            )?;
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.0.as_str())
+                    .collect::<Vec<_>>(),
+                ["second.log", "first.log"]
+            );
+            drop(entries);
+            for name in [".hidden.log", "../first.log", "bad\\name.log", ""] {
+                assert!(LogPreparation { context }
+                    .prepare(vec![name.to_owned()], directory.path().to_path_buf())
+                    .is_err_and(|error| matches!(error, WebError::BadRequest(_))));
+            }
+            for name in ["plain.txt", "folder.log", "missing.log"] {
+                assert!(LogPreparation { context }
+                    .prepare(vec![name.to_owned()], directory.path().to_path_buf())
+                    .is_err_and(|error| matches!(error, WebError::NotFound(_))));
+            }
+            let empty = tempfile::tempdir()?;
+            assert!(LogPreparation { context }
+                .prepare(vec!["../bad".to_owned()], empty.path().to_path_buf())
+                .is_err_and(|error| matches!(error, WebError::NotFound(_))));
+            Ok(())
+        })
+    }
+    /// Real directory storage refuses before receiving factories, then the original context owns the DTO.
+    #[test]
+    fn log_list_refuses_full_domain_then_preserves_order_and_name_credit(
+    ) -> Result<(), Box<dyn Error>> {
+        with_input(|original, context| {
+            let directory = tempfile::tempdir()?;
+            let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            for name in [
+                "second.log",
+                "first.log",
+                "unicode日志.log",
+                ".hidden.log",
+                "plain.txt",
+            ] {
+                let file = fs::File::create(directory.path().join(name))?;
+                file.set_len(3)?;
+                file.set_times(fs::FileTimes::new().set_modified(stamp))?;
+            }
+            let held = original
+                .reserve(original.limit() - original.used_bytes())
+                .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+            assert!(LogPreparation { context }
+                .list(directory.path())
+                .is_err_and(|error| matches!(error, WebError::TooManyRequests)));
+            drop(held);
+            let before = original.used_bytes();
+            let response = LogPreparation { context }.list(directory.path())?;
+            let data = response
+                .data
+                .ok_or(io::Error::from(io::ErrorKind::InvalidData))?;
+            assert_eq!(
+                data.files
+                    .iter()
+                    .map(|file| file.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["first.log", "second.log", "unicode日志.log"]
+            );
+            let actual = data.files.capacity() * std::mem::size_of::<LogFileInfo>()
+                + data
+                    .files
+                    .iter()
+                    .map(|file| file.name.capacity())
+                    .sum::<usize>();
+            assert!(original.used_bytes() - before >= actual);
+            assert!(data
+                .files
+                .iter()
+                .all(|file| file.size == 3 && file.modified_at == 1_000_000_000));
+            drop(data);
+            Ok(())
+        })
+    }
 }

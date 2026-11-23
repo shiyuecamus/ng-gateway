@@ -3,6 +3,14 @@
 use crate::southward::snapshot_cache::{SnapshotDispatch, SnapshotRevision, SnapshotScope};
 use chrono::{DateTime, Utc};
 use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_models::domain::resource_quota::{
+    northward_app_queue::{
+        AppQueueAdmissionRefusals, AppQueueDeliveryCompletions, AppQueueDeliveryProgress,
+        AppQueueRefusals, AppQueueRetention,
+    },
+    QuotaAmount, QuotaUsage,
+};
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryError, DeliveryReceipt, DeliveryRequest},
     northward::{
@@ -76,45 +84,72 @@ struct PointSlot {
     retry_at: Instant,
 }
 
+impl PointSlot {
+    /// A clean cached point is idle. A retired point still owns its in-flight attempt.
+    fn holds_work(&self) -> bool {
+        self.dirty || self.in_flight.is_some()
+    }
+}
+
 struct PendingAttempt {
     revisions: Vec<(PointKey, RevisionToken)>,
     repair_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PermanentScope {
+/// Which real state must change before a rejected delivery can be attempted again.
+pub(crate) enum RejectionScope {
+    /// A newer semantic payload revision may repair content or encoding.
     Revision,
+    /// Data changes alone cannot repair credentials, routing or configuration.
     Configuration,
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[error("{error}")]
 pub(crate) struct DeliveryFailure {
     pub error: DeliveryError,
-    pub scope: PermanentScope,
+    pub scope: RejectionScope,
+    /// Actual terminal diagnostic data retires before its received responsibility.
+    _receiving: Option<Shared<DataLease>>,
+}
+
+impl std::fmt::Debug for DeliveryFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeliveryFailure")
+            .field("error", &self.error)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 impl DeliveryFailure {
-    pub(crate) fn configuration(error: DeliveryError) -> Self {
-        Self {
-            error,
-            scope: PermanentScope::Configuration,
-        }
+    /// Keep an admitted terminal error until the worker has applied and logged it.
+    pub(crate) fn received(error: DeliveryError, receiving: Shared<DataLease>) -> Self {
+        let mut failure = Self::from(error);
+        failure._receiving = Some(receiving);
+        failure
     }
 }
 
 impl From<DeliveryError> for DeliveryFailure {
     fn from(error: DeliveryError) -> Self {
+        let scope = match &error {
+            DeliveryError::ConfigurationRejected(_) => RejectionScope::Configuration,
+            _ => RejectionScope::Revision,
+        };
         Self {
             error,
-            scope: PermanentScope::Revision,
+            scope,
+            _receiving: None,
         }
     }
 }
 
 struct BlockedRevision {
     token: RevisionToken,
-    scope: PermanentScope,
+    scope: RejectionScope,
 }
 
 struct ConnectedDevice {
@@ -132,20 +167,53 @@ pub(crate) enum CompletionOutcome {
     Obsolete,
 }
 
+#[derive(Default)]
+struct RetentionPeaks {
+    latest_slots: usize,
+    ordinary_bytes: usize,
+    ordinary_events: usize,
+    reply_slots: usize,
+    reply_bytes: usize,
+}
+
+pub(crate) enum EventQueueRefusal {
+    MailboxFull,
+    MailboxWaitElapsed,
+    DisconnectedBufferFull,
+}
+
+#[derive(Default)]
+struct DeliveryObservations {
+    peaks: RetentionPeaks,
+    refusals: AppQueueRefusals,
+    ordinary_admission_refusals: AppQueueAdmissionRefusals,
+    completions: AppQueueDeliveryCompletions,
+    last_completion: Option<Instant>,
+}
+
 /// Latest values and destination confirmation are deliberately different states.
 pub(crate) struct LatestDelivery {
     policy: QueuePolicy,
     points: HashMap<PointKey, PointSlot>,
     ready: VecDeque<PointKey>,
     attempts: HashMap<Uuid, PendingAttempt>,
+    /// Point slots with dirty or still-owned in-flight work.
+    pending_latest: usize,
+    /// Start of the current uninterrupted period with delivery work under reservation.
+    pending_since: Option<Instant>,
     latest_bytes: usize,
     event_count: usize,
     event_bytes: usize,
+    /// Reply reservations never consume ordinary latest/event capacity.
+    reply_count: usize,
+    /// Logical retained reply bytes; encoding peak is reserved separately by policy.
+    reply_bytes: usize,
     lifecycle_barriers: HashMap<i32, usize>,
     connected_devices: HashMap<i32, ConnectedDevice>,
     lifecycle_bytes: usize,
     replay_needed: HashSet<i32>,
     repair_epoch: u64,
+    observations: DeliveryObservations,
 }
 
 impl LatestDelivery {
@@ -155,14 +223,19 @@ impl LatestDelivery {
             points: HashMap::new(),
             ready: VecDeque::new(),
             attempts: HashMap::new(),
+            pending_latest: 0,
+            pending_since: None,
             latest_bytes: 0,
             event_count: 0,
             event_bytes: 0,
+            reply_count: 0,
+            reply_bytes: 0,
             lifecycle_barriers: HashMap::new(),
             connected_devices: HashMap::new(),
             lifecycle_bytes: 0,
             replay_needed: HashSet::new(),
             repair_epoch: 0,
+            observations: DeliveryObservations::default(),
         }
     }
 
@@ -177,9 +250,142 @@ impl LatestDelivery {
             .min(usize::MAX as u64) as usize
     }
 
+    fn reply_retained_budget(&self) -> usize {
+        let reserved = self
+            .policy
+            .delivery_max_payload_bytes
+            .saturating_mul(u64::from(self.policy.reply_max_in_flight))
+            .saturating_mul(2);
+        self.policy
+            .reply_max_bytes
+            .saturating_sub(reserved)
+            .min(usize::MAX as u64) as usize
+    }
+
+    fn ordinary_event_limit(&self) -> usize {
+        let capacity = self.policy.capacity as usize;
+        if self.policy.buffer_enabled {
+            capacity.saturating_add(self.policy.buffer_capacity as usize)
+        } else {
+            capacity
+        }
+    }
+
+    fn ordinary_bytes(&self) -> usize {
+        self.latest_bytes
+            .saturating_add(self.event_bytes)
+            .saturating_add(self.lifecycle_bytes)
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.pending_latest != 0
+            || self.event_count != 0
+            || self.reply_count != 0
+            || !self.replay_needed.is_empty()
+    }
+
+    /// Keep the first reservation time across lane changes, retries, and coalescing.
+    fn refresh_pending_period(&mut self, now: impl FnOnce() -> Instant) {
+        if self.has_pending_work() {
+            self.pending_since.get_or_insert_with(now);
+        } else {
+            self.pending_since = None;
+        }
+    }
+
+    /// Read original reservations under the same ledger guard used for admission.
+    pub(crate) fn quota_retention(&self) -> AppQueueRetention {
+        let measured = |limit: usize, used: usize, peak: usize| QuotaUsage {
+            limit: limit.into(),
+            used: used.into(),
+            peak: peak.into(),
+            available: limit.saturating_sub(used).into(),
+        };
+        let ordinary_limit = self.retained_budget();
+        let reply_limit = self.reply_retained_budget();
+        AppQueueRetention {
+            latest_slots: measured(
+                self.policy.latest_capacity as usize,
+                self.points.len(),
+                self.observations.peaks.latest_slots,
+            ),
+            ordinary_bytes: measured(
+                ordinary_limit,
+                self.ordinary_bytes(),
+                self.observations.peaks.ordinary_bytes,
+            ),
+            ordinary_events: measured(
+                self.ordinary_event_limit(),
+                self.event_count,
+                self.observations.peaks.ordinary_events,
+            ),
+            reply_slots: measured(
+                self.policy.reply_capacity as usize,
+                self.reply_count,
+                self.observations.peaks.reply_slots,
+            ),
+            reply_bytes: measured(
+                reply_limit,
+                self.reply_bytes,
+                self.observations.peaks.reply_bytes,
+            ),
+            reserved_ordinary_encoding_bytes: QuotaAmount(
+                self.policy.latest_max_bytes - ordinary_limit as u64,
+            ),
+            reserved_reply_encoding_bytes: QuotaAmount(
+                self.policy.reply_max_bytes - reply_limit as u64,
+            ),
+            refusals: self.observations.refusals,
+            ordinary_admission_refusals: self.observations.ordinary_admission_refusals,
+        }
+    }
+
+    /// Read monotonic time since progress in the current busy period without scanning the queues.
+    pub(crate) fn quota_progress(&self, now: Instant) -> AppQueueDeliveryProgress {
+        let age = |at: Instant| {
+            now.checked_duration_since(at)
+                .map(|elapsed| QuotaAmount(elapsed.as_millis().min(u64::MAX as u128) as u64))
+        };
+        let last_completion = self.observations.last_completion;
+        AppQueueDeliveryProgress {
+            completions: self.observations.completions,
+            last_completion_age_ms: last_completion.and_then(age),
+            has_pending_work: self.has_pending_work(),
+            no_progress_age_ms: self.pending_since.and_then(|started| {
+                let last_progress = last_completion.map_or(started, |last| started.max(last));
+                age(last_progress)
+            }),
+        }
+    }
+
+    pub(crate) fn record_ordinary_queue_refusal(&mut self, reason: EventQueueRefusal) {
+        let refusals = &mut self.observations.ordinary_admission_refusals;
+        let counter = match reason {
+            EventQueueRefusal::MailboxFull => &mut refusals.mailbox_full,
+            EventQueueRefusal::MailboxWaitElapsed => &mut refusals.mailbox_wait_elapsed,
+            EventQueueRefusal::DisconnectedBufferFull => &mut refusals.disconnected_buffer_full,
+        };
+        counter.0 = counter.0.saturating_add(1);
+    }
+
+    /// Store the terminal evidence of a still-owned attempt.
+    pub(crate) fn record_completion(&mut self, confirmation: DeliveryConfirmation, now: Instant) {
+        let completions = &mut self.observations.completions;
+        let counter = match confirmation {
+            DeliveryConfirmation::TransportFlushed => &mut completions.transport_flushed,
+            DeliveryConfirmation::BrokerAcknowledged => &mut completions.broker_acknowledged,
+            DeliveryConfirmation::AppliedLocally => &mut completions.applied_locally,
+            DeliveryConfirmation::NotApplicable => return,
+        };
+        counter.0 = counter.0.saturating_add(1);
+        self.observations.last_completion = Some(now);
+    }
+
     /// Validate the immutable data/revision pair and admit it atomically.
     pub(crate) fn admit(&mut self, dispatch: SnapshotDispatch, now: Instant) -> NGResult<bool> {
         if dispatch.revisions.len() > self.policy.latest_capacity as usize {
+            let refusals = &mut self.observations.refusals.latest_slots.0;
+            *refusals = refusals.saturating_add(1);
             return Ok(false);
         }
         // Bound staging before cloning metadata or materializing per-point slots.
@@ -202,12 +408,18 @@ impl LatestDelivery {
                 .checked_add(candidate.bytes)
                 .ok_or_else(|| NGError::Error("latest delivery byte accounting overflow".into()))?;
         }
-        if proposed_count > self.policy.latest_capacity as usize
-            || proposed_bytes
-                .saturating_add(self.event_bytes)
-                .saturating_add(self.lifecycle_bytes)
-                > self.retained_budget()
+        if proposed_count > self.policy.latest_capacity as usize {
+            let refusals = &mut self.observations.refusals.latest_slots.0;
+            *refusals = refusals.saturating_add(1);
+            return Ok(false);
+        }
+        if proposed_bytes
+            .saturating_add(self.event_bytes)
+            .saturating_add(self.lifecycle_bytes)
+            > self.retained_budget()
         {
+            let refusals = &mut self.observations.refusals.ordinary_retained_bytes.0;
+            *refusals = refusals.saturating_add(1);
             return Ok(false);
         }
         for candidate in candidates {
@@ -216,11 +428,12 @@ impl LatestDelivery {
                 latest: None,
                 confirmed: None,
                 in_flight: None,
-                dirty: true,
+                dirty: false,
                 queued: false,
                 blocked: None,
                 retry_at: now,
             });
+            let held = slot.holds_work();
             if let Some(current) = &slot.latest {
                 if candidate.token.precedes(&current.token) {
                     continue;
@@ -235,7 +448,7 @@ impl LatestDelivery {
                 }
                 if reconfigured
                     || slot.blocked.as_ref().is_some_and(|blocked| {
-                        blocked.scope == PermanentScope::Revision
+                        blocked.scope == RejectionScope::Revision
                             && !blocked.token.same_semantic_state(&candidate.token)
                     })
                 {
@@ -250,7 +463,16 @@ impl LatestDelivery {
                 slot.queued = true;
                 self.ready.push_back(key);
             }
+            self.pending_latest += usize::from(!held && slot.holds_work());
         }
+        self.refresh_pending_period(|| now);
+        self.observations.peaks.latest_slots =
+            self.observations.peaks.latest_slots.max(self.points.len());
+        self.observations.peaks.ordinary_bytes = self
+            .observations
+            .peaks
+            .ordinary_bytes
+            .max(self.ordinary_bytes());
         Ok(true)
     }
 
@@ -265,13 +487,36 @@ impl LatestDelivery {
             ));
         }
         let bytes = encoded_size(data, self.policy.delivery_max_payload_bytes as usize)?;
+        if data.is_reply() {
+            if self.reply_count >= self.policy.reply_capacity as usize {
+                let refusals = &mut self.observations.refusals.reply_slots.0;
+                *refusals = refusals.saturating_add(1);
+                return Ok(false);
+            }
+            let available = self.reply_retained_budget();
+            if self
+                .reply_bytes
+                .checked_add(bytes)
+                .is_none_or(|sum| sum > available)
+            {
+                let refusals = &mut self.observations.refusals.reply_retained_bytes.0;
+                *refusals = refusals.saturating_add(1);
+                return Ok(false);
+            }
+            self.reply_count += 1;
+            self.reply_bytes += bytes;
+            self.pending_since.get_or_insert_with(Instant::now);
+            self.observations.peaks.reply_slots =
+                self.observations.peaks.reply_slots.max(self.reply_count);
+            self.observations.peaks.reply_bytes =
+                self.observations.peaks.reply_bytes.max(self.reply_bytes);
+            return Ok(true);
+        }
         let retained = if is_lifecycle(data) {
             bytes.saturating_mul(2)
         } else {
             bytes
         };
-        let max_events =
-            (self.policy.capacity as usize).saturating_add(self.policy.buffer_capacity as usize);
         let reserved_devices = self.connected_devices.len()
             + self
                 .lifecycle_barriers
@@ -283,20 +528,33 @@ impl LatestDelivery {
             && !self.lifecycle_barriers.contains_key(&data.device_id())
             && reserved_devices >= self.policy.latest_capacity as usize
         {
+            let refusals = &mut self.observations.refusals.lifecycle_devices.0;
+            *refusals = refusals.saturating_add(1);
             return Ok(false);
         }
-        if self.event_count >= max_events
-            || self
-                .latest_bytes
-                .saturating_add(self.event_bytes)
-                .saturating_add(self.lifecycle_bytes)
-                .saturating_add(retained)
-                > self.retained_budget()
-        {
+        if self.event_count >= self.ordinary_event_limit() {
+            let refusals = &mut self.observations.refusals.ordinary_events.0;
+            *refusals = refusals.saturating_add(1);
+            return Ok(false);
+        }
+        if self.ordinary_bytes().saturating_add(retained) > self.retained_budget() {
+            let refusals = &mut self.observations.refusals.ordinary_retained_bytes.0;
+            *refusals = refusals.saturating_add(1);
             return Ok(false);
         }
         self.event_count += 1;
         self.event_bytes += retained;
+        self.pending_since.get_or_insert_with(Instant::now);
+        self.observations.peaks.ordinary_events = self
+            .observations
+            .peaks
+            .ordinary_events
+            .max(self.event_count);
+        self.observations.peaks.ordinary_bytes = self
+            .observations
+            .peaks
+            .ordinary_bytes
+            .max(self.ordinary_bytes());
         if is_lifecycle(data) {
             *self.lifecycle_barriers.entry(data.device_id()).or_default() += 1;
         }
@@ -305,6 +563,12 @@ impl LatestDelivery {
 
     pub(crate) fn release_event(&mut self, data: &NorthwardData, received: bool) -> NGResult<()> {
         let bytes = encoded_size(data, self.policy.delivery_max_payload_bytes as usize)?;
+        if data.is_reply() {
+            self.reply_count = self.reply_count.saturating_sub(1);
+            self.reply_bytes = self.reply_bytes.saturating_sub(bytes);
+            self.refresh_pending_period(Instant::now);
+            return Ok(());
+        }
         let bytes = if is_lifecycle(data) && !received {
             bytes.saturating_mul(2)
         } else {
@@ -320,6 +584,7 @@ impl LatestDelivery {
                 }
             }
         }
+        self.refresh_pending_period(Instant::now);
         Ok(())
     }
 
@@ -447,19 +712,27 @@ impl LatestDelivery {
         let Some(attempt) = self.attempts.remove(&id) else {
             return CompletionOutcome::Obsolete;
         };
+        let mismatch;
         let result = match result {
-            Ok(receipt) if receipt.delivery_id != id => Err(DeliveryFailure::configuration(
-                DeliveryError::Permanent("delivery receipt identity mismatch".into()),
-            )),
-            other => other.clone(),
+            Ok(receipt) if receipt.delivery_id != id => {
+                mismatch = Err(DeliveryError::ConfigurationRejected(
+                    "delivery receipt identity mismatch".into(),
+                )
+                .into());
+                &mismatch
+            }
+            other => other,
         };
-        let outcome = match &result {
+        let outcome = match result {
             Ok(receipt) if receipt.confirmation == DeliveryConfirmation::NotApplicable => {
                 CompletionOutcome::NotApplicable
             }
-            Ok(_) => CompletionOutcome::Confirmed,
+            Ok(receipt) => {
+                self.record_completion(receipt.confirmation, now);
+                CompletionOutcome::Confirmed
+            }
             Err(DeliveryFailure {
-                error: DeliveryError::Permanent(_),
+                error: DeliveryError::PayloadRejected(_) | DeliveryError::ConfigurationRejected(_),
                 ..
             }) => CompletionOutcome::Blocked,
             Err(_) => CompletionOutcome::Retry,
@@ -475,20 +748,23 @@ impl LatestDelivery {
             slot.in_flight = None;
             let Some(latest) = &slot.latest else {
                 self.points.remove(&key);
+                self.pending_latest -= 1;
                 continue;
             };
-            match &result {
+            match result {
                 Ok(receipt) => {
                     slot.confirmed = Some((token.clone(), receipt.confirmation));
                     slot.dirty = latest.token != token || attempt.repair_epoch != self.repair_epoch;
                 }
                 Err(DeliveryFailure {
-                    error: DeliveryError::Permanent(_),
+                    error:
+                        DeliveryError::PayloadRejected(_) | DeliveryError::ConfigurationRejected(_),
                     scope,
+                    ..
                 }) if attempt.repair_epoch == self.repair_epoch
                     && match scope {
-                        PermanentScope::Revision => latest.token.same_semantic_state(&token),
-                        PermanentScope::Configuration => {
+                        RejectionScope::Revision => latest.token.same_semantic_state(&token),
+                        RejectionScope::Configuration => {
                             latest.token.origin.config_epoch == token.origin.config_epoch
                         }
                     } =>
@@ -509,7 +785,9 @@ impl LatestDelivery {
                 slot.queued = true;
                 self.ready.push_back(key);
             }
+            self.pending_latest -= usize::from(!slot.holds_work());
         }
+        self.refresh_pending_period(|| now);
         if outcome == CompletionOutcome::Blocked && !any_blocked {
             CompletionOutcome::Retry
         } else {
@@ -537,6 +815,8 @@ impl LatestDelivery {
             slot.retry_at = now;
             self.ready.push_back(*key);
         }
+        self.pending_latest = self.points.len();
+        self.refresh_pending_period(|| now);
     }
 
     pub(crate) fn repair_configuration(&mut self, now: Instant) -> NGResult<()> {
@@ -553,11 +833,16 @@ impl LatestDelivery {
                 self.ready.push_back(*key);
             }
         }
+        self.pending_latest = self.points.len();
+        self.refresh_pending_period(|| now);
         Ok(())
     }
 
     pub(crate) fn clear(&mut self) {
-        *self = Self::new(self.policy);
+        *self = Self {
+            observations: std::mem::take(&mut self.observations),
+            ..Self::new(self.policy)
+        };
     }
 
     pub(crate) fn retain_devices(&mut self, live: &HashSet<i32>) {
@@ -571,10 +856,12 @@ impl LatestDelivery {
         });
         self.replay_needed
             .retain(|device_id| live.contains(device_id));
+        self.refresh_pending_period(Instant::now);
     }
 
     pub(crate) fn retain_points(&mut self, device_id: i32, live: &HashSet<(SnapshotScope, i32)>) {
         self.retain(|key| key.device_id != device_id || live.contains(&(key.scope, key.point_id)));
+        self.refresh_pending_period(Instant::now);
     }
 
     fn retain(&mut self, keep: impl Fn(&PointKey) -> bool) {
@@ -585,6 +872,7 @@ impl LatestDelivery {
             if let Some(latest) = slot.latest.take() {
                 self.latest_bytes = self.latest_bytes.saturating_sub(latest.bytes);
             }
+            self.pending_latest -= usize::from(slot.dirty && slot.in_flight.is_none());
             slot.dirty = false;
             slot.queued = false;
             slot.in_flight.is_some()
@@ -801,6 +1089,202 @@ mod tests {
     }
 
     #[test]
+    fn disabled_offline_buffer_cannot_reserve_ordinary_events() -> NGResult<()> {
+        let mut ledger = LatestDelivery::new(QueuePolicy {
+            capacity: 1,
+            buffer_enabled: false,
+            buffer_capacity: 8,
+            ..QueuePolicy::default()
+        });
+        let event = NorthwardData::DeviceConnected(DeviceConnectedData {
+            device_id: 7,
+            device_name: "test-device".into(),
+            device_type: "test".into(),
+        });
+        assert_eq!(ledger.quota_retention().ordinary_events.limit.0, 1);
+        assert!(ledger.reserve_event(&event)?);
+        assert!(!ledger.reserve_event(&event)?);
+        assert_eq!(ledger.quota_retention().refusals.ordinary_events.0, 1);
+        ledger.release_event(&event, false)?;
+        assert!(ledger.reserve_event(&event)?);
+        Ok(())
+    }
+
+    #[test]
+    fn quota_progress_counts_only_exact_current_native_completions() -> NGResult<()> {
+        let mut ledger = LatestDelivery::new(QueuePolicy::default());
+        let now = Instant::now();
+        assert_eq!(ledger.quota_progress(now).last_completion_age_ms, None);
+        assert!(ledger.admit(dispatch(1, &[(1, 10)]), now)?);
+        let old = ledger.next_attempt(now).expect("initial attempt");
+        ledger.reset_session(now);
+        let current = ledger.next_attempt(now).expect("new session attempt");
+        assert_eq!(
+            ledger.complete(old.delivery_id, &acknowledged(old.delivery_id), now),
+            CompletionOutcome::Obsolete
+        );
+        assert_eq!(
+            ledger.complete(current.delivery_id, &acknowledged(old.delivery_id), now),
+            CompletionOutcome::Blocked
+        );
+        assert_eq!(ledger.quota_progress(now).last_completion_age_ms, None);
+        ledger.repair_configuration(now)?;
+        let attempt = ledger
+            .next_attempt(now)
+            .expect("repaired configuration attempt");
+        assert_eq!(
+            ledger.complete(
+                attempt.delivery_id,
+                &Ok(DeliveryReceipt {
+                    delivery_id: attempt.delivery_id,
+                    confirmation: DeliveryConfirmation::NotApplicable,
+                }),
+                now,
+            ),
+            CompletionOutcome::NotApplicable
+        );
+        assert_eq!(ledger.quota_progress(now).last_completion_age_ms, None);
+        for (revision, confirmation) in [
+            (2, DeliveryConfirmation::TransportFlushed),
+            (3, DeliveryConfirmation::BrokerAcknowledged),
+            (4, DeliveryConfirmation::AppliedLocally),
+        ] {
+            assert!(ledger.admit(dispatch(revision, &[(1, revision as i64)]), now)?);
+            let attempt = ledger.next_attempt(now).expect("new value attempt");
+            assert_eq!(
+                ledger.complete(
+                    attempt.delivery_id,
+                    &Ok(DeliveryReceipt {
+                        delivery_id: attempt.delivery_id,
+                        confirmation,
+                    }),
+                    now,
+                ),
+                CompletionOutcome::Confirmed
+            );
+        }
+        ledger.clear();
+        let progress = ledger.quota_progress(now + Duration::from_millis(25));
+        assert_eq!(progress.completions.transport_flushed.0, 1);
+        assert_eq!(progress.completions.broker_acknowledged.0, 1);
+        assert_eq!(progress.completions.applied_locally.0, 1);
+        assert_eq!(progress.last_completion_age_ms, Some(QuotaAmount(25)));
+        assert_eq!(ledger.quota_retention().latest_slots.used.0, 0);
+        assert_eq!(ledger.quota_retention().latest_slots.peak.0, 1);
+        assert_eq!(
+            LatestDelivery::new(QueuePolicy::default())
+                .quota_progress(now)
+                .last_completion_age_ms,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_delivery_age_uses_admission_and_exact_progress_across_revisions() -> NGResult<()> {
+        let mut ledger = LatestDelivery::new(QueuePolicy::default());
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(
+            ledger.quota_progress(at(50)).no_progress_pressure(),
+            Some(QuotaAmount(0))
+        );
+        assert!(ledger.admit(dispatch(1, &[(1, 10)]), at(100))?);
+        let first = ledger.next_attempt(at(120)).expect("initial attempt");
+        assert!(ledger.admit(dispatch(2, &[(1, 20)]), at(300))?);
+        assert!(ledger.quota_progress(at(90)).has_pending_work);
+        assert_eq!(ledger.quota_progress(at(90)).no_progress_pressure(), None);
+        assert_eq!(
+            ledger.quota_progress(at(400)).no_progress_age_ms,
+            Some(QuotaAmount(300))
+        );
+        ledger.reset_session(at(410));
+        assert_eq!(
+            ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), at(420)),
+            CompletionOutcome::Obsolete
+        );
+        assert_eq!(
+            ledger.quota_progress(at(420)).no_progress_age_ms,
+            Some(QuotaAmount(320))
+        );
+        let current = ledger.next_attempt(at(430)).expect("replay attempt");
+        assert!(ledger.admit(dispatch(3, &[(1, 30)]), at(440))?);
+        assert_eq!(
+            ledger.complete(
+                current.delivery_id,
+                &acknowledged(current.delivery_id),
+                at(450)
+            ),
+            CompletionOutcome::Confirmed
+        );
+        assert_eq!(
+            ledger.quota_progress(at(560)).no_progress_age_ms,
+            Some(QuotaAmount(110))
+        );
+        let next = ledger.next_attempt(at(570)).expect("new revision");
+        assert_eq!(
+            ledger.complete(next.delivery_id, &acknowledged(next.delivery_id), at(600)),
+            CompletionOutcome::Confirmed
+        );
+        assert_eq!(ledger.quota_retention().latest_slots.used, QuotaAmount(1));
+        assert!(!ledger.quota_progress(at(1_800)).has_pending_work);
+        assert_eq!(ledger.quota_progress(at(1_800)).no_progress_age_ms, None);
+        assert!(ledger.admit(dispatch(4, &[(1, 40)]), at(1_900))?);
+        let retired = ledger.next_attempt(at(1_900)).expect("last revision");
+        ledger.retain_devices(&HashSet::new());
+        assert_eq!(
+            ledger.quota_progress(at(2_000)).no_progress_age_ms,
+            Some(QuotaAmount(100))
+        );
+        assert_eq!(
+            ledger.complete(
+                retired.delivery_id,
+                &Err(DeliveryError::TimedOut.into()),
+                at(2_100)
+            ),
+            CompletionOutcome::Retry
+        );
+        let idle = ledger.quota_progress(at(2_100));
+        assert_eq!(idle.no_progress_pressure(), Some(QuotaAmount(0)));
+        assert_eq!(idle.completions.broker_acknowledged, QuotaAmount(2));
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_replay_is_work_only_until_its_event_retires() -> NGResult<()> {
+        let mut ledger = LatestDelivery::new(QueuePolicy::default());
+        let event = Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
+            device_id: 7,
+            device_name: "test-device".into(),
+            device_type: "test".into(),
+        }));
+        assert!(ledger.reserve_event(&event)?);
+        let now = Instant::now();
+        assert!(ledger.quota_progress(now).has_pending_work);
+        ledger.received_event(&event)?;
+        ledger.release_event(&event, true)?;
+        ledger.record_completion(DeliveryConfirmation::BrokerAcknowledged, now);
+        assert!(ledger.quota_retention().ordinary_bytes.used.0 > 0);
+        assert!(!ledger.quota_progress(now).has_pending_work);
+        let reconnect = now + Duration::from_secs(10);
+        ledger.reset_session(reconnect);
+        assert!(ledger.next_replay_event()?.is_some());
+        assert_eq!(
+            ledger
+                .quota_progress(reconnect + Duration::from_secs(1))
+                .no_progress_age_ms,
+            Some(QuotaAmount(1_000))
+        );
+        ledger.release_event(&event, true)?;
+        assert!(
+            !ledger
+                .quota_progress(reconnect + Duration::from_secs(2))
+                .has_pending_work
+        );
+        Ok(())
+    }
+
+    #[test]
     fn old_ack_cannot_clear_new_latest_and_one_point_has_one_attempt() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
@@ -879,9 +1363,7 @@ mod tests {
         assert_eq!(
             ledger.complete(
                 first.delivery_id,
-                &Err(DeliveryFailure::configuration(DeliveryError::Permanent(
-                    "mapping".into()
-                ))),
+                &Err(DeliveryError::ConfigurationRejected("mapping".into()).into()),
                 now
             ),
             CompletionOutcome::Blocked
@@ -906,6 +1388,20 @@ mod tests {
         invalid.revisions.clear();
         assert!(ledger.admit(invalid, Instant::now()).is_err());
         assert!(ledger.points.is_empty());
+        assert_eq!(ledger.quota_retention().refusals.latest_slots.0, 1);
+        assert!(ledger.admit(dispatch(1, &[(1, 10)]), Instant::now())?);
+        assert!(!ledger.admit(dispatch(2, &[(2, 20)]), Instant::now())?);
+        let live = ledger.quota_retention();
+        assert_eq!(live.latest_slots.used.0, 1);
+        assert_eq!(live.latest_slots.peak.0, 1);
+        assert_eq!(live.refusals.latest_slots.0, 2);
+        assert!(live.ordinary_bytes.used.0 > 0);
+        ledger.retain_points(7, &HashSet::new());
+        let reclaimed = ledger.quota_retention();
+        assert_eq!(reclaimed.latest_slots.used.0, 0);
+        assert_eq!(reclaimed.latest_slots.peak, live.latest_slots.peak);
+        assert_eq!(reclaimed.ordinary_bytes.used.0, 0);
+        assert_eq!(reclaimed.ordinary_bytes.peak, live.ordinary_bytes.peak);
         Ok(())
     }
 
@@ -977,9 +1473,7 @@ mod tests {
         assert_eq!(
             ledger.complete(
                 second.delivery_id,
-                &Err(DeliveryFailure::configuration(DeliveryError::Permanent(
-                    "old mapping".into()
-                ))),
+                &Err(DeliveryError::ConfigurationRejected("old mapping".into()).into()),
                 now
             ),
             CompletionOutcome::Retry
@@ -1066,7 +1560,9 @@ mod tests {
         assert_eq!(
             ledger.complete(
                 large.delivery_id,
-                &Err(DeliveryError::Permanent("native encoding budget exceeded".into()).into()),
+                &Err(
+                    DeliveryError::PayloadRejected("native encoding budget exceeded".into()).into()
+                ),
                 now
             ),
             CompletionOutcome::Retry
@@ -1088,7 +1584,7 @@ mod tests {
         let first = ledger.next_attempt(now).expect("first observation");
         ledger.complete(
             first.delivery_id,
-            &Err(DeliveryError::Permanent("native encoding budget exceeded".into()).into()),
+            &Err(DeliveryError::PayloadRejected("native encoding budget exceeded".into()).into()),
             now,
         );
         ledger.admit(binary_dispatch(1, 2, 16_000), now)?;

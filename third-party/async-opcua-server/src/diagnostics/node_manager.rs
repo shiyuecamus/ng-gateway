@@ -1,29 +1,33 @@
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-    time::Duration,
+use crate::diagnostics::namespace::{NamespaceMetadata, VisibleNamespaces};
+use crate::node_manager::{
+    metadata::{ExternalReferenceRequest, NodeMetadata},
+    ParsedReadValueId,
 };
+use ng_gateway_runtime::admission::{future::AdmittedFuture, ByteBudget};
+use opcua_types::{
+    admission::{cloning::AdmittedClone, DecodeScope, Decoded},
+    array::Array,
+    EncodingResult, Error, UAString,
+};
+use std::{fmt::Write, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use opcua_core::trace_read_lock;
 use opcua_nodes::DefaultTypeTree;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    address_space::AccessLevel,
-    node_manager::{
-        as_opaque_node_id, from_opaque_node_id, impl_translate_browse_paths_using_browse,
-        AddReferenceResult, BrowseNode, BrowsePathItem, DynNodeManager, ExternalReferenceRequest,
-        NodeManager, NodeManagerBuilder, NodeManagersRef, NodeMetadata, ReadNode, RequestContext,
-        ServerContext, SyncSampler,
-    },
+use crate::node_manager::{
+    impl_translate_browse_paths_using_browse, BrowseNode, BrowsePathItem, DynNodeManager,
+    NodeManager, NodeManagerBuilder, NodeManagersRef, ReadNode, RequestContext, ServerContext,
+    SyncSampler,
 };
-use opcua_types::numeric_range::NumericRange;
+use opcua_nodes::AccessLevel;
+use opcua_types::extension_object::ExtensionObject;
 use opcua_types::{
-    AccessLevelExType, AccessRestrictionType, AttributeId, BrowseDirection, DataTypeId, DataValue,
-    DateTime, ExpandedNodeId, ExtensionObject, IdType, LocalizedText, NodeClass, NodeId, ObjectId,
-    ObjectTypeId, QualifiedName, ReferenceDescription, ReferenceTypeId, RolePermissionType,
-    StatusCode, TimestampsToReturn, VariableTypeId, Variant,
+    AccessLevelExType, AttributeId, BrowseDirection, DataTypeId, DataValue, DateTime,
+    ExpandedNodeId, IdType, LocalizedText, NodeClass, NodeId, ObjectId, ObjectTypeId,
+    QualifiedName, ReferenceDescription, ReferenceTypeId, StatusCode, TimestampsToReturn,
+    VariableTypeId, Variant,
 };
 
 /// Node manager handling nodes in the server hierarchy that are not part of the
@@ -48,147 +52,212 @@ make identifiers that describe where to find the data. That way we can handle Re
 of nodes without explicitly storing each node ID.
 */
 
-#[derive(Default, Clone, Debug)]
-/// Namespace metadata. This is visible in the namespace array under
-/// the `Server` node.
-pub struct NamespaceMetadata {
-    /// Default access restrictions on this namespace.
-    pub default_access_restrictions: AccessRestrictionType,
-    /// Default role permissions on this namespace.
-    pub default_role_permissions: Option<Vec<RolePermissionType>>,
-    /// Default user role permissions on this namespace.
-    pub default_user_role_permissions: Option<Vec<RolePermissionType>>,
-    /// Whether this namespace is a subset of the full namespace.
-    pub is_namespace_subset: Option<bool>,
-    /// Time this namespace was last updated.
-    pub namespace_publication_date: Option<DateTime>,
-    /// Namespace URI.
-    pub namespace_uri: String,
-    /// Namespace version.
-    pub namespace_version: Option<String>,
-    /// List of ID types in this namespace.
-    pub static_node_id_types: Option<Vec<IdType>>,
-    /// List of ranges for numeric node IDs on static nodes in this namespace.
-    pub static_numeric_node_id_range: Option<Vec<NumericRange>>,
-    /// Pattern that applies to string node IDs on static nodes in this namespace.
-    pub static_string_node_id_pattern: Option<String>,
-    /// Namespace index on the server.
-    pub namespace_index: u16,
-}
+use crate::node_manager::reference_queue::ReferenceQueue;
 
-#[derive(Default)]
-struct BrowseContinuationPoint {
-    nodes: VecDeque<ReferenceDescription>,
-}
-
+/// Borrow namespace facts directly from the original opaque NodeId backing.
 #[derive(Serialize, Deserialize, Debug)]
-struct NamespaceNode {
-    namespace: String,
-    property: Option<String>,
+struct NamespaceNode<'a> {
+    /// Exact URI borrowed from the original admitted request or provider facts.
+    #[serde(borrow)]
+    namespace: &'a str,
+    /// Optional exact property name, without a separate deserialization allocation.
+    #[serde(borrow)]
+    property: Option<&'a str>,
 }
 
+/// Preserve the original postcard variant and field order for stable diagnostics identities.
 #[derive(Serialize, Deserialize, Debug)]
-enum DiagnosticsNode {
-    Namespace(NamespaceNode),
+enum DiagnosticsNode<'a> {
+    /// A namespace or its fixed named property.
+    Namespace(#[serde(borrow)] NamespaceNode<'a>),
+}
+
+impl DiagnosticsNode<'_> {
+    /// Admit exact official postcard output before encoding into its real retained backing.
+    fn encode(&self, namespace: u16, scope: DecodeScope) -> EncodingResult<Decoded<NodeId>> {
+        let Self::Namespace(value) = self;
+        let bound = value
+            .namespace
+            .len()
+            .checked_add(value.property.map_or(0, str::len))
+            .and_then(|length| length.checked_add(32))
+            .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+        let size = postcard::experimental::serialized_size(self)
+            .map_err(|_| StatusCode::BadEncodingError)?;
+        if size > bound {
+            return Err(StatusCode::BadInternalError.into());
+        }
+        let mut bytes = scope.vector::<u8>(size)?;
+        bytes.resize(size, 0);
+        let written =
+            postcard::to_slice(self, &mut bytes).map_err(|_| StatusCode::BadEncodingError)?;
+        if written.len() != size {
+            return Err(StatusCode::BadInternalError.into());
+        }
+        Ok(scope.finish(NodeId {
+            namespace,
+            identifier: opcua_types::Identifier::ByteString(opcua_types::ByteString::from(bytes)),
+        }))
+    }
+}
+
+impl<'a> TryFrom<&'a NodeId> for DiagnosticsNode<'a> {
+    type Error = StatusCode;
+    /// Validate a complete borrowed identity without allocating decoded strings.
+    fn try_from(id: &'a NodeId) -> Result<Self, Self::Error> {
+        let opcua_types::Identifier::ByteString(value) = &id.identifier else {
+            return Err(StatusCode::BadNodeIdUnknown);
+        };
+        let bytes = value.value.as_deref().ok_or(StatusCode::BadNodeIdUnknown)?;
+        let (value, remaining) =
+            postcard::take_from_bytes::<Self>(bytes).map_err(|_| StatusCode::BadNodeIdUnknown)?;
+        if !remaining.is_empty() {
+            return Err(StatusCode::BadNodeIdUnknown);
+        }
+        Ok(value)
+    }
 }
 
 /// Builder for the diagnostics node manager.
 pub struct DiagnosticsNodeManagerBuilder;
 
 impl NodeManagerBuilder for DiagnosticsNodeManagerBuilder {
-    fn build(self: Box<Self>, context: ServerContext) -> Arc<DynNodeManager> {
-        Arc::new(DiagnosticsNodeManager::new(context))
+    fn build(self: Box<Self>, context: ServerContext) -> EncodingResult<Arc<DynNodeManager>> {
+        Ok(Arc::new(DiagnosticsNodeManager::new(context)?))
     }
 }
 
 impl DiagnosticsNodeManager {
-    pub(crate) fn new(context: ServerContext) -> Self {
+    pub(crate) fn new(context: ServerContext) -> EncodingResult<Self> {
         let namespace_index = {
             let mut type_tree = context.type_tree.write();
             type_tree
                 .namespaces_mut()
-                .add_namespace(context.info.application_uri.as_ref())
+                .add_namespace(context.info.application_uri.as_ref())?
         };
-        Self {
-            sampler: SyncSampler::new(),
+        Ok(Self {
+            sampler: SyncSampler::new(&context.info.allocation_budget)?,
             node_managers: context.node_managers.clone(),
             namespace_index,
-        }
+        })
     }
 
-    fn namespaces(&self, context: &RequestContext) -> BTreeMap<String, NamespaceMetadata> {
-        self.node_managers
-            .iter()
-            .flat_map(move |nm| nm.namespaces_for_user(context))
-            .map(|ns| (ns.namespace_uri.clone(), ns))
-            .collect()
-    }
-
-    fn namespace_node_metadata(&self, ns: &NamespaceMetadata) -> NodeMetadata {
-        NodeMetadata {
-            node_id: ExpandedNodeId::new(
-                as_opaque_node_id(
-                    &DiagnosticsNode::Namespace(NamespaceNode {
-                        namespace: ns.namespace_uri.clone(),
-                        property: None,
-                    }),
-                    self.namespace_index,
-                )
-                .unwrap(),
-            ),
+    /// Build one actual namespace-node result directly in the original request domain.
+    fn namespace_node_metadata(
+        &self,
+        ns: &NamespaceMetadata,
+        mask: opcua_types::BrowseDescriptionResultMask,
+        budget: &ByteBudget,
+    ) -> EncodingResult<Decoded<NodeMetadata>> {
+        let node = DiagnosticsNode::Namespace(NamespaceNode {
+            namespace: &ns.namespace_uri,
+            property: None,
+        })
+        .encode(self.namespace_index, DecodeScope::new(budget))?;
+        let scope = DecodeScope::new(budget);
+        let browse_name =
+            if mask.contains(opcua_types::BrowseDescriptionResultMask::RESULT_MASK_BROWSE_NAME) {
+                QualifiedName {
+                    namespace_index: ns.namespace_index,
+                    name: UAString::copy_from(&ns.namespace_uri, &scope)?,
+                }
+            } else {
+                QualifiedName::null()
+            };
+        let display_name =
+            if mask.contains(opcua_types::BrowseDescriptionResultMask::RESULT_MASK_DISPLAY_NAME) {
+                LocalizedText {
+                    locale: UAString::from(""),
+                    text: UAString::copy_from(&ns.namespace_uri, &scope)?,
+                }
+            } else {
+                LocalizedText::null()
+            };
+        let metadata = NodeMetadata {
+            node_id: ExpandedNodeId::new(scope.adopt(node)?),
             type_definition: ExpandedNodeId::new(ObjectTypeId::NamespaceMetadataType),
-            browse_name: QualifiedName::new(ns.namespace_index, ns.namespace_uri.clone()),
-            display_name: LocalizedText::new("", &ns.namespace_uri),
+            browse_name,
+            display_name,
             node_class: NodeClass::Object,
-        }
+        };
+        Ok(scope.finish(metadata))
     }
 
-    fn property_node_metadata(&self, namespace: &str, name: &str) -> NodeMetadata {
-        NodeMetadata {
-            node_id: ExpandedNodeId::new(
-                as_opaque_node_id(
-                    &DiagnosticsNode::Namespace(NamespaceNode {
-                        namespace: namespace.to_owned(),
-                        property: Some(name.to_owned()),
-                    }),
-                    self.namespace_index,
-                )
-                .unwrap_or_default(),
-            ),
+    /// Encode the original property identity and admit requested variable facts before construction.
+    fn property_node_metadata(
+        &self,
+        namespace: &str,
+        name: &str,
+        mask: opcua_types::BrowseDescriptionResultMask,
+        budget: &ByteBudget,
+    ) -> EncodingResult<Decoded<NodeMetadata>> {
+        let node = DiagnosticsNode::Namespace(NamespaceNode {
+            namespace,
+            property: Some(name),
+        })
+        .encode(self.namespace_index, DecodeScope::new(budget))?;
+        let scope = DecodeScope::new(budget);
+        let browse_name =
+            if mask.contains(opcua_types::BrowseDescriptionResultMask::RESULT_MASK_BROWSE_NAME) {
+                QualifiedName {
+                    namespace_index: 0,
+                    name: UAString::copy_from(name, &scope)?,
+                }
+            } else {
+                QualifiedName::null()
+            };
+        let display_name =
+            if mask.contains(opcua_types::BrowseDescriptionResultMask::RESULT_MASK_DISPLAY_NAME) {
+                LocalizedText {
+                    locale: UAString::from(""),
+                    text: UAString::copy_from(name, &scope)?,
+                }
+            } else {
+                LocalizedText::null()
+            };
+        let metadata = NodeMetadata {
+            node_id: ExpandedNodeId::new(scope.adopt(node)?),
             type_definition: VariableTypeId::PropertyType.into(),
-            browse_name: QualifiedName::new(0, name),
-            display_name: LocalizedText::new("", name),
+            browse_name,
+            display_name,
             node_class: NodeClass::Variable,
-        }
+        };
+        Ok(scope.finish(metadata))
     }
 
     fn browse_namespaces(
         &self,
         node_to_browse: &mut BrowseNode,
         type_tree: &DefaultTypeTree,
-        namespaces: &BTreeMap<String, NamespaceMetadata>,
-    ) {
+        namespaces: &VisibleNamespaces,
+    ) -> EncodingResult<()> {
         // Only hierarchical references in this case, so we can check for that first.
         if !matches!(
             node_to_browse.browse_direction(),
             BrowseDirection::Forward | BrowseDirection::Both
         ) {
-            return;
+            return Ok(());
         }
 
         if !node_to_browse.allows_reference_type(&ReferenceTypeId::HasComponent.into(), type_tree) {
-            return;
+            return Ok(());
         }
 
-        let mut cp = BrowseContinuationPoint::default();
+        let budget = node_to_browse.allocation_budget().clone();
+        let mut cp = ReferenceQueue::new(&budget)?;
 
-        for namespace in namespaces.values() {
-            // Handled by the core node manager
+        let ordered = namespaces.ordered()?;
+        for namespace in ordered.as_ref() {
             if namespace.namespace_index == 0 {
                 continue;
             }
-            let metadata = self.namespace_node_metadata(namespace);
-            let ref_desc = ReferenceDescription {
+            let scope = DecodeScope::new(&budget);
+            let metadata = scope.adopt(self.namespace_node_metadata(
+                namespace,
+                node_to_browse.result_mask(),
+                &budget,
+            )?)?;
+            let reference = ReferenceDescription {
                 reference_type_id: ReferenceTypeId::HasComponent.into(),
                 is_forward: true,
                 node_id: metadata.node_id,
@@ -197,15 +266,15 @@ impl DiagnosticsNodeManager {
                 node_class: metadata.node_class,
                 type_definition: metadata.type_definition,
             };
-
-            if let AddReferenceResult::Full(c) = node_to_browse.add(type_tree, ref_desc) {
-                cp.nodes.push_back(c);
+            if let Some(remainder) = node_to_browse.add(type_tree, scope.finish(reference))? {
+                cp.push(remainder)?;
             }
         }
 
-        if !cp.nodes.is_empty() {
-            node_to_browse.set_next_continuation_point(Box::new(cp));
+        if !cp.is_empty() {
+            node_to_browse.set_next_continuation_point(DecodeScope::new(&budget).finish(cp))?;
         }
+        Ok(())
     }
 
     fn is_valid_property(prop: &str) -> bool {
@@ -229,8 +298,9 @@ impl DiagnosticsNodeManager {
         node_to_browse: &mut BrowseNode,
         type_tree: &DefaultTypeTree,
         meta: &NamespaceMetadata,
-    ) {
-        let mut cp = BrowseContinuationPoint::default();
+    ) -> EncodingResult<()> {
+        let budget = node_to_browse.allocation_budget().clone();
+        let mut cp = ReferenceQueue::new(&budget)?;
 
         if matches!(
             node_to_browse.browse_direction(),
@@ -251,11 +321,26 @@ impl DiagnosticsNodeManager {
                     "StaticNumericNodeIdRange",
                     "StaticStringNodeIdPattern",
                 ] {
-                    let meta = self.property_node_metadata(&meta.namespace_uri, prop);
-                    let ref_desc = meta.into_ref_desc(true, ReferenceTypeId::HasProperty);
-
-                    if let AddReferenceResult::Full(c) = node_to_browse.add(type_tree, ref_desc) {
-                        cp.nodes.push_back(c);
+                    let scope = DecodeScope::new(&budget);
+                    let metadata = scope.adopt(self.property_node_metadata(
+                        &meta.namespace_uri,
+                        prop,
+                        node_to_browse.result_mask(),
+                        &budget,
+                    )?)?;
+                    let reference = ReferenceDescription {
+                        reference_type_id: ReferenceTypeId::HasProperty.into(),
+                        is_forward: true,
+                        node_id: metadata.node_id,
+                        browse_name: metadata.browse_name,
+                        display_name: metadata.display_name,
+                        node_class: metadata.node_class,
+                        type_definition: metadata.type_definition,
+                    };
+                    if let Some(remainder) =
+                        node_to_browse.add(type_tree, scope.finish(reference))?
+                    {
+                        cp.push(remainder)?;
                     }
                 }
             }
@@ -263,17 +348,24 @@ impl DiagnosticsNodeManager {
             if node_to_browse
                 .allows_reference_type(&ReferenceTypeId::HasTypeDefinition.into(), type_tree)
             {
+                let scope = DecodeScope::new(&budget);
                 let ref_desc = ReferenceDescription {
                     reference_type_id: ReferenceTypeId::HasTypeDefinition.into(),
                     is_forward: true,
                     node_id: ObjectTypeId::NamespaceMetadataType.into(),
-                    browse_name: QualifiedName::new(0, "NamespaceMetadataType"),
-                    display_name: LocalizedText::new("", "NamespaceMetadataType"),
+                    browse_name: QualifiedName {
+                        namespace_index: 0,
+                        name: UAString::copy_from("NamespaceMetadataType", &scope)?,
+                    },
+                    display_name: LocalizedText {
+                        locale: UAString::from(""),
+                        text: UAString::copy_from("NamespaceMetadataType", &scope)?,
+                    },
                     node_class: NodeClass::ObjectType,
                     type_definition: ExpandedNodeId::null(),
                 };
-                if let AddReferenceResult::Full(c) = node_to_browse.add(type_tree, ref_desc) {
-                    cp.nodes.push_back(c);
+                if let Some(c) = node_to_browse.add(type_tree, scope.finish(ref_desc))? {
+                    cp.push(c)?;
                 }
             }
         }
@@ -282,23 +374,31 @@ impl DiagnosticsNodeManager {
             node_to_browse.browse_direction(),
             BrowseDirection::Inverse | BrowseDirection::Both
         ) {
+            let scope = DecodeScope::new(&budget);
             let ref_desc = ReferenceDescription {
                 reference_type_id: ReferenceTypeId::HasComponent.into(),
                 is_forward: false,
-                node_id: ObjectId::Server_Namespaces.into(),
-                browse_name: QualifiedName::new(0, "Namespaces"),
-                display_name: LocalizedText::new("", "Namespaces"),
+                node_id: ObjectId::ServerNamespaces.into(),
+                browse_name: QualifiedName {
+                    namespace_index: 0,
+                    name: UAString::copy_from("Namespaces", &scope)?,
+                },
+                display_name: LocalizedText {
+                    locale: UAString::from(""),
+                    text: UAString::copy_from("Namespaces", &scope)?,
+                },
                 node_class: NodeClass::Object,
                 type_definition: ObjectTypeId::NamespacesType.into(),
             };
-            if let AddReferenceResult::Full(c) = node_to_browse.add(type_tree, ref_desc) {
-                cp.nodes.push_back(c);
+            if let Some(c) = node_to_browse.add(type_tree, scope.finish(ref_desc))? {
+                cp.push(c)?;
             }
         }
 
-        if !cp.nodes.is_empty() {
-            node_to_browse.set_next_continuation_point(Box::new(cp));
+        if !cp.is_empty() {
+            node_to_browse.set_next_continuation_point(DecodeScope::new(&budget).finish(cp))?;
         }
+        Ok(())
     }
 
     fn browse_namespace_property_node(
@@ -306,24 +406,32 @@ impl DiagnosticsNodeManager {
         node_to_browse: &mut BrowseNode,
         type_tree: &DefaultTypeTree,
         meta: &NamespaceMetadata,
-    ) {
-        let mut cp = BrowseContinuationPoint::default();
+    ) -> EncodingResult<()> {
+        let budget = node_to_browse.allocation_budget().clone();
+        let mut cp = ReferenceQueue::new(&budget)?;
 
         if matches!(
             node_to_browse.browse_direction(),
             BrowseDirection::Forward | BrowseDirection::Both
         ) {
+            let scope = DecodeScope::new(&budget);
             let ref_desc = ReferenceDescription {
                 reference_type_id: ReferenceTypeId::HasTypeDefinition.into(),
                 is_forward: true,
                 node_id: VariableTypeId::PropertyType.into(),
-                browse_name: QualifiedName::new(0, "PropertyType"),
-                display_name: LocalizedText::new("", "PropertyType"),
+                browse_name: QualifiedName {
+                    namespace_index: 0,
+                    name: UAString::copy_from("PropertyType", &scope)?,
+                },
+                display_name: LocalizedText {
+                    locale: UAString::from(""),
+                    text: UAString::copy_from("PropertyType", &scope)?,
+                },
                 node_class: NodeClass::VariableType,
                 type_definition: ExpandedNodeId::null(),
             };
-            if let AddReferenceResult::Full(c) = node_to_browse.add(type_tree, ref_desc) {
-                cp.nodes.push_back(c);
+            if let Some(c) = node_to_browse.add(type_tree, scope.finish(ref_desc))? {
+                cp.push(c)?;
             }
         }
 
@@ -331,226 +439,328 @@ impl DiagnosticsNodeManager {
             node_to_browse.browse_direction(),
             BrowseDirection::Inverse | BrowseDirection::Both
         ) {
-            let metadata = self.namespace_node_metadata(meta);
-            let ref_desc = metadata.into_ref_desc(false, ReferenceTypeId::HasComponent);
-
-            if let AddReferenceResult::Full(c) = node_to_browse.add(type_tree, ref_desc) {
-                cp.nodes.push_back(c);
+            let scope = DecodeScope::new(&budget);
+            let metadata = scope.adopt(self.namespace_node_metadata(
+                meta,
+                node_to_browse.result_mask(),
+                &budget,
+            )?)?;
+            let reference = ReferenceDescription {
+                reference_type_id: ReferenceTypeId::HasComponent.into(),
+                is_forward: false,
+                node_id: metadata.node_id,
+                browse_name: metadata.browse_name,
+                display_name: metadata.display_name,
+                node_class: metadata.node_class,
+                type_definition: metadata.type_definition,
+            };
+            if let Some(remainder) = node_to_browse.add(type_tree, scope.finish(reference))? {
+                cp.push(remainder)?;
             }
         }
 
-        if !cp.nodes.is_empty() {
-            node_to_browse.set_next_continuation_point(Box::new(cp));
+        if !cp.is_empty() {
+            node_to_browse.set_next_continuation_point(DecodeScope::new(&budget).finish(cp))?;
         }
+        Ok(())
     }
 
     fn browse_namespace_node(
         &self,
         node_to_browse: &mut BrowseNode,
         type_tree: &DefaultTypeTree,
-        namespaces: &BTreeMap<String, NamespaceMetadata>,
-        ns_node: &NamespaceNode,
-    ) {
-        let Some(namespace) = namespaces.get(&ns_node.namespace) else {
+        namespaces: &VisibleNamespaces,
+        ns_node: &NamespaceNode<'_>,
+    ) -> EncodingResult<()> {
+        let Some(namespace) = namespaces.get(ns_node.namespace) else {
             node_to_browse.set_status(StatusCode::BadNodeIdUnknown);
-            return;
+            return Ok(());
         };
 
+        node_to_browse.set_status(StatusCode::Good);
         if ns_node.property.is_some() {
-            self.browse_namespace_property_node(node_to_browse, type_tree, namespace);
+            self.browse_namespace_property_node(node_to_browse, type_tree, namespace)?;
         } else {
-            self.browse_namespace_metadata_node(node_to_browse, type_tree, namespace);
+            self.browse_namespace_metadata_node(node_to_browse, type_tree, namespace)?;
         }
+        Ok(())
     }
 
     fn read_namespace_metadata_node(
         &self,
-        start_time: DateTime,
-        node_to_read: &mut ReadNode,
+        timestamps: TimestampsToReturn,
+        node: &ParsedReadValueId,
         namespace: &NamespaceMetadata,
-    ) {
-        let v: Variant = match node_to_read.node().attribute_id {
-            AttributeId::NodeId => as_opaque_node_id(
-                &DiagnosticsNode::Namespace(NamespaceNode {
-                    namespace: namespace.namespace_uri.clone(),
-                    property: None,
-                }),
-                self.namespace_index,
-            )
-            .unwrap()
-            .into(),
-            AttributeId::NodeClass => (NodeClass::Object as i32).into(),
-            AttributeId::BrowseName => {
-                QualifiedName::new(namespace.namespace_index, &namespace.namespace_uri).into()
+        budget: &ByteBudget,
+    ) -> EncodingResult<Decoded<DataValue>> {
+        let scope = DecodeScope::new(budget);
+        let value = match node.attribute_id {
+            AttributeId::NodeId => {
+                scope.reserve_array::<NodeId>(1)?;
+                Variant::NodeId(Box::new(node.node_id.try_clone(&scope)?))
             }
-            AttributeId::DisplayName => LocalizedText::new("", &namespace.namespace_uri).into(),
-            AttributeId::EventNotifier => 0u8.into(),
-            AttributeId::WriteMask | AttributeId::UserWriteMask => 0u32.into(),
+            AttributeId::NodeClass => Variant::Int32(NodeClass::Object as i32),
+            AttributeId::BrowseName => {
+                scope.reserve_array::<QualifiedName>(1)?;
+                Variant::QualifiedName(Box::new(QualifiedName {
+                    namespace_index: namespace.namespace_index,
+                    name: UAString::copy_from(&namespace.namespace_uri, &scope)?,
+                }))
+            }
+            AttributeId::DisplayName => {
+                scope.reserve_array::<LocalizedText>(1)?;
+                Variant::LocalizedText(Box::new(LocalizedText {
+                    locale: UAString::from(""),
+                    text: UAString::copy_from(&namespace.namespace_uri, &scope)?,
+                }))
+            }
+            AttributeId::EventNotifier => Variant::Byte(0),
+            AttributeId::WriteMask | AttributeId::UserWriteMask => Variant::UInt32(0),
             _ => {
-                node_to_read.set_error(StatusCode::BadAttributeIdInvalid);
-                return;
+                return Err(Error::new(
+                    StatusCode::BadAttributeIdInvalid,
+                    "Namespace metadata attribute is unavailable",
+                ))
             }
         };
-
-        node_to_read.set_result(DataValue {
-            value: Some(v),
+        Ok(scope.finish(DataValue {
+            value: Some(value),
             status: Some(StatusCode::Good),
-            source_timestamp: Some(start_time),
-            source_picoseconds: None,
-            server_timestamp: Some(start_time),
-            server_picoseconds: None,
-        });
+            source_timestamp: None,
+            server_timestamp: matches!(
+                timestamps,
+                TimestampsToReturn::Server | TimestampsToReturn::Both
+            )
+            .then(DateTime::now),
+            ..Default::default()
+        }))
     }
 
     fn read_namespace_property_node(
         &self,
-        start_time: DateTime,
-        node_to_read: &mut ReadNode,
+        timestamps: TimestampsToReturn,
+        node: &ParsedReadValueId,
         namespace: &NamespaceMetadata,
-        prop: &str,
-    ) {
-        if !Self::is_valid_property(prop) {
-            node_to_read.set_error(StatusCode::BadNodeIdUnknown);
-            return;
+        property: &str,
+        budget: &ByteBudget,
+    ) -> EncodingResult<Decoded<DataValue>> {
+        if !Self::is_valid_property(property) {
+            return Err(Error::new(
+                StatusCode::BadNodeIdUnknown,
+                "Unknown namespace metadata property",
+            ));
         }
-
-        let v: Variant = match node_to_read.node().attribute_id {
-            AttributeId::NodeId => as_opaque_node_id(
-                &DiagnosticsNode::Namespace(NamespaceNode {
-                    namespace: namespace.namespace_uri.clone(),
-                    property: Some(prop.to_owned()),
-                }),
-                self.namespace_index,
-            )
-            .unwrap()
-            .into(),
-            AttributeId::NodeClass => (NodeClass::Object as i32).into(),
-            AttributeId::BrowseName => QualifiedName::new(0, prop).into(),
-            AttributeId::DisplayName => LocalizedText::new("", prop).into(),
-            AttributeId::Value => match prop {
-                "DefaultAccessRestrictions" => namespace.default_access_restrictions.bits().into(),
-                "DefaultRolePermissions" => namespace
-                    .default_role_permissions
-                    .as_ref()
-                    .map(|r| {
-                        r.iter()
-                            .cloned()
-                            .map(ExtensionObject::from_message)
-                            .collect::<Vec<_>>()
-                    })
-                    .into(),
-                "DefaultUserRolePermissions" => namespace
-                    .default_user_role_permissions
-                    .as_ref()
-                    .map(|r| {
-                        r.iter()
-                            .cloned()
-                            .map(ExtensionObject::from_message)
-                            .collect::<Vec<_>>()
-                    })
-                    .into(),
-                "IsNamespaceSubset" => namespace.is_namespace_subset.into(),
-                "NamespacePublicationDate" => namespace.namespace_publication_date.into(),
-                "NamespaceUri" => namespace.namespace_uri.clone().into(),
-                "NamespaceVersion" => namespace.namespace_version.clone().into(),
-                "StaticNodeIdTypes" => namespace
-                    .static_node_id_types
-                    .as_ref()
-                    .map(|r| r.iter().map(|v| (*v) as u8).collect::<Vec<_>>())
-                    .into(),
-                "StaticNumericNodeIdRange" => namespace
-                    .static_numeric_node_id_range
-                    .as_ref()
-                    .map(|r| r.iter().map(|v| v.to_string()).collect::<Vec<_>>())
-                    .into(),
-                "StaticStringNodeIdPattern" => {
-                    namespace.static_string_node_id_pattern.clone().into()
-                }
-                _ => {
-                    node_to_read.set_error(StatusCode::BadNodeIdUnknown);
-                    return;
-                }
-            },
-            AttributeId::DataType => match prop {
-                "DefaultAccessRestrictions" => {
-                    Variant::NodeId(Box::new(DataTypeId::AccessRestrictionType.into()))
-                }
-                "DefaultRolePermissions" | "DefaultUserRolePermissions" => {
-                    Variant::NodeId(Box::new(DataTypeId::RolePermissionType.into()))
-                }
-                "IsNamespaceSubset" => Variant::NodeId(Box::new(DataTypeId::Boolean.into())),
-                "NamespacePublicationDate" => {
-                    Variant::NodeId(Box::new(DataTypeId::DateTime.into()))
-                }
-                "NamespaceUri" | "NamespaceVersion" | "StaticStringNodeIdPattern" => {
-                    Variant::NodeId(Box::new(DataTypeId::String.into()))
-                }
-                "StaticNodeIdTypes" => Variant::NodeId(Box::new(DataTypeId::IdType.into())),
-                "StaticNumericNodeIdRange" => {
-                    Variant::NodeId(Box::new(DataTypeId::NumericRange.into()))
-                }
-                _ => {
-                    node_to_read.set_error(StatusCode::BadNodeIdUnknown);
-                    return;
-                }
-            },
-            AttributeId::ValueRank => match prop {
-                "DefaultRolePermissions" | "DefaultUserRolePermissions" | "StaticNodeIdTypes" => {
-                    1.into()
-                }
-                _ => (-1).into(),
-            },
-            AttributeId::ArrayDimensions => match prop {
-                "DefaultRolePermissions" | "DefaultUserRolePermissions" | "StaticNodeIdTypes" => {
-                    vec![0u32].into()
-                }
-                _ => Variant::Empty,
-            },
-            AttributeId::AccessLevel | AttributeId::UserAccessLevel => {
-                AccessLevel::CURRENT_READ.bits().into()
+        let scope = DecodeScope::new(budget);
+        let is_array = matches!(
+            property,
+            "DefaultRolePermissions"
+                | "DefaultUserRolePermissions"
+                | "StaticNodeIdTypes"
+                | "StaticNumericNodeIdRange"
+        );
+        let value = match node.attribute_id {
+            AttributeId::NodeId => {
+                scope.reserve_array::<NodeId>(1)?;
+                Variant::NodeId(Box::new(node.node_id.try_clone(&scope)?))
             }
-            AttributeId::AccessLevelEx => (AccessLevelExType::CurrentRead.bits() as u32).into(),
-            AttributeId::MinimumSamplingInterval => 0.0.into(),
-            AttributeId::Historizing => false.into(),
-            AttributeId::WriteMask | AttributeId::UserWriteMask => 0u32.into(),
+            AttributeId::NodeClass => Variant::Int32(NodeClass::Variable as i32),
+            AttributeId::BrowseName => {
+                scope.reserve_array::<QualifiedName>(1)?;
+                Variant::QualifiedName(Box::new(QualifiedName {
+                    namespace_index: 0,
+                    name: UAString::copy_from(property, &scope)?,
+                }))
+            }
+            AttributeId::DisplayName => {
+                scope.reserve_array::<LocalizedText>(1)?;
+                Variant::LocalizedText(Box::new(LocalizedText {
+                    locale: UAString::from(""),
+                    text: UAString::copy_from(property, &scope)?,
+                }))
+            }
+            AttributeId::Value => match property {
+                "DefaultAccessRestrictions" => namespace.default_access_restrictions.bits().into(),
+                "DefaultRolePermissions" | "DefaultUserRolePermissions" => {
+                    let roles = if property == "DefaultRolePermissions" {
+                        &namespace.default_role_permissions
+                    } else {
+                        &namespace.default_user_role_permissions
+                    };
+                    match roles {
+                        None => Variant::Empty,
+                        Some(roles) => {
+                            scope.reserve_array::<Array>(1)?;
+                            let mut values = scope.vector::<ExtensionObject>(roles.len())?;
+                            for role in roles {
+                                values.push(ExtensionObject::build(
+                                    DecodeScope::new(budget),
+                                    |scope| role.try_clone(scope),
+                                )?);
+                            }
+                            Variant::Array(Box::new(Array::from(values)))
+                        }
+                    }
+                }
+                "IsNamespaceSubset" => namespace.is_namespace_subset.into(),
+                "NamespacePublicationDate" => match namespace.namespace_publication_date {
+                    None => Variant::Empty,
+                    Some(value) => {
+                        scope.reserve_array::<DateTime>(1)?;
+                        Variant::DateTime(Box::new(value))
+                    }
+                },
+                "NamespaceUri" => {
+                    Variant::String(UAString::copy_from(&namespace.namespace_uri, &scope)?)
+                }
+                "NamespaceVersion" | "StaticStringNodeIdPattern" => {
+                    let value = if property == "NamespaceVersion" {
+                        &namespace.namespace_version
+                    } else {
+                        &namespace.static_string_node_id_pattern
+                    };
+                    match value {
+                        None => Variant::Empty,
+                        Some(value) => Variant::String(UAString::copy_from(value, &scope)?),
+                    }
+                }
+                "StaticNodeIdTypes" => match &namespace.static_node_id_types {
+                    None => Variant::Empty,
+                    Some(types) => {
+                        scope.reserve_array::<Array>(1)?;
+                        let mut values = scope.vector::<i32>(types.len())?;
+                        values.extend(types.iter().map(|value| *value as i32));
+                        Variant::Array(Box::new(Array::from(values)))
+                    }
+                },
+                "StaticNumericNodeIdRange" => match &namespace.static_numeric_node_id_range {
+                    None => Variant::Empty,
+                    Some(ranges) => {
+                        scope.reserve_array::<Array>(1)?;
+                        let mut values = scope.vector::<UAString>(ranges.len())?;
+                        for range in ranges {
+                            let capacity = range.axes().len().checked_mul(22).ok_or_else(|| {
+                                Error::new(
+                                    StatusCode::BadEncodingLimitsExceeded,
+                                    "Numeric range text bound overflow",
+                                )
+                            })?;
+                            scope.reserve_array::<u8>(capacity)?;
+                            let mut text = String::new();
+                            text.try_reserve_exact(capacity).map_err(|_| {
+                                Error::new(
+                                    StatusCode::BadOutOfMemory,
+                                    "Cannot allocate admitted range text",
+                                )
+                            })?;
+                            if text.capacity() != capacity {
+                                return Err(Error::new(
+                                    StatusCode::BadInternalError,
+                                    "Range text backing differs from its plan",
+                                ));
+                            }
+                            write!(&mut text, "{range}").map_err(|_| {
+                                Error::new(
+                                    StatusCode::BadEncodingError,
+                                    "Cannot format numeric range",
+                                )
+                            })?;
+                            values.push(UAString::from(text));
+                        }
+                        Variant::Array(Box::new(Array::from(values)))
+                    }
+                },
+                _ => {
+                    return Err(Error::new(
+                        StatusCode::BadNodeIdUnknown,
+                        "Unknown namespace metadata property",
+                    ))
+                }
+            },
+            AttributeId::DataType => {
+                let data_type = match property {
+                    "DefaultAccessRestrictions" => DataTypeId::AccessRestrictionType,
+                    "DefaultRolePermissions" | "DefaultUserRolePermissions" => {
+                        DataTypeId::RolePermissionType
+                    }
+                    "IsNamespaceSubset" => DataTypeId::Boolean,
+                    "NamespacePublicationDate" => DataTypeId::DateTime,
+                    "NamespaceUri" | "NamespaceVersion" | "StaticStringNodeIdPattern" => {
+                        DataTypeId::String
+                    }
+                    "StaticNodeIdTypes" => DataTypeId::IdType,
+                    "StaticNumericNodeIdRange" => DataTypeId::NumericRange,
+                    _ => {
+                        return Err(Error::new(
+                            StatusCode::BadNodeIdUnknown,
+                            "Unknown namespace metadata data type",
+                        ))
+                    }
+                };
+                scope.reserve_array::<NodeId>(1)?;
+                Variant::NodeId(Box::new(data_type.into()))
+            }
+            AttributeId::ValueRank => Variant::Int32(if is_array { 1 } else { -1 }),
+            AttributeId::ArrayDimensions if is_array => {
+                scope.reserve_array::<Array>(1)?;
+                let mut dimensions = scope.vector::<u32>(1)?;
+                dimensions.push(0);
+                Variant::Array(Box::new(Array::from(dimensions)))
+            }
+            AttributeId::ArrayDimensions => Variant::Empty,
+            AttributeId::AccessLevel | AttributeId::UserAccessLevel => {
+                Variant::Byte(AccessLevel::CURRENT_READ.bits())
+            }
+            AttributeId::AccessLevelEx => {
+                Variant::UInt32(AccessLevelExType::CurrentRead.bits() as u32)
+            }
+            AttributeId::MinimumSamplingInterval => Variant::Double(0.0),
+            AttributeId::Historizing => Variant::Boolean(false),
+            AttributeId::WriteMask | AttributeId::UserWriteMask => Variant::UInt32(0),
             _ => {
-                node_to_read.set_error(StatusCode::BadAttributeIdInvalid);
-                return;
+                return Err(Error::new(
+                    StatusCode::BadAttributeIdInvalid,
+                    "Namespace property attribute is unavailable",
+                ))
             }
         };
-
-        node_to_read.set_result(DataValue {
-            value: Some(v),
+        Ok(scope.finish(DataValue {
+            value: Some(value),
             status: Some(StatusCode::Good),
-            source_timestamp: Some(start_time),
-            source_picoseconds: None,
-            server_timestamp: Some(start_time),
-            server_picoseconds: None,
-        });
+            source_timestamp: None,
+            server_timestamp: matches!(
+                timestamps,
+                TimestampsToReturn::Server | TimestampsToReturn::Both
+            )
+            .then(DateTime::now),
+            ..Default::default()
+        }))
     }
 
     fn read_namespace_node(
         &self,
-        start_time: DateTime,
-        node_to_read: &mut ReadNode,
-        namespaces: &BTreeMap<String, NamespaceMetadata>,
-        ns_node: &NamespaceNode,
-    ) {
-        let Some(namespace) = namespaces.get(&ns_node.namespace) else {
-            node_to_read.set_error(StatusCode::BadNodeIdUnknown);
-            return;
-        };
-
-        if let Some(prop) = &ns_node.property {
-            self.read_namespace_property_node(start_time, node_to_read, namespace, prop);
+        timestamps: TimestampsToReturn,
+        node: &ParsedReadValueId,
+        namespaces: &VisibleNamespaces,
+        ns_node: &NamespaceNode<'_>,
+        budget: &ByteBudget,
+    ) -> EncodingResult<Decoded<DataValue>> {
+        let namespace = namespaces
+            .get(ns_node.namespace)
+            .ok_or(StatusCode::BadNodeIdUnknown)?;
+        if let Some(property) = ns_node.property {
+            self.read_namespace_property_node(timestamps, node, namespace, property, budget)
         } else {
-            self.read_namespace_metadata_node(start_time, node_to_read, namespace);
+            self.read_namespace_metadata_node(timestamps, node, namespace, budget)
         }
     }
 }
 
 #[async_trait]
 impl NodeManager for DiagnosticsNodeManager {
+    async fn shutdown(&self) -> opcua_types::EncodingResult<()> {
+        self.sampler.shutdown().await
+    }
+
     fn owns_node(&self, id: &NodeId) -> bool {
         id.namespace == self.namespace_index
     }
@@ -559,62 +769,111 @@ impl NodeManager for DiagnosticsNodeManager {
         "diagnostics"
     }
 
-    fn namespaces_for_user(&self, context: &RequestContext) -> Vec<NamespaceMetadata> {
-        vec![NamespaceMetadata {
-            namespace_uri: context.info.application_uri.as_ref().to_owned(),
-            is_namespace_subset: Some(false),
-            static_node_id_types: Some(vec![IdType::Opaque]),
-            namespace_index: self.namespace_index,
-            ..Default::default()
-        }]
+    fn namespaces_for_user(
+        &self,
+        context: &RequestContext,
+    ) -> EncodingResult<opcua_types::admission::buffer::StagedVec<Decoded<NamespaceMetadata>>> {
+        let budget = &context.info.allocation_budget;
+        let mut values =
+            opcua_types::admission::buffer::StagedVec::new(&DecodeScope::new(budget), 1)?;
+        values.push_with(|| {
+            let scope = DecodeScope::new(budget);
+            let mut kinds = scope.vector::<IdType>(1)?;
+            kinds.push(IdType::Opaque);
+            let value = NamespaceMetadata {
+                namespace_uri: String::from(UAString::copy_from(
+                    context.info.application_uri.as_ref(),
+                    &scope,
+                )?),
+                is_namespace_subset: Some(false),
+                static_node_id_types: Some(kinds),
+                namespace_index: self.namespace_index,
+                ..Default::default()
+            };
+            Ok(scope.finish(value))
+        })?;
+        Ok(values)
     }
 
-    async fn init(&self, _type_tree: &mut DefaultTypeTree, context: ServerContext) {
-        let interval = context
+    async fn init(
+        &self,
+        _type_tree: &mut DefaultTypeTree,
+        context: ServerContext,
+    ) -> opcua_types::EncodingResult<()> {
+        let configured = context
             .info
             .config
             .limits
             .subscriptions
-            .min_sampling_interval_ms
-            .floor() as u64;
-        let sampler_interval = if interval > 0 { interval } else { 100 };
-        self.sampler.run(
-            Duration::from_millis(sampler_interval),
-            context.subscriptions.clone(),
-        );
+            .min_sampling_interval_ms;
+        if !configured.is_finite() || configured < 0.0 {
+            return Err(opcua_types::Error::new(
+                StatusCode::BadOutOfRange,
+                "Sampling minimum must be finite and nonnegative",
+            ));
+        }
+        let period = if configured == 0.0 {
+            Duration::from_millis(100)
+        } else {
+            Duration::try_from_secs_f64(configured / 1000.0).map_err(|_| {
+                opcua_types::Error::new(
+                    StatusCode::BadOutOfRange,
+                    "Sampling cadence exceeds the duration domain",
+                )
+            })?
+        };
+        self.sampler
+            .run(period, Arc::clone(&context.subscriptions))?;
+        Ok(())
     }
 
-    async fn resolve_external_references(
-        &self,
-        context: &RequestContext,
-        items: &mut [&mut ExternalReferenceRequest],
-    ) {
-        let mut lazy_namespaces = None::<BTreeMap<String, NamespaceMetadata>>;
-
-        for req in items {
-            let Some(node_desc) = from_opaque_node_id::<DiagnosticsNode>(req.node_id()) else {
-                continue;
-            };
-            let meta = match node_desc {
-                DiagnosticsNode::Namespace(ns) => {
-                    let namespaces =
-                        lazy_namespaces.get_or_insert_with(|| self.namespaces(context));
-                    let Some(ns_node) = namespaces.get(&ns.namespace) else {
-                        continue;
-                    };
-
-                    if let Some(prop) = &ns.property {
-                        if !Self::is_valid_property(prop) {
-                            continue;
-                        }
-                        self.property_node_metadata(&ns.namespace, prop)
-                    } else {
-                        self.namespace_node_metadata(ns_node)
-                    }
+    fn resolve_external_references<'call, 'item>(
+        &'call self,
+        context: &'call RequestContext,
+        items: &'call mut (dyn Iterator<Item = &'item mut ExternalReferenceRequest> + Send + 'call),
+    ) -> EncodingResult<AdmittedFuture<'call, EncodingResult<()>>>
+    where
+        'item: 'call,
+    {
+        AdmittedFuture::new(&context.info.allocation_budget, move || async move {
+            let mut visible = None;
+            for request in items {
+                let Ok(DiagnosticsNode::Namespace(node)) =
+                    DiagnosticsNode::try_from(request.node_id())
+                else {
+                    continue;
+                };
+                if visible.is_none() {
+                    visible = Some(VisibleNamespaces::for_user(context, &self.node_managers)?);
                 }
-            };
-            req.set(meta);
-        }
+                let Some(namespaces) = visible.as_ref() else {
+                    return Err(StatusCode::BadInternalError.into());
+                };
+                let Some(namespace) = namespaces.get(node.namespace) else {
+                    continue;
+                };
+                let metadata = if let Some(property) = node.property {
+                    if !Self::is_valid_property(property) {
+                        continue;
+                    }
+                    self.property_node_metadata(
+                        node.namespace,
+                        property,
+                        request.result_mask(),
+                        request.allocation_budget(),
+                    )?
+                } else {
+                    self.namespace_node_metadata(
+                        namespace,
+                        request.result_mask(),
+                        request.allocation_budget(),
+                    )?
+                };
+                request.set(metadata)?;
+            }
+            Ok(())
+        })
+        .ok_or_else(|| StatusCode::BadEncodingLimitsExceeded.into())
     }
 
     async fn browse(
@@ -622,48 +881,57 @@ impl NodeManager for DiagnosticsNodeManager {
         context: &RequestContext,
         nodes_to_browse: &mut [BrowseNode],
     ) -> Result<(), StatusCode> {
-        let mut lazy_namespaces = None::<BTreeMap<String, NamespaceMetadata>>;
-        let type_tree = trace_read_lock!(context.type_tree);
-
+        let mut visible = None;
         for node in nodes_to_browse {
-            if let Some(mut point) = node.take_continuation_point::<BrowseContinuationPoint>() {
-                if node.remaining() == 0 {
-                    break;
+            if let Some(point) = node.take_continuation_point::<ReferenceQueue>() {
+                node.set_status(StatusCode::Good);
+                let point = point.try_map(|mut queue| {
+                    while node.remaining() > 0 {
+                        let Some(value) = queue.pop_back() else {
+                            break;
+                        };
+                        node.add_unchecked(value).map_err(|error| error.status())?;
+                    }
+                    Ok::<_, StatusCode>(queue)
+                })?;
+                if !point.is_empty() {
+                    node.set_next_continuation_point(point)
+                        .map_err(|error| error.status())?;
                 }
-                let Some(ref_desc) = point.nodes.pop_back() else {
-                    break;
-                };
-                // Node is already filtered.
-                node.add_unchecked(ref_desc);
                 continue;
             }
-
-            if node.node_id().namespace == 0 {
-                let namespaces = lazy_namespaces.get_or_insert_with(|| self.namespaces(context));
-                let Ok(obj_id) = node.node_id().as_object_id() else {
+            let description = node.description().clone();
+            let id = &description.node_id;
+            if id.namespace == 0 {
+                if id.as_object_id().ok() != Some(ObjectId::ServerNamespaces) {
                     continue;
-                };
-                match obj_id {
-                    ObjectId::Server_Namespaces => {
-                        self.browse_namespaces(node, &type_tree, namespaces);
-                    }
-                    _ => continue,
                 }
-            } else if node.node_id().namespace == self.namespace_index {
-                let Some(node_desc) = from_opaque_node_id::<DiagnosticsNode>(node.node_id()) else {
+                if visible.is_none() {
+                    visible = Some(VisibleNamespaces::for_user(context, &self.node_managers)?);
+                }
+                let Some(namespaces) = visible.as_ref() else {
+                    return Err(StatusCode::BadInternalError);
+                };
+                // No user namespace factory runs while this actual type-tree guard is held.
+                let type_tree = trace_read_lock!(context.type_tree);
+                node.set_status(StatusCode::Good);
+                self.browse_namespaces(node, &type_tree, namespaces)?;
+            } else if id.namespace == self.namespace_index {
+                let Ok(DiagnosticsNode::Namespace(namespace)) = DiagnosticsNode::try_from(id)
+                else {
                     node.set_status(StatusCode::BadNodeIdUnknown);
                     continue;
                 };
-                match node_desc {
-                    DiagnosticsNode::Namespace(ns) => {
-                        let namespaces =
-                            lazy_namespaces.get_or_insert_with(|| self.namespaces(context));
-                        self.browse_namespace_node(node, &type_tree, namespaces, &ns);
-                    }
+                if visible.is_none() {
+                    visible = Some(VisibleNamespaces::for_user(context, &self.node_managers)?);
                 }
+                let Some(namespaces) = visible.as_ref() else {
+                    return Err(StatusCode::BadInternalError);
+                };
+                let type_tree = trace_read_lock!(context.type_tree);
+                self.browse_namespace_node(node, &type_tree, namespaces, &namespace)?;
             }
         }
-
         Ok(())
     }
 
@@ -671,24 +939,36 @@ impl NodeManager for DiagnosticsNodeManager {
         &self,
         context: &RequestContext,
         _max_age: f64,
-        _timestamps_to_return: TimestampsToReturn,
+        timestamps_to_return: TimestampsToReturn,
         nodes_to_read: &mut [&mut ReadNode],
     ) -> Result<(), StatusCode> {
-        let mut lazy_namespaces = None::<BTreeMap<String, NamespaceMetadata>>;
-        let start_time = **context.info.start_time.load();
-
+        let mut visible = None;
         for node in nodes_to_read {
-            let Some(node_desc) = from_opaque_node_id::<DiagnosticsNode>(&node.node().node_id)
-            else {
-                node.set_error(StatusCode::BadNodeIdUnknown);
-                continue;
-            };
-            match node_desc {
-                DiagnosticsNode::Namespace(ns) => {
-                    let namespaces =
-                        lazy_namespaces.get_or_insert_with(|| self.namespaces(context));
-                    self.read_namespace_node(start_time, node, namespaces, &ns);
+            let budget = node.result.allocation_budget().clone();
+            let value = {
+                let Ok(DiagnosticsNode::Namespace(namespace)) =
+                    DiagnosticsNode::try_from(&node.node().node_id)
+                else {
+                    node.set_error(StatusCode::BadNodeIdUnknown);
+                    continue;
+                };
+                if visible.is_none() {
+                    visible = Some(VisibleNamespaces::for_user(context, &self.node_managers)?);
                 }
+                let Some(namespaces) = visible.as_ref() else {
+                    return Err(StatusCode::BadInternalError);
+                };
+                self.read_namespace_node(
+                    timestamps_to_return,
+                    node.node(),
+                    namespaces,
+                    &namespace,
+                    &budget,
+                )
+            };
+            match value {
+                Ok(value) => node.set_result(value)?,
+                Err(error) => node.set_error(error.status()),
             }
         }
         Ok(())
@@ -700,5 +980,88 @@ impl NodeManager for DiagnosticsNodeManager {
         nodes: &mut [&mut BrowsePathItem],
     ) -> Result<(), StatusCode> {
         impl_translate_browse_paths_using_browse(self, context, nodes).await
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_identity_contract_tests {
+    use super::*;
+
+    /// The original postcard bytes survive quota refusal/recovery and borrow the actual backing.
+    #[test]
+    fn diagnostics_identity_preserves_original_wire_borrows_input_and_recovers_quota(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(12).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let descriptor = DiagnosticsNode::Namespace(NamespaceNode {
+            namespace: "urn:fixed",
+            property: None,
+        });
+        let full = budget
+            .reserve(12)
+            .ok_or("fill exact original identity quota")?;
+        let error = descriptor
+            .encode(7, DecodeScope::new(&budget))
+            .err()
+            .ok_or("full original domain encoded new identity backing")?;
+        assert_eq!(error.status(), StatusCode::BadEncodingLimitsExceeded);
+        drop(error);
+        drop(full);
+        let node = descriptor.encode(7, DecodeScope::new(&budget))?;
+        assert_eq!(node.namespace, 7);
+        {
+            let opcua_types::Identifier::ByteString(value) = &node.identifier else {
+                return Err("diagnostics identity changed wire kind".into());
+            };
+            let bytes = value.value.as_deref().ok_or("missing identity bytes")?;
+            assert_eq!(
+                bytes,
+                &[0, 9, b'u', b'r', b'n', b':', b'f', b'i', b'x', b'e', b'd', 0]
+            );
+            let DiagnosticsNode::Namespace(value) = DiagnosticsNode::try_from(node.as_ref())?;
+            assert_eq!(value.namespace, "urn:fixed");
+            assert_eq!(value.property, None);
+            let begin = bytes.as_ptr() as usize;
+            let actual = value.namespace.as_ptr() as usize;
+            assert!(actual >= begin && actual + value.namespace.len() <= begin + bytes.len());
+        }
+        assert_eq!(
+            budget.used_bytes(),
+            12 + ByteBudget::control_bytes().expect("root layout")
+        );
+        drop(node);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    /// Complete identity parsing rejects suffixes, invalid UTF8 and unsupported variants.
+    #[test]
+    fn diagnostics_identity_rejects_incomplete_or_trailing_input_without_owned_strings() {
+        let invalid: &[&[u8]] = &[
+            &[
+                0, 9, b'u', b'r', b'n', b':', b'f', b'i', b'x', b'e', b'd', 0, 0xa5,
+            ],
+            &[0, 1, 0xff, 0],
+            &[0, 9, b'u'],
+            &[1],
+        ];
+        for bytes in invalid {
+            let node = NodeId {
+                namespace: 7,
+                identifier: opcua_types::Identifier::ByteString(opcua_types::ByteString::from(
+                    bytes.to_vec(),
+                )),
+            };
+            assert!(matches!(
+                DiagnosticsNode::try_from(&node),
+                Err(StatusCode::BadNodeIdUnknown)
+            ));
+        }
     }
 }

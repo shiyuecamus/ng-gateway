@@ -1,12 +1,13 @@
 //! Homogeneous UA array storage without per-element Variant tags or scalar boxes.
 
 use super::selection::Blocks;
+use crate::extension_object::ExtensionObject;
 #[cfg(feature = "xml")]
-use crate::xml::XmlWriteExt;
+use crate::xml::encoding::XmlWriteExt;
 use crate::{
     BinaryDecodable, BinaryEncodable, ByteString, Context, DataValue, DateTime, DiagnosticInfo,
-    DynEncodable, EncodingResult, Error, ExpandedNodeId, ExtensionObject, Guid, LocalizedText,
-    NodeId, QualifiedName, StatusCode, UAString, Variant, VariantScalarTypeId, XmlElement,
+    EncodingResult, Error, ExpandedNodeId, Guid, LocalizedText, NodeId, QualifiedName, StatusCode,
+    UAString, Variant, VariantScalarTypeId, XmlElement,
 };
 use std::{
     io::{Read, Write},
@@ -301,6 +302,7 @@ fn read_values<T: BinaryDecodable, S: Read + ?Sized>(
             "Array count exceeds native policy",
         ));
     }
+    ctx.options().admit_array::<T>(count)?;
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| {
         Error::new(
@@ -612,12 +614,6 @@ impl From<Vec<&str>> for Values {
         Self::String(values.into_iter().map(UAString::from).collect())
     }
 }
-impl<T: DynEncodable> From<Vec<T>> for Values {
-    fn from(values: Vec<T>) -> Self {
-        Self::ExtensionObject(values.into_iter().map(ExtensionObject::new).collect())
-    }
-}
-
 /// A borrowed native element; creating this view never allocates.
 #[derive(Debug, Clone, Copy)]
 pub enum Ref<'a> {
@@ -673,6 +669,39 @@ pub enum Ref<'a> {
     DiagnosticInfo(&'a DiagnosticInfo),
 }
 
+/// Borrow the exact native representation without allocating a scalar Box or copying payloads.
+impl<'a> From<&'a Variant> for Ref<'a> {
+    fn from(value: &'a Variant) -> Self {
+        match value {
+            Variant::Boolean(value) => Ref::Boolean(value),
+            Variant::SByte(value) => Ref::SByte(value),
+            Variant::Byte(value) => Ref::Byte(value),
+            Variant::Int16(value) => Ref::Int16(value),
+            Variant::UInt16(value) => Ref::UInt16(value),
+            Variant::Int32(value) => Ref::Int32(value),
+            Variant::UInt32(value) => Ref::UInt32(value),
+            Variant::Int64(value) => Ref::Int64(value),
+            Variant::UInt64(value) => Ref::UInt64(value),
+            Variant::Float(value) => Ref::Float(value),
+            Variant::Double(value) => Ref::Double(value),
+            Variant::StatusCode(value) => Ref::StatusCode(value),
+            Variant::String(value) => Ref::String(value),
+            Variant::ByteString(value) => Ref::ByteString(value),
+            Variant::XmlElement(value) => Ref::XmlElement(value),
+            Variant::ExtensionObject(value) => Ref::ExtensionObject(value),
+            Variant::DateTime(value) => Ref::DateTime(value.as_ref()),
+            Variant::Guid(value) => Ref::Guid(value.as_ref()),
+            Variant::NodeId(value) => Ref::NodeId(value.as_ref()),
+            Variant::ExpandedNodeId(value) => Ref::ExpandedNodeId(value.as_ref()),
+            Variant::QualifiedName(value) => Ref::QualifiedName(value.as_ref()),
+            Variant::LocalizedText(value) => Ref::LocalizedText(value.as_ref()),
+            Variant::DataValue(value) => Ref::DataValue(value.as_ref()),
+            Variant::DiagnosticInfo(value) => Ref::DiagnosticInfo(value.as_ref()),
+            Variant::Reserved(_) | Variant::Empty | Variant::Array(_) => Ref::Variant(value),
+        }
+    }
+}
+
 impl From<Ref<'_>> for Variant {
     fn from(value: Ref<'_>) -> Self {
         match value {
@@ -689,7 +718,7 @@ impl From<Ref<'_>> for Variant {
             Ref::Double(value) => Variant::Double(*value),
             Ref::String(value) => Variant::String(value.clone()),
             Ref::DateTime(value) => Variant::DateTime(Box::new(*value)),
-            Ref::Guid(value) => Variant::Guid(Box::new(value.clone())),
+            Ref::Guid(value) => Variant::Guid(Box::new(*value)),
             Ref::ByteString(value) => Variant::ByteString(value.clone()),
             Ref::XmlElement(value) => Variant::XmlElement(value.clone()),
             Ref::NodeId(value) => Variant::NodeId(Box::new(value.clone())),
@@ -1200,198 +1229,299 @@ where
 }
 
 impl Values {
-    /// Copy selected contiguous spans in their actual native element type.
-    pub(super) fn select(&self, blocks: Blocks, length: usize) -> Result<Self, StatusCode> {
+    /// Copy only the requested native elements and optional text suffix after admission.
+    pub(super) fn select(
+        &self,
+        blocks: Blocks,
+        length: usize,
+        suffix: Option<(usize, usize)>,
+        scope: &crate::admission::DecodeScope,
+    ) -> Result<Self, StatusCode> {
+        if let Some((first, last)) = suffix {
+            let mut found = false;
+            let values = match self {
+                Self::String(values) => blocks
+                    .collect_mapped(values, length, scope, |value, scope| {
+                        match value.substring(first, last, scope) {
+                            Ok(value) => {
+                                found = true;
+                                Ok(value)
+                            }
+                            Err(StatusCode::BadIndexRangeNoData) => Ok(UAString::null()),
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .map(Self::String)?,
+                Self::ByteString(values) => blocks
+                    .collect_mapped(values, length, scope, |value, scope| {
+                        match value.substring(first, last, scope) {
+                            Ok(value) => {
+                                found = true;
+                                Ok(value)
+                            }
+                            Err(StatusCode::BadIndexRangeNoData) => Ok(ByteString::null()),
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .map(Self::ByteString)?,
+                _ => return Err(StatusCode::BadIndexRangeNoData),
+            };
+            return if found {
+                Ok(values)
+            } else {
+                Err(StatusCode::BadIndexRangeNoData)
+            };
+        }
         match self {
-            Self::Boolean(values) => blocks.collect_values(values, length).map(Self::Boolean),
-            Self::SByte(values) => blocks.collect_values(values, length).map(Self::SByte),
-            Self::Byte(values) => blocks.collect_values(values, length).map(Self::Byte),
-            Self::Int16(values) => blocks.collect_values(values, length).map(Self::Int16),
-            Self::UInt16(values) => blocks.collect_values(values, length).map(Self::UInt16),
-            Self::Int32(values) => blocks.collect_values(values, length).map(Self::Int32),
-            Self::UInt32(values) => blocks.collect_values(values, length).map(Self::UInt32),
-            Self::Int64(values) => blocks.collect_values(values, length).map(Self::Int64),
-            Self::UInt64(values) => blocks.collect_values(values, length).map(Self::UInt64),
-            Self::Float(values) => blocks.collect_values(values, length).map(Self::Float),
-            Self::Double(values) => blocks.collect_values(values, length).map(Self::Double),
-            Self::String(values) => blocks.collect_values(values, length).map(Self::String),
-            Self::DateTime(values) => blocks.collect_values(values, length).map(Self::DateTime),
-            Self::Guid(values) => blocks.collect_values(values, length).map(Self::Guid),
-            Self::ByteString(values) => blocks.collect_values(values, length).map(Self::ByteString),
-            Self::XmlElement(values) => blocks.collect_values(values, length).map(Self::XmlElement),
-            Self::NodeId(values) => blocks.collect_values(values, length).map(Self::NodeId),
+            Self::Boolean(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::Boolean),
+            Self::SByte(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::SByte),
+            Self::Byte(values) => blocks.collect_values(values, length, scope).map(Self::Byte),
+            Self::Int16(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::Int16),
+            Self::UInt16(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::UInt16),
+            Self::Int32(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::Int32),
+            Self::UInt32(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::UInt32),
+            Self::Int64(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::Int64),
+            Self::UInt64(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::UInt64),
+            Self::Float(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::Float),
+            Self::Double(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::Double),
+            Self::String(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::String),
+            Self::DateTime(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::DateTime),
+            Self::Guid(values) => blocks.collect_values(values, length, scope).map(Self::Guid),
+            Self::ByteString(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::ByteString),
+            Self::XmlElement(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::XmlElement),
+            Self::NodeId(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::NodeId),
             Self::ExpandedNodeId(values) => blocks
-                .collect_values(values, length)
+                .collect_values(values, length, scope)
                 .map(Self::ExpandedNodeId),
-            Self::StatusCode(values) => blocks.collect_values(values, length).map(Self::StatusCode),
+            Self::StatusCode(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::StatusCode),
             Self::QualifiedName(values) => blocks
-                .collect_values(values, length)
+                .collect_values(values, length, scope)
                 .map(Self::QualifiedName),
             Self::LocalizedText(values) => blocks
-                .collect_values(values, length)
+                .collect_values(values, length, scope)
                 .map(Self::LocalizedText),
             Self::ExtensionObject(values) => blocks
-                .collect_values(values, length)
+                .collect_values(values, length, scope)
                 .map(Self::ExtensionObject),
-            Self::DataValue(values) => blocks.collect_values(values, length).map(Self::DataValue),
-            Self::Variant(values) => blocks.collect_values(values, length).map(Self::Variant),
+            Self::DataValue(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::DataValue),
+            Self::Variant(values) => blocks
+                .collect_values(values, length, scope)
+                .map(Self::Variant),
             Self::DiagnosticInfo(values) => blocks
-                .collect_values(values, length)
+                .collect_values(values, length, scope)
                 .map(Self::DiagnosticInfo),
         }
     }
 
-    /// Apply a validated exact replacement without allocating scalar Variant wrappers.
-    pub(super) fn replace_selection(
-        &mut self,
+    /// Construct one complete replacement without mutating the original native storage.
+    pub(super) fn with_selection(
+        &self,
         other: &Self,
         blocks: Blocks,
-    ) -> Result<(), StatusCode> {
+        suffix: Option<(usize, usize)>,
+        scope: &crate::admission::DecodeScope,
+    ) -> Result<Self, StatusCode> {
+        if let Some((first, last)) = suffix {
+            return match (self, other) {
+                (Self::String(values), Self::String(other)) => blocks
+                    .replaced_values(values, other, scope, |original, value, scope| {
+                        original.replaced_substring(first, last, value, scope)
+                    })
+                    .map(Self::String),
+                (Self::ByteString(values), Self::ByteString(other)) => blocks
+                    .replaced_values(values, other, scope, |original, value, scope| {
+                        original.replaced_substring(first, last, value, scope)
+                    })
+                    .map(Self::ByteString),
+                _ => Err(StatusCode::BadTypeMismatch),
+            };
+        }
         match (self, other) {
-            (Self::Boolean(values), Self::Boolean(other)) => blocks.replace_values(values, other),
-            (Self::SByte(values), Self::SByte(other)) => blocks.replace_values(values, other),
-            (Self::Byte(values), Self::Byte(other)) => blocks.replace_values(values, other),
-            (Self::Int16(values), Self::Int16(other)) => blocks.replace_values(values, other),
-            (Self::UInt16(values), Self::UInt16(other)) => blocks.replace_values(values, other),
-            (Self::Int32(values), Self::Int32(other)) => blocks.replace_values(values, other),
-            (Self::UInt32(values), Self::UInt32(other)) => blocks.replace_values(values, other),
-            (Self::Int64(values), Self::Int64(other)) => blocks.replace_values(values, other),
-            (Self::UInt64(values), Self::UInt64(other)) => blocks.replace_values(values, other),
-            (Self::Float(values), Self::Float(other)) => blocks.replace_values(values, other),
-            (Self::Double(values), Self::Double(other)) => blocks.replace_values(values, other),
-            (Self::String(values), Self::String(other)) => blocks.replace_values(values, other),
-            (Self::DateTime(values), Self::DateTime(other)) => blocks.replace_values(values, other),
-            (Self::Guid(values), Self::Guid(other)) => blocks.replace_values(values, other),
-            (Self::ByteString(values), Self::ByteString(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::XmlElement(values), Self::XmlElement(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::NodeId(values), Self::NodeId(other)) => blocks.replace_values(values, other),
-            (Self::ExpandedNodeId(values), Self::ExpandedNodeId(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::StatusCode(values), Self::StatusCode(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::QualifiedName(values), Self::QualifiedName(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::LocalizedText(values), Self::LocalizedText(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::ExtensionObject(values), Self::ExtensionObject(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::DataValue(values), Self::DataValue(other)) => {
-                blocks.replace_values(values, other)
-            }
-            (Self::Variant(values), Self::Variant(other)) => blocks.replace_values(values, other),
-            (Self::DiagnosticInfo(values), Self::DiagnosticInfo(other)) => {
-                blocks.replace_values(values, other)
-            }
+            (Self::Boolean(values), Self::Boolean(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Boolean),
+            (Self::SByte(values), Self::SByte(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::SByte),
+            (Self::Byte(values), Self::Byte(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Byte),
+            (Self::Int16(values), Self::Int16(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Int16),
+            (Self::UInt16(values), Self::UInt16(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::UInt16),
+            (Self::Int32(values), Self::Int32(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Int32),
+            (Self::UInt32(values), Self::UInt32(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::UInt32),
+            (Self::Int64(values), Self::Int64(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Int64),
+            (Self::UInt64(values), Self::UInt64(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::UInt64),
+            (Self::Float(values), Self::Float(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Float),
+            (Self::Double(values), Self::Double(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Double),
+            (Self::String(values), Self::String(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::String),
+            (Self::DateTime(values), Self::DateTime(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::DateTime),
+            (Self::Guid(values), Self::Guid(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Guid),
+            (Self::ByteString(values), Self::ByteString(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::ByteString),
+            (Self::XmlElement(values), Self::XmlElement(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::XmlElement),
+            (Self::NodeId(values), Self::NodeId(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::NodeId),
+            (Self::ExpandedNodeId(values), Self::ExpandedNodeId(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::ExpandedNodeId),
+            (Self::StatusCode(values), Self::StatusCode(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::StatusCode),
+            (Self::QualifiedName(values), Self::QualifiedName(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::QualifiedName),
+            (Self::LocalizedText(values), Self::LocalizedText(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::LocalizedText),
+            (Self::ExtensionObject(values), Self::ExtensionObject(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::ExtensionObject),
+            (Self::DataValue(values), Self::DataValue(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::DataValue),
+            (Self::Variant(values), Self::Variant(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::Variant),
+            (Self::DiagnosticInfo(values), Self::DiagnosticInfo(other)) => blocks
+                .replaced_values(values, other, scope, |_, value, scope| {
+                    crate::admission::cloning::AdmittedClone::try_clone(value, scope)
+                        .map_err(|error| error.status())
+                })
+                .map(Self::DiagnosticInfo),
             _ => Err(StatusCode::BadTypeMismatch),
-        }
-    }
-
-    /// Validate every selected substring and stage variable-width text before mutation.
-    pub(super) fn replace_substrings(
-        &mut self,
-        other: &Self,
-        blocks: Blocks,
-        length: usize,
-        first: usize,
-        last: usize,
-    ) -> Result<(), StatusCode> {
-        match (self, other) {
-            (Self::String(values), Self::String(other)) => {
-                let mut staged = Vec::new();
-                staged
-                    .try_reserve_exact(length)
-                    .map_err(|_| StatusCode::BadOutOfMemory)?;
-                let mut input = other.iter();
-                for span in blocks.clone() {
-                    for current in values.get(span).ok_or(StatusCode::BadIndexRangeNoData)? {
-                        let replacement =
-                            input.next().ok_or(StatusCode::BadIndexRangeDataMismatch)?;
-                        staged.push(current.replaced_substring(first, last, replacement)?);
-                    }
-                }
-                if staged.len() != other.len() {
-                    return Err(StatusCode::BadIndexRangeDataMismatch);
-                }
-                blocks.replace_owned_values(values, staged)
-            }
-            (Self::ByteString(values), Self::ByteString(other)) => {
-                let mut input = other.iter();
-                for span in blocks.clone() {
-                    for current in values.get(span).ok_or(StatusCode::BadIndexRangeNoData)? {
-                        current.validate_substring_write(
-                            first,
-                            last,
-                            input.next().ok_or(StatusCode::BadIndexRangeDataMismatch)?,
-                        )?;
-                    }
-                }
-                if input.next().is_some() {
-                    return Err(StatusCode::BadIndexRangeDataMismatch);
-                }
-                let mut input = other.iter();
-                for span in blocks {
-                    for current in values
-                        .get_mut(span)
-                        .ok_or(StatusCode::BadIndexRangeNoData)?
-                    {
-                        current.replace_substring(
-                            first,
-                            last,
-                            input.next().ok_or(StatusCode::BadIndexRangeDataMismatch)?,
-                        )?;
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(StatusCode::BadTypeMismatch),
-        }
-    }
-
-    /// Apply the optional final substring axis, preserving an empty value for unavailable elements.
-    pub(super) fn select_substrings(
-        &mut self,
-        first: usize,
-        last: usize,
-    ) -> Result<(), StatusCode> {
-        let mut found = false;
-        match self {
-            Self::String(values) => {
-                for value in values {
-                    *value = match value.substring(first, last) {
-                        Ok(selected) => {
-                            found = true;
-                            selected
-                        }
-                        Err(_) => UAString::null(),
-                    };
-                }
-            }
-            Self::ByteString(values) => {
-                for value in values {
-                    *value = match value.substring(first, last) {
-                        Ok(selected) => {
-                            found = true;
-                            selected
-                        }
-                        Err(_) => ByteString::null(),
-                    };
-                }
-            }
-            _ => return Err(StatusCode::BadIndexRangeNoData),
-        }
-        if found {
-            Ok(())
-        } else {
-            Err(StatusCode::BadIndexRangeNoData)
         }
     }
 }
@@ -1477,83 +1607,107 @@ impl Ref<'_> {
 impl Ref<'_> {
     pub(crate) fn encode_xml_element(
         &self,
-        stream: &mut crate::xml::XmlStreamWriter<&mut dyn Write>,
+        stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         ctx: &Context<'_>,
     ) -> EncodingResult<()> {
         match self {
             Self::Boolean(value) => {
-                stream.encode_child(<bool as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<bool as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::SByte(value) => {
-                stream.encode_child(<i8 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<i8 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
-            Self::Byte(value) => stream.encode_child(<u8 as crate::xml::XmlType>::TAG, *value, ctx),
+            Self::Byte(value) => {
+                stream.encode_child(<u8 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
+            }
             Self::Int16(value) => {
-                stream.encode_child(<i16 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<i16 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::UInt16(value) => {
-                stream.encode_child(<u16 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<u16 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::Int32(value) => {
-                stream.encode_child(<i32 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<i32 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::UInt32(value) => {
-                stream.encode_child(<u32 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<u32 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::Int64(value) => {
-                stream.encode_child(<i64 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<i64 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::UInt64(value) => {
-                stream.encode_child(<u64 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<u64 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::Float(value) => {
-                stream.encode_child(<f32 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<f32 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
             Self::Double(value) => {
-                stream.encode_child(<f64 as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<f64 as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
-            Self::String(value) => {
-                stream.encode_child(<UAString as crate::xml::XmlType>::TAG, *value, ctx)
-            }
-            Self::DateTime(value) => {
-                stream.encode_child(<DateTime as crate::xml::XmlType>::TAG, *value, ctx)
-            }
+            Self::String(value) => stream.encode_child(
+                <UAString as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
+            Self::DateTime(value) => stream.encode_child(
+                <DateTime as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
             Self::Guid(value) => {
-                stream.encode_child(<Guid as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<Guid as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
-            Self::ByteString(value) => {
-                stream.encode_child(<ByteString as crate::xml::XmlType>::TAG, *value, ctx)
-            }
-            Self::XmlElement(value) => {
-                stream.encode_child(<XmlElement as crate::xml::XmlType>::TAG, *value, ctx)
-            }
+            Self::ByteString(value) => stream.encode_child(
+                <ByteString as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
+            Self::XmlElement(value) => stream.encode_child(
+                <XmlElement as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
             Self::NodeId(value) => {
-                stream.encode_child(<NodeId as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<NodeId as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
-            Self::ExpandedNodeId(value) => {
-                stream.encode_child(<ExpandedNodeId as crate::xml::XmlType>::TAG, *value, ctx)
-            }
-            Self::StatusCode(value) => {
-                stream.encode_child(<StatusCode as crate::xml::XmlType>::TAG, *value, ctx)
-            }
-            Self::QualifiedName(value) => {
-                stream.encode_child(<QualifiedName as crate::xml::XmlType>::TAG, *value, ctx)
-            }
-            Self::LocalizedText(value) => {
-                stream.encode_child(<LocalizedText as crate::xml::XmlType>::TAG, *value, ctx)
-            }
-            Self::ExtensionObject(value) => {
-                stream.encode_child(<ExtensionObject as crate::xml::XmlType>::TAG, *value, ctx)
-            }
-            Self::DataValue(value) => {
-                stream.encode_child(<DataValue as crate::xml::XmlType>::TAG, *value, ctx)
-            }
+            Self::ExpandedNodeId(value) => stream.encode_child(
+                <ExpandedNodeId as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
+            Self::StatusCode(value) => stream.encode_child(
+                <StatusCode as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
+            Self::QualifiedName(value) => stream.encode_child(
+                <QualifiedName as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
+            Self::LocalizedText(value) => stream.encode_child(
+                <LocalizedText as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
+            Self::ExtensionObject(value) => stream.encode_child(
+                <ExtensionObject as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
+            Self::DataValue(value) => stream.encode_child(
+                <DataValue as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
             Self::Variant(value) => {
-                stream.encode_child(<Variant as crate::xml::XmlType>::TAG, *value, ctx)
+                stream.encode_child(<Variant as crate::xml::encoding::XmlType>::TAG, *value, ctx)
             }
-            Self::DiagnosticInfo(value) => {
-                stream.encode_child(<DiagnosticInfo as crate::xml::XmlType>::TAG, *value, ctx)
-            }
+            Self::DiagnosticInfo(value) => stream.encode_child(
+                <DiagnosticInfo as crate::xml::encoding::XmlType>::TAG,
+                *value,
+                ctx,
+            ),
         }
     }
 }
@@ -1698,5 +1852,87 @@ impl From<Vec<uuid::Uuid>> for Values {
 impl From<Vec<crate::DateTimeUtc>> for Values {
     fn from(values: Vec<crate::DateTimeUtc>) -> Self {
         Self::DateTime(values.into_iter().map(DateTime::from).collect())
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for Values {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        match self {
+            Self::Boolean(value) => Ok(Self::Boolean(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::SByte(value) => Ok(Self::SByte(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Byte(value) => Ok(Self::Byte(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Int16(value) => Ok(Self::Int16(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::UInt16(value) => Ok(Self::UInt16(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Int32(value) => Ok(Self::Int32(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::UInt32(value) => Ok(Self::UInt32(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Int64(value) => Ok(Self::Int64(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::UInt64(value) => Ok(Self::UInt64(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Float(value) => Ok(Self::Float(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Double(value) => Ok(Self::Double(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::String(value) => Ok(Self::String(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::DateTime(value) => Ok(Self::DateTime(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Guid(value) => Ok(Self::Guid(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::ByteString(value) => Ok(Self::ByteString(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::XmlElement(value) => Ok(Self::XmlElement(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::NodeId(value) => Ok(Self::NodeId(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::ExpandedNodeId(value) => Ok(Self::ExpandedNodeId(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::StatusCode(value) => Ok(Self::StatusCode(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::QualifiedName(value) => Ok(Self::QualifiedName(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::LocalizedText(value) => Ok(Self::LocalizedText(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::ExtensionObject(value) => Ok(Self::ExtensionObject(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::DataValue(value) => Ok(Self::DataValue(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Variant(value) => Ok(Self::Variant(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::DiagnosticInfo(value) => Ok(Self::DiagnosticInfo(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+        }
     }
 }

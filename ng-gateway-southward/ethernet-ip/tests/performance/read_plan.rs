@@ -1,20 +1,29 @@
-use rust_ethernet_ip::scalar::{
-    read::{types::ReadTarget, ReadPlan},
-    ScalarAddress, ScalarType,
+use rust_ethernet_ip::{
+    client::{
+        selection::{AddressKind, TagSelection},
+        ReadTarget,
+    },
+    TagPath,
 };
 use std::{error::Error, hint::black_box, time::Instant};
-
-fn execute(addresses: &[ScalarAddress]) -> rust_ethernet_ip::Result<usize> {
-    let references = addresses
-        .iter()
-        .map(|address| ReadTarget::new(address, ScalarType::Dint.into()))
-        .collect::<rust_ethernet_ip::Result<Vec<_>>>()?;
-    let plan = ReadPlan::new(&references, 16)?;
-    let covered = plan
-        .into_iter()
-        .map(|batch| batch.input_range().len())
-        .sum();
+fn execute(addresses: &[TagSelection]) -> rust_ethernet_ip::Result<usize> {
+    let mut covered = 0;
+    while covered < addresses.len() {
+        let count = ReadTarget::packet_prefix(
+            addresses[covered..]
+                .iter()
+                .map(|address| Ok((address.path().len() + 4, 6..=6))),
+            16,
+            504,
+            65535,
+            16,
+        )?;
+        covered += count;
+    }
     Ok(black_box(covered))
+}
+fn compile(name: &str) -> rust_ethernet_ip::Result<TagSelection> {
+    TagSelection::try_from((&TagPath::parse(name)?, AddressKind::Atomic))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -23,8 +32,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
     let compiled = names
         .iter()
-        .map(|name| name.parse())
-        .collect::<rust_ethernet_ip::Result<Vec<ScalarAddress>>>()?;
+        .map(|name| compile(name))
+        .collect::<rust_ethernet_ip::Result<Vec<TagSelection>>>()?;
     for _ in 0..3 {
         assert_eq!(execute(&compiled)?, 4096);
     }
@@ -37,8 +46,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let start = Instant::now();
         let rebuilt = names
             .iter()
-            .map(|name| name.parse())
-            .collect::<rust_ethernet_ip::Result<Vec<ScalarAddress>>>()?;
+            .map(|name| compile(name))
+            .collect::<rust_ethernet_ip::Result<Vec<TagSelection>>>()?;
         assert_eq!(execute(&rebuilt)?, 4096);
         black_box(&rebuilt);
         drop(rebuilt);
@@ -46,6 +55,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     cached.sort_unstable();
     reparsed.sort_unstable();
-    println!("{{\"targets\":4096,\"samples\":30,\"batch_service_limit\":16,\"compiled_plan_median_ns\":{},\"compiled_plan_p95_ns\":{},\"recompile_and_plan_median_ns\":{},\"recompile_and_plan_p95_ns\":{},\"scope\":\"local declared-work planner and actual parsing APIs; response-layout I/O and physical encoding excluded; no gateway throughput or target hardware claim\"}}",cached[15],cached[28],reparsed[15],reparsed[28]);
+    println!("{{\"targets\":4096,\"samples\":30,\"batch_service_limit\":16,\"compiled_plan_median_ns\":{},\"compiled_plan_p95_ns\":{},\"recompile_and_plan_median_ns\":{},\"recompile_and_plan_p95_ns\":{},\"scope\":\"native production two-way MSP packet-prefix with declared DINT reply widths and actual selection parsing APIs; response-layout I/O excluded; historical planner scope changed and is not a performance equivalence PASS\"}}",cached[15],cached[28],reparsed[15],reparsed[28]);
     Ok(())
 }

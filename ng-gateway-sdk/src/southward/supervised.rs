@@ -145,8 +145,8 @@ where
         &self,
         capability_id: &str,
         request: bytes::Bytes,
-        context: crate::southward::capability::Context,
-    ) -> DriverResult<crate::southward::capability::Reply> {
+        context: crate::capability::Context,
+    ) -> DriverResult<crate::capability::Reply> {
         self.supervisor
             .invoke_driver_capability(capability_id, request, context)
             .await

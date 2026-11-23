@@ -29,6 +29,20 @@ logs/
 */*/*.iml
 # The gateway executable and its native plugins must share the reviewed dependency graph.
 !/Cargo.lock
+# Reproduce the maintained DNP3 standalone build outside the gateway workspace.
+!/third-party/dnp3/Cargo.lock
+# Preserve the lock used by the maintained Tokio standalone tests.
+!/third-party/tokio/Cargo.lock
+!/third-party/sqlx-sqlite/Cargo.lock
+# Preserve the reviewed EtherNet/IP standalone graphs.
+!/third-party/rust-ethernet-ip-protocol/Cargo.lock
+!/third-party/rust-ethernet-ip/Cargo.lock
+# Preserve the reviewed independent Cargo graphs.
+!/third-party/actix-http/Cargo.lock
+!/third-party/actix-server/Cargo.lock
+!/third-party/flate2/Cargo.lock
+!/third-party/jmespath/Cargo.lock
+!/third-party/sfio-rustls-config/Cargo.lock
 /readme.txt
 */*.dylib
 */*.so
@@ -44,7 +58,7 @@ helm-package-*/
 ng-gateway-helm-offline-*.zip
 
 # Build artifacts
-ui-dist.zip
+/ng-gateway-web/ui-dist/
 dist/
 
 # Backup files

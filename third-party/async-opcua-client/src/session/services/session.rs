@@ -1,20 +1,26 @@
-use std::{sync::Arc, time::Duration};
+use crate::session_identity::credentials::SessionCredentials;
+use crate::session_identity::SessionIdentity;
+use opcua_types::admission::{cloning::AdmittedClone, DecodeScope, Decoded};
+use opcua_types::session::SessionAuthenticationToken;
+use opcua_types::session::SessionNonce;
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use opcua_core::{
     comms::url::hostname_from_url, sync::RwLock, trace_read_lock, trace_write_lock, ResponseMessage,
 };
-use opcua_crypto::{
-    self, legacy_encrypt_secret, random, CertificateStore, PKey, SecurityPolicy, X509,
-};
+use opcua_crypto::rsa_key::PrivateKey;
+use opcua_crypto::{self, random, CertificateStore, LegacyEncryptedSecret, SecurityPolicy, X509};
+use opcua_types::extension_object::ExtensionObject;
 use opcua_types::{
     ActivateSessionRequest, ActivateSessionResponse, AnonymousIdentityToken,
     ApplicationDescription, ByteString, CancelRequest, CancelResponse, CloseSessionRequest,
     CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, EndpointDescription, Error,
-    ExtensionObject, IntegerId, IssuedIdentityToken, MessageSecurityMode, NodeId, SignatureData,
-    SignedSoftwareCertificate, StatusCode, UAString, UserNameIdentityToken, UserTokenType,
-    X509IdentityToken,
+    IntegerId, IssuedIdentityToken, MessageSecurityMode, SignatureData, SignedSoftwareCertificate,
+    StatusCode, UAString, UserNameIdentityToken, UserTokenType, X509IdentityToken,
 };
-use rsa::RsaPrivateKey;
 use tracing::error;
 
 use crate::{
@@ -70,7 +76,13 @@ impl<'a> CreateSession<'a> {
             session_timeout: session.session_timeout,
             max_response_message_size: 0,
             nonce_length: session.session_nonce_length,
-            header: RequestHeaderBuilder::new_from_session(session),
+            header: RequestHeaderBuilder {
+                header: session
+                    .channel
+                    .make_channel_request_header(session.request_timeout),
+                timeout: session.request_timeout,
+                session_id: session.session_id(),
+            },
         }
     }
 
@@ -80,7 +92,6 @@ impl<'a> CreateSession<'a> {
         endpoint: &'a EndpointDescription,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -94,7 +105,12 @@ impl<'a> CreateSession<'a> {
             certificate_store,
             endpoint,
             nonce_length: 32,
-            header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
+            header: RequestHeaderBuilder::new(
+                session_id,
+                timeout,
+                SessionAuthenticationToken::default(),
+                request_handle,
+            ),
         }
     }
 
@@ -157,81 +173,109 @@ impl<'a> CreateSession<'a> {
 impl UARequest for CreateSession<'_> {
     type Out = CreateSessionResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        let client_nonce = random::byte_string(self.nonce_length);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let generation = channel.begin_session_creation()?;
+            let client_nonce = SessionNonce::generate(self.nonce_length, random::bytes)?;
+            let request_scope =
+                DecodeScope::new(channel.encoding_context().read().allocation_budget());
 
-        let request = CreateSessionRequest {
-            request_header: self.header.header,
-            client_description: self.client_description,
-            server_uri: self.server_uri,
-            endpoint_url: self.endpoint_url,
-            session_name: self.session_name,
-            client_nonce: client_nonce.clone(),
-            client_certificate: self
-                .client_certificate
-                .as_ref()
-                .map(|v| v.as_byte_string())
-                .unwrap_or_default(),
-            requested_session_timeout: self.session_timeout,
-            max_response_message_size: self.max_response_message_size,
-        };
-        let response = channel.send(request, self.header.timeout).await?;
+            let request = CreateSessionRequest {
+                request_header: self.header.header,
+                client_description: self.client_description,
+                server_uri: self.server_uri,
+                endpoint_url: self.endpoint_url,
+                session_name: self.session_name,
+                client_nonce: ByteString::from(client_nonce.as_ref()),
+                client_certificate: self
+                    .client_certificate
+                    .as_ref()
+                    .map(|value| ByteString::copy_from(value.as_der(), &request_scope))
+                    .transpose()?
+                    .unwrap_or_default(),
+                requested_session_timeout: self.session_timeout,
+                max_response_message_size: self.max_response_message_size,
+            };
+            let response = channel.send(request, self.header.timeout).await?;
 
-        if let ResponseMessage::CreateSession(response) = response {
-            tracing::debug!("create_session, success");
-            process_service_result(&response.response_header)?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::CreateSession(response) = response {
+                        tracing::debug!("create_session, success");
+                        process_service_result(&response.response_header)?;
 
-            let security_policy = channel.security_policy();
+                        let security_policy = channel.security_policy();
 
-            if security_policy != SecurityPolicy::None {
-                if let Ok(server_certificate) =
-                    opcua_crypto::X509::from_byte_string(&response.server_certificate)
-                {
-                    // Validate server certificate against hostname and application_uri
-                    let hostname = hostname_from_url(self.endpoint.endpoint_url.as_ref())
-                        .map_err(|_| StatusCode::BadUnexpectedError)?;
-                    let application_uri = self.endpoint.server.application_uri.as_ref();
+                        if security_policy != SecurityPolicy::None {
+                            // The original channel certificate cannot be replaced by a valid different session certificate.
+                            if response.server_certificate != self.endpoint.server_certificate {
+                                return Err(StatusCode::BadCertificateInvalid);
+                            }
+                            if let Ok(server_certificate) = opcua_crypto::X509::from_byte_string(
+                                &response.server_certificate,
+                                DecodeScope::new(
+                                    channel.encoding_context().read().allocation_budget(),
+                                ),
+                            ) {
+                                // Validate server certificate against hostname and application_uri
+                                let hostname =
+                                    hostname_from_url(self.endpoint.endpoint_url.as_ref())
+                                        .map_err(|_| StatusCode::BadUnexpectedError)?;
+                                let application_uri = self.endpoint.server.application_uri.as_ref();
 
-                    let certificate_store = trace_write_lock!(self.certificate_store);
-                    certificate_store.validate_or_reject_application_instance_cert(
-                        &server_certificate,
-                        security_policy,
-                        Some(&hostname),
-                        Some(application_uri),
-                    )?;
+                                let certificate_store = trace_write_lock!(self.certificate_store);
+                                certificate_store.validate_application_instance_cert(
+                                    &server_certificate,
+                                    security_policy,
+                                    Some(&hostname),
+                                    Some(application_uri),
+                                )?;
 
-                    opcua_crypto::verify_signature_data(
-                        &response.server_signature,
-                        security_policy,
-                        &server_certificate,
-                        self.client_certificate
-                            .as_ref()
-                            .ok_or(StatusCode::BadCertificateInvalid)?,
-                        client_nonce.as_ref(),
-                    )?;
-                } else {
-                    return Err(StatusCode::BadCertificateInvalid);
-                }
-            }
+                                opcua_crypto::verify_signature_data(
+                                    &response.server_signature,
+                                    DecodeScope::new(
+                                        channel.encoding_context().read().allocation_budget(),
+                                    ),
+                                    security_policy,
+                                    &server_certificate,
+                                    self.client_certificate
+                                        .as_ref()
+                                        .ok_or(StatusCode::BadCertificateInvalid)?,
+                                    client_nonce.as_ref(),
+                                )?;
+                            } else {
+                                return Err(StatusCode::BadCertificateInvalid);
+                            }
+                        }
 
-            channel.update_from_created_session(
-                &response.server_nonce,
-                &response.server_certificate,
-                &response.authentication_token,
-            )?;
+                        channel.update_from_created_session(
+                            generation,
+                            &response.session_id,
+                            &response.server_nonce,
+                            &response.server_certificate,
+                            &response.authentication_token,
+                        )?;
 
-            Ok(*response)
-        } else {
-            tracing::error!("create_session failed");
-            Err(process_unexpected_response(response))
+                        Ok(*response)
+                    } else {
+                        tracing::error!("create_session failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Debug, Clone)]
 /// Sends an [`ActivateSessionRequest`] to the server to activate the session tied to
 /// the secure channel.
 ///
@@ -239,24 +283,37 @@ impl UARequest for CreateSession<'_> {
 ///
 /// Note: Avoid calling this on sessions managed by the [`Session`] type. Session activation
 /// is handled automatically as part of connect/reconnect logic.
-pub struct ActivateSession {
+pub struct ActivateSession<'a> {
+    identity: SessionIdentity,
     identity_token: IdentityToken,
-    private_key: Option<PKey<RsaPrivateKey>>,
+    private_key: Option<PrivateKey>,
     locale_ids: Vec<UAString>,
     client_software_certificates: Vec<SignedSoftwareCertificate>,
-    endpoint: EndpointDescription,
+    endpoint: &'a EndpointDescription,
 
     header: RequestHeaderBuilder,
 }
 
-builder_base!(ActivateSession);
+impl fmt::Debug for ActivateSession<'_> {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("ActivateSession")
+            .finish_non_exhaustive()
+    }
+}
 
-impl ActivateSession {
+builder_base!(ActivateSession<'a>);
+
+impl<'a> ActivateSession<'a> {
     /// Create a new `ActivateSession` request.
     ///
-    /// Crate private since there is no way to safely use this.
-    pub(crate) fn new(session: &Session) -> Self {
-        Self {
+    /// Captures the original native identity before retaining asynchronous authentication work.
+    pub fn new(session: &'a Session) -> Result<Self, Error> {
+        let identity = session
+            .server_session()
+            .ok_or(StatusCode::BadSessionIdInvalid)?;
+        Ok(Self {
+            identity,
             identity_token: session.endpoint_info().user_identity_token.clone(),
             private_key: session.channel.read_own_private_key(),
             locale_ids: session
@@ -266,27 +323,9 @@ impl ActivateSession {
                 .map(UAString::from)
                 .collect(),
             client_software_certificates: Vec::new(),
-            endpoint: session.endpoint_info().endpoint.clone(),
+            endpoint: &session.endpoint_info().endpoint,
             header: RequestHeaderBuilder::new_from_session(session),
-        }
-    }
-
-    /// Create a new `ActivateSession` request.
-    pub fn new_manual(
-        endpoint: EndpointDescription,
-        session_id: u32,
-        timeout: Duration,
-        auth_token: NodeId,
-        request_handle: IntegerId,
-    ) -> Self {
-        Self {
-            identity_token: IdentityToken::Anonymous,
-            private_key: None,
-            locale_ids: Vec::new(),
-            client_software_certificates: Vec::new(),
-            endpoint,
-            header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
-        }
+        })
     }
 
     /// Set the identity token.
@@ -296,7 +335,7 @@ impl ActivateSession {
     }
 
     /// Set the client private key.
-    pub fn private_key(mut self, private_key: PKey<RsaPrivateKey>) -> Self {
+    pub fn private_key(mut self, private_key: PrivateKey) -> Self {
         self.private_key = Some(private_key);
         self
     }
@@ -330,7 +369,9 @@ impl ActivateSession {
 
     async fn user_identity_token(
         &self,
-        remote_nonce: &ByteString,
+        scope: &DecodeScope,
+        remote_nonce: &[u8],
+        remote_certificate_bytes: &[u8],
         remote_cert: &Option<X509>,
         security_mode: MessageSecurityMode,
         channel_security_policy: SecurityPolicy,
@@ -355,8 +396,7 @@ impl ActivateSession {
             ));
         };
         let security_policy = if policy.security_policy_uri.is_empty() {
-            // Assume None
-            SecurityPolicy::None
+            channel_security_policy
         } else {
             SecurityPolicy::from_uri(policy.security_policy_uri.as_ref())
         };
@@ -371,82 +411,88 @@ impl ActivateSession {
 
         match &self.identity_token {
             IdentityToken::Anonymous => {
-                let identity_token = AnonymousIdentityToken {
-                    policy_id: policy.policy_id.clone(),
-                };
-                let identity_token = ExtensionObject::from_message(identity_token);
-                Ok((identity_token, SignatureData::null()))
+                let token = ExtensionObject::build(scope.child()?, |scope| {
+                    Ok(AnonymousIdentityToken {
+                        policy_id: policy.policy_id.try_clone(scope)?,
+                    })
+                })?;
+                Ok((token, SignatureData::null()))
             }
-            IdentityToken::UserName(user, pass) => {
-                let nonce = remote_nonce.as_ref();
-                let cert = remote_cert;
-                let secret = legacy_encrypt_secret(
-                    channel_security_policy,
-                    security_mode,
-                    policy,
-                    nonce,
-                    cert,
-                    pass.0.as_bytes(),
-                )?;
-                let identity_token = UserNameIdentityToken {
-                    policy_id: secret.policy,
-                    user_name: UAString::from(user.as_str()),
-                    password: secret.secret,
-                    encryption_algorithm: secret.encryption_algorithm,
-                };
-                Ok((
-                    ExtensionObject::from_message(identity_token),
-                    SignatureData::null(),
-                ))
+            IdentityToken::UserName(user, password) => {
+                let token = ExtensionObject::build(scope.child()?, |scope| {
+                    let secret = LegacyEncryptedSecret::encrypt(
+                        scope,
+                        channel_security_policy,
+                        security_mode,
+                        policy,
+                        remote_nonce,
+                        remote_cert,
+                        password.0.as_bytes(),
+                    )?;
+                    Ok(UserNameIdentityToken {
+                        policy_id: secret.policy,
+                        user_name: UAString::copy_from(user, scope)?,
+                        password: secret.secret,
+                        encryption_algorithm: secret.encryption_algorithm,
+                    })
+                })?;
+                Ok((token, SignatureData::null()))
             }
             IdentityToken::X509(cert, private_key) => {
-                let nonce = remote_nonce.as_ref();
-                let server_cert = remote_cert;
-                let Some(server_cert) = &server_cert else {
-                    error!("Cannot create an X509IdentityToken because the remote server has no cert with which to create a signature");
-                    return Err(Error::new(StatusCode::BadCertificateInvalid, "Cannot create an X509IdentityToken because the remote server has no cert with which to create a signature"));
-                };
-
-                let user_token_signature = opcua_crypto::create_signature_data(
+                if remote_certificate_bytes.is_empty() {
+                    return Err(Error::new(
+                        StatusCode::BadCertificateInvalid,
+                        "X509 login requires a server certificate",
+                    ));
+                }
+                let signature = scope.adopt(opcua_crypto::create_signature_data(
                     private_key,
+                    scope.child()?,
                     security_policy,
-                    &server_cert.as_byte_string(),
-                    &ByteString::from(&nonce),
-                )
-                .map_err(|s| Error::new(s, "Failed to create token signature"))?;
-
-                // Create identity token
-                let identity_token = X509IdentityToken {
-                    policy_id: policy.policy_id.clone(),
-                    certificate_data: cert.as_byte_string(),
-                };
-
-                Ok((
-                    ExtensionObject::from_message(identity_token),
-                    user_token_signature,
-                ))
+                    remote_certificate_bytes,
+                    remote_nonce,
+                )?)?;
+                let token = ExtensionObject::build(scope.child()?, |scope| {
+                    let certificate_data = ByteString::copy_from(cert.as_der(), scope)?;
+                    Ok(X509IdentityToken {
+                        policy_id: policy.policy_id.try_clone(scope)?,
+                        certificate_data,
+                    })
+                })?;
+                Ok((token, signature))
             }
             IdentityToken::IssuedToken(source) => {
-                let token = source.0.get_issued_token().await?;
-                let nonce = remote_nonce.as_ref();
-                let cert = remote_cert;
-                let secret = legacy_encrypt_secret(
-                    channel_security_policy,
-                    security_mode,
-                    policy,
-                    nonce,
-                    cert,
-                    token.as_ref(),
-                )?;
-                let identity_token = IssuedIdentityToken {
-                    policy_id: secret.policy,
-                    encryption_algorithm: secret.encryption_algorithm,
-                    token_data: secret.secret,
-                };
-                Ok((
-                    ExtensionObject::from_message(identity_token),
-                    SignatureData::null(),
-                ))
+                let domain = scope.child()?.finish(());
+                let issued = source
+                    .0
+                    .get_issued_token(domain.allocation_budget())
+                    .await?;
+                if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    issued.allocation_budget(),
+                    domain.allocation_budget(),
+                ) {
+                    return Err(Error::new(
+                        StatusCode::BadInvalidArgument,
+                        "Issued token source replaced the allocation domain",
+                    ));
+                }
+                let token = ExtensionObject::build(scope.child()?, |scope| {
+                    let secret = LegacyEncryptedSecret::encrypt(
+                        scope,
+                        channel_security_policy,
+                        security_mode,
+                        policy,
+                        remote_nonce,
+                        remote_cert,
+                        issued.as_ref(),
+                    )?;
+                    Ok(IssuedIdentityToken {
+                        policy_id: secret.policy,
+                        encryption_algorithm: secret.encryption_algorithm,
+                        token_data: secret.secret,
+                    })
+                })?;
+                Ok((token, SignatureData::null()))
             }
         }
     }
@@ -454,19 +500,38 @@ impl ActivateSession {
     async fn build_request(
         self,
         channel: &AsyncSecureChannel,
-    ) -> Result<ActivateSessionRequest, StatusCode> {
-        let (remote_cert, remote_nonce, security_policy, message_security_mode) = {
+        identity: &SessionIdentity,
+        credentials: &SessionCredentials,
+        deadline: Instant,
+    ) -> Result<Decoded<ActivateSessionRequest>, Error> {
+        let scope = {
+            let context = channel.encoding_context().read();
+            DecodeScope::new(context.allocation_budget())
+        };
+        let (security_policy, message_security_mode) = {
             let secure_channel = trace_read_lock!(channel.secure_channel);
             (
-                secure_channel.remote_cert(),
-                secure_channel.remote_nonce_as_byte_string(),
                 secure_channel.security_policy(),
                 secure_channel.security_mode(),
             )
         };
+        let remote_cert = if matches!(
+            self.identity_token,
+            IdentityToken::UserName(_, _) | IdentityToken::IssuedToken(_)
+        ) && !credentials.certificate().is_null_or_empty()
+        {
+            Some(
+                X509::from_byte_string(credentials.certificate(), scope.child()?)
+                    .map_err(|error| error.status())?,
+            )
+        } else {
+            None
+        };
         let (user_identity_token, user_token_signature) = self
             .user_identity_token(
-                &remote_nonce,
+                &scope,
+                credentials.nonce(),
+                credentials.certificate().as_ref(),
                 &remote_cert,
                 message_security_mode,
                 security_policy,
@@ -477,70 +542,104 @@ impl ActivateSession {
             _ => {
                 let Some(client_pkey) = self.private_key else {
                     error!("Cannot create client signature - no pkey!");
-                    return Err(StatusCode::BadUnexpectedError);
+                    return Err(StatusCode::BadUnexpectedError.into());
                 };
 
-                let Some(server_cert) = remote_cert else {
+                if credentials.certificate().is_null_or_empty() {
                     error!("Cannot sign server certificate because server cert is null");
-                    return Err(StatusCode::BadUnexpectedError);
-                };
-
-                let server_nonce = remote_nonce;
-                if server_nonce.is_null_or_empty() {
-                    error!("Cannot sign server certificate because server nonce is empty");
-                    return Err(StatusCode::BadUnexpectedError);
+                    return Err(StatusCode::BadUnexpectedError.into());
                 }
-
-                let server_cert = server_cert.as_byte_string();
-                opcua_crypto::create_signature_data(
+                scope.adopt(opcua_crypto::create_signature_data(
                     &client_pkey,
+                    scope.child()?,
                     security_policy,
-                    &server_cert,
-                    &server_nonce,
-                )?
+                    credentials.certificate().as_ref(),
+                    credentials.nonce(),
+                )?)?
             }
         };
 
-        Ok(ActivateSessionRequest {
-            request_header: self.header.header,
+        let request = ActivateSessionRequest {
+            request_header: channel.make_session_header_until(identity, deadline)?,
             client_signature,
             client_software_certificates: if self.client_software_certificates.is_empty() {
                 None
             } else {
-                Some(self.client_software_certificates)
+                Some(self.client_software_certificates.try_clone(&scope)?)
             },
             locale_ids: if self.locale_ids.is_empty() {
                 None
             } else {
-                Some(self.locale_ids)
+                Some(self.locale_ids.try_clone(&scope)?)
             },
             user_identity_token,
             user_token_signature,
-        })
+        };
+        Ok(scope.finish(request))
     }
 }
 
-impl UARequest for ActivateSession {
+impl UARequest for ActivateSession<'_> {
     type Out = ActivateSessionResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        let timeout = self.header.timeout;
-        let request = self.build_request(channel).await?;
-
-        let response = channel.send(request, timeout).await?;
-
-        if let ResponseMessage::ActivateSession(response) = response {
-            tracing::debug!("activate_session success");
-            // trace!("ActivateSessionResponse = {:#?}", response);
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            tracing::error!("activate_session failed");
-            Err(process_unexpected_response(response))
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = Instant::now()
+                .checked_add(self.header.timeout)
+                .ok_or(StatusCode::BadTimeout)?;
+            let identity = self.identity.clone();
+            let _activation = identity.begin_activation(deadline).await?;
+            let credentials = identity.credentials()?;
+            channel.make_session_header_until(&identity, deadline)?;
+            let mut request = tokio::time::timeout_at(
+                deadline.into(),
+                self.build_request(channel, &identity, &credentials, deadline),
+            )
+            .await
+            .map_err(|_| StatusCode::BadTimeout)??;
+            request.reserve_array::<ActivateSessionRequest>(1)?;
+            let response = match channel
+                .send_admitted_until(request.map(Into::into), deadline)
+                .await
+            {
+                Ok(response) => response,
+                Err(status) => {
+                    channel.clear_session_if_current(&identity);
+                    return Err(status);
+                }
+            };
+            let result = response
+                .try_map(|response| {
+                    if let ResponseMessage::ActivateSession(response) = response {
+                        tracing::debug!("activate_session success");
+                        // trace!("ActivateSessionResponse = {:#?}", response);
+                        process_service_result(&response.response_header)?;
+                        channel.publish_activation_nonce(
+                            &identity,
+                            &credentials,
+                            &response.server_nonce,
+                        )?;
+                        Ok(*response)
+                    } else {
+                        tracing::error!("activate_session failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from);
+            if result.is_err() {
+                channel.clear_session_if_current(&identity);
+            }
+            result
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -551,6 +650,8 @@ impl UARequest for ActivateSession {
 /// instead call [`Session::disconnect`].
 pub struct CloseSession {
     delete_subscriptions: bool,
+    /// The managed lifecycle's original absolute deadline; manual requests retain their relative API.
+    deadline: Option<std::time::Instant>,
     header: RequestHeaderBuilder,
 }
 
@@ -560,10 +661,22 @@ impl CloseSession {
     /// Create a new `CloseSession` request.
     ///
     /// Crate private as there is no way to use this safely.
-    pub(crate) fn new(session: &Session) -> Self {
+    pub(crate) fn new(
+        session: &Session,
+        identity: &SessionIdentity,
+        deadline: std::time::Instant,
+    ) -> Self {
         Self {
             delete_subscriptions: true,
-            header: RequestHeaderBuilder::new_from_session(session),
+            deadline: Some(deadline),
+            header: RequestHeaderBuilder {
+                header: session.channel.make_session_close_header(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                    identity,
+                ),
+                timeout: session.request_timeout,
+                session_id: session.session_id(),
+            },
         }
     }
 
@@ -571,11 +684,12 @@ impl CloseSession {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
             delete_subscriptions: true,
+            deadline: None,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
         }
     }
@@ -591,22 +705,35 @@ impl CloseSession {
 impl UARequest for CloseSession {
     type Out = CloseSessionResponse;
 
-    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        let request = CloseSessionRequest {
-            delete_subscriptions: self.delete_subscriptions,
-            request_header: self.header.header,
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::CloseSession(response) = response {
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            error!("close_session failed {:?}", response);
-            Err(process_unexpected_response(response))
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let request = CloseSessionRequest {
+                delete_subscriptions: self.delete_subscriptions,
+                request_header: self.header.header,
+            };
+            let response = if let Some(deadline) = self.deadline {
+                channel.send_until(request, deadline).await?
+            } else {
+                channel.send(request, self.header.timeout).await?
+            };
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::CloseSession(response) = response {
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        error!("close_session failed {:?}", response);
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -635,7 +762,7 @@ impl Cancel {
         request_to_cancel: IntegerId,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -648,46 +775,53 @@ impl Cancel {
 impl UARequest for Cancel {
     type Out = CancelResponse;
 
-    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        let request = CancelRequest {
-            request_header: self.header.header,
-            request_handle: self.request_handle,
-        };
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let request = CancelRequest {
+                request_header: self.header.header,
+                request_handle: self.request_handle,
+            };
 
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::Cancel(response) = response {
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            Err(process_unexpected_response(response))
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::Cancel(response) = response {
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
 impl Session {
     /// Sends a [`CreateSessionRequest`] to the server, returning the session id of the created
-    /// session. Internally, the session will store the authentication token which is used for requests
-    /// subsequent to this call.
+    /// session. A single admitted snapshot retains both returned identifiers for subsequent requests.
     ///
     /// See OPC UA Part 4 - Services 5.6.2 for complete description of the service and error responses.
     ///
     /// # Returns
     ///
-    /// * `Ok(NodeId)` - Success, session id
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Ok(SessionIdentity)` - Coherent admitted server session identity
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
-    pub(crate) async fn create_session(&self) -> Result<NodeId, StatusCode> {
-        let response = CreateSession::new(self).send(&self.channel).await?;
-
-        let session_id = {
-            self.session_id.store(Arc::new(response.session_id.clone()));
-            response.session_id.clone()
-        };
-
-        Ok(session_id)
+    pub(crate) async fn create_session(&self) -> Result<SessionIdentity, Error> {
+        CreateSession::new(self).send(&self.channel).await?;
+        self.channel.server_session().ok_or_else(|| {
+            Error::new(
+                StatusCode::BadSessionIdInvalid,
+                "CreateSession did not publish an identity",
+            )
+        })
     }
 
     /// Sends an [`ActivateSessionRequest`] to the server to activate this session
@@ -697,21 +831,30 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(())` - Success
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
-    pub(crate) async fn activate_session(&self) -> Result<(), StatusCode> {
-        ActivateSession::new(self).send(&self.channel).await?;
+    pub(crate) async fn activate_session(&self) -> Result<(), Error> {
+        ActivateSession::new(self)?.send(&self.channel).await?;
         Ok(())
     }
 
     /// Close the session by sending a [`CloseSessionRequest`] to the server.
     ///
     /// This is not accessible by users, they must instead call `disconnect` to properly close the session.
-    pub(crate) async fn close_session(&self, delete_subscriptions: bool) -> Result<(), StatusCode> {
-        CloseSession::new(self)
-            .delete_subscriptions(delete_subscriptions)
-            .send(&self.channel)
-            .await?;
+    pub(crate) async fn close_session(
+        &self,
+        delete_subscriptions: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), Error> {
+        let Some(identity) = self.channel.server_session() else {
+            return Ok(());
+        };
+        let request =
+            CloseSession::new(self, &identity, deadline).delete_subscriptions(delete_subscriptions);
+        request.send(&self.channel).await?;
+        if self.channel.clear_session_if_current(&identity) {
+            self.invalidate_requests();
+        }
         Ok(())
     }
 
@@ -726,12 +869,15 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(u32)` - Success, number of cancelled requests
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
-    pub async fn cancel(&self, request_handle: IntegerId) -> Result<u32, StatusCode> {
+    pub async fn cancel(&self, request_handle: IntegerId) -> Result<u32, Error> {
         Ok(Cancel::new(request_handle, self)
             .send(&self.channel)
             .await?
             .cancel_count)
     }
 }
+#[cfg(test)]
+#[path = "session/credential_peer_tests.rs"]
+mod credential_peer_tests;

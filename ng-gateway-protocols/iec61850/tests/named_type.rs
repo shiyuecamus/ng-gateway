@@ -250,7 +250,9 @@ fn vector(name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         .ok_or("named-type vector absent")?;
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect()
 }
@@ -348,7 +350,9 @@ fn named_type_wire_rejects_missing_extra_or_wrapped_fields_and_enforces_identifi
     ] {
         let bytes = wire
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         assert!(codec::decode(

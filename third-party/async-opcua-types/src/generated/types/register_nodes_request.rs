@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.9.5/#5.9.5.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RegisterNodesRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
-    pub nodes_to_register: Option<Vec<opcua::types::node_id::NodeId>>,
+    pub request_header: crate::request_header::RequestHeader,
+    pub nodes_to_register: Option<Vec<crate::node_id::NodeId>>,
 }
-impl opcua::types::MessageInfo for RegisterNodesRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisterNodesRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for RegisterNodesRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisterNodesRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisterNodesRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisterNodesRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisterNodesRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisterNodesRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::RegisterNodesRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::RegisterNodesRequest
     }
 }

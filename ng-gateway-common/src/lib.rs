@@ -1,351 +1,261 @@
-//! NG Gateway Core Library
-//!
-//! This crate provides core functionality for the NG Gateway, including
-//! driver management, data collection, event processing, logging, and metrics collection.
-//!
-//! ## Features
-//!
-//! - **Data Collection**: High-performance data collection and scheduling system
-//! - **Event Processing**: Event-driven architecture with built-in and custom events
-//! - **Metrics & Logging**: Comprehensive observability with structured logging
-pub mod event;
+//! Application service owners are retained before activation and never replayed.
+mod banner;
 pub mod log;
 pub mod metrics;
 pub mod permission;
+mod process;
 pub mod settings;
 mod shutdown;
 
-// Re-export error types
-pub use ng_gateway_error::{NGError, NGResult};
-
-// Legacy app context (keeping for backward compatibility)
-use log::Logger;
+use log::{cleanup::CleanupWorker, host::Logger};
+use ng_gateway_error::{
+    lifecycle::{ProcessStateError, StartupStage},
+    NGError, NGResult,
+};
 use ng_gateway_models::{
     constants::{
         BUILTIN_DIR, CERT_DIR, CUSTOM_DIR, DATA_DIR, DRIVER_DIR, LOG_DIR, PKI_DIR, PLUGIN_DIR,
     },
     settings::Settings,
-    CacheProvider, DbManager, EventBus, Gateway, PermChecker, WebServer,
+    CacheProvider, DbManager, Gateway, PermChecker, WebServer,
 };
-use once_cell::sync::OnceCell;
-use std::{env, fs, future::Future, path::Path, sync::Arc, time::Duration};
-#[cfg(windows)]
-use tokio::signal::ctrl_c;
-#[cfg(unix)]
-use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use tokio_util::sync::CancellationToken;
-use tracing::{info, instrument, span, Level};
+use ng_gateway_runtime::execution::RuntimeContext;
+use process::{AppProcess, Signals};
+use std::{env, fs, path::Path, sync::Arc};
+use tokio::{
+    sync::{Mutex, RwLockReadGuard},
+    time::Instant,
+};
+use tracing::{info, Level};
 
-static APP_CONTEXT: OnceCell<RwLock<NGAppContext>> = OnceCell::new();
-
+/// Process-owned service links survive partial initialization and abandoned waiters.
 pub struct NGAppContext {
-    /// Global settings
-    settings: Option<Settings>,
-    /// Global logger
+    settings: Settings,
     logger: Logger,
-    /// Event bus
-    event_bus: Option<Arc<dyn EventBus>>,
-    /// Database manager
+    log_cleanup: Option<CleanupWorker>,
     db_manager: Option<Arc<dyn DbManager>>,
-    /// Cache provider
     cache_provider: Option<Arc<dyn CacheProvider>>,
-    /// Web server
     web_server: Option<Arc<dyn WebServer>>,
-    /// Casbin service
-    /// Perm checker
     perm_checker: Option<Arc<dyn PermChecker>>,
-    /// Northward manager
     gateway: Option<Arc<dyn Gateway>>,
-    /// Serial shutdown retains failures and stage ordering across caller cancellation.
     shutdown_progress: Mutex<shutdown::ShutdownProgress>,
-    /// Shutdown token
-    shutdown_token: CancellationToken,
 }
 
 impl NGAppContext {
-    #[inline]
-    pub async fn instance() -> RwLockReadGuard<'static, NGAppContext> {
-        APP_CONTEXT
-            .get()
-            .expect("NGAppContext is not initialized")
-            .read()
-            .await
+    /// Typed ready-only access; startup/stopping callers never panic or await a writer.
+    pub async fn instance() -> NGResult<RwLockReadGuard<'static, Self>> {
+        AppProcess::context().await
     }
 
-    #[inline]
-    pub async fn instance_mut() -> RwLockWriteGuard<'static, NGAppContext> {
-        APP_CONTEXT
-            .get()
-            .expect("NGAppContext is not initialized")
-            .write()
-            .await
+    /// The actual ingress readiness witness, independent of listener bind completion.
+    pub fn is_ready() -> bool {
+        AppProcess::ready()
     }
 
-    /// Initializes the global control center instance.
-    ///
-    /// This method initializes the logger, loads the settings, and
-    /// creates a control center instance. It ensures the instance is initialized only once.
-    ///
-    /// # Arguments
-    /// * `config` - A string containing the configuration path or content.
-    ///
-    /// # Returns
-    /// * `NGResult<()>` - Indicates success or returns an error.
-    pub async fn init<E, D, P, W, G, C>(config: String) -> NGResult<()>
+    /// Claim and retain one process owner under its already configured runtime.
+    /// Load Settings before runtime creation; only its actual owner can mint the
+    /// context. Startup never reloads configuration or substitutes a fresh domain.
+    pub async fn init<D, P, W, G, C>(settings: Settings, execution: RuntimeContext) -> NGResult<()>
     where
-        E: EventBus + 'static,
-        D: DbManager + 'static,
-        P: CacheProvider + 'static,
-        W: WebServer + 'static,
-        G: Gateway + 'static,
-        C: PermChecker + 'static,
+        D: DbManager,
+        P: CacheProvider,
+        W: WebServer,
+        G: Gateway,
+        C: PermChecker,
     {
-        let mut logger = Logger::new(if cfg!(debug_assertions) {
-            Some(Level::DEBUG)
-        } else {
-            Some(Level::INFO)
-        });
-
-        // Load settings first so we can apply runtime directory before initializing the logger.
-        // This ensures file logs (./logs) and other relative paths resolve under the runtime root.
-        let settings = Settings::new(config)?;
-
+        execution.ensure_current().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotConnected {
+                ProcessStateError::StartupRuntime
+            } else {
+                ProcessStateError::AdmissionOwnerMismatch
+            }
+        })?;
+        if execution.allocation_budget().limit() != settings.general.runtime.storage_bytes {
+            return Err(ProcessStateError::AdmissionOwnerMismatch.into());
+        }
+        AppProcess::claim()?;
+        let shutdown_progress = shutdown::ShutdownProgress::new(execution.allocation_budget())?;
         apply_runtime_dir(&settings.general.runtime_dir)?;
-
-        let shutdown_token = CancellationToken::new();
-
-        // Initialize logging subsystem (control + output + cleanup worker).
-        log::init_log(&mut logger, &settings, shutdown_token.child_token())?;
-
-        let span = span!(Level::INFO, "init-app");
-        let _guard = span.enter();
-
-        // Ensure required runtime directories exist before subsystems start.
-        // This must run after settings are loaded so paths can be configured.
         ensure_runtime_directories()?;
-
-        let event_bus = E::init(&settings).await;
-
-        let mut ctx = NGAppContext {
-            shutdown_progress: Mutex::new(shutdown::ShutdownProgress::default()),
-            shutdown_token,
-            logger,
-            settings: Some(settings),
-            event_bus: Some(event_bus),
-            db_manager: None,
-            cache_provider: None,
-            web_server: None,
-            perm_checker: None,
-            gateway: None,
-        };
-
-        // Initiates DBManager
-        ctx.init_db_manager::<D>().await?;
-
-        // Initiates CacheProvider
-        ctx.init_cache_provider::<P>().await?;
-
-        // Initiates Perm Checker
-        ctx.init_perm_checker::<C>();
-
-        // Initiates Northward Manager
-        ctx.init_gateway::<G>().await?;
-
-        // Initiates Web Server
-        ctx.init_web_server::<W>().await?;
-
-        APP_CONTEXT
-            .set(RwLock::new(ctx))
-            .map_err(|_| NGError::from("Failed to set NGAppContext"))?;
-        Ok(())
+        let signals = Signals::new()?;
+        let owner = AppProcess::install(
+            Self {
+                settings,
+                logger: Logger::new(Some(if cfg!(debug_assertions) {
+                    Level::DEBUG
+                } else {
+                    Level::INFO
+                })),
+                log_cleanup: None,
+                db_manager: None,
+                cache_provider: None,
+                web_server: None,
+                perm_checker: None,
+                gateway: None,
+                shutdown_progress: Mutex::new(shutdown_progress),
+            },
+            execution,
+        )?;
+        owner.activate::<D, P, W, G, C>(signals).await
     }
 
-    async fn init_db_manager<D: DbManager + 'static>(&mut self) -> NGResult<()> {
-        let db_manager = D::init(self.settings()?).await?;
-
-        self.db_manager = Some(db_manager);
-        info!("Database initialized successfully.");
-        Ok(())
+    /// Wait on the retained supervisor; dropping this wait never removes its handle.
+    pub async fn wait_for_exit() -> NGResult<()> {
+        AppProcess::wait().await
     }
 
-    async fn init_cache_provider<P: CacheProvider + 'static>(&mut self) -> NGResult<()> {
-        self.cache_provider = Some(P::init(self.settings()?).await?);
-        info!("Cache provider initialized successfully.");
-        Ok(())
-    }
-
-    pub async fn init_web_server<W: WebServer + 'static>(&mut self) -> NGResult<()> {
-        self.web_server =
-            Some(W::init(self.settings()?, self.perm_checker()?, self.gateway()?).await?);
-        info!("Web server initialized successfully.");
-        Ok(())
-    }
-
-    pub fn init_perm_checker<C: PermChecker + 'static>(&mut self) {
+    async fn initialize<D, P, W, G, C>(&mut self, process: &AppProcess) -> NGResult<()>
+    where
+        D: DbManager,
+        P: CacheProvider,
+        W: WebServer,
+        G: Gateway,
+        C: PermChecker,
+    {
+        let start = &process.start;
+        process.set_stage(StartupStage::Logging);
+        start.check()?;
+        self.log_cleanup = Some(log::init_log(
+            &mut self.logger,
+            &self.settings,
+            start.cancellation.clone(),
+            process.execution(),
+        )?);
+        start.check()?;
+        process.set_stage(StartupStage::Database);
+        let database: Arc<dyn DbManager> = D::init(
+            &self.settings,
+            process.execution().allocation_budget().clone(),
+        )
+        .await?;
+        self.db_manager = Some(database);
+        start.check()?;
+        process.set_stage(StartupStage::Cache);
+        let cache: Arc<dyn CacheProvider> = P::init(&self.settings).await?;
+        self.cache_provider = Some(cache);
+        start.check()?;
+        process.set_stage(StartupStage::Permissions);
         self.perm_checker = Some(C::init());
-        info!("Perm checker initialized successfully.");
-    }
-
-    pub async fn init_gateway<G: Gateway + 'static>(&mut self) -> NGResult<()> {
-        self.gateway = Some(G::init(self.settings()?, self.db_manager()?).await?);
-        info!("Northward manager initialized successfully.");
+        start.check()?;
+        process.set_stage(StartupStage::GatewayPrepare);
+        let gateway: Arc<dyn Gateway> = G::prepare(
+            &self.settings,
+            self.db_manager()?,
+            process.execution().clone(),
+        )
+        .await?;
+        // Store an exact owner before any following suspension, even after cancellation.
+        self.gateway = Some(Arc::clone(&gateway));
+        start.check()?;
+        process.set_stage(StartupStage::GatewayStart);
+        gateway.start(start.clone()).await?;
+        start.check()?;
+        process.set_stage(StartupStage::WebPrepare);
+        let server: Arc<dyn WebServer> = W::new(
+            &self.settings,
+            self.perm_checker()?,
+            self.gateway()?,
+            start.clone(),
+            process.execution().clone(),
+        )?;
+        self.web_server = Some(Arc::clone(&server));
+        start.check()?;
+        process.set_stage(StartupStage::WebStart);
+        server.start().await?;
+        start.check()?;
+        let gateway = self.gateway()?;
+        if let Some(source) = server.http_ingress_quota_source() {
+            gateway.bind_http_ingress_quota(source)?;
+        }
+        if let Some(source) = server.quota_management_source() {
+            gateway.bind_quota_management(source)?;
+        }
+        if let Some(source) = server.websocket_quota_source() {
+            gateway.bind_websocket_quota(source)?;
+        }
+        if let Some(source) = server.web_ui_quota_source() {
+            gateway.bind_web_ui_quota(source)?;
+        }
+        if let Some(source) = server.web_tls_quota_source() {
+            gateway.bind_web_tls_quota(source)?;
+        }
+        if let Some(source) = server.web_template_quota_source() {
+            gateway.bind_web_template_quota(source)?;
+        }
+        gateway.confirm_quota_startup(start).await;
+        start.check()?;
+        info!("All process service owners activated under original startup witnesses");
         Ok(())
     }
 
-    #[inline]
-    /// Gets a reference to the settings
-    pub fn settings(&self) -> NGResult<&Settings> {
-        self.settings
-            .as_ref()
-            .ok_or(NGError::from("Settings not initialized"))
+    /// Required immutable configuration is present even during rollback.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
-
-    #[inline]
-    /// Gets a reference to the event bus
-    pub fn event_bus(&self) -> NGResult<Arc<dyn EventBus>> {
-        self.event_bus
-            .as_ref()
-            .ok_or(NGError::from("Event bus not initialized"))
-            .map(Arc::clone)
-    }
-
-    #[inline]
-    /// Gets a reference to the database manager
+    /// Clone the retained database owner without constructing another pool.
     pub fn db_manager(&self) -> NGResult<Arc<dyn DbManager>> {
         self.db_manager
             .as_ref()
-            .ok_or(NGError::from("Database manager not initialized"))
             .map(Arc::clone)
+            .ok_or(NGError::ServiceUnavailable)
     }
-
-    /// Gets a reference to the cache provider
-    #[inline]
+    /// Clone the retained host cache owner.
     pub fn cache_provider(&self) -> NGResult<Arc<dyn CacheProvider>> {
         self.cache_provider
             .as_ref()
-            .ok_or(NGError::from("Cache provider not initialized"))
             .map(Arc::clone)
+            .ok_or(NGError::ServiceUnavailable)
     }
-
-    #[inline]
-    /// Gets a reference to the web server
+    /// Clone the exact retained HTTP owner, including a partial start.
     pub fn web_server(&self) -> NGResult<Arc<dyn WebServer>> {
         self.web_server
             .as_ref()
-            .ok_or(NGError::from("Web server not initialized"))
             .map(Arc::clone)
+            .ok_or(NGError::ServiceUnavailable)
     }
-
-    /// Gets a reference to the perm checker
-    #[inline]
+    /// Clone the one permission authority.
     pub fn perm_checker(&self) -> NGResult<Arc<dyn PermChecker>> {
         self.perm_checker
             .as_ref()
-            .ok_or(NGError::from("Perm checker not initialized"))
             .map(Arc::clone)
+            .ok_or(NGError::ServiceUnavailable)
     }
-
-    #[inline]
-    /// Gets a reference to the gateway
+    /// Clone the exact gateway owner, including a partial activation.
     pub fn gateway(&self) -> NGResult<Arc<dyn Gateway>> {
         self.gateway
             .as_ref()
-            .ok_or(NGError::from("Northward manager not initialized"))
             .map(Arc::clone)
+            .ok_or(NGError::ServiceUnavailable)
     }
-
-    #[inline]
+    /// Change the live logger level through its canonical owner.
     pub fn change_log_level(&self, level: Level) {
         self.logger.set_level(level);
     }
-
-    #[inline]
+    /// Read the current logger level.
     pub fn log_level(&self) -> Level {
         self.logger.get_level()
     }
-
-    #[inline]
+    /// Access the process-owned logger runtime.
     pub fn logger(&self) -> &Logger {
         &self.logger
     }
 
-    /// Starts the gateway and listens for shutdown signals.
-    ///
-    /// It runs the gateway task asynchronously and listens for Ctrl+C signals
-    /// to initiate a graceful shutdown.
-    pub async fn run(&self) -> NGResult<()> {
-        // Listen for shutdown signals
-        self.listen_for_shutdown(async { self.graceful_shutdown().await })
-            .await
-    }
-
-    // 处理信号函数
-    async fn listen_for_shutdown<F>(&self, shutdown_fn: F) -> NGResult<()>
-    where
-        F: Future<Output = NGResult<()>>,
-    {
-        let shutdown_token = self.shutdown_token.clone();
-
-        #[cfg(unix)]
-        {
-            let mut sigterm = signal(SignalKind::terminate())?;
-            let mut sigint = signal(SignalKind::interrupt())?;
-            let mut sighup = signal(SignalKind::hangup())?;
-            let mut sigquit = signal(SignalKind::quit())?;
-
-            tokio::select! {
-                _ = sigterm.recv() => {
-                    info!("Received SIGTERM signal");
-                }
-                _ = sigint.recv() => {
-                    info!("Received SIGINT signal");
-                }
-                _ = sighup.recv() => {
-                    info!("Received SIGHUP signal");
-                }
-                _ = sigquit.recv() => {
-                    info!("Received SIGQUIT signal");
-                }
-                _ = shutdown_token.cancelled() => {}
-            }
-        }
-
-        #[cfg(windows)]
-        {
-            tokio::select! {
-                result = ctrl_c() => {
-                    result?;
-                    info!("Received ctrl-c signal");
-                }
-                _ = shutdown_token.cancelled() => {}
-            }
-        }
-
-        // 执行关闭逻辑
-        shutdown_fn.await
-    }
-
-    #[inline]
-    #[instrument(name = "graceful-shutdown", skip_all)]
-    /// Initiates a graceful shutdown process
-    pub async fn graceful_shutdown(&self) -> NGResult<()> {
-        info!("🛑 Starting graceful shutdown...");
-        let budget = Duration::from_millis(self.settings()?.general.shutdown_timeout_ms);
+    /// Every component sees the same original stop deadline, including rollback.
+    async fn drain(&self, deadline: Instant) -> NGResult<()> {
         self.shutdown_progress
             .lock()
             .await
             .drain(
-                budget,
+                deadline,
                 async {
-                    if let Some(web) = &self.web_server {
-                        web.stop().await?;
+                    match &self.web_server {
+                        Some(web) => web.stop().await,
+                        None => ng_gateway_models::lifecycle::RetirementReport::from(Ok(())),
                     }
-                    Ok(())
                 },
                 async {
                     if let Some(gateway) = &self.gateway {
-                        gateway.stop().await?;
+                        gateway.stop(deadline).await?;
                     }
                     Ok(())
                 },
@@ -355,10 +265,14 @@ impl NGAppContext {
                     }
                     Ok(())
                 },
+                async {
+                    if let Some(cleanup) = &self.log_cleanup {
+                        cleanup.stop().await?;
+                    }
+                    Ok(())
+                },
             )
-            .await?;
-        info!("✅ Graceful shutdown completed successfully");
-        Ok(())
+            .await
     }
 }
 

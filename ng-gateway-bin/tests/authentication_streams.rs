@@ -3,6 +3,8 @@
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     error::Error,
     fs::File,
@@ -32,8 +34,14 @@ struct GatewayProcess {
     client: Client,
 }
 impl GatewayProcess {
-    async fn start(lifetime_seconds: u64) -> TestResult<Self> {
+    async fn start(
+        lifetime_seconds: u64,
+        json_body_timeout_ms: u64,
+        policy_entries: usize,
+    ) -> TestResult<Self> {
         let directory = TempDir::new()?;
+        #[cfg(unix)]
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let config = directory.path().join("gateway.toml");
@@ -47,6 +55,7 @@ runtime_dir = {:?}
 host = "127.0.0.1"
 port = {port}
 workers = 2
+json_body_timeout_ms = {json_body_timeout_ms}
 [web.ui]
 enabled = false
 [web.jwt]
@@ -57,7 +66,7 @@ login_account_burst = 64
 login_burst = 128
 ws_ack_timeout_ms = 700
 max_ws_connections_per_session = 2
-max_policy_entries = 128
+max_policy_entries = {policy_entries}
 allowed_ws_origins = ["http://console.example"]
 "#,
                 directory.path().to_string_lossy()
@@ -89,7 +98,21 @@ allowed_ws_origins = ["http://console.example"]
                 command.env_remove(name);
             }
         }
+        if let Some(validator) = std::env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH") {
+            if !std::path::Path::new(&validator).is_absolute() {
+                return Err("engineering qualification requires an absolute validator path".into());
+            }
+            command.env("NG__GENERAL__ENGINEERING__VALIDATOR_PATH", validator);
+        }
+        // Per-fixture read-only tools never change the user's process environment.
+        let tools = self.directory.path().join("native-tools");
+        if tools.is_dir() {
+            let original = std::env::var_os("PATH").unwrap_or_default();
+            let paths = std::iter::once(tools).chain(std::env::split_paths(&original));
+            command.env("PATH", std::env::join_paths(paths)?);
+        }
         self.child = Some(command.spawn()?);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         for _ in 0..400 {
             if self
                 .child
@@ -104,15 +127,17 @@ allowed_ws_origins = ["http://console.example"]
                 )
                 .into());
             }
-            if self
-                .client
-                .get(format!("{}/api/user/userinfo", self.origin))
-                .header("X-Gateway-Contract", "boot")
-                .send()
-                .await
-                .is_ok()
+            if let Ok(response) = tokio::time::timeout_at(
+                deadline,
+                self.client.get(format!("{}/health", self.origin)).send(),
+            )
+            .await?
             {
-                return Ok(());
+                if response.status() == StatusCode::OK
+                    && tokio::time::timeout_at(deadline, response.text()).await?? == "OK"
+                {
+                    return Ok(());
+                }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -303,6 +328,109 @@ impl Drop for GatewayProcess {
         }
     }
 }
+/// Parameter routes keep current admin authorization before native lookup or validation.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_network_parameter_routes_require_current_admin_before_validation() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let admin = gateway.bootstrap().await?;
+    gateway
+        .ok(
+            Method::POST,
+            "/user",
+            &admin,
+            Some(json!({
+                "username": "network_viewer",
+                "password": "Initial network observer credential 123",
+                "nickname": "Network observer"
+            })),
+        )
+        .await?;
+    let initial = gateway
+        .login(
+            "network_viewer",
+            "Initial network observer credential 123",
+            Uuid::new_v4(),
+        )
+        .await?;
+    gateway
+        .ok(
+            Method::PUT,
+            "/auth/password",
+            field(&initial, "token")?,
+            Some(json!({
+                "oldPassword": "Initial network observer credential 123",
+                "newPassword": "Current network observer credential 456"
+            })),
+        )
+        .await?;
+    let observer = gateway
+        .login(
+            "network_viewer",
+            "Current network observer credential 456",
+            Uuid::new_v4(),
+        )
+        .await?;
+    for (method, body, expected) in [
+        (Method::GET, None, StatusCode::NOT_FOUND),
+        (
+            Method::PUT,
+            Some(json!({
+                "ipConfig": {
+                    "method": "static", "ipAddress": "192.0.2.20", "prefixLength": 0
+                }
+            })),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let path = "/network/interfaces/ng-uc20-missing";
+        assert_eq!(
+            gateway
+                .request(method.clone(), path, None, body.clone())
+                .await?
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            gateway
+                .request(
+                    method.clone(),
+                    path,
+                    Some(field(&observer, "token")?),
+                    body.clone()
+                )
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let status = if expected == StatusCode::BAD_REQUEST {
+            let mut request = gateway
+                .client
+                .request(method, format!("{}/api{path}", gateway.origin))
+                .header("X-Gateway-Contract", "boot")
+                .header("Origin", &gateway.origin)
+                .bearer_auth(&admin);
+            if let Some(body) = body {
+                request = request.json(&body);
+            }
+            let response = request.send().await?;
+            let status = response.status();
+            // Public validation diagnostics preserve the outer field and safe error code.
+            assert_eq!(
+                response.text().await?,
+                "Request validation failed: ip_config:invalid_nested_object"
+            );
+            status
+        } else {
+            gateway.request(method, path, Some(&admin), body).await?.0
+        };
+        assert_eq!(status, expected);
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
 fn field<'a>(value: &'a Value, name: &str) -> TestResult<&'a str> {
     value[name]
         .as_str()
@@ -351,7 +479,7 @@ async fn closed(socket: &mut Socket) -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> TestResult {
-    let mut gateway = GatewayProcess::start(3600).await?;
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
     assert_eq!(
         gateway
             .request(Method::GET, "/user/userinfo", None, None)
@@ -502,7 +630,7 @@ async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_permissions_user_disable_and_password_reset_revoke_live_streams() -> TestResult {
-    let mut gateway = GatewayProcess::start(3600).await?;
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
     let admin = gateway.bootstrap().await?;
     gateway.ok(Method::POST,"/user",&admin,Some(json!({"username":"viewer","password":"Initial viewer credential 123","nickname":"Viewer"}))).await?;
     let users = gateway.ok(Method::GET, "/user/list", &admin, None).await?;
@@ -734,7 +862,7 @@ async fn real_permissions_user_disable_and_password_reset_revoke_live_streams() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_idle_stream_expiry_and_input_limits_cannot_keep_a_session_alive() -> TestResult {
-    let mut gateway = GatewayProcess::start(8).await?;
+    let mut gateway = GatewayProcess::start(8, 15000, 128).await?;
     let admin = gateway.bootstrap().await?;
     let mut invalid = gateway
         .connect(
@@ -777,6 +905,324 @@ async fn real_idle_stream_expiry_and_input_limits_cannot_keep_a_session_alive() 
         StatusCode::UNAUTHORIZED
     );
     gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_partial_gateway_activation_retires_before_failed_ui_start_returns() -> TestResult {
+    let directory = TempDir::new()?;
+    #[cfg(unix)]
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let config = directory.path().join("gateway.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[general]
+runtime_dir = {:?}
+shutdown_timeout_ms = 10000
+[web]
+host = "127.0.0.1"
+port = {port}
+workers = 1
+[web.ui]
+enabled = true
+mode = "filesystem"
+filesystem_root = {:?}
+"#,
+            directory.path().to_string_lossy(),
+            directory
+                .path()
+                .join("missing-public-store")
+                .to_string_lossy()
+        ),
+    )?;
+    drop(listener);
+    let mut gateway = GatewayProcess {
+        completed: false,
+        directory,
+        config,
+        child: None,
+        origin: format!("http://127.0.0.1:{port}"),
+        client: Client::builder().timeout(Duration::from_secs(2)).build()?,
+    };
+    assert!(
+        gateway.spawn().await.is_err(),
+        "failed UI preparation became ready"
+    );
+    let status = gateway
+        .child
+        .as_mut()
+        .ok_or("missing actual process")?
+        .try_wait()?
+        .ok_or("partial initialization still owns running process")?;
+    assert!(!status.success());
+    let logs = std::fs::read_to_string(gateway.directory.path().join("gateway.log"))?;
+    assert!(
+        logs.contains("WebStart"),
+        "failure did not retain its real initialization stage"
+    );
+    assert!(
+        logs.contains("Database connections closed; retained row data remains with its consumers"),
+        "partial Gateway/HTTP owners did not confirm retirement before database close"
+    );
+    assert!(!logs.contains("All process service owners activated"));
+    assert!(gateway
+        .client
+        .get(format!("{}/health", gateway.origin))
+        .send()
+        .await
+        .is_err());
+    gateway.child = None;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_original_startup_deadline_never_publishes_ready() -> TestResult {
+    let directory = TempDir::new()?;
+    #[cfg(unix)]
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let config = directory.path().join("gateway.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[general]
+runtime_dir = {:?}
+startup_timeout_ms = 1
+shutdown_timeout_ms = 10000
+[web]
+host = "127.0.0.1"
+port = {port}
+workers = 1
+[web.ui]
+enabled = false
+"#,
+            directory.path().to_string_lossy()
+        ),
+    )?;
+    drop(listener);
+    let mut gateway = GatewayProcess {
+        completed: false,
+        directory,
+        config,
+        child: None,
+        origin: format!("http://127.0.0.1:{port}"),
+        client: Client::builder().timeout(Duration::from_secs(2)).build()?,
+    };
+    assert!(
+        gateway.spawn().await.is_err(),
+        "expired original startup became ready"
+    );
+    let status = gateway
+        .child
+        .as_mut()
+        .ok_or("missing actual process")?
+        .try_wait()?
+        .ok_or("expired initialization did not retire")?;
+    assert!(!status.success());
+    let logs = std::fs::read_to_string(gateway.directory.path().join("gateway.log"))?;
+    assert!(
+        logs.contains("Deadline"),
+        "original startup deadline was lost"
+    );
+    assert!(!logs.contains("All process service owners activated"));
+    assert!(gateway
+        .client
+        .get(format!("{}/health", gateway.origin))
+        .send()
+        .await
+        .is_err());
+    gateway.child = None;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_json_limits_safe_errors_and_original_slow_body_deadline() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 80, 16384).await?;
+    let admin = gateway.bootstrap().await?;
+    let (status, _) = gateway
+        .request(
+            Method::PATCH,
+            "/system/settings/logging_runtime",
+            Some(&admin),
+            Some(json!({"level":"info","padding":"x".repeat(32768)})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let response = gateway
+        .client
+        .post(format!("{}/api/auth/login", gateway.origin))
+        .header("X-Gateway-Contract", "boot")
+        .header("Content-Type", "text/plain")
+        .body("{}")
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let (status, error) = gateway
+        .request(
+            Method::PATCH,
+            "/system/settings/logging_runtime",
+            Some(&admin),
+            Some(json!({"level":"private-input-must-not-appear"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!error.to_string().contains("private-input-must-not-appear"));
+
+    gateway.ok(Method::POST, "/role", &admin,
+        Some(json!({"name":"JSON policy qualification","code":"JSON_POLICY_QUALIFICATION","type":1}))).await?;
+    let roles = gateway.ok(Method::GET, "/role/list", &admin, None).await?;
+    let role = roles
+        .as_array()
+        .ok_or("role list missing")?
+        .iter()
+        .find(|role| role["code"] == "JSON_POLICY_QUALIFICATION")
+        .and_then(|role| role["id"].as_i64())
+        .ok_or("qualification role missing")?;
+    let permissions = (0..128)
+        .map(|index| {
+            let prefix = format!("qualification:{index}:");
+            let resource = format!("{prefix}{}", "x".repeat(256 - prefix.len()));
+            json!({"kind":"scope","resource":resource,"operation":"access"})
+        })
+        .collect::<Vec<_>>();
+    assert!(serde_json::to_vec(&permissions)?.len() > 32768);
+    gateway
+        .ok(
+            Method::PUT,
+            &format!("/role/{role}/permissions"),
+            &admin,
+            Some(Value::Array(permissions)),
+        )
+        .await?;
+
+    let address = gateway
+        .origin
+        .strip_prefix("http://")
+        .ok_or("unexpected test origin")?;
+    let mut stream = TcpStream::connect(address).await?;
+    let head = format!("POST /api/point/write HTTP/1.1\r\nHost: localhost\r\nX-Gateway-Contract: boot\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{");
+    tokio::io::AsyncWriteExt::write_all(&mut stream, head.as_bytes()).await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut response),
+    )
+    .await??;
+    assert!(
+        response.starts_with(b"HTTP/1.1 408"),
+        "original incomplete-body deadline was not enforced"
+    );
+    drop(stream);
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+/// Ordinary native interface reads keep the sole HTTP worker live and retire real children on stop.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_interface_read_keeps_worker_responsive_and_reaps_pending_child() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    gateway.stop().await?;
+    let configuration = std::fs::read_to_string(&gateway.config)?;
+    assert!(configuration.contains("workers = 2"));
+    std::fs::write(
+        &gateway.config,
+        configuration.replace("workers = 2", "workers = 1"),
+    )?;
+    let tools = gateway.directory.path().join("native-tools");
+    std::fs::create_dir(&tools)?;
+    let program = tools.join("networksetup");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+fixture=${0%/*}
+printf '%s' "$$" > "$fixture/entered"
+i=0
+while [ ! -f "$fixture/release" ] && [ "$i" -lt 500 ]; do
+    /bin/sleep 0.02
+    i=$((i+1))
+done
+printf done > "$fixture/ended"
+printf '(1) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n'
+"#,
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    gateway.spawn().await?;
+    let admin = gateway.bootstrap().await?;
+    for stopping in [false, true] {
+        let client = gateway.client.clone();
+        let url = format!("{}/api/network/interfaces", gateway.origin);
+        let token = admin.clone();
+        let origin = gateway.origin.clone();
+        let pending = tokio::spawn(async move {
+            client
+                .get(url)
+                .header("X-Gateway-Contract", "boot")
+                .header("Origin", origin)
+                .bearer_auth(token)
+                .send()
+                .await
+        });
+        let entered = tools.join("entered");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&entered) {
+                if let Ok(pid) = text.parse::<u32>() {
+                    break pid;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("ordinary native read did not publish its child identity".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        if stopping {
+            gateway.stop().await?;
+            let _terminal = pending.await?;
+            assert!(
+                !tools.join("ended").exists(),
+                "child reached its own timeout instead of being retired"
+            );
+        } else {
+            let health = gateway
+                .client
+                .get(format!("{}/health", gateway.origin))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+            // Release before any assertion so a failed pre-fix diagnostic cannot strand its tool.
+            std::fs::write(tools.join("release"), b"ready")?;
+            assert_eq!(pending.await??.status(), StatusCode::OK);
+            assert_eq!(
+                health?.status(),
+                StatusCode::OK,
+                "the only HTTP worker was blocked"
+            );
+            std::fs::remove_file(tools.join("release"))?;
+            std::fs::remove_file(tools.join("entered"))?;
+            std::fs::remove_file(tools.join("ended"))?;
+        }
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?
+                .success(),
+            "native child was not reaped"
+        );
+    }
     gateway.completed = true;
     Ok(())
 }

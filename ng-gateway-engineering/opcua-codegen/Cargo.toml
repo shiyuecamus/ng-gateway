@@ -1,0 +1,18 @@
+[package]
+name = "ng-gateway-opcua-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+publish = false
+description = "Bounded source-bound OPC UA engineering generation artifacts"
+
+[dependencies]
+async-opcua-codegen = { path = "../../third-party/async-opcua-codegen", version = "0.19.0" }
+ng-gateway-runtime.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2.workspace = true
+syn = { workspace = true, features = ["full"] }
+hex = "0.4.3"
+tempfile.workspace = true

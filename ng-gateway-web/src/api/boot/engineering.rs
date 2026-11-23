@@ -1,5 +1,6 @@
 //! Authorized offline IEC engineering; ingestion does not connect or activate a driver.
 
+use crate::ingress::{ApiJsonLimits, EngineeringJson, RequestJson};
 use crate::{
     middleware::RequestContext,
     rbac::{has_any_role, has_scope},
@@ -7,38 +8,40 @@ use crate::{
 };
 use actix_multipart::Multipart;
 use actix_web::{
-    http::{header, Method},
-    web, HttpResponse,
+    http::{header, Method, StatusCode},
+    web, CustomizeResponder, HttpResponse, Responder,
 };
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::engineering::{
-        AssetSource, BrowseRequest, CaptureRequest, ComparisonRequest, MappingRequest,
+        AssetInfo, AssetPreview, AssetSource, BrowsePage, BrowseRequest, CaptureRequest,
+        ComparisonPage, ComparisonRequest, Engineering, EngineeringOutput, MappingPreview,
+        MappingRequest,
     },
-    domain::engineering_goose::SourceRequest,
-    domain::engineering_publication::{PublicationRequest, PublishRequest},
+    domain::engineering_goose::{SourcePlan, SourceRequest},
+    domain::engineering_publication::{
+        IedContractRecord, PublicationPreview, PublicationReceipt, PublicationRequest,
+        PublishRequest,
+    },
     rbac::PermRule,
-    web::WebResponse,
+    web::{input::RequestInput, WebResponse},
     PermChecker,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::Deserialize;
 use std::sync::Arc;
-use tokio::{
-    sync::OwnedSemaphorePermit,
-    time::{timeout_at, Duration, Instant},
-};
+use tokio::time::{timeout_at, Duration, Instant};
 
 /// Single boot route namespace for immutable IEC engineering sources.
 pub(super) const ROUTER_PREFIX: &str = "/engineering/iec61850";
 
 /// Register upload, bounded preview and original-source retrieval.
-pub(crate) fn configure_routes(configuration: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(configuration: &mut web::ServiceConfig, limits: ApiJsonLimits) {
     configuration
-        .app_data(web::JsonConfig::default().limit(32 * 1024))
+        .app_data(limits.engineering_small)
         .route("/status", web::get().to(status))
         .route("/assets", web::post().to(import))
         .route("/documents", web::post().to(import_document))
@@ -48,23 +51,36 @@ pub(crate) fn configure_routes(configuration: &mut web::ServiceConfig) {
             "/channels/{channel_id}/contract",
             web::get().to(current_contract),
         )
-        .route("/snapshots", web::post().to(capture))
-        .route("/comparisons", web::post().to(compare))
+        .service(
+            web::resource("/snapshots")
+                .app_data(limits.engineering_selection)
+                .route(web::post().to(capture)),
+        )
+        .service(
+            web::resource("/comparisons")
+                .app_data(limits.engineering_selection)
+                .route(web::post().to(compare)),
+        )
         .route("/goose/source-plans", web::post().to(goose_source_plan))
         .route("/assets/{digest}/preview", web::get().to(preview))
         .route("/assets/{digest}/browse", web::post().to(browse))
         .service(
             web::resource("/assets/{digest}/mapping")
-                .app_data(web::JsonConfig::default().limit(4 * 1024 * 1024))
+                .app_data(limits.engineering_mapping)
                 .route(web::post().to(mapping)),
         )
         .route("/assets/{digest}/original", web::get().to(original));
     configuration
-        .route(
-            "/assets/{digest}/publication-preview",
-            web::post().to(publication_preview),
+        .service(
+            web::resource("/assets/{digest}/publication-preview")
+                .app_data(limits.engineering_mapping)
+                .route(web::post().to(publication_preview)),
         )
-        .route("/assets/{digest}/publish", web::post().to(publish));
+        .service(
+            web::resource("/assets/{digest}/publish")
+                .app_data(limits.engineering_mapping)
+                .route(web::post().to(publish)),
+        );
 }
 
 /// Imports and reads require explicit management scope or the administrator role.
@@ -167,67 +183,74 @@ async fn status(state: web::Data<Arc<AppState>>) -> WebResult<HttpResponse> {
 
 /// Two explicit persisted sources produce an admitted read-only diagnostic page.
 async fn compare(
-    payload: web::Payload,
+    input: EngineeringJson<ComparisonRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let (request, _admission) =
-        engineering_json::<ComparisonRequest>(payload, &state, 128 * 1024).await?;
-    let page = state
+) -> RequestInput<WebResult<EngineeringOutput<ComparisonPage>>> {
+    let EngineeringJson {
+        value: request,
+        admission: _admission,
+    } = input;
+    state
         .gateway
         .engineering()
         .compare(request)
         .await
-        .map_err(WebError::from)?;
-    let body = page
-        .encode_json(&WebResponse::ok(&page.page))
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .content_type("application/json")
-        .body(page.into_body(body).map_err(WebError::from)?))
+        .map(|result| result.map_err(WebError::from))
 }
 
 /// Read-only preflight exposes complete types and open authority gates from actual assets.
 async fn goose_source_plan(
-    payload: web::Payload,
+    input: EngineeringJson<SourceRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let (request, _admission) =
-        engineering_json::<SourceRequest>(payload, &state, 32 * 1024).await?;
-    let page = state
+) -> RequestInput<WebResult<EngineeringOutput<SourcePlan>>> {
+    let EngineeringJson {
+        value: request,
+        admission: _admission,
+    } = input;
+    state
         .gateway
         .engineering()
         .plan_goose_source(request)
         .await
-        .map_err(WebError::from)?;
-    let body = page
-        .encode_json(&WebResponse::ok(&page.page))
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .content_type("application/json")
-        .body(page.into_body(body).map_err(WebError::from)?))
+        .map(|result| result.map_err(WebError::from))
 }
 
 /// A live capture accepts a scope selection, never caller-supplied observed JSON.
 async fn capture(
     context: RequestContext,
     state: web::Data<Arc<AppState>>,
-    payload: web::Payload,
-) -> WebResult<HttpResponse> {
-    let deadline = Instant::now() + Duration::from_millis(state.engineering_upload_timeout_ms);
-    let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let (request, _admission) =
-        engineering_json::<CaptureRequest>(payload, &state, 128 * 1024).await?;
-    let info = state
+    input: EngineeringJson<CaptureRequest>,
+) -> RequestInput<WebResult<CustomizeResponder<WebResponse<AssetInfo>>>> {
+    let EngineeringJson {
+        value: request,
+        admission: _admission,
+    } = input;
+    let deadline = match context
+        .received_at
+        .checked_add(Duration::from_millis(state.engineering_upload_timeout_ms))
+    {
+        Some(deadline) => deadline,
+        None => return request.map(|_| Err(WebError::RequestTimeout)),
+    };
+    let principal = match context.principal {
+        Some(principal) => principal,
+        None => return request.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
         .gateway
         .engineering()
-        .capture_mms(request, principal, deadline.into_std())
+        .capture_mms(request, principal, deadline)
         .await
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Created()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(WebResponse::ok(info)))
+        .map(|result| {
+            result
+                .map(|info| {
+                    WebResponse::ok(info)
+                        .customize()
+                        .with_status(StatusCode::CREATED)
+                        .insert_header((header::CACHE_CONTROL, "no-store"))
+                })
+                .map_err(WebError::from)
+        })
 }
 
 /// Consume exactly one named file, with count and byte admission before allocation.
@@ -242,10 +265,17 @@ async fn import(
         .try_acquire_owned()
         .map_err(|_| WebError::TooManyRequests)?;
     let service = state.gateway.engineering();
-    if !service.status().scl_import_available {
+    let status = service.status();
+    if !status.scl_import_available {
         return Err(WebError::ServiceUnavailable);
     }
-    let bytes = read_file(multipart, deadline, state.engineering_max_input_bytes).await?;
+    let bytes = read_file(
+        multipart,
+        deadline,
+        status.max_input_bytes,
+        service.as_ref(),
+    )
+    .await?;
     let info = timeout_at(deadline, service.import_scl(bytes, principal))
         .await
         .map_err(|_| WebError::RequestTimeout)?
@@ -279,9 +309,9 @@ async fn preview(
     path: web::Path<AssetPath>,
     query: web::Query<PreviewPage>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
+) -> WebResult<EngineeringOutput<AssetPreview>> {
     let service = state.gateway.engineering();
-    let page = service
+    service
         .preview(
             path.digest,
             query.offset,
@@ -290,14 +320,7 @@ async fn preview(
                 .unwrap_or_else(|| service.status().max_page_nodes.min(16)),
         )
         .await
-        .map_err(WebError::from)?;
-    let body = page
-        .encode_json(&WebResponse::ok(&page.page))
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::CONTENT_TYPE, "application/json"))
-        .body(page.into_body(body).map_err(WebError::from)?))
+        .map_err(WebError::from)
 }
 
 /// Download original bytes; their backing owner retains the output byte reservation.
@@ -357,10 +380,17 @@ async fn import_nsd(
         .try_acquire_owned()
         .map_err(|_| WebError::TooManyRequests)?;
     let service = state.gateway.engineering();
-    if !service.status().nsd_import_available {
+    let status = service.status();
+    if !status.nsd_import_available {
         return Err(WebError::ServiceUnavailable);
     }
-    let bytes = read_file(multipart, deadline, state.engineering_max_input_bytes).await?;
+    let bytes = read_file(
+        multipart,
+        deadline,
+        status.max_input_bytes,
+        service.as_ref(),
+    )
+    .await?;
     let info = timeout_at(deadline, service.import_nsd(request.role, bytes, principal))
         .await
         .map_err(|_| WebError::RequestTimeout)?
@@ -382,10 +412,17 @@ async fn import_document(
         .try_acquire_owned()
         .map_err(|_| WebError::TooManyRequests)?;
     let service = state.gateway.engineering();
-    if !service.status().document_import_available {
+    let status = service.status();
+    if !status.document_import_available {
         return Err(WebError::ServiceUnavailable);
     }
-    let bytes = read_file(multipart, deadline, state.engineering_max_input_bytes).await?;
+    let bytes = read_file(
+        multipart,
+        deadline,
+        status.max_input_bytes,
+        service.as_ref(),
+    )
+    .await?;
     let info = timeout_at(deadline, service.import_document(bytes, principal))
         .await
         .map_err(|_| WebError::RequestTimeout)?
@@ -416,20 +453,13 @@ async fn asset_info(
 async fn current_contract(
     path: web::Path<i32>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let page = state
+) -> WebResult<EngineeringOutput<Option<IedContractRecord>>> {
+    state
         .gateway
         .engineering_publication()
         .current_contract(path.into_inner())
         .await
-        .map_err(WebError::from)?;
-    let body = page
-        .encode_json(&WebResponse::ok(&page.page))
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .content_type("application/json")
-        .body(page.into_body(body).map_err(WebError::from)?))
+        .map_err(WebError::from)
 }
 
 /// Admit one exact file field with cumulative bytes and one absolute upload deadline.
@@ -437,6 +467,7 @@ async fn read_file(
     mut multipart: Multipart,
     deadline: Instant,
     maximum: usize,
+    engineering: &dyn Engineering,
 ) -> WebResult<Vec<u8>> {
     let mut field = timeout_at(deadline, multipart.next())
         .await
@@ -459,7 +490,10 @@ async fn read_file(
             .len()
             .checked_add(chunk.len())
             .filter(|size| *size <= maximum)
-            .ok_or(WebError::PayloadTooLarge)?;
+            .ok_or_else(|| {
+                engineering.record_original_file_limit_refusal();
+                WebError::PayloadTooLarge
+            })?;
         bytes
             .try_reserve(size - bytes.len())
             .map_err(|_| WebError::TooManyRequests)?;
@@ -481,132 +515,81 @@ async fn read_file(
 /// POST carries a typed read-only path; it does not publish configuration or connect.
 async fn browse(
     path: web::Path<AssetPath>,
-    request: web::Json<BrowseRequest>,
+    request: RequestJson<BrowseRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let page = state
+) -> RequestInput<WebResult<EngineeringOutput<BrowsePage>>> {
+    state
         .gateway
         .engineering()
         .browse(path.digest, request.into_inner())
         .await
-        .map_err(WebError::from)?;
-    let body = page
-        .encode_json(&WebResponse::ok(&page.page))
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::CONTENT_TYPE, "application/json"))
-        .body(page.into_body(body).map_err(WebError::from)?))
+        .map(|result| result.map_err(WebError::from))
 }
 
 /// Complete proposal compilation is authorized as engineering preparation, without activation.
 async fn mapping(
     path: web::Path<AssetPath>,
-    payload: web::Payload,
+    input: EngineeringJson<MappingRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let (request, _admission) = engineering_json::<MappingRequest>(
-        payload,
-        &state,
-        state.gateway.engineering().status().max_mapping_bytes,
-    )
-    .await?;
-    let page = state
+) -> RequestInput<WebResult<EngineeringOutput<MappingPreview>>> {
+    let EngineeringJson {
+        value: request,
+        admission: _admission,
+    } = input;
+    state
         .gateway
         .engineering()
         .compile_mapping(path.digest, request)
         .await
-        .map_err(WebError::from)?;
-    let body = page
-        .encode_json(&WebResponse::ok(&page.page))
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::CONTENT_TYPE, "application/json"))
-        .body(page.into_body(body).map_err(WebError::from)?))
-}
-
-/// Admit count and bytes before reading or decoding a complete proposal.
-async fn engineering_json<T: DeserializeOwned>(
-    mut payload: web::Payload,
-    state: &Arc<AppState>,
-    limit: usize,
-) -> WebResult<(T, OwnedSemaphorePermit)> {
-    let admission = Arc::clone(&state.engineering_uploads)
-        .try_acquire_owned()
-        .map_err(|_| WebError::TooManyRequests)?;
-    let deadline = Instant::now() + Duration::from_millis(state.engineering_upload_timeout_ms);
-    let mut bytes = Vec::new();
-    while let Some(chunk) = timeout_at(deadline, payload.next())
-        .await
-        .map_err(|_| WebError::RequestTimeout)?
-    {
-        let chunk = chunk.map_err(|error| {
-            WebError::BadRequest(format!("invalid engineering request bytes: {error}"))
-        })?;
-        let size = bytes
-            .len()
-            .checked_add(chunk.len())
-            .filter(|size| *size <= limit)
-            .ok_or(WebError::PayloadTooLarge)?;
-        bytes
-            .try_reserve(size - bytes.len())
-            .map_err(|_| WebError::TooManyRequests)?;
-        bytes.extend_from_slice(&chunk);
-    }
-    let request = serde_json::from_slice(&bytes)
-        .map_err(|error| WebError::BadRequest(format!("invalid engineering proposal: {error}")))?;
-    Ok((request, admission))
+        .map(|result| result.map_err(WebError::from))
 }
 
 /// Every preview binds the complete source, desired topology and loaded driver identity.
 async fn publication_preview(
     path: web::Path<AssetPath>,
-    payload: web::Payload,
+    input: EngineeringJson<PublicationRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let (request, _admission) = engineering_json::<PublicationRequest>(
-        payload,
-        &state,
-        state.gateway.engineering().status().max_mapping_bytes,
-    )
-    .await?;
-    let page = state
+) -> RequestInput<WebResult<EngineeringOutput<PublicationPreview>>> {
+    let EngineeringJson {
+        value: request,
+        admission: _admission,
+    } = input;
+    state
         .gateway
         .engineering_publication()
         .preview(path.digest, request)
         .await
-        .map_err(WebError::from)?;
-    let body = page
-        .encode_json(&WebResponse::ok(&page.page))
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::CONTENT_TYPE, "application/json"))
-        .body(page.into_body(body).map_err(WebError::from)?))
+        .map(|result| result.map_err(WebError::from))
 }
 
 /// A receipt acknowledges committed desired state and carries the actual activation outcome.
 async fn publish(
     path: web::Path<AssetPath>,
     context: RequestContext,
-    payload: web::Payload,
+    input: EngineeringJson<PublishRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let (request, _admission) = engineering_json::<PublishRequest>(
-        payload,
-        &state,
-        state.gateway.engineering().status().max_mapping_bytes,
-    )
-    .await?;
-    let receipt = state
+) -> RequestInput<WebResult<CustomizeResponder<WebResponse<PublicationReceipt>>>> {
+    let EngineeringJson {
+        value: request,
+        admission: _admission,
+    } = input;
+    let principal = match context.principal {
+        Some(principal) => principal,
+        None => return request.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
         .gateway
         .engineering_publication()
         .publish(path.digest, request, principal)
         .await
-        .map_err(WebError::from)?;
-    Ok(HttpResponse::Accepted()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(WebResponse::ok(receipt)))
+        .map(|result| {
+            result
+                .map(|receipt| {
+                    WebResponse::ok(receipt)
+                        .customize()
+                        .with_status(StatusCode::ACCEPTED)
+                        .insert_header((header::CACHE_CONTROL, "no-store"))
+                })
+                .map_err(WebError::from)
+        })
 }

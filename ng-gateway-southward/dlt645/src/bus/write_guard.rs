@@ -1,5 +1,6 @@
 //! Original deadlines fence each actual write/flush poll, including ready partial writes.
 
+use ng_gateway_runtime::cancellation::Cancellation;
 use std::{
     io,
     pin::Pin,
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Guarded<T> {
     inner: T,
     deadline: Option<Instant>,
-    cancel: CancellationToken,
+    cancel: Option<Cancellation>,
     owner: CancellationToken,
     pub written: usize,
 }
@@ -23,23 +24,25 @@ impl<T> Guarded<T> {
         Self {
             inner,
             deadline: None,
-            cancel: CancellationToken::new(),
+            cancel: None,
             owner,
             written: 0,
         }
     }
     /// A complete logical operation uses one immutable original budget through every continuation.
-    pub fn begin(&mut self, deadline: Instant, cancel: CancellationToken) {
+    pub fn begin(&mut self, deadline: Instant, cancel: impl Into<Cancellation>) {
         self.deadline = Some(deadline);
-        self.cancel = cancel;
+        self.cancel = Some(cancel.into());
         self.written = 0;
     }
     /// Remove send authority when the stream returns to the idle lease.
     pub fn clear(&mut self) {
         self.deadline = None;
+        self.cancel = None;
     }
     fn admit(&self) -> io::Result<()> {
-        if self.cancel.is_cancelled() || self.owner.is_cancelled() {
+        if self.cancel.as_ref().is_some_and(Cancellation::is_cancelled) || self.owner.is_cancelled()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "original DL/T645 send cancelled",

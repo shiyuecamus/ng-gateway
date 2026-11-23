@@ -242,7 +242,6 @@ mod tests {
     use rustls::pki_types::CertificateDer;
     use std::{
         error::Error,
-        io::Cursor,
         time::{Duration, Instant},
     };
     use x509_parser::{parse_x509_certificate, revocation_list::CertificateRevocationList};
@@ -250,22 +249,35 @@ mod tests {
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     /// Only public fixtures are persisted; the reference OpenSSL CA key is never in the repo.
+    fn public_fixture(input: &[u8], role: ng_gateway_pki::pem::Role) -> Result<Vec<u8>> {
+        let document = ng_gateway_pki::pem::Document::parse(
+            input,
+            role,
+            ng_gateway_pki::pem::Limits {
+                encoded_bytes: input.len(),
+                decoded_block_bytes: input.len(),
+                decoded_total_bytes: input.len(),
+                blocks: 1,
+            },
+        )?;
+        let block = document
+            .blocks()
+            .next()
+            .ok_or("public fixture is empty")??;
+        let mut output = vec![0; block.decoded_len()];
+        block.decode_into(&mut output)?;
+        Ok(output)
+    }
+
     fn issuer() -> Result<CertificateDer<'static>> {
-        rustls_pemfile::certs(&mut Cursor::new(include_bytes!(
-            "fixtures/signature-issuer.pem"
-        )))
-        .next()
-        .ok_or("public issuer fixture is empty")?
-        .map_err(Into::into)
+        Ok(CertificateDer::from(public_fixture(
+            include_bytes!("fixtures/signature-issuer.pem"),
+            ng_gateway_pki::pem::Role::Certificates,
+        )?))
     }
 
     fn crl(input: &[u8]) -> Result<Vec<u8>> {
-        match rustls_pemfile::read_one(&mut Cursor::new(input))?
-            .ok_or("public CRL fixture is empty")?
-        {
-            rustls_pemfile::Item::Crl(crl) => Ok(crl.as_ref().to_vec()),
-            _ => Err("public fixture is not a CRL".into()),
-        }
+        public_fixture(input, ng_gateway_pki::pem::Role::RevocationLists)
     }
 
     #[test]

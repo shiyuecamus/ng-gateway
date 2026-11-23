@@ -1,14 +1,16 @@
 //! Real supervised TCP collection against an independently implemented original peer.
 
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 mod common;
 use common::{build_init_context, build_test_topology_for_profile, init_tracing};
 use ng_driver_cjt188::{connector::Cjt188Connector, types::Cjt188Profile};
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+    collection::{CollectionContext, CollectionIdentity},
     error::{DriverError, DriverResult},
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PendingIngressBudget, PointPatch,
-        SampleIngress, TimedIngressReceipt,
+        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        TimedIngressReceipt,
     },
     northward::NorthwardData,
     sample::QualityValidity,
@@ -77,6 +79,26 @@ impl SampleIngress for Generation {
     ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::UnsupportedEnvelope)
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -94,10 +116,13 @@ fn context(items: &[CollectItem], attempt: u64) -> DriverResult<CollectionContex
             },
             attempt,
         },
-        CollectionPoint::from_items(items)?,
+        CollectionPlan::from_items(items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
-        Arc::new(PendingIngressBudget::new(1024 * 1024)),
     )
 }
 #[tokio::test]

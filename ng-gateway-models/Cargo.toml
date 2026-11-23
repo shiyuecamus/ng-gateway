@@ -22,10 +22,6 @@ workspace = true
 # Actix Web
 [dependencies.actix-web]
 workspace = true
-[dependencies.actix-multipart]
-workspace = true
-[dependencies.actix-multipart-derive]
-workspace = true
 [dependencies.validator]
 workspace = true
 
@@ -61,10 +57,6 @@ workspace = true
 workspace = true
 
 # Once Cell
-[dependencies.once_cell]
-workspace = true
-
-# Serialization Support
 [dependencies.serde]
 workspace = true
 features = ["rc"]
@@ -93,3 +85,16 @@ workspace = true
 
 [dependencies.thiserror]
 workspace = true
+
+[dependencies.ng-gateway-ui-manifest]
+workspace = true
+
+[dependencies.ng-gateway-runtime]
+workspace = true
+
+[dependencies.rustls-pki-types]
+workspace = true
+
+[dependencies.fallible_collections]
+version = "=0.5.2"
+default-features = false

@@ -6,10 +6,10 @@ use crate::{
     mapping::{at, scalar, source_quality, source_time, ScalarCodec},
 };
 use chrono::{DateTime, Utc};
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::sample::time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    ingress::{PendingIngressBudget, PendingIngressLease},
     northward::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
@@ -94,7 +94,7 @@ pub(super) struct Projection {
 pub(super) struct Samples {
     pub(super) data: Vec<NorthwardData>,
     received: DateTime<Utc>,
-    _lease: PendingIngressLease,
+    _lease: ByteLease,
 }
 
 impl Projection {
@@ -337,7 +337,7 @@ impl Projection {
         event_time: [u8; 8],
         origin: SampleOrigin,
         received: DateTime<Utc>,
-        budget: &Arc<PendingIngressBudget>,
+        budget: &ByteBudget,
     ) -> DriverResult<Samples> {
         let (event_time, _) = source_time(&Data::UtcTime(event_time))?;
         let mut bytes = self.base_bytes;

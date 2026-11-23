@@ -1,11 +1,16 @@
+use crate::connection::state::ConnectionConfig;
 use ng_gateway_sdk::{
+    southward::transport::tcp::Endpoint,
     ui_schema::{
         DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, Union,
         UnionCase,
     },
     ui_text,
 };
-use ng_proto_iec104::asdu::{Address, TypeId};
+use ng_proto_iec104::{
+    asdu::{Address, TypeId},
+    frame::MIN_INFORMATION_BYTES,
+};
 use serde_json::json;
 
 /// Build static metadata once to be embedded as JSON for the gateway UI/config.
@@ -27,19 +32,32 @@ fn build_channel_nodes() -> Vec<Node> {
             data_type: UiDataType::String,
             default_value: None,
             order: Some(1),
-            ui: None,
+            ui: Some(UiProps {
+                help: Some(ui_text!(
+                    en = "IPv4, IPv6 with optional brackets/zone, or an ASCII hostname with an optional final root dot. Address syntax is checked before configuration is applied.",
+                    zh = "支持 IPv4、IPv6（可含方括号或作用域）及 ASCII 主机名（可带末尾根点）。地址语法会在配置应用前校验。"
+                )),
+                ..Default::default()
+            }),
             rules: Some(Rules {
                 required: Some(RuleValue::WithMessage {
                     value: true,
                     message: Some(ui_text!(en = "Host is required", zh = "主机是必填项")),
                 }),
-                // Hostname (RFC-1123) OR IPv4
-                pattern: Some(RuleValue::WithMessage {
-                    value: "^(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*|(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d))$"
-                        .to_string(),
+                min_length: Some(RuleValue::Value(1)),
+                max_length: Some(RuleValue::WithMessage {
+                    value: Endpoint::MAX_HOST_BYTES as u32,
                     message: Some(ui_text!(
-                        en = "Enter a valid IPv4 address or hostname (no schema/port)",
-                        zh = "请输入有效的 IPv4 或主机名（不含协议和端口）"
+                        en = "Host must contain at most 254 ASCII characters",
+                        zh = "主机地址最多 254 个 ASCII 字符"
+                    )),
+                }),
+                // Client prefilters storage/characters; the server owns exact endpoint syntax.
+                pattern: Some(RuleValue::WithMessage {
+                    value: r"^[A-Za-z0-9.:%_\[\]-]+$".to_string(),
+                    message: Some(ui_text!(
+                        en = "Use ASCII IPv4/IPv6 or hostname characters; enter the port separately",
+                        zh = "请输入 ASCII IP/主机名字符，端口请单独填写"
                     )),
                 }),
                 ..Default::default()
@@ -116,7 +134,7 @@ fn build_channel_nodes() -> Vec<Node> {
                     order: Some(3),
                     ui: Some(UiProps {
                         col_span: Some(1),
-                        help: Some(ui_text!(en = "TCP connection establishment timeout (ms)", zh = "TCP 连接建立期限（毫秒）")),
+                        help: Some(ui_text!(en = "One endpoint deadline for DNS and all TCP candidates (ms)", zh = "DNS 与全部 TCP 候选共享的端点建立期限（毫秒）")),
                         ..Default::default()
                     }),
                     rules: Some(Rules {
@@ -256,6 +274,7 @@ fn build_channel_nodes() -> Vec<Node> {
                             value: 1.0,
                             message: Some(ui_text!(en = "Min 1", zh = "最小为 1")),
                         }),
+                        max: Some(RuleValue::Value(ConnectionConfig::MAX_CONTROL_CAPACITY as f64)),
                         ..Default::default()
                     }),
                     when: None,
@@ -275,9 +294,10 @@ fn build_channel_nodes() -> Vec<Node> {
                     }),
                     rules: Some(Rules {
                         min: Some(RuleValue::WithMessage {
-                            value: 1024.0,
-                            message: Some(ui_text!(en = "Min 1024", zh = "至少 1024")),
+                            value: MIN_INFORMATION_BYTES as f64,
+                            message: Some(ui_text!(en = "Min 12-byte I-frame envelope", zh = "至少容纳 12 字节 I 帧包络")),
                         }),
+                        max: Some(RuleValue::Value(ConnectionConfig::MAX_CONTROL_CAPACITY as f64)),
                         ..Default::default()
                     }),
                     when: None,
@@ -538,9 +558,35 @@ fn time_setting(
     }))
 }
 
+/// Expose the same strict native mode at point and action-input configuration boundaries.
+fn control_mode_node() -> Node {
+    Node::Field(Box::new(Field {
+        path: "controlMode".into(),
+        label: ui_text!(en = "Control mode", zh = "控制模式"),
+        data_type: UiDataType::Enum {
+            items: vec![
+                EnumItem {
+                    key: json!("direct"),
+                    label: ui_text!(en = "Direct", zh = "直接执行"),
+                },
+                EnumItem {
+                    key: json!("selectBeforeOperate"),
+                    label: ui_text!(en = "Select before operate", zh = "选择后执行"),
+                },
+            ],
+        },
+        default_value: Some(json!("direct")),
+        order: Some(3),
+        ui: None,
+        rules: None,
+        when: None,
+    }))
+}
+
 /// Build point-level configuration nodes for the IEC104 driver.
 fn build_point_nodes() -> Vec<Node> {
     vec![
+        control_mode_node(),
         Node::Field(Box::new(Field {
             path: "ioa".into(),
             label: ui_text!(en = "IOA", zh = "IOA"),
@@ -720,6 +766,7 @@ fn build_point_nodes() -> Vec<Node> {
 /// Build action-level configuration nodes for the IEC104 driver.
 fn build_action_nodes() -> Vec<Node> {
     vec![
+        control_mode_node(),
         Node::Field(Box::new(Field {
             path: "ioa".into(),
             label: ui_text!(en = "IOA", zh = "IOA"),
@@ -856,4 +903,47 @@ fn build_action_nodes() -> Vec<Node> {
             when: None,
         })),
     ]
+}
+
+#[cfg(test)]
+mod capacity_metadata_tests {
+    use super::*;
+
+    /// UI rules must advertise the same representable capacity interval as runtime admission.
+    #[test]
+    fn queue_and_byte_metadata_match_native_capacity_limits(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        fn find<'a>(nodes: &'a [Node], path: &str) -> Option<&'a Field> {
+            nodes.iter().find_map(|node| match node {
+                Node::Field(field) if field.path == path => Some(field.as_ref()),
+                Node::Group(group) => find(&group.children, path),
+                Node::Union(union) => union
+                    .mapping
+                    .iter()
+                    .find_map(|case| find(&case.children, path)),
+                _ => None,
+            })
+        }
+        fn value(rule: &RuleValue<f64>) -> f64 {
+            match rule {
+                RuleValue::Value(value) | RuleValue::WithMessage { value, .. } => *value,
+            }
+        }
+        let metadata = build_metadata();
+        for path in ["sendQueueCapacity", "maxPendingAsduBytes"] {
+            let field = find(&metadata.channel, path).ok_or("capacity field absent")?;
+            let rules = field.rules.as_ref().ok_or("capacity rules absent")?;
+            let minimum = if path == "maxPendingAsduBytes" {
+                MIN_INFORMATION_BYTES as f64
+            } else {
+                1.0
+            };
+            assert_eq!(value(rules.min.as_ref().ok_or("minimum absent")?), minimum);
+            assert_eq!(
+                value(rules.max.as_ref().ok_or("maximum absent")?),
+                ConnectionConfig::MAX_CONTROL_CAPACITY as f64
+            );
+        }
+        Ok(())
+    }
 }

@@ -18,7 +18,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Cjt188Profile {
-    /// Original 2004 record and identifier convention.
+    /// CJ/T 188-2004 unencrypted exchange.
     Standard2004,
     /// Original 2018 record and low-first identifier convention.
     Standard2018,
@@ -123,7 +123,7 @@ pub struct Cjt188ChannelConfig {
     pub profile: Cjt188Profile,
     /// Connector-owned serial or TCP endpoint.
     pub connection: Cjt188Connection,
-    /// Wakeup is empty or two to four FEH octets.
+    /// Two to four FEH octets. An omitted wakeup is valid only outside Standard2004.
     #[serde(default = "Cjt188ChannelConfig::default_wakeup_preamble")]
     pub wakeup_preamble: Vec<u8>,
     /// Minimum line idle interval; does not renew an operation deadline.
@@ -157,6 +157,11 @@ impl Cjt188ChannelConfig {
         crate::bus::Config::from(self)
             .validate()
             .map_err(DriverError::from)?;
+        if self.profile == Cjt188Profile::Standard2004 && self.wakeup_preamble.is_empty() {
+            return Err(DriverError::ConfigurationError(
+                "CJ/T188-2004 requires two to four FEH preamble octets".into(),
+            ));
+        }
         if self
             .source_utc_offset_minutes
             .is_some_and(|value| !(-1439..=1439).contains(&value))

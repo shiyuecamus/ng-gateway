@@ -9,13 +9,16 @@ rust-version = { workspace = true }
 [dependencies.toml_edit]
 workspace = true
 
+[dependencies.tempfile]
+workspace = true
+
 [dependencies.colored]
 workspace = true
 [dependencies.prometheus]
 workspace = true
 [dependencies.sys-locale]
 workspace = true
-[dependencies.term_size]
+[dependencies.terminal_size]
 workspace = true
 
 # Local
@@ -25,8 +28,6 @@ workspace = true
 workspace = true
 [dependencies.ng-gateway-sdk]
 version = "=0.0.0-boot"
-[dependencies.ng-gateway-macros]
-workspace = true
 [dependencies.ng-gateway-utils]
 workspace = true
 
@@ -50,14 +51,6 @@ workspace = true
 workspace = true
 
 # JWT
-[dependencies.jsonwebtoken]
-workspace = true
-
-# URL
-[dependencies.url]
-workspace = true
-
-# Asynchronous Runtime
 [dependencies.tokio]
 workspace = true
 [dependencies.tokio-util]
@@ -68,30 +61,10 @@ workspace = true
 workspace = true
 
 # ORM
-[dependencies.sea-orm]
-workspace = true
-
-# Casbin
-
-# Lazy Initialization
-[dependencies.once_cell]
-workspace = true
-
-# Async trait
 [dependencies.async-trait]
 workspace = true
 
 # Random generator
-[dependencies.rand]
-workspace = true
-
-# Encoding and Decoding
-[dependencies.base64]
-workspace = true
-[dependencies.sha2]
-workspace = true
-
-# UUID
 [dependencies.uuid]
 workspace = true
 
@@ -104,16 +77,11 @@ workspace = true
 workspace = true
 
 # Downcast
-[dependencies.downcast-rs]
-workspace = true
-
-# Cron scheduler
-[dependencies.tokio-cron-scheduler]
-workspace = true
-
-# System Information
 [dependencies.sysinfo]
 workspace = true
 
 [dependencies.libc]
 workspace = true
+
+[dependencies]
+ng-gateway-runtime = { workspace = true }

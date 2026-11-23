@@ -3,8 +3,8 @@
 use crate::handle::Iec104Handle;
 use ng_gateway_sdk::{
     bin_inspect::BinaryOsType,
+    capability::{Context, Definition, Reply, ResourcePermission},
     error::{DriverError, DriverResult},
-    southward::capability::{Context, Definition, Reply, ResourcePermission},
 };
 use ng_proto_iec104::{
     asdu::{Address, Asdu, Cause, Identifier, Transmission, TypeId, VariableStructure},
@@ -179,7 +179,7 @@ impl Iec104Handle {
             "local_write":{"send_sequence":reply.written.send_sequence,"transmission_ordinal":reply.transmission_ordinal.to_string(),"wire_bytes":reply.written.wire_bytes},
             "acceptance":reply.acceptance,"termination":reply.terminal,
             "association_dropped_asdus":live.protocol.dropped_asdus().to_string(),
-        }))
+        })).map_err(DriverError::from)
     }
 }
 

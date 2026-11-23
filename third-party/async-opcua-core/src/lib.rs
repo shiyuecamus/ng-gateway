@@ -62,6 +62,7 @@ pub mod constants {
     pub const DEFAULT_OPC_UA_SERVER_PORT: u16 = 4840;
 }
 
+pub mod admitted_requests;
 pub mod comms;
 pub mod config;
 pub mod handle;
@@ -69,7 +70,7 @@ pub mod handle;
 pub mod messages;
 use std::sync::atomic::AtomicBool;
 
-pub use messages::{Message, MessageType, RequestMessage, ResponseMessage};
+pub use messages::{Message, RequestMessage, ResponseMessage};
 
 /// Check for the environment variable OPCUA_TRACE_LOCKS. If it is set to 1 or true, then
 /// tracing will be enabled for locks. This is useful for debugging deadlocks.

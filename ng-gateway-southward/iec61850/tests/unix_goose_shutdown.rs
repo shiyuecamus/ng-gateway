@@ -6,9 +6,10 @@ use ng_driver_iec61850::goose::{
     group, receiver,
     runtime::Runtime,
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::DriverError,
-    ingress::{IngressGeneration, PendingIngressBudget, SampleIngress},
+    ingress::{IngressGeneration, SampleIngress},
     southward::{
         transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
         RuntimeDevice, RuntimePoint,
@@ -40,7 +41,7 @@ const MEMBERS: [Shape; 1] = [Shape::Boolean];
 async fn runtime(
     registry: &Arc<EthernetCaptureRegistry>,
     host: &Arc<fixture::Host>,
-    budget: &Arc<PendingIngressBudget>,
+    budget: &ByteBudget,
     opener: &Opener,
 ) -> anyhow::Result<Runtime> {
     #[cfg(target_os = "linux")]
@@ -133,7 +134,7 @@ async fn runtime(
             },
             clock_origin: capture.clock_origin(),
             ingress: Arc::clone(host) as Arc<dyn SampleIngress>,
-            pending_samples: Arc::clone(budget),
+            pending_samples: budget.clone(),
             ethernet: Arc::clone(registry),
         },
         group::Limits {
@@ -157,7 +158,11 @@ async fn native_shutdown_waiter_drop_retains_all_owners_until_confirmed_generati
 ) -> anyhow::Result<()> {
     let registry = EthernetCaptureRegistry::new(1, 4 * 1024 * 1024)?;
     let host = Arc::new(fixture::Host::default());
-    let budget = Arc::new(PendingIngressBudget::new(128 * 1024));
+    let budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
     let opener = Opener::default();
     let mut runtime = runtime(&registry, &host, &budget, &opener).await?;
     host.retirement_refused.store(true, Ordering::Release);
@@ -187,7 +192,10 @@ async fn native_shutdown_waiter_drop_retains_all_owners_until_confirmed_generati
     runtime.shutdown(deadline).await?;
     assert!(runtime.sources().is_none());
     assert_eq!(registry.reserved_bytes()?, 0);
-    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(
+        budget.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
     assert!(runtime.run(&CancellationToken::new()).await.is_err());
     opener.shutdown().await?;
     Ok(())
@@ -200,7 +208,11 @@ async fn native_initialization_waiter_drop_keeps_the_original_deadline_and_never
 ) -> anyhow::Result<()> {
     let registry = EthernetCaptureRegistry::new(1, 4 * 1024 * 1024)?;
     let host = Arc::new(fixture::Host::default());
-    let budget = Arc::new(PendingIngressBudget::new(128 * 1024));
+    let budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
     let opener = Opener::default();
     let mut runtime = runtime(&registry, &host, &budget, &opener).await?;
     assert!(runtime.run(&CancellationToken::new()).await.is_err());
@@ -228,7 +240,10 @@ async fn native_initialization_waiter_drop_keeps_the_original_deadline_and_never
         .await?;
     opener.shutdown().await?;
     assert_eq!(registry.reserved_bytes()?, 0);
-    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(
+        budget.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
     Ok(())
 }
 
@@ -239,7 +254,11 @@ async fn native_shutdown_deadline_is_absolute_and_unconfirmed_owners_remain_reta
 ) -> anyhow::Result<()> {
     let registry = EthernetCaptureRegistry::new(1, 4 * 1024 * 1024)?;
     let host = Arc::new(fixture::Host::default());
-    let budget = Arc::new(PendingIngressBudget::new(128 * 1024));
+    let budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
     let opener = Opener::default();
     let mut runtime = runtime(&registry, &host, &budget, &opener).await?;
     host.retirement_refused.store(true, Ordering::Release);

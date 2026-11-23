@@ -15,19 +15,19 @@ use super::{
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
 use ng_gateway_sdk::{
+    collection::output::CollectionOutput,
     control::{ControlContext, ControlOutcome, ControlSendPhase},
     error::{DriverError, DriverResult},
-    northward::buffer::DeviceBuffers,
     sample::PointSample,
     southward::{
         supervised::SouthwardHandle, types::AccessMode, validation::downcast_parameters,
         CollectItem, CollectionGroupKey, RuntimeAction, RuntimeDevice, RuntimeParameter,
         RuntimePoint,
     },
-    value::NGValue,
+    value::{text::BoundedText, NGValue},
 };
 use ng_proto_s7::scalar::ScalarType;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use tokio::time::timeout;
 use tracing::instrument;
 
@@ -99,7 +99,14 @@ impl SouthwardHandle for S7Handle {
         items: &[CollectItem],
         context: ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let data = context
+        let mut output = CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
+        let output = context
             .run(async {
                 if items.is_empty() {
                     return Err(DriverError::ValidationError(
@@ -107,8 +114,7 @@ impl SouthwardHandle for S7Handle {
                     ));
                 }
 
-                // Prepare per-device output buffers and build a merged point list.
-                let mut buffers = HashMap::with_capacity(items.len());
+                // Build one merged native point list; output storage is already admitted.
                 let mut s7_points = Vec::new();
 
                 for (dev_any, points_any) in items.iter() {
@@ -117,15 +123,23 @@ impl SouthwardHandle for S7Handle {
                             "RuntimeDevice is not S7Device for S7Handle".into(),
                         ),
                     )?;
-
-                    buffers
-                        .entry(dev.id)
-                        .or_insert(DeviceBuffers::new(dev.device_name.clone()));
+                    if dev.channel_id != self.inner.id {
+                        return Err(DriverError::ConfigurationError(
+                            "S7 collection device belongs to another channel".into(),
+                        ));
+                    }
 
                     for p_any in points_any.iter() {
-                        let Ok(p) = Arc::clone(p_any).downcast_arc::<S7Point>() else {
-                            continue;
-                        };
+                        let p = Arc::clone(p_any).downcast_arc::<S7Point>().map_err(|_| {
+                            DriverError::ConfigurationError(
+                                "S7 collection contains another point type".into(),
+                            )
+                        })?;
+                        if p.device_id != dev.id {
+                            return Err(DriverError::ConfigurationError(
+                                "S7 collection point belongs to another device".into(),
+                            ));
+                        }
                         if !p.readable() {
                             continue;
                         }
@@ -134,7 +148,7 @@ impl SouthwardHandle for S7Handle {
                 }
 
                 if s7_points.is_empty() {
-                    return Ok(Vec::new());
+                    return Ok(output);
                 }
 
                 let session = self.load_session()?;
@@ -167,45 +181,31 @@ impl SouthwardHandle for S7Handle {
                     Err(_) => return Err(DriverError::Timeout(collect_timeout)),
                 };
 
-                for (p, it) in s7_points.iter().zip(results.into_iter()) {
-                    let (Some(v), Some(received_at)) = (it.item.value, it.received_at) else {
-                        continue;
-                    };
-                    let Some(value) = S7Codec::to_value(&v, p.logical_data_type(), &p.transform)
+                let mut text = BoundedText::default();
+                for (p, it) in s7_points.iter().zip(results.iter()) {
+                    let (Some(v), Some(received_at)) = (it.item.value.as_ref(), it.received_at)
                     else {
                         continue;
                     };
-                    let Some(buf) = buffers.get_mut(&p.device_id) else {
+                    let Some(value) =
+                        S7Codec::prepare(v, p.logical_data_type(), &p.transform, &mut text)
+                    else {
                         continue;
                     };
-                    buf.push(
-                        p.r#type(),
-                        PointSample::observed(
+                    let heap_bytes = value.heap_bytes()?;
+                    output.project(p.id, heap_bytes, |expected| {
+                        Ok(Some(PointSample::observed(
                             p.id,
-                            Arc::<str>::from(p.key.as_str()),
-                            value,
+                            Arc::clone(&expected.point_key),
+                            NGValue::from(value),
                             received_at,
-                        ),
-                    );
+                        )))
+                    })?;
                 }
-
-                // Build stable, per-business-device outputs with a single group timestamp.
-                let ts = Utc::now();
-                let mut device_ids: Vec<i32> = buffers.keys().copied().collect();
-                device_ids.sort_unstable();
-
-                let mut out = Vec::with_capacity(device_ids.len() * 2);
-                for device_id in device_ids {
-                    let Some(buf) = buffers.remove(&device_id) else {
-                        continue;
-                    };
-                    out.extend(buf.into_northward(device_id, ts));
-                }
-
-                Ok(out)
+                Ok(output)
             })
             .await?;
-        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+        output.finish(Utc::now())
     }
 
     #[inline]

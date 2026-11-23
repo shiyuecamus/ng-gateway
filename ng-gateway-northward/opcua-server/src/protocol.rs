@@ -47,8 +47,14 @@ use ng_gateway_sdk::{
     northward::model::PointMeta,
     southward::types::{AccessMode, DataPointType, DataType},
 };
-use opcua::types::NodeId;
-use std::collections::HashSet;
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    EncodingResult, NodeId,
+};
+use std::{
+    collections::HashSet,
+    fmt::{self, Write},
+};
 use url::Url;
 
 /// Path separator used inside string `NodeId` identifiers and `BrowsePath` segments.
@@ -170,64 +176,65 @@ pub fn data_type_label(data_type: DataType) -> &'static str {
 ///   so the joined identifier remains unambiguously splittable.
 /// - C0 and DEL control characters (`U+0000..=U+001F`, `U+007F`) collapse to `_`.
 ///
-/// The escape is lossless when applied to all segments consistently: a client
-/// that knows the convention can recover the original segment by replacing
-/// `／` back with `/`.
-pub(crate) fn escape_segment(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch == NODE_ID_PATH_SEPARATOR {
-            out.push(NODE_ID_PATH_SEPARATOR_ESCAPED);
-        } else if (ch as u32) < 0x20 || ch == '\u{007F}' {
-            out.push(CONTROL_CHAR_REPLACEMENT);
-        } else {
-            out.push(ch);
+/// Preserve the established wire spelling. Literal full-width slashes and replaced
+/// separators can collide, so point ownership must reject duplicate wire identities.
+/// Borrowed escaping streams directly into pre-admitted native identifier backing.
+struct EscapedSegment<'a>(&'a str);
+
+impl fmt::Display for EscapedSegment<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for ch in self.0.chars() {
+            formatter.write_char(if ch == NODE_ID_PATH_SEPARATOR {
+                NODE_ID_PATH_SEPARATOR_ESCAPED
+            } else if (ch as u32) < 0x20 || ch == '\u{007F}' {
+                CONTROL_CHAR_REPLACEMENT
+            } else {
+                ch
+            })?;
         }
+        Ok(())
     }
-    out
 }
 
-/// Build the dotted/slashed identifier path used inside string NodeIds
-/// (without the `ns=N;s=` prefix).
-#[inline]
-fn make_node_id_identifier(channel: &str, device: &str, point_key: &str) -> String {
-    let mut s = String::with_capacity(channel.len() + device.len() + point_key.len() + 2);
-    s.push_str(&escape_segment(channel));
-    s.push(NODE_ID_PATH_SEPARATOR);
-    s.push_str(&escape_segment(device));
-    s.push(NODE_ID_PATH_SEPARATOR);
-    s.push_str(&escape_segment(point_key));
-    s
+/// Build the unchanged UTF-8 wire identity inside the original native byte domain.
+/// Escaping can map distinct configured names to the same wire identity; NodeCache rejects
+/// that collision before replacing any model or point binding.
+pub(crate) fn make_node_id(
+    namespace_index: u16,
+    meta: &PointMeta,
+    scope: DecodeScope,
+) -> EncodingResult<Decoded<NodeId>> {
+    Decoded::try_from((
+        namespace_index,
+        format_args!(
+            "{}/{}/{}",
+            EscapedSegment(meta.channel_name.as_ref()),
+            EscapedSegment(meta.device_name.as_ref()),
+            EscapedSegment(meta.point_key.as_ref())
+        ),
+        scope,
+    ))
 }
 
-/// Build the canonical OPC UA `NodeId` for a gateway point.
-///
-/// The identifier carries the full UTF-8 channel / device / point_key, which
-/// is exactly the OPC UA contract for `String` NodeIds (UAString = Unicode).
-/// No `from_str` round-trip is involved.
-#[inline]
-pub(crate) fn make_node_id(namespace_index: u16, meta: &PointMeta) -> NodeId {
-    let identifier = make_node_id_identifier(
-        meta.channel_name.as_ref(),
-        meta.device_name.as_ref(),
-        meta.point_key.as_ref(),
-    );
-    NodeId::new(namespace_index, identifier)
+/// Borrowed canonical BrowsePath; formatting performs no temporary string allocation.
+pub(crate) struct BrowsePath<'a> {
+    /// Configured channel segment.
+    pub channel: &'a str,
+    /// Configured device segment.
+    pub device: &'a str,
+    /// Configured point-key segment.
+    pub point_key: &'a str,
 }
-
-/// Build the BrowsePath shown to OPC UA browser tools.
-///
-/// # Format
-/// `/Objects/NG-Gateway/{channel}/{device}/{point_key}`. Each segment is run
-/// through `escape_segment` so the BrowsePath remains splittable on `/`.
-#[inline]
-pub(crate) fn make_browse_path(channel: &str, device: &str, point_key: &str) -> String {
-    format!(
-        "/Objects/NG-Gateway/{}/{}/{}",
-        escape_segment(channel),
-        escape_segment(device),
-        escape_segment(point_key)
-    )
+impl fmt::Display for BrowsePath<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "/Objects/NG-Gateway/{}/{}/{}",
+            EscapedSegment(self.channel),
+            EscapedSegment(self.device),
+            EscapedSegment(self.point_key)
+        )
+    }
 }
 
 /// A parsed advertised OPC UA endpoint URL.
@@ -443,35 +450,50 @@ mod tests {
 
     #[test]
     fn escape_segment_preserves_utf8_and_dot() {
-        assert_eq!(escape_segment("通道一"), "通道一");
-        assert_eq!(escape_segment("dev.1"), "dev.1");
-        assert_eq!(escape_segment("ch 1"), "ch 1");
-        assert_eq!(escape_segment("名称-A_b.c"), "名称-A_b.c");
+        assert_eq!(EscapedSegment("通道一").to_string(), "通道一");
+        assert_eq!(EscapedSegment("dev.1").to_string(), "dev.1");
+        assert_eq!(EscapedSegment("ch 1").to_string(), "ch 1");
+        assert_eq!(EscapedSegment("名称-A_b.c").to_string(), "名称-A_b.c");
     }
 
     #[test]
     fn escape_segment_replaces_separator_with_fullwidth() {
-        assert_eq!(escape_segment("a/b/c"), "a／b／c");
+        assert_eq!(EscapedSegment("a/b/c").to_string(), "a／b／c");
     }
 
     #[test]
     fn escape_segment_collapses_control_characters() {
-        assert_eq!(escape_segment("a\nb\tc\u{0001}d"), "a_b_c_d");
-        assert_eq!(escape_segment("\u{007F}x"), "_x");
+        assert_eq!(EscapedSegment("a\nb\tc\u{0001}d").to_string(), "a_b_c_d");
+        assert_eq!(EscapedSegment("\u{007F}x").to_string(), "_x");
     }
 
     #[test]
     fn make_node_id_identifier_uses_slash_separator() {
-        assert_eq!(
-            make_node_id_identifier("ch", "dev", "key"),
-            "ch/dev/key".to_string()
-        );
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(4096).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let id = make_node_id(2, &meta("ch", "dev", "key"), DecodeScope::new(&budget))
+            .expect("canonical identity");
+        assert_eq!(id.to_string(), "ns=2;s=ch/dev/key");
     }
 
     #[test]
     fn make_node_id_preserves_chinese_segments() {
         let m = meta("通道一", "1号温湿度计", "湿度");
-        let node_id = make_node_id(2, &m);
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(4096).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let node_id = make_node_id(2, &m, DecodeScope::new(&budget)).expect("canonical identity");
         assert_eq!(node_id.namespace, 2);
         assert_eq!(node_id.to_string(), "ns=2;s=通道一/1号温湿度计/湿度");
     }
@@ -479,14 +501,27 @@ mod tests {
     #[test]
     fn make_node_id_escapes_collision_slashes() {
         let m = meta("ch/1", "dev", "key");
-        let node_id = make_node_id(2, &m);
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(4096).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let node_id = make_node_id(2, &m, DecodeScope::new(&budget)).expect("canonical identity");
         assert_eq!(node_id.to_string(), "ns=2;s=ch／1/dev/key");
     }
 
     #[test]
     fn browse_path_canonical_root() {
         assert_eq!(
-            make_browse_path("ch", "dev", "key"),
+            BrowsePath {
+                channel: "ch",
+                device: "dev",
+                point_key: "key"
+            }
+            .to_string(),
             "/Objects/NG-Gateway/ch/dev/key"
         );
     }
@@ -494,7 +529,12 @@ mod tests {
     #[test]
     fn browse_path_preserves_chinese() {
         assert_eq!(
-            make_browse_path("通道一", "1号温湿度计", "湿度"),
+            BrowsePath {
+                channel: "通道一",
+                device: "1号温湿度计",
+                point_key: "湿度"
+            }
+            .to_string(),
             "/Objects/NG-Gateway/通道一/1号温湿度计/湿度"
         );
     }
@@ -502,7 +542,12 @@ mod tests {
     #[test]
     fn browse_path_escapes_segment_slashes() {
         assert_eq!(
-            make_browse_path("ch/1", "dev", "key"),
+            BrowsePath {
+                channel: "ch/1",
+                device: "dev",
+                point_key: "key"
+            }
+            .to_string(),
             "/Objects/NG-Gateway/ch／1/dev/key"
         );
     }

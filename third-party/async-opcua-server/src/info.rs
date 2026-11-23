@@ -4,6 +4,8 @@
 
 //! Provides server state information, such as status, configuration, running servers and so on.
 
+use ng_gateway_runtime::admission::ByteBudget;
+
 use std::sync::{
     atomic::{AtomicU16, AtomicU8, Ordering},
     Arc,
@@ -23,16 +25,17 @@ use opcua_core::{
     handle::AtomicHandle,
     sync::RwLock,
 };
-use opcua_crypto::{
-    legacy_decrypt_secret, verify_x509_identity_token, PrivateKey, SecurityPolicy, X509,
-};
+use opcua_crypto::rsa_key::PrivateKey;
+use opcua_crypto::{legacy_decrypt_secret, verify_x509_identity_token, SecurityPolicy, X509};
+use opcua_types::admission::DecodeScope;
+use opcua_types::extension_object::ExtensionObject;
+use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
-    profiles, status_code::StatusCode, ActivateSessionRequest, AnonymousIdentityToken,
-    ApplicationDescription, ApplicationType, ByteString, ContextOwned, DateTime, DecodingOptions,
-    EndpointDescription, Error, ExtensionObject, IssuedIdentityToken, LocalizedText,
-    MessageSecurityMode, NamespaceMap, RegisteredServer, ServerState as ServerStateType,
-    SignatureData, TypeLoader, TypeLoaderCollection, UAString, UserNameIdentityToken,
-    UserTokenType, X509IdentityToken,
+    profiles, status_code::StatusCode, ActivateSessionRequest, ApplicationDescription,
+    ApplicationType, ByteString, ContextOwned, DateTime, DecodingOptions, EndpointDescription,
+    Error, IssuedIdentityToken, LocalizedText, MessageSecurityMode, RegisteredServer,
+    ServerState as ServerStateType, SignatureData, TypeLoader, TypeLoaderCollection, UAString,
+    UserNameIdentityToken, UserTokenType, X509IdentityToken,
 };
 
 use crate::config::{ServerConfig, ServerEndpoint};
@@ -46,6 +49,10 @@ use super::{
 /// Server state is any configuration associated with the server as a whole that individual sessions might
 /// be interested in.
 pub struct ServerInfo {
+    /// One finite original allocation domain shared by all server associations.
+    pub(crate) allocation_budget: ByteBudget,
+    /// Application issuer material is shared; user authorization stays with AuthManager.
+    pub(crate) certificate_store: Arc<RwLock<opcua_crypto::CertificateStore>>,
     /// The application URI
     pub application_uri: UAString,
     /// The product URI
@@ -104,7 +111,8 @@ impl ServerInfo {
         &self,
         endpoint_url: &UAString,
         transport_profile_uris: &Option<Vec<UAString>>,
-    ) -> Option<Vec<EndpointDescription>> {
+        scope: &DecodeScope,
+    ) -> Result<Option<Vec<EndpointDescription>>, Error> {
         // Filter endpoints based on profile_uris
         debug!(
             "Endpoints requested, transport profile uris {:?}",
@@ -122,7 +130,7 @@ impl ServerInfo {
                         "Client wants to connect with a non binary transport {:#?}",
                         transport_profile_uris
                     );
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -131,23 +139,20 @@ impl ServerInfo {
             if !hostname.eq_ignore_ascii_case(&self.config.tcp_config.host) {
                 debug!("Endpoint url \"{}\" hostname supplied by caller does not match server's hostname \"{}\"", endpoint_url, &self.config.tcp_config.host);
             }
-            let endpoints = self
-                .config
-                .endpoints
-                .values()
-                .map(|e| self.new_endpoint_description(e, true))
-                .collect();
-            Some(endpoints)
-        } else {
-            warn!(
-                "Endpoint url \"{}\" is unrecognized, using default",
-                endpoint_url
-            );
-            if let Some(e) = self.config.default_endpoint() {
-                Some(vec![self.new_endpoint_description(e, true)])
-            } else {
-                Some(vec![])
+            let mut endpoints = scope.vector::<EndpointDescription>(self.config.endpoints.len())?;
+            for endpoint in self.config.endpoints.values() {
+                endpoints.push(self.new_endpoint_description(endpoint, true, scope)?);
             }
+            Ok(Some(endpoints))
+        } else {
+            warn!("Endpoint url is unrecognized, using default");
+            let mut endpoints = scope.vector::<EndpointDescription>(usize::from(
+                self.config.default_endpoint().is_some(),
+            ))?;
+            if let Some(endpoint) = self.config.default_endpoint() {
+                endpoints.push(self.new_endpoint_description(endpoint, true, scope)?);
+            }
+            Ok(Some(endpoints))
         }
     }
 
@@ -175,24 +180,21 @@ impl ServerInfo {
     pub fn new_endpoint_descriptions(
         &self,
         endpoint_url: &str,
-    ) -> Option<Vec<EndpointDescription>> {
+        scope: &DecodeScope,
+    ) -> Result<Option<Vec<EndpointDescription>>, Error> {
         debug!("find_endpoint, url = {}", endpoint_url);
         let base_endpoint_url = self.base_endpoint();
-        let endpoints: Vec<EndpointDescription> = self
-            .config
-            .endpoints
-            .iter()
-            .filter(|&(_, e)| {
-                // Test end point's security_policy_uri and matching url
-                url_matches_except_host(&e.endpoint_url(&base_endpoint_url), endpoint_url)
-            })
-            .map(|(_, e)| self.new_endpoint_description(e, false))
-            .collect();
-        if endpoints.is_empty() {
+        let mut endpoints = scope.vector::<EndpointDescription>(self.config.endpoints.len())?;
+        for endpoint in self.config.endpoints.values() {
+            if url_matches_except_host(&endpoint.endpoint_url(&base_endpoint_url), endpoint_url) {
+                endpoints.push(self.new_endpoint_description(endpoint, false, scope)?);
+            }
+        }
+        Ok(if endpoints.is_empty() {
             None
         } else {
             Some(endpoints)
-        }
+        })
     }
 
     /// Constructs a new endpoint description using the server's info and that in an Endpoint
@@ -200,7 +202,8 @@ impl ServerInfo {
         &self,
         endpoint: &ServerEndpoint,
         all_fields: bool,
-    ) -> EndpointDescription {
+        scope: &DecodeScope,
+    ) -> Result<EndpointDescription, Error> {
         let base_endpoint_url = self.base_endpoint();
 
         let user_identity_tokens = self.authenticator.user_token_policies(endpoint);
@@ -219,7 +222,11 @@ impl ServerInfo {
                     discovery_profile_uri: UAString::null(),
                     discovery_urls: self.discovery_urls(),
                 },
-                self.server_certificate_as_byte_string(),
+                self.server_certificate
+                    .as_ref()
+                    .map(|certificate| ByteString::copy_from(certificate.as_der(), scope))
+                    .transpose()?
+                    .unwrap_or_default(),
             )
         } else {
             (
@@ -236,7 +243,7 @@ impl ServerInfo {
             )
         };
 
-        EndpointDescription {
+        Ok(EndpointDescription {
             endpoint_url: endpoint.endpoint_url(&base_endpoint_url).into(),
             server,
             server_certificate,
@@ -245,7 +252,7 @@ impl ServerInfo {
             user_identity_tokens: Some(user_identity_tokens),
             transport_profile_uri: UAString::from(profiles::TRANSPORT_PROFILE_URI_BINARY),
             security_level: endpoint.security_level,
-        }
+        })
     }
 
     /// Get the list of discovery URLs on the server.
@@ -292,15 +299,6 @@ impl ServerInfo {
         )
     }
 
-    /// Get the server certificate as a byte string.
-    pub fn server_certificate_as_byte_string(&self) -> ByteString {
-        if let Some(ref server_certificate) = self.server_certificate {
-            server_certificate.as_byte_string()
-        } else {
-            ByteString::null()
-        }
-    }
-
     /// Get a representation of this server as a `RegisteredServer` object.
     pub fn registered_server(&self) -> RegisteredServer {
         let server_uri = self.application_uri.clone();
@@ -338,15 +336,14 @@ impl ServerInfo {
         user_identity_token: ExtensionObject,
         server_nonce: &ByteString,
     ) -> Result<UserToken, Error> {
-        // Get security from endpoint url
-        if let Some(endpoint) = self.config.find_endpoint(
+        let principal = if let Some(endpoint) = self.config.find_endpoint(
             endpoint_url,
             &self.base_endpoint(),
             security_policy,
             security_mode,
         ) {
             // Now validate the user identity token
-            match IdentityToken::new(user_identity_token) {
+            match IdentityToken::from(user_identity_token) {
                 IdentityToken::None => {
                     error!("User identity token type unsupported");
                     Err(Error::new(
@@ -354,8 +351,13 @@ impl ServerInfo {
                         "User identity token type unsupported",
                     ))
                 }
+                IdentityToken::ImplicitAnonymous => {
+                    self.authenticate_anonymous_token(endpoint, POLICY_ID_ANONYMOUS)
+                        .await
+                }
                 IdentityToken::Anonymous(token) => {
-                    self.authenticate_anonymous_token(endpoint, &token).await
+                    self.authenticate_anonymous_token(endpoint, token.policy_id.as_ref())
+                        .await
                 }
                 IdentityToken::UserName(token) => {
                     self.authenticate_username_identity_token(
@@ -389,7 +391,7 @@ impl ServerInfo {
                     StatusCode::BadIdentityTokenInvalid,
                     format!(
                         "User identity token type {} is unsupported",
-                        o.body.map(|b| b.type_name()).unwrap_or("None")
+                        o.type_name().unwrap_or("None")
                     ),
                 )),
             }
@@ -397,11 +399,18 @@ impl ServerInfo {
             Err(Error::new(StatusCode::BadIdentityTokenRejected, format!(
                 "Cannot find endpoint that matches path \"{endpoint_url}\", security policy {security_policy:?}, and security mode {security_mode:?}"
             )))
+        }?;
+        if !principal.is_admitted_by(&self.allocation_budget) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Authenticator returned a foreign principal allocation domain",
+            ));
         }
+        Ok(principal)
     }
 
     /// Returns the decoding options of the server
-    pub fn decoding_options(&self) -> DecodingOptions {
+    pub fn decoding_options(&self) -> DecodingOptions<'static> {
         self.config.decoding_options()
     }
 
@@ -409,15 +418,14 @@ impl ServerInfo {
     async fn authenticate_anonymous_token(
         &self,
         endpoint: &ServerEndpoint,
-        token: &AnonymousIdentityToken,
+        policy_id: &str,
     ) -> Result<UserToken, Error> {
-        if token.policy_id.as_ref() != POLICY_ID_ANONYMOUS {
+        if policy_id != POLICY_ID_ANONYMOUS {
             return Err(Error::new(
                 StatusCode::BadIdentityTokenInvalid,
                 format!(
                     "Token doesn't possess the correct policy id. Got {}, expected {}",
-                    token.policy_id.as_ref(),
-                    POLICY_ID_ANONYMOUS
+                    policy_id, POLICY_ID_ANONYMOUS
                 ),
             ));
         }
@@ -425,7 +433,7 @@ impl ServerInfo {
             .authenticate_anonymous_token(endpoint)
             .await?;
 
-        Ok(UserToken(ANONYMOUS_USER_TOKEN_ID.to_string()))
+        UserToken::new(ANONYMOUS_USER_TOKEN_ID, &self.allocation_budget)
     }
 
     /// Authenticates the username identity token with the supplied endpoint. The function returns the user token identifier
@@ -458,32 +466,34 @@ impl ServerInfo {
                 token.policy_id.as_ref(),
                 token.encryption_algorithm.as_ref()
             );
-            let token_password = if !token.encryption_algorithm.is_empty() {
-                if let Some(ref server_key) = server_key {
-                    let decrypted =
-                        legacy_decrypt_secret(token, server_nonce.as_ref(), server_key)?;
-                    String::from_utf8(decrypted.value.unwrap_or_default()).map_err(|e| {
-                        Error::new(
-                            StatusCode::BadIdentityTokenInvalid,
-                            format!("Failed to decode identity token to string: {e}"),
-                        )
-                    })?
-                } else {
-                    error!("Identity token password is encrypted but no server private key was supplied");
-                    return Err(Error::new(
-                        StatusCode::BadIdentityTokenInvalid,
-                        "Failed to decrypt identity token password",
-                    ));
-                }
+            let scope = opcua_types::admission::DecodeScope::new(&self.allocation_budget);
+            let decrypted = if token.encryption_algorithm.is_empty() {
+                let mut bytes =
+                    zeroize::Zeroizing::new(scope.vector::<u8>(token.password.as_ref().len())?);
+                bytes.extend_from_slice(token.password.as_ref());
+                scope.finish(bytes)
             } else {
-                token.plaintext_password()?
+                let key = server_key.as_ref().ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadIdentityTokenInvalid,
+                        "Encrypted identity token requires a private key",
+                    )
+                })?;
+                legacy_decrypt_secret(token, scope, server_nonce.as_ref(), key)?
             };
+            let token_password = std::str::from_utf8(decrypted.as_slice()).map_err(|_| {
+                Error::new(
+                    StatusCode::BadIdentityTokenInvalid,
+                    "Invalid identity token",
+                )
+            })?;
 
             self.authenticator
                 .authenticate_username_identity_token(
                     endpoint,
                     token.user_name.as_ref(),
                     &Password::new(token_password),
+                    &self.allocation_budget,
                 )
                 .await
         }
@@ -531,7 +541,9 @@ impl ServerInfo {
                         security_policy => {
                             // Verify token
                             verify_x509_identity_token(
+                                &self.certificate_store.read(),
                                 token,
+                                opcua_types::admission::DecodeScope::new(&self.allocation_budget),
                                 user_token_signature,
                                 security_policy,
                                 server_certificate,
@@ -547,11 +559,23 @@ impl ServerInfo {
             }?;
 
             // Check the endpoint to see if this token is supported
-            let signing_cert = X509::from_byte_string(&token.certificate_data)?;
-            let signing_thumbprint = signing_cert.thumbprint();
+            let signing_cert = X509::from_byte_string(
+                &token.certificate_data,
+                opcua_types::admission::DecodeScope::new(&self.allocation_budget),
+            )?;
+            let signing_thumbprint = signing_cert.thumbprint().map_err(|_| {
+                Error::new(
+                    StatusCode::BadIdentityTokenInvalid,
+                    "Cannot encode signing certificate",
+                )
+            })?;
 
             self.authenticator
-                .authenticate_x509_identity_token(endpoint, &signing_thumbprint)
+                .authenticate_x509_identity_token(
+                    endpoint,
+                    &signing_thumbprint,
+                    &self.allocation_budget,
+                )
                 .await
         }
     }
@@ -579,22 +603,28 @@ impl ServerInfo {
                 token.policy_id.as_ref(),
                 token.encryption_algorithm.as_ref()
             );
-            let decrypted_token = if !token.encryption_algorithm.is_empty() {
-                if let Some(ref server_key) = server_key {
-                    legacy_decrypt_secret(token, server_nonce.as_ref(), server_key)?
-                } else {
-                    error!("Identity token password is encrypted but no server private key was supplied");
-                    return Err(Error::new(
-                        StatusCode::BadIdentityTokenInvalid,
-                        "Failed to decrypt identity token issued token",
-                    ));
-                }
+            let scope = opcua_types::admission::DecodeScope::new(&self.allocation_budget);
+            let decrypted_token = if token.encryption_algorithm.is_empty() {
+                let mut bytes =
+                    zeroize::Zeroizing::new(scope.vector::<u8>(token.token_data.as_ref().len())?);
+                bytes.extend_from_slice(token.token_data.as_ref());
+                scope.finish(bytes)
             } else {
-                token.token_data.clone()
+                let key = server_key.as_ref().ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadIdentityTokenInvalid,
+                        "Encrypted identity token requires a private key",
+                    )
+                })?;
+                legacy_decrypt_secret(token, scope, server_nonce.as_ref(), key)?
             };
 
             self.authenticator
-                .authenticate_issued_identity_token(endpoint, &decrypted_token)
+                .authenticate_issued_identity_token(
+                    endpoint,
+                    decrypted_token.as_slice(),
+                    &self.allocation_budget,
+                )
                 .await
         }
     }
@@ -602,7 +632,7 @@ impl ServerInfo {
     pub(crate) fn initial_encoding_context(&self) -> ContextOwned {
         // The namespace map is populated later, once the session is connected.
         ContextOwned::new(
-            NamespaceMap::new(),
+            NamespaceMap::new(self.allocation_budget.clone()),
             self.type_loaders.read().clone(),
             self.decoding_options(),
         )
@@ -628,4 +658,83 @@ impl ServerInfo {
         let audit_log = trace_write_lock!(self.audit_log);
         audit_log.raise_and_log(event)
     } */
+}
+
+#[cfg(test)]
+mod principal_admission_contract_tests {
+    use super::*;
+    use crate::ServerBuilder;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// The actual authentication return must admit retained principal text/header in its server domain.
+    #[tokio::test]
+    async fn actual_anonymous_authentication_refuses_full_original_principal_domain_and_recovers(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "ng-principal-admission-{}-{stamp}",
+            std::process::id()
+        ));
+        let (server, handle) = ServerBuilder::new_anonymous(
+            "principal original domain",
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout")
+                    .checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("server fixture root admission"),
+        )
+        .application_uri("urn:ng:principal-admission")
+        .pki_dir(&directory)
+        .create_sample_keypair(false)
+        .build()
+        .map_err(std::io::Error::other)?;
+        let info = Arc::clone(handle.info());
+        let budget = info.allocation_budget.clone();
+        let uri = info.base_endpoint();
+        let endpoint = info
+            .config
+            .find_endpoint(&uri, &uri, SecurityPolicy::None, MessageSecurityMode::None)
+            .ok_or("actual anonymous endpoint is unavailable")?;
+        let before = budget.used_bytes();
+        let blocker = budget
+            .reserve(budget.limit() - before)
+            .ok_or("cannot fill principal test domain")?;
+        let refused = info
+            .authenticate_anonymous_token(endpoint, POLICY_ID_ANONYMOUS)
+            .await
+            .err()
+            .map(|error| error.status());
+        assert_eq!(budget.used_bytes(), budget.limit());
+        drop(blocker);
+        let principal = info
+            .authenticate_anonymous_token(endpoint, POLICY_ID_ANONYMOUS)
+            .await?;
+        let charged = budget.used_bytes() > before;
+        assert!(
+            principal.is_anonymous(),
+            "actual authenticator changed its principal identity"
+        );
+        drop(principal);
+        assert_eq!(budget.used_bytes(), before);
+        drop(info);
+        drop(handle);
+        drop(server);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        std::fs::remove_dir_all(directory)?;
+        assert_eq!(
+            refused,
+            Some(StatusCode::BadEncodingLimitsExceeded),
+            "authentication retained a raw principal while its original domain was full"
+        );
+        assert!(
+            charged,
+            "authenticated principal escaped original-domain backing admission"
+        );
+        Ok(())
+    }
 }

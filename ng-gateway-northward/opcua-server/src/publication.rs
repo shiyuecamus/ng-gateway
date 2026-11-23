@@ -35,6 +35,8 @@ use tokio::sync::watch;
 ///   clones the inner publication.
 #[derive(Debug, Clone)]
 pub struct RuntimePublication {
+    /// Actual listener/model identity, copied by value without retaining its runtime.
+    pub incarnation: uuid::Uuid,
     /// Effective namespace index registered into the AddressSpace.
     pub namespace_index: u16,
     /// Operator-configured local TCP bind address.
@@ -70,6 +72,7 @@ pub fn channel() -> (RuntimePublisher, RuntimeSubscriber) {
               dropping it immediately clears the publication slot"]
 pub struct RuntimePublicationGuard {
     publisher: RuntimePublisher,
+    incarnation: uuid::Uuid,
 }
 
 impl RuntimePublicationGuard {
@@ -80,15 +83,29 @@ impl RuntimePublicationGuard {
     /// than failing session bring-up.
     #[inline]
     pub fn publish(publisher: RuntimePublisher, publication: RuntimePublication) -> Self {
-        let _ = publisher.send(Some(publication));
-        Self { publisher }
+        let incarnation = publication.incarnation;
+        publisher.send_replace(Some(publication));
+        Self {
+            publisher,
+            incarnation,
+        }
     }
 }
 
 impl Drop for RuntimePublicationGuard {
     #[inline]
     fn drop(&mut self) {
-        let _ = self.publisher.send(None);
+        self.publisher.send_if_modified(|slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|value| value.incarnation == self.incarnation)
+            {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
@@ -98,6 +115,7 @@ mod tests {
 
     fn fresh() -> RuntimePublication {
         RuntimePublication {
+            incarnation: uuid::Uuid::new_v4(),
             namespace_index: 1,
             bind_addr: "0.0.0.0:4840".into(),
             advertised_endpoints: vec!["opc.tcp://localhost:4840/".into()],
@@ -128,12 +146,13 @@ mod tests {
         let g1 = RuntimePublicationGuard::publish(Arc::clone(&publisher), fresh());
 
         let other = RuntimePublication {
+            incarnation: uuid::Uuid::new_v4(),
             namespace_index: 2,
             bind_addr: "0.0.0.0:4841".into(),
             advertised_endpoints: vec!["opc.tcp://other:4840/".into()],
             cert_summary: None,
         };
-        let _g2 = RuntimePublicationGuard::publish(Arc::clone(&publisher), other.clone());
+        let g2 = RuntimePublicationGuard::publish(Arc::clone(&publisher), other.clone());
 
         subscriber.mark_changed();
         let observed = subscriber
@@ -141,7 +160,12 @@ mod tests {
             .clone()
             .expect("must be Some");
         assert_eq!(observed.namespace_index, other.namespace_index);
-        drop(g1); // Dropping the older guard MUST clear regardless of order.
+        drop(g1);
+        assert_eq!(
+            subscriber.borrow().as_ref().map(|value| value.incarnation),
+            Some(other.incarnation)
+        );
+        drop(g2);
         subscriber.changed().await.unwrap();
         assert!(subscriber.borrow().is_none());
     }

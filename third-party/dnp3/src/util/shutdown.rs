@@ -27,3 +27,19 @@ impl ShutdownListener {
         }
     }
 }
+
+/// Stop a native phase before polling it whenever the original owner has cancelled.
+#[cfg(feature = "unstable")]
+pub(crate) async fn until_cancelled<F: std::future::Future>(
+    stop: Option<&tokio_util::sync::CancellationToken>,
+    phase: F,
+) -> Option<F::Output> {
+    match stop {
+        None => Some(phase.await),
+        Some(stop) => tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            result = phase => Some(result),
+        },
+    }
+}

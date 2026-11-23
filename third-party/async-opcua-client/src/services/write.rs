@@ -1,9 +1,14 @@
 //! Write preparation owns native admission before a governed submission.
 
+use opcua_types::session::SessionAuthenticationToken;
+use opcua_types::Error;
+
+use opcua_types::admission::Decoded;
+
 use std::time::{Duration, Instant};
 
 use opcua_core::ResponseMessage;
-use opcua_types::{IntegerId, NodeId, StatusCode, WriteRequest, WriteResponse, WriteValue};
+use opcua_types::{IntegerId, StatusCode, WriteRequest, WriteResponse, WriteValue};
 
 use crate::{
     session::{
@@ -42,7 +47,7 @@ impl Write {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -79,10 +84,10 @@ impl Write {
     /// Admit and prepare the exact native association without enqueueing the Write.
     /// Security maintenance may run, but only [`PreparedWrite::send`] submits this
     /// operation. Dropping the returned owner releases unsent work.
-    pub async fn prepare(self, channel: &AsyncSecureChannel) -> Result<PreparedWrite, StatusCode> {
+    pub async fn prepare(self, channel: &AsyncSecureChannel) -> Result<PreparedWrite, Error> {
         if self.nodes_to_write.is_empty() {
             builder_error!(self, "write() was not supplied with any nodes to write");
-            return Err(StatusCode::BadNothingToDo);
+            return Err(StatusCode::BadNothingToDo.into());
         }
         let deadline = self
             .deadline
@@ -109,25 +114,33 @@ pub struct PreparedWrite {
 
 impl PreparedWrite {
     /// Submit once and wait for the exact correlated native Write response.
-    pub async fn send(self) -> Result<WriteResponse, StatusCode> {
+    pub async fn send(self) -> Result<Decoded<WriteResponse>, Error> {
         let response = self.request.send().await?;
-        if let ResponseMessage::Write(response) = response {
-            tracing::debug!(session_id = self.session_id, "Write completed");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            Err(process_unexpected_response(response))
-        }
+        let request_handle = response.as_ref().response_header().request_handle;
+        response
+            .try_map(|response| {
+                if let ResponseMessage::Write(response) = response {
+                    tracing::debug!(session_id = self.session_id, "Write completed");
+                    process_service_result(&response.response_header)?;
+                    Ok(*response)
+                } else {
+                    Err(process_unexpected_response(&response))
+                }
+            })
+            .map_err(|status| Error::from(status).with_request_handle(request_handle))
     }
 }
 
 impl UARequest for Write {
     type Out = WriteResponse;
 
-    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        self.prepare(channel).await?.send().await
+        let request_handle = self.header.header.request_handle;
+        async move { self.prepare(channel).await?.send().await }
+            .await
+            .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }

@@ -1,14 +1,24 @@
 //! SDK projection after complete native field assembly; exactly one uplink transform.
 
 use crate::layout::Layout;
-use bytes::Bytes;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{codec::ValueCodec, types::DataType},
     transform::Transform,
     value::NGValue,
 };
-use std::sync::Arc;
+use std::{mem, sync::Arc};
+
+/// Admit the whole register-to-byte temporary plus its string/binary destination.
+pub(crate) fn projection_heap_bytes(wire: DataType, words: usize) -> DriverResult<usize> {
+    if !matches!(wire, DataType::String | DataType::Binary) {
+        return Ok(0);
+    }
+    words
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(4 * mem::size_of::<usize>()))
+        .ok_or_else(|| DriverError::CodecError("Modbus projection layout overflow".into()))
+}
 
 /// Qualify an entire declared register field before any request is authorized.
 pub(crate) fn validate(wire: DataType, quantity: u16) -> DriverResult<()> {
@@ -103,7 +113,9 @@ pub(crate) fn decode(
                 .map_err(|_| DriverError::CodecError("Modbus String field is not UTF-8".into()))?;
             NGValue::String(Arc::from(text))
         }
-        DataType::Binary => NGValue::Binary(Bytes::from(layout.bytes(words))),
+        DataType::Binary => NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(
+            layout.bytes(words),
+        )),
         DataType::UInt8 | DataType::Int8 | DataType::Int128 => {
             return Err(DriverError::ConfigurationError(
                 "unqualified native register width".into(),

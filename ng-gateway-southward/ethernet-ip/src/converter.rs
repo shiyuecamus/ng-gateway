@@ -135,7 +135,7 @@ mod tests {
                 .downcast_ref::<EthernetIpPoint>()
                 .ok_or_else(|| DriverError::InvalidEntity("converted packed point".into()))?;
             assert_eq!(
-                result.target.address.read_name(),
+                result.target.address.name(),
                 if kind == "scalar" {
                     "Flags[32]"
                 } else {
@@ -143,7 +143,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                result.target.address.bit_index(),
+                result.target.address.bit(),
                 if kind == "scalar" { None } else { Some(0) }
             );
         }
@@ -184,20 +184,24 @@ mod tests {
                 .convert_runtime_point(point(json!({"tagName":"Word.2"}), data_type))
                 .is_err());
         }
-        for (tag, data_type) in [
-            ("Word.63", DataType::Boolean),
-            ("Program:Main.Rows[2].Value", DataType::Int64),
+        for (tag, data_type, physical, bit) in [
+            ("Word.63", DataType::Boolean, "Word", Some(63)),
+            (
+                "Program:Main.Rows[2].Value",
+                DataType::Int64,
+                "Program:Main.Rows[2].Value",
+                None,
+            ),
         ] {
             let converted = EthernetIpConverter
                 .convert_runtime_point(point(json!({"tagName":format!(" {tag} ")}), data_type))?;
-            assert_eq!(
-                converted
-                    .downcast_ref::<EthernetIpPoint>()
-                    .ok_or_else(|| DriverError::InvalidEntity("converted point".into()))?
-                    .target
-                    .name,
-                tag
-            );
+            let target = &converted
+                .downcast_ref::<EthernetIpPoint>()
+                .ok_or_else(|| DriverError::InvalidEntity("converted point".into()))?
+                .target
+                .address;
+            assert_eq!(target.name(), physical);
+            assert_eq!(target.bit(), bit);
         }
         Ok(())
     }

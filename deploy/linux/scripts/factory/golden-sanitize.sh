@@ -102,7 +102,7 @@ for profile in /etc/NetworkManager/system-connections/*.nmconnection; do
 done
 
 log "Clearing first-boot completion marker..."
-rm -f /var/lib/ng-gateway/.first-boot-done
+rm -f /var/lib/ng-gateway/.first-boot-done /var/lib/ng-gateway/.ap-bootstrap-pending
 
 if command -v apt-get >/dev/null 2>&1; then
   log "Cleaning APT caches..."

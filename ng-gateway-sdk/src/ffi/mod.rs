@@ -4,5 +4,6 @@
 //! - This module is **not** part of the public SDK surface.
 //! - It exists to keep `ng_driver_factory!` / `ng_plugin_factory!` expansions small and readable.
 
+pub mod runtime;
 pub mod runtime_aware;
 pub mod util;

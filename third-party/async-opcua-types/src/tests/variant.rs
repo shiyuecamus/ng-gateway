@@ -1,4 +1,5 @@
 use crate::array::Array;
+use crate::{admission::DecodeScope, ContextOwned};
 use std::str::FromStr;
 
 use crate::{
@@ -10,114 +11,172 @@ use crate::{
 };
 
 #[test]
-fn ranged_write_validates_cardinality_bounds_and_type_before_mutation() {
+fn ranged_write_validates_cardinality_bounds_and_type_before_mutation() -> Result<(), StatusCode> {
+    let range_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let original = Variant::from(vec![1_i32, 2, 3, 4, 5]);
+    let range = NumericRange::try_from(0_u32..=2).expect("valid range fixture");
     for values in [vec![], vec![99], vec![99, 98], vec![99, 98, 97, 96]] {
-        let mut target = original.clone();
         assert_eq!(
-            target.set_range_of(
-                &NumericRange::try_from(0_u32..=2).expect("valid range fixture"),
-                &Variant::from(values)
-            ),
+            original
+                .with_range(
+                    &range,
+                    &Variant::from(values),
+                    DecodeScope::new(range_context.allocation_budget())
+                )
+                .map(|_| ()),
             Err(StatusCode::BadIndexRangeDataMismatch)
         );
-        assert_eq!(target, original);
+        assert_eq!(original, Variant::from(vec![1_i32, 2, 3, 4, 5]));
     }
-    for range in [
+    for outside in [
         NumericRange::from(5u32),
         NumericRange::try_from(3_u32..=5).expect("valid range fixture"),
     ] {
-        let mut target = original.clone();
         assert_eq!(
-            target.set_range_of(&range, &Variant::from(vec![99_i32; 3])),
+            original
+                .with_range(
+                    &outside,
+                    &Variant::from(vec![99_i32; 3]),
+                    DecodeScope::new(range_context.allocation_budget())
+                )
+                .map(|_| ()),
             Err(StatusCode::BadIndexRangeNoData)
         );
-        assert_eq!(target, original);
+        assert_eq!(original, Variant::from(vec![1_i32, 2, 3, 4, 5]));
     }
-    let mut target = original.clone();
     assert!(NumericRange::try_from(std::ops::RangeInclusive::new(3_u32, 2)).is_err());
-
     assert_eq!(
-        target.set_range_of(
-            &NumericRange::try_from(0_u32..=2).expect("valid range fixture"),
-            &Variant::from(vec![99_u32; 3])
-        ),
+        original
+            .with_range(
+                &range,
+                &Variant::from(vec![99_u32; 3]),
+                DecodeScope::new(range_context.allocation_budget())
+            )
+            .map(|_| ()),
         Err(StatusCode::BadTypeMismatch)
     );
-    assert_eq!(target, original);
-    assert_eq!(
-        target.set_range_of(
-            &NumericRange::try_from(0_u32..=2).expect("valid range fixture"),
-            &Variant::from(vec![99_i32, 98, 97])
-        ),
-        Ok(())
-    );
-    assert_eq!(target, Variant::from(vec![99_i32, 98, 97, 4, 5]));
+    let target = original.with_range(
+        &range,
+        &Variant::from(vec![99_i32, 98, 97]),
+        DecodeScope::new(range_context.allocation_budget()),
+    )?;
+    assert_eq!(target.as_ref(), &Variant::from(vec![99_i32, 98, 97, 4, 5]));
+    assert_eq!(original, Variant::from(vec![1_i32, 2, 3, 4, 5]));
+    Ok(())
 }
 
 #[test]
 fn ranged_matrix_access_keeps_axes_and_exact_write_shape() -> Result<(), StatusCode> {
+    let range_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let original = Variant::try_from(((0_i32..16).collect::<Vec<_>>(), vec![4, 4]))
         .expect("valid four by four matrix fixture");
     let range = NumericRange::from_str("1:2,0:1").expect("valid two-axis range fixture");
-    let expected = Variant::try_from((vec![4_i32, 5, 8, 9], vec![2, 2]))
-        .expect("valid two by two selected matrix fixture");
-    assert_eq!(original.range_of(&range)?, expected);
-    let clipped = NumericRange::from_str("2:7,3:7").expect("valid clipped read range fixture");
+    let expected =
+        Variant::try_from((vec![4_i32, 5, 8, 9], vec![2, 2])).expect("valid selected matrix");
     assert_eq!(
-        original.range_of(&clipped)?,
-        Variant::try_from((vec![11_i32, 15], vec![2, 1])).expect("valid clipped matrix shape")
+        original
+            .range_of(&range, DecodeScope::new(range_context.allocation_budget()))?
+            .as_ref(),
+        &expected
+    );
+    let clipped = NumericRange::from_str("2:7,3:7").expect("valid clipped range");
+    assert_eq!(
+        original
+            .range_of(
+                &clipped,
+                DecodeScope::new(range_context.allocation_budget())
+            )?
+            .as_ref(),
+        &Variant::try_from((vec![11_i32, 15], vec![2, 1])).expect("valid clipped matrix")
     );
     assert_eq!(
-        original.range_of(&NumericRange::try_from(1_u32..=2).expect("valid range fixture")),
+        original
+            .range_of(
+                &NumericRange::try_from(1_u32..=2).expect("valid range"),
+                DecodeScope::new(range_context.allocation_budget())
+            )
+            .map(|_| ()),
         Err(StatusCode::BadIndexRangeNoData)
     );
-    let point = NumericRange::from_str("1,1").expect("valid single matrix coordinate");
+    let point = NumericRange::from_str("1,1").expect("valid point");
     assert_eq!(
-        original.range_of(&point)?,
-        Variant::try_from((vec![5_i32], vec![1, 1])).expect("valid one-cell matrix shape")
+        original
+            .range_of(&point, DecodeScope::new(range_context.allocation_budget()))?
+            .as_ref(),
+        &Variant::try_from((vec![5_i32], vec![1, 1])).expect("valid one-cell matrix")
     );
-
-    let mut target = original.clone();
     let wrong_shape = Variant::try_from((vec![40_i32, 50, 80, 90], vec![1, 4]))
-        .expect("valid differently shaped replacement fixture");
+        .expect("valid differently shaped replacement");
     assert_eq!(
-        target.set_range_of(&range, &wrong_shape),
+        original
+            .with_range(
+                &range,
+                &wrong_shape,
+                DecodeScope::new(range_context.allocation_budget())
+            )
+            .map(|_| ()),
         Err(StatusCode::BadIndexRangeDataMismatch)
     );
-    assert_eq!(target, original);
-    let outside = Variant::try_from((vec![0_i32; 30], vec![6, 5]))
-        .expect("valid requested un-clipped replacement shape");
+    let outside =
+        Variant::try_from((vec![0_i32; 30], vec![6, 5])).expect("valid full requested shape");
     assert_eq!(
-        target.set_range_of(&clipped, &outside),
+        original
+            .with_range(
+                &clipped,
+                &outside,
+                DecodeScope::new(range_context.allocation_budget())
+            )
+            .map(|_| ()),
         Err(StatusCode::BadIndexRangeNoData)
     );
-    assert_eq!(target, original);
-    let replacement = Variant::try_from((vec![40_i32, 50, 80, 90], vec![2, 2]))
-        .expect("valid exact matrix replacement");
-    target.set_range_of(&range, &replacement)?;
+    let replacement =
+        Variant::try_from((vec![40_i32, 50, 80, 90], vec![2, 2])).expect("valid exact replacement");
+    let target = original.with_range(
+        &range,
+        &replacement,
+        DecodeScope::new(range_context.allocation_budget()),
+    )?;
     assert_eq!(
-        target,
-        Variant::try_from((
+        target.as_ref(),
+        &Variant::try_from((
             vec![0_i32, 1, 2, 3, 40, 50, 6, 7, 80, 90, 10, 11, 12, 13, 14, 15],
             vec![4, 4]
         ))
-        .expect("valid updated matrix fixture")
+        .expect("valid updated matrix")
+    );
+    assert_eq!(
+        original,
+        Variant::try_from(((0_i32..16).collect::<Vec<_>>(), vec![4, 4]))
+            .expect("valid original matrix")
     );
     Ok(())
 }
 
 #[test]
 fn ranged_string_arrays_preserve_unavailable_substrings() -> Result<(), StatusCode> {
+    let range_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let source = Variant::from(vec!["TestString", "Test", "String"]);
-    let range = NumericRange::from_str("0:1,7:9").expect("valid string substring range");
+    let range = NumericRange::from_str("0:1,7:9").expect("valid substring range");
     assert_eq!(
-        source.range_of(&range)?,
-        Variant::from(vec![UAString::from("ing"), UAString::null()])
+        source
+            .range_of(&range, DecodeScope::new(range_context.allocation_budget()))?
+            .as_ref(),
+        &Variant::from(vec![UAString::from("ing"), UAString::null()])
     );
     let absent = NumericRange::from_str("0:1,10:15").expect("valid absent substring range");
     assert_eq!(
-        source.range_of(&absent),
+        source
+            .range_of(&absent, DecodeScope::new(range_context.allocation_budget()))
+            .map(|_| ()),
         Err(StatusCode::BadIndexRangeNoData)
     );
     Ok(())
@@ -152,9 +211,10 @@ fn size() {
 
 #[test]
 fn variant_type_id() {
+    use crate::extension_object::ExtensionObject;
     use crate::{
-        status_code::StatusCode, ByteString, DateTime, ExpandedNodeId, ExtensionObject, Guid,
-        LocalizedText, NodeId, QualifiedName, UAString, XmlElement,
+        status_code::StatusCode, ByteString, DateTime, ExpandedNodeId, Guid, LocalizedText, NodeId,
+        QualifiedName, UAString, XmlElement,
     };
 
     let types = [
@@ -356,14 +416,28 @@ fn variant_multi_dimensional_array() -> Result<(), crate::ArrayError> {
 
 #[test]
 fn index_of_array() {
+    let range_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let v = Variant::from(vec![1_i32, 2, 3]);
     assert!(v.is_array());
 
-    let r = v.range_of(&NumericRange::default()).unwrap();
-    assert_eq!(r, v);
+    let r = v
+        .range_of(
+            &NumericRange::default(),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
+        .unwrap();
+    assert_eq!(r.as_ref(), &v);
 
-    let r = v.range_of(&NumericRange::from(1u32)).unwrap();
-    match r {
+    let r = v
+        .range_of(
+            &NumericRange::from(1u32),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
+        .unwrap();
+    match r.as_ref() {
         Variant::Array(array) => {
             assert_eq!(array.len(), 1);
             assert_eq!(
@@ -379,9 +453,12 @@ fn index_of_array() {
     }
 
     let r = v
-        .range_of(&NumericRange::try_from(1_u32..=2).expect("valid range fixture"))
+        .range_of(
+            &NumericRange::try_from(1_u32..=2).expect("valid range fixture"),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
         .unwrap();
-    match r {
+    match r.as_ref() {
         Variant::Array(array) => {
             assert_eq!(array.len(), 2);
             assert_eq!(
@@ -405,9 +482,12 @@ fn index_of_array() {
     }
 
     let r = v
-        .range_of(&NumericRange::try_from(1_u32..=200).expect("valid range fixture"))
+        .range_of(
+            &NumericRange::try_from(1_u32..=200).expect("valid range fixture"),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
         .unwrap();
-    match r {
+    match r.as_ref() {
         Variant::Array(array) => {
             assert_eq!(array.len(), 2);
         }
@@ -415,29 +495,52 @@ fn index_of_array() {
     }
 
     let r = v
-        .range_of(&NumericRange::try_from(3_u32..=200).expect("valid range fixture"))
+        .range_of(
+            &NumericRange::try_from(3_u32..=200).expect("valid range fixture"),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
         .unwrap_err();
     assert_eq!(r, StatusCode::BadIndexRangeNoData);
 }
 
 #[test]
 fn index_of_string() {
+    let range_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let v: Variant = "Hello World".into();
 
-    let r = v.range_of(&NumericRange::default()).unwrap();
-    assert_eq!(r, v);
+    let r = v
+        .range_of(
+            &NumericRange::default(),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
+        .unwrap();
+    assert_eq!(r.as_ref(), &v);
 
     // Letter W
-    let r = v.range_of(&NumericRange::from(6u32)).unwrap();
-    assert_eq!(r, Variant::from("W"));
-
     let r = v
-        .range_of(&NumericRange::try_from(6_u32..=100).expect("valid range fixture"))
+        .range_of(
+            &NumericRange::from(6u32),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
         .unwrap();
-    assert_eq!(r, Variant::from("World"));
+    assert_eq!(r.as_ref(), &Variant::from("W"));
 
     let r = v
-        .range_of(&NumericRange::try_from(11_u32..=200).expect("valid range fixture"))
+        .range_of(
+            &NumericRange::try_from(6_u32..=100).expect("valid range fixture"),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
+        .unwrap();
+    assert_eq!(r.as_ref(), &Variant::from("World"));
+
+    let r = v
+        .range_of(
+            &NumericRange::try_from(11_u32..=200).expect("valid range fixture"),
+            DecodeScope::new(range_context.allocation_budget()),
+        )
         .unwrap_err();
     assert_eq!(r, StatusCode::BadIndexRangeNoData);
 }
@@ -1528,9 +1631,9 @@ fn variant_convert_guid() {
 #[test]
 fn variant_cast_guid() {
     let g = Guid::new();
-    let v = Variant::from(g.clone());
+    let v = Variant::from(g);
     // ByteString
-    let b = ByteString::from(g.clone());
+    let b = ByteString::from(g);
     assert_eq!(v.cast(VariantScalarTypeId::ByteString), b.into());
     // String
     assert_eq!(v.cast(VariantScalarTypeId::String), format!("{g}").into());
@@ -1624,7 +1727,7 @@ fn variant_convert_byte_string() {
 #[test]
 fn variant_cast_byte_string() {
     let g = Guid::new();
-    let v = Variant::from(ByteString::from(g.clone()));
+    let v = Variant::from(ByteString::from(g));
     // Guid
     assert_eq!(v.cast(VariantScalarTypeId::Guid), g.into());
 }
@@ -1815,53 +1918,97 @@ fn variant_bytestring_to_bytearray() {
 
 #[test]
 fn text_ranges_preserve_unicode_and_reject_failures_before_mutation() -> Result<(), StatusCode> {
+    let range_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let text_scope = DecodeScope::new(range_context.allocation_budget());
     let original = Variant::from("水位😀abc");
     assert_eq!(
-        original.range_of(&NumericRange::from(0_u32))?,
-        Variant::from("水")
+        original
+            .range_of(
+                &NumericRange::from(0_u32),
+                DecodeScope::new(range_context.allocation_budget())
+            )?
+            .as_ref(),
+        &Variant::from("水")
     );
     let selected: NumericRange = "1:2".parse().expect("valid Unicode range");
-    assert_eq!(original.range_of(&selected)?, Variant::from("位😀"));
-    let mut target = original.clone();
     assert_eq!(
-        target.set_range_of(&selected, &Variant::from("xyz")),
+        original
+            .range_of(
+                &selected,
+                DecodeScope::new(range_context.allocation_budget())
+            )?
+            .as_ref(),
+        &Variant::from("位😀")
+    );
+    assert_eq!(
+        original
+            .with_range(
+                &selected,
+                &Variant::from("xyz"),
+                DecodeScope::new(range_context.allocation_budget())
+            )
+            .map(|_| ()),
         Err(StatusCode::BadIndexRangeDataMismatch)
     );
-    assert_eq!(target, original);
-    target.set_range_of(&selected, &Variant::from("AB"))?;
-    assert_eq!(target, Variant::from("水ABabc"));
-    assert!(UAString::from("水位").substring(1, 0).is_err());
+    assert_eq!(original, Variant::from("水位😀abc"));
+    let target = original.with_range(
+        &selected,
+        &Variant::from("AB"),
+        DecodeScope::new(range_context.allocation_budget()),
+    )?;
+    assert_eq!(target.as_ref(), &Variant::from("水ABabc"));
+    assert!(UAString::from("水位").substring(1, 0, &text_scope).is_err());
     assert!(ByteString::from(vec![0_u8, 1, 2, 3])
-        .substring(3, 1)
+        .substring(3, 1, &text_scope)
         .is_err());
-
-    let range: NumericRange = "0:1,1:2"
-        .parse()
-        .expect("valid two-string replacement range");
+    let range: NumericRange = "0:1,1:2".parse().expect("valid suffix replacement");
     let original = Variant::from(vec!["A水B", "短"]);
-    let mut target = original.clone();
     assert_eq!(
-        target.set_range_of(&range, &Variant::from(vec!["🙂Z", "XY"])),
+        original
+            .with_range(
+                &range,
+                &Variant::from(vec!["🙂Z", "XY"]),
+                DecodeScope::new(range_context.allocation_budget())
+            )
+            .map(|_| ()),
         Err(StatusCode::BadIndexRangeNoData)
     );
-    assert_eq!(target, original);
-    let mut target = Variant::from(vec!["A水B", "C字D"]);
-    target.set_range_of(&range, &Variant::from(vec!["🙂Z", "XY"]))?;
-    assert_eq!(target, Variant::from(vec!["A🙂Z", "CXY"]));
-
+    assert_eq!(original, Variant::from(vec!["A水B", "短"]));
+    let input = Variant::from(vec!["A水B", "C字D"]);
+    let target = input.with_range(
+        &range,
+        &Variant::from(vec!["🙂Z", "XY"]),
+        DecodeScope::new(range_context.allocation_budget()),
+    )?;
+    assert_eq!(target.as_ref(), &Variant::from(vec!["A🙂Z", "CXY"]));
     let original = Variant::from(vec![ByteString::from(b"abcd"), ByteString::from(b"xy")]);
     let replacement = Variant::from(vec![ByteString::from(b"12"), ByteString::from(b"34")]);
-    let mut target = original.clone();
     assert_eq!(
-        target.set_range_of(&range, &replacement),
+        original
+            .with_range(
+                &range,
+                &replacement,
+                DecodeScope::new(range_context.allocation_budget())
+            )
+            .map(|_| ()),
         Err(StatusCode::BadIndexRangeNoData)
     );
-    assert_eq!(target, original);
-    let mut target = Variant::from(vec![ByteString::from(b"abcd"), ByteString::from(b"wxyz")]);
-    target.set_range_of(&range, &replacement)?;
     assert_eq!(
-        target,
-        Variant::from(vec![ByteString::from(b"a12d"), ByteString::from(b"w34z")])
+        original,
+        Variant::from(vec![ByteString::from(b"abcd"), ByteString::from(b"xy")])
+    );
+    let input = Variant::from(vec![ByteString::from(b"abcd"), ByteString::from(b"wxyz")]);
+    let target = input.with_range(
+        &range,
+        &replacement,
+        DecodeScope::new(range_context.allocation_budget()),
+    )?;
+    assert_eq!(
+        target.as_ref(),
+        &Variant::from(vec![ByteString::from(b"a12d"), ByteString::from(b"w34z")])
     );
     Ok(())
 }
@@ -1869,6 +2016,10 @@ fn text_ranges_preserve_unicode_and_reject_failures_before_mutation() -> Result<
 #[test]
 fn every_small_three_dimensional_selection_matches_cartesian_coordinates() -> Result<(), StatusCode>
 {
+    let range_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let source = Variant::try_from(((0_i32..24).collect::<Vec<_>>(), vec![2, 3, 4]))
         .expect("valid three-dimensional fixture");
     for x0 in 0..2_u32 {
@@ -1893,14 +2044,26 @@ fn every_small_three_dimensional_selection_matches_cartesian_coordinates() -> Re
                             let dimensions = vec![x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1];
                             let expected = Variant::try_from((expected, dimensions.clone()))
                                 .expect("valid Cartesian selected shape");
-                            assert_eq!(source.range_of(&range)?, expected, "{range}");
+                            assert_eq!(
+                                source
+                                    .range_of(
+                                        &range,
+                                        DecodeScope::new(range_context.allocation_budget())
+                                    )?
+                                    .as_ref(),
+                                &expected,
+                                "{range}"
+                            );
                             let selected_count =
                                 dimensions.iter().map(|n| *n as usize).product::<usize>();
                             let replacement =
                                 Variant::try_from((vec![-1_i32; selected_count], dimensions))
                                     .expect("valid Cartesian replacement");
-                            let mut updated = source.clone();
-                            updated.set_range_of(&range, &replacement)?;
+                            let updated = source.with_range(
+                                &range,
+                                &replacement,
+                                DecodeScope::new(range_context.allocation_budget()),
+                            )?;
                             let mut whole = (0_i32..24).collect::<Vec<_>>();
                             for x in x0..=x1 {
                                 for y in y0..=y1 {
@@ -1910,8 +2073,8 @@ fn every_small_three_dimensional_selection_matches_cartesian_coordinates() -> Re
                                 }
                             }
                             assert_eq!(
-                                updated,
-                                Variant::try_from((whole, vec![2, 3, 4]))
+                                updated.as_ref(),
+                                &Variant::try_from((whole, vec![2, 3, 4]))
                                     .expect("valid updated shape")
                             );
                         }
@@ -1920,5 +2083,262 @@ fn every_small_three_dimensional_selection_matches_cartesian_coordinates() -> Re
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn scoped_range_refusal_keeps_original_owner_and_recovers_same_domain(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let budget = context.allocation_budget().clone();
+    let namespace_bytes = budget.used_bytes();
+    let prototype = Variant::try_from(((0_i32..16).collect::<Vec<_>>(), vec![4, 4]))?;
+    let scope = DecodeScope::new(&budget);
+    let source = crate::admission::cloning::AdmittedClone::try_clone(&prototype, &scope)?;
+    let source = scope.finish(source);
+    let baseline = budget.used_bytes();
+    let mut pressure = ng_gateway_runtime::admission::ByteLease::new(budget.clone());
+    assert!(pressure.grow(budget.limit() - baseline));
+    let range: NumericRange = "1:2,0:1".parse()?;
+    let patch = Variant::try_from((vec![90_i32, 91, 92, 93], vec![2, 2]))?;
+    let denied = source
+        .as_ref()
+        .with_range(&range, &patch, DecodeScope::new(&budget));
+    assert!(matches!(denied, Err(StatusCode::BadEncodingLimitsExceeded)));
+    assert_eq!(source.as_ref(), &prototype);
+    assert_eq!(budget.used_bytes(), budget.limit());
+    drop(pressure);
+    assert_eq!(budget.used_bytes(), baseline);
+    let replaced = source
+        .as_ref()
+        .with_range(&range, &patch, DecodeScope::new(&budget))?;
+    assert_eq!(source.as_ref(), &prototype);
+    drop(replaced);
+    assert_eq!(budget.used_bytes(), baseline);
+    drop(source);
+    assert_eq!(budget.used_bytes(), namespace_bytes);
+    drop(context);
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    Ok(())
+}
+
+#[test]
+fn native_event_array_metadata_refusal_precedes_element_factory_and_recovers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let budget = context.allocation_budget().clone();
+    let baseline = budget.used_bytes();
+    let mut pressure = ng_gateway_runtime::admission::ByteLease::new(budget.clone());
+    assert!(pressure.grow(budget.limit() - baseline));
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let result = crate::event_field::select_native_array::<u32>(
+        context.namespaces(),
+        &NumericRange::default(),
+        3,
+        |index, _, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(index as u32)
+        },
+    );
+    assert!(
+        matches!(result, Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(pressure);
+    let result = crate::event_field::select_native_array::<u32>(
+        context.namespaces(),
+        &NumericRange::default(),
+        3,
+        |index, _, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(index as u32)
+        },
+    )?;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(result.as_ref(), &Variant::from(vec![0u32, 1, 2]));
+    drop(result);
+    assert_eq!(budget.used_bytes(), baseline);
+    drop(context);
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    Ok(())
+}
+
+#[test]
+fn event_field_quota_is_not_disguised_as_missing_data() -> Result<(), Box<dyn std::error::Error>> {
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let budget = context.allocation_budget().clone();
+    let baseline = budget.used_bytes();
+    let mut pressure = ng_gateway_runtime::admission::ByteLease::new(budget.clone());
+    assert!(pressure.grow(budget.limit() - baseline));
+    let prototype = UAString::from("original field");
+    let result = crate::event_field::EventField::select_value(
+        &prototype,
+        context.namespaces(),
+        crate::AttributeId::Value,
+        &NumericRange::default(),
+        &[],
+    );
+    assert!(
+        matches!(result, Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+    );
+    drop(pressure);
+    let field = crate::event_field::EventField::select_value(
+        &prototype,
+        context.namespaces(),
+        crate::AttributeId::Value,
+        &NumericRange::default(),
+        &[],
+    )?;
+    assert_eq!(field.as_ref(), &Variant::String(prototype));
+    drop(field);
+    assert_eq!(budget.used_bytes(), baseline);
+    Ok(())
+}
+
+#[test]
+fn numeric_range_lexical_scratch_retires_while_actual_axes_remain_owned(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let axes_bytes = 3 * std::mem::size_of::<crate::numeric_range::Axis>();
+    let root226 =
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(
+        root226
+            .checked_add(axes_bytes + 5)
+            .expect("test quota total"),
+    )
+    .expect("test budget admission");
+    let scope = DecodeScope::new(&budget);
+    let options = crate::DecodingOptions::default();
+    let options = options.with_scope(&scope);
+    let wire = [5u8, 0, 0, 0, b'0', b',', b'1', b',', b'2'];
+    let range = <NumericRange as crate::SimpleBinaryDecodable>::decode(
+        &mut std::io::Cursor::new(wire),
+        &options,
+    )?;
+    assert_eq!(range.axes().len(), 3);
+    assert_eq!(
+        budget.used_bytes(),
+        axes_bytes + root226,
+        "retired lexical input still occupies range credit"
+    );
+    let owned = scope.finish(range);
+    assert_eq!(budget.used_bytes(), axes_bytes + root226);
+    drop(owned);
+    assert_eq!(budget.used_bytes(), root226);
+    Ok(())
+}
+
+#[test]
+fn data_value_selection_preserves_empty_status_and_actual_timestamp_provenance(
+) -> Result<(), StatusCode> {
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let budget = context.allocation_budget();
+    let baseline = budget.used_bytes();
+    let source_time =
+        DateTime::from_str("2026-10-18T01:02:03.1234567Z").expect("valid source timestamp fixture");
+    let server_time =
+        DateTime::from_str("2026-10-18T01:02:04.7654321Z").expect("valid server timestamp fixture");
+    for value in [None, Some(Variant::UInt32(42))] {
+        let original = DataValue {
+            value,
+            status: Some(StatusCode::BadNoCommunication),
+            source_timestamp: Some(source_time),
+            source_picoseconds: Some(17),
+            server_timestamp: Some(server_time),
+            server_picoseconds: Some(29),
+        };
+        for (timestamps, source, server) in [
+            (crate::TimestampsToReturn::Both, true, true),
+            (crate::TimestampsToReturn::Source, true, false),
+            (crate::TimestampsToReturn::Server, false, true),
+            (crate::TimestampsToReturn::Neither, false, false),
+        ] {
+            let selected = original.select(&NumericRange::default(), timestamps, budget)?;
+            assert_eq!(selected.value, original.value);
+            assert_eq!(selected.status, original.status);
+            assert_eq!(selected.source_timestamp, source.then_some(source_time));
+            assert_eq!(selected.source_picoseconds, source.then_some(17));
+            assert_eq!(selected.server_timestamp, server.then_some(server_time));
+            assert_eq!(selected.server_picoseconds, server.then_some(29));
+        }
+        assert!(matches!(
+            original.select(
+                &NumericRange::default(),
+                crate::TimestampsToReturn::Invalid,
+                budget
+            ),
+            Err(StatusCode::BadTimestampsToReturnInvalid)
+        ));
+    }
+    let absent = DataValue {
+        server_timestamp: Some(server_time),
+        ..DataValue::null()
+    };
+    let selected = absent.select(
+        &NumericRange::default(),
+        crate::TimestampsToReturn::Both,
+        budget,
+    )?;
+    assert_eq!(selected.source_timestamp, None);
+    assert_eq!(selected.server_timestamp, Some(server_time));
+    assert_eq!(budget.used_bytes(), baseline);
+    Ok(())
+}
+
+#[test]
+fn data_value_selection_distinguishes_missing_range_from_admission_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let budget = context.allocation_budget().clone();
+    let baseline = budget.used_bytes();
+    let prototype = DataValue::value_only(vec![11_i32, 22, 33]);
+    let scope = DecodeScope::new(&budget);
+    let original = crate::admission::Decoded::cloned(&prototype, scope)?;
+    let held = budget.used_bytes();
+    let range = NumericRange::from(1u32);
+    let mut pressure = ng_gateway_runtime::admission::ByteLease::new(budget.clone());
+    assert!(pressure.grow(budget.limit() - held));
+    assert!(matches!(
+        original.select(&range, crate::TimestampsToReturn::Both, &budget),
+        Err(StatusCode::BadEncodingLimitsExceeded)
+    ));
+    assert_eq!(original.as_ref(), &prototype);
+    drop(pressure);
+    let selected = original.select(&range, crate::TimestampsToReturn::Both, &budget)?;
+    assert_eq!(selected.value, Some(Variant::from(vec![22_i32])));
+    assert_eq!(selected.source_timestamp, None);
+    drop(selected);
+    assert_eq!(budget.used_bytes(), held);
+    let missing = original.select(
+        &NumericRange::from(9u32),
+        crate::TimestampsToReturn::Both,
+        &budget,
+    )?;
+    assert_eq!(missing.value, None);
+    assert_eq!(missing.status, Some(StatusCode::BadIndexRangeNoData));
+    drop(missing);
+    drop(original);
+    assert_eq!(budget.used_bytes(), baseline);
     Ok(())
 }

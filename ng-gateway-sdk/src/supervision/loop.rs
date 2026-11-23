@@ -230,10 +230,11 @@ where
     pub async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: serde_json::Value,
-    ) -> NorthwardResult<serde_json::Value> {
+        request: bytes::Bytes,
+        context: crate::capability::Context,
+    ) -> NorthwardResult<crate::capability::Reply> {
         self.connector
-            .invoke_capability(capability_id, request)
+            .invoke_capability(capability_id, request, context)
             .await
     }
 
@@ -242,8 +243,8 @@ where
         &self,
         capability_id: &str,
         request: bytes::Bytes,
-        context: crate::southward::capability::Context,
-    ) -> crate::error::DriverResult<crate::southward::capability::Reply> {
+        context: crate::capability::Context,
+    ) -> crate::error::DriverResult<crate::capability::Reply> {
         self.connector
             .invoke_driver_capability(capability_id, request, context)
             .await
@@ -296,12 +297,27 @@ where
     }
 
     async fn run_attempts(self: &Arc<Self>) -> Result<(), ShutdownFailure> {
+        let mut retry = match RetryController::try_from(&self.params.retry_policy) {
+            Ok(retry) => retry,
+            Err(error) => {
+                self.publish_failure_and_state(
+                    Phase::Failed,
+                    0,
+                    FailureReport {
+                        phase: FailurePhase::Connect,
+                        kind: FailureKind::Fatal,
+                        summary: Arc::from(error.to_string()),
+                        code: Some(Arc::from("invalid_retry_policy")),
+                    },
+                );
+                return Ok(());
+            }
+        };
         let (reconnect_tx, mut reconnect_rx) =
             mpsc::channel::<Arc<str>>(self.params.reconnect_queue.max(1));
         let reconnect = ReconnectHandle::new(reconnect_tx);
 
         let mut attempt: u64 = 0;
-        let mut retry = RetryController::new(&self.params.retry_policy);
 
         loop {
             if self.cancel.is_cancelled() {

@@ -3,16 +3,23 @@
 //! Returning a driver result does not acknowledge host acceptance. The collector
 //! retains the attempt guard and this result until the authoritative ingress has
 //! either accepted it or recorded its failure. No northward delivery is implied.
+//! Construct results with [`output::CollectionOutput`] before allocating samples;
+//! raw-data conversion and post-construction permit attachment are intentionally absent.
+
+pub mod output;
+pub mod plan;
+
+use self::plan::CollectionPlan;
+use ng_gateway_runtime::cancellation::Cancellation;
 
 use crate::{
     error::{DriverError, DriverResult},
-    ingress::{IngressGeneration, PendingIngressBudget, PendingIngressLease},
+    ingress::IngressGeneration,
     northward::NorthwardData,
-    sample::SampleUpdateKind,
-    southward::{types::DataPointType, CollectItem},
+    southward::types::DataPointType,
 };
+use ng_gateway_runtime::admission::ByteLease;
 use std::{
-    collections::HashMap,
     fmt,
     future::Future,
     sync::Arc,
@@ -43,64 +50,35 @@ pub struct CollectionPoint {
     pub kind: DataPointType,
 }
 
-impl CollectionPoint {
-    /// Resolve all expected points before starting any driver or semaphore wait.
-    pub fn from_items(items: &[CollectItem]) -> DriverResult<Arc<[Self]>> {
-        let mut points = Vec::new();
-        for (device, configured) in items {
-            for point in configured.iter() {
-                if point.device_id() != device.id() {
-                    return Err(invalid("collection point belongs to another device"));
-                }
-                points.push(Self {
-                    device_id: device.id(),
-                    point_id: point.id(),
-                    point_key: Arc::from(point.key()),
-                    kind: point.r#type(),
-                });
-            }
-        }
-        Ok(points.into())
-    }
-}
-
 /// One absolute collection deadline and its host-owned expected coverage.
 #[derive(Clone, Debug)]
 pub struct CollectionContext {
     identity: CollectionIdentity,
-    expected: Arc<[CollectionPoint]>,
+    plan: Arc<CollectionPlan>,
     deadline: Instant,
-    cancel: CancellationToken,
-    pending_budget: Arc<PendingIngressBudget>,
+    cancel: Cancellation,
 }
 
 impl CollectionContext {
     /// Construct an immutable host capability; expired contexts never authorize work.
     pub fn new(
         identity: CollectionIdentity,
-        expected: Arc<[CollectionPoint]>,
+        plan: Arc<CollectionPlan>,
         deadline: Instant,
         cancel: CancellationToken,
-        pending_budget: Arc<PendingIngressBudget>,
     ) -> DriverResult<Self> {
         if identity.attempt == 0 {
             return Err(invalid("collection attempt must be nonzero"));
         }
-        let mut unique = HashMap::with_capacity(expected.len());
-        for point in expected.iter() {
-            if point.point_id <= 0
-                || point.device_id <= 0
-                || unique.insert(point.point_id, ()).is_some()
-            {
-                return Err(invalid("invalid or duplicate collection point"));
-            }
-        }
+        let cancel = Cancellation::scope(Some(cancel.into()), plan.pending_budget.clone())
+            .map_err(|error| DriverError::ResourceExhausted {
+                resource: error.to_string(),
+            })?;
         Ok(Self {
             identity,
-            expected,
+            plan,
             deadline,
             cancel,
-            pending_budget,
         })
     }
 
@@ -110,7 +88,11 @@ impl CollectionContext {
     }
     /// Return the exact expected point set.
     pub fn expected(&self) -> &[CollectionPoint] {
-        &self.expected
+        self.plan.points()
+    }
+    /// Share the original admitted plan across retries without rebuilding metadata.
+    pub fn plan(&self) -> &Arc<CollectionPlan> {
+        &self.plan
     }
     /// Restrict a driver-specific deadline without extending the host budget.
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
@@ -122,7 +104,7 @@ impl CollectionContext {
         self.deadline
     }
     /// Return the shared cancellation signal used by native work owners.
-    pub fn cancellation(&self) -> &CancellationToken {
+    pub fn cancellation(&self) -> &Cancellation {
         &self.cancel
     }
     /// Check permission to begin or continue work without extending its lifetime.
@@ -167,7 +149,7 @@ impl CollectionContext {
 }
 
 struct PendingCollection<'a> {
-    cancel: &'a CancellationToken,
+    cancel: &'a Cancellation,
     completed: bool,
 }
 impl Drop for PendingCollection<'_> {
@@ -213,7 +195,21 @@ pub struct CollectionOutcome {
     data: Vec<NorthwardData>,
     coverage: Vec<PointCollectionResult>,
     permits: Vec<OwnedSemaphorePermit>,
-    result_lease: PendingIngressLease,
+    /// Single retained owners for shared String/Binary alias backing.
+    _materials: Vec<crate::value::NGValue>,
+    /// Keep canonical key backing alive through final host disposition.
+    _plan_owner: Arc<CollectionPlan>,
+    /// Native byte-domain credit retires after every payload and permit-vector allocation.
+    byte_quota: Option<OwnedSemaphorePermit>,
+    result_lease: ByteLease,
+}
+
+/// A rejected incoming native owner outlives the payload it was meant to protect.
+struct PendingOutcomePermit {
+    /// Payload and its existing guards retire first on failure.
+    outcome: CollectionOutcome,
+    /// Incoming guard has not yet entered the pre-admitted result storage.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl fmt::Debug for CollectionOutcome {
@@ -229,160 +225,28 @@ impl fmt::Debug for CollectionOutcome {
 }
 
 impl CollectionOutcome {
-    /// Validate identity and enumerate complete coverage without acknowledging ingress.
-    pub fn from_data(
-        context: &CollectionContext,
-        mut data: Vec<NorthwardData>,
-    ) -> DriverResult<Self> {
-        if data.len() > context.expected().len().saturating_mul(2).max(1) {
-            return Err(invalid(
-                "collection envelope count exceeds expected coverage",
-            ));
-        }
-        let mut expected = context
-            .expected()
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (point.point_id, (index, point)))
-            .collect::<HashMap<_, _>>();
-        let mut coverage = context
-            .expected()
-            .iter()
-            .map(|point| PointCollectionResult {
-                point_id: point.point_id,
-                status: PointCollectionStatus::Missing,
-            })
-            .collect::<Vec<_>>();
-        let mut retained_bytes = std::mem::size_of::<NorthwardData>()
-            .saturating_mul(data.capacity())
-            .saturating_add(
-                std::mem::size_of::<PointCollectionResult>().saturating_mul(coverage.capacity()),
-            );
-        for envelope in &data {
-            retained_bytes = retained_bytes.saturating_add(match envelope {
-                NorthwardData::Telemetry(value) if value.metadata.is_empty() => {
-                    value.device_name.capacity().saturating_add(
-                        std::mem::size_of::<crate::sample::PointSample>()
-                            .saturating_mul(value.values.capacity()),
-                    )
-                }
-                NorthwardData::Attributes(value) => value.device_name.capacity().saturating_add(
-                    std::mem::size_of::<crate::sample::PointSample>().saturating_mul(
-                        value
-                            .client_attributes
-                            .capacity()
-                            .saturating_add(value.shared_attributes.capacity())
-                            .saturating_add(value.server_attributes.capacity()),
-                    ),
-                ),
-                _ => {
-                    return Err(invalid(
-                        "collection accepts samples without discarded envelope metadata",
-                    ))
-                }
-            });
-            let groups = match envelope {
-                NorthwardData::Telemetry(value) => [
-                    (DataPointType::Telemetry, value.values.as_slice()),
-                    (DataPointType::Attribute, &[]),
-                    (DataPointType::Attribute, &[]),
-                ],
-                NorthwardData::Attributes(value) => [
-                    (DataPointType::Attribute, value.client_attributes.as_slice()),
-                    (DataPointType::Attribute, value.shared_attributes.as_slice()),
-                    (DataPointType::Attribute, value.server_attributes.as_slice()),
-                ],
-                _ => return Err(invalid("collection returned a non-sample envelope")),
-            };
-            for (kind, samples) in groups {
-                for sample in samples {
-                    retained_bytes =
-                        retained_bytes
-                            .saturating_add(sample.point_key.len())
-                            .saturating_add(
-                                sample
-                                    .origin
-                                    .source_id
-                                    .as_ref()
-                                    .map_or(0, |source| source.len()),
-                            )
-                            .saturating_add(match &sample.value {
-                                Some(crate::value::NGValue::String(value)) => value.len(),
-                                Some(crate::value::NGValue::Binary(value)) => value.len(),
-                                _ => 0,
-                            })
-                            .saturating_add(sample.source_quality.raw.as_ref().map_or(0, |raw| {
-                                raw.bytes.len().saturating_add(raw.protocol.len())
-                            }))
-                            .saturating_add(
-                                sample
-                                    .time_quality
-                                    .as_ref()
-                                    .and_then(|quality| quality.raw.as_ref())
-                                    .map_or(0, |raw| {
-                                        raw.bytes.len().saturating_add(raw.protocol.len())
-                                    }),
-                            );
-                    let (index, point) = expected.remove(&sample.point_id).ok_or_else(|| {
-                        invalid("collection returned an unplanned or duplicate point")
-                    })?;
-                    if point.device_id != envelope.device_id()
-                        || point.point_key != sample.point_key
-                        || point.kind != kind
-                    {
-                        return Err(invalid(
-                            "collection result differs from expected point identity",
-                        ));
-                    }
-                    coverage[index].status = match sample.update_kind {
-                        SampleUpdateKind::Observation => PointCollectionStatus::Observed,
-                        SampleUpdateKind::Freshness => PointCollectionStatus::Unavailable,
-                    };
-                }
-            }
-        }
-        let result_bytes = context
-            .pending_budget
-            .reserve(retained_bytes)
-            .ok_or_else(|| DriverError::ResourceExhausted {
-                resource: "retained collection result bytes".into(),
-            })?;
-        // A short Bytes slice must not keep an unaccounted large receive frame
-        // alive across the FFI queue. Fully owned exact-size buffers remain zero-copy.
-        for envelope in &mut data {
-            let groups: [&mut [crate::sample::PointSample]; 3] = match envelope {
-                NorthwardData::Telemetry(value) => [&mut value.values, &mut [], &mut []],
-                NorthwardData::Attributes(value) => [
-                    &mut value.client_attributes,
-                    &mut value.shared_attributes,
-                    &mut value.server_attributes,
-                ],
-                _ => return Err(invalid("collection accepts only point observations")),
-            };
-            for group in groups {
-                for sample in group {
-                    if let Some(crate::value::NGValue::Binary(value)) = &mut sample.value {
-                        *value = match std::mem::take(value).try_into_mut() {
-                            Ok(buffer) if buffer.capacity() == buffer.len() => buffer.freeze(),
-                            Ok(buffer) => bytes::Bytes::copy_from_slice(&buffer),
-                            Err(buffer) => bytes::Bytes::copy_from_slice(&buffer),
-                        };
-                    }
-                }
-            }
-        }
-        Ok(Self {
-            identity: context.identity(),
-            data,
-            coverage,
-            permits: Vec::new(),
-            result_lease: result_bytes,
-        })
+    /// Output credit held until host disposition; shared plan metadata is charged once separately.
+    pub fn retained_bytes(&self) -> usize {
+        self.result_lease.bytes()
     }
-    /// Preserve a native buffer or result-count reservation through host acceptance.
-    pub fn retain_permit(&mut self, permit: OwnedSemaphorePermit) {
-        self.permits.push(permit);
+
+    /// Attach an independent native byte quota after final compaction, without allocating.
+    pub fn with_byte_quota(self, permit: OwnedSemaphorePermit) -> DriverResult<Self> {
+        let mut pending = PendingOutcomePermit {
+            outcome: self,
+            permit: Some(permit),
+        };
+        if pending.outcome.byte_quota.is_some() {
+            return Err(invalid("native result byte quota is already attached"));
+        }
+        let permit = pending
+            .permit
+            .take()
+            .ok_or_else(|| invalid("incoming native permit disappeared"))?;
+        pending.outcome.byte_quota = Some(permit);
+        Ok(pending.outcome)
     }
+
     /// Return the host identity this result belongs to.
     pub fn identity(&self) -> CollectionIdentity {
         self.identity

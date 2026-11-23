@@ -20,6 +20,7 @@ use crate::utils::StructItem;
 
 mod attribute;
 mod binary;
+mod cloning;
 mod enums;
 #[cfg(feature = "json")]
 mod json;
@@ -30,6 +31,26 @@ mod unions;
 
 pub(crate) type EncodingStruct = StructItem<EncodingFieldAttribute, EncodingItemAttribute>;
 
+impl EncodingStruct {
+    fn binary_optional_field_count(&self) -> syn::Result<usize> {
+        let mut count = 0;
+        for field in self
+            .fields
+            .iter()
+            .filter(|field| field.attr.optional && !field.attr.ignore)
+        {
+            count += 1;
+            if count > 32 {
+                return Err(syn::Error::new_spanned(
+                    &field.ident,
+                    "OPC UA Binary structures support at most 32 optional fields",
+                ));
+            }
+        }
+        Ok(count)
+    }
+}
+
 pub(crate) enum EncodingInput {
     Struct(EncodingStruct),
     SimpleEnum(SimpleEnum),
@@ -37,6 +58,22 @@ pub(crate) enum EncodingInput {
 }
 
 impl EncodingInput {
+    fn macros_path(&self) -> syn::Result<syn::Path> {
+        match self {
+            Self::Struct(value) => value.attribute.macros_path(),
+            Self::SimpleEnum(value) => value.attr.macros_path(),
+            Self::AdvancedEnum(value) => value.attr.macros_path(),
+        }
+    }
+    /// Resolve the actual types owner before emitting any implementation tokens.
+    fn types_path(&self) -> syn::Result<syn::Path> {
+        match self {
+            Self::Struct(value) => value.attribute.types_path(),
+            Self::SimpleEnum(value) => value.attr.types_path(),
+            Self::AdvancedEnum(value) => value.attr.types_path(),
+        }
+    }
+
     pub(crate) fn from_derive_input(input: DeriveInput) -> syn::Result<Self> {
         match input.data {
             syn::Data::Struct(data_struct) => Ok(Self::Struct(EncodingStruct::from_input(
@@ -68,6 +105,7 @@ impl EncodingInput {
 }
 
 pub(crate) enum EncodingToImpl {
+    AdmittedClone,
     BinaryEncode,
     BinaryDecode,
     UaEnum,
@@ -87,9 +125,18 @@ pub(crate) fn generate_encoding_impl(
     input: DeriveInput,
     target: EncodingToImpl,
 ) -> syn::Result<TokenStream> {
+    if matches!(target, EncodingToImpl::AdmittedClone)
+        && (!input.generics.params.is_empty() || input.generics.where_clause.is_some())
+    {
+        return Err(syn::Error::new_spanned(
+            &input.generics,
+            "AdmittedClone requires a concrete native payload type",
+        ));
+    }
     let input = EncodingInput::from_derive_input(input)?;
 
     match (target, input) {
+        (EncodingToImpl::AdmittedClone, input) => cloning::generate(input),
         (EncodingToImpl::BinaryEncode, EncodingInput::Struct(s)) => generate_binary_encode_impl(s),
         (EncodingToImpl::BinaryEncode, EncodingInput::SimpleEnum(s)) => {
             generate_simple_enum_binary_encode_impl(s)
@@ -169,25 +216,26 @@ pub(crate) fn generate_encoding_impl(
 
 pub(crate) fn derive_all_inner(item: DeriveInput) -> syn::Result<TokenStream> {
     let input = EncodingInput::from_derive_input(item.clone())?;
+    let macros = input.macros_path()?;
     let mut output = quote! {
-        #[derive(opcua::types::BinaryEncodable, opcua::types::BinaryDecodable, opcua::types::UaNullable)]
+        #[derive(#macros::BinaryEncodable, #macros::BinaryDecodable, #macros::UaNullable)]
         #[cfg_attr(
             feature = "json",
-            derive(opcua::types::JsonEncodable, opcua::types::JsonDecodable)
+            derive(#macros::JsonEncodable, #macros::JsonDecodable)
         )]
         #[cfg_attr(
             feature = "xml",
             derive(
-                opcua::types::XmlEncodable,
-                opcua::types::XmlDecodable,
-                opcua::types::XmlType
+                #macros::XmlEncodable,
+                #macros::XmlDecodable,
+                #macros::XmlType
             )
         )]
     };
 
     if matches!(input, EncodingInput::SimpleEnum(_)) {
         output.extend(quote! {
-            #[derive(opcua::types::UaEnum)]
+            #[derive(#macros::UaEnum)]
         });
     }
 
@@ -200,11 +248,12 @@ pub(crate) fn derive_all_inner(item: DeriveInput) -> syn::Result<TokenStream> {
 
 pub(crate) fn derive_ua_nullable_inner(item: DeriveInput) -> syn::Result<TokenStream> {
     let input = EncodingInput::from_derive_input(item.clone())?;
+    let types = input.types_path()?;
     match input {
         EncodingInput::Struct(s) => {
             let ident = s.ident;
             Ok(quote! {
-                impl opcua::types::UaNullable for #ident {}
+                impl #types::UaNullable for #ident {}
             })
         }
         EncodingInput::SimpleEnum(s) => {
@@ -213,7 +262,7 @@ pub(crate) fn derive_ua_nullable_inner(item: DeriveInput) -> syn::Result<TokenSt
             if let Some(null_variant) = null_variant {
                 let n_ident = &null_variant.name;
                 Ok(quote! {
-                    impl opcua::types::UaNullable for #ident {
+                    impl #types::UaNullable for #ident {
                         fn is_ua_null(&self) -> bool {
                             matches!(self, Self::#n_ident)
                         }
@@ -221,7 +270,7 @@ pub(crate) fn derive_ua_nullable_inner(item: DeriveInput) -> syn::Result<TokenSt
                 })
             } else {
                 Ok(quote! {
-                    impl opcua::types::UaNullable for #ident {}
+                    impl #types::UaNullable for #ident {}
                 })
             }
         }
@@ -229,7 +278,7 @@ pub(crate) fn derive_ua_nullable_inner(item: DeriveInput) -> syn::Result<TokenSt
             let ident = s.ident;
             if let Some(null_variant) = s.null_variant {
                 Ok(quote! {
-                    impl opcua::types::UaNullable for #ident {
+                    impl #types::UaNullable for #ident {
                         fn is_ua_null(&self) -> bool {
                             matches!(self, Self::#null_variant)
                         }
@@ -237,7 +286,7 @@ pub(crate) fn derive_ua_nullable_inner(item: DeriveInput) -> syn::Result<TokenSt
                 })
             } else {
                 Ok(quote! {
-                    impl opcua::types::UaNullable for #ident {}
+                    impl #types::UaNullable for #ident {}
                 })
             }
         }

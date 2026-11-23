@@ -7,20 +7,24 @@
 //!
 //! # Concurrency & safety
 //! - Never hold a `DashMap` guard across `.await`.
-//! - Prefer snapshotting `Arc` handles (driver, labels) before awaiting.
+//! - Prefer snapshotting owned driver handles before awaiting.
 
 use super::{super::lifecycle::StartPolicy, NGSouthwardManager};
 use chrono::Utc;
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_sdk::{southward::Driver, supervision::state::Phase};
-use std::{sync::Arc, time::Duration};
-use tokio::time::timeout;
+use std::time::Duration;
+use tokio::time::{timeout, timeout_at, Instant};
 
 impl NGSouthwardManager {
     /// Wait until a driver's connection reaches Connected or Failed, with timeout.
     ///
     /// This is a thin wrapper used by lifecycle helpers to provide a unified "start + wait" semantic.
-    pub async fn wait_for_final(&self, driver: &Arc<dyn Driver>, timeout_ms: u64) -> NGResult<()> {
+    pub async fn wait_for_final(
+        &self,
+        driver: &ng_gateway_runtime::allocation::Shared<dyn Driver>,
+        timeout_ms: u64,
+    ) -> NGResult<()> {
         let mut rx = driver.subscribe_connection_state();
 
         match timeout(Duration::from_millis(timeout_ms), async move {
@@ -64,13 +68,13 @@ impl NGSouthwardManager {
             .index
             .channels
             .get(&channel_id)
-            .map(|c| Arc::clone(&c.driver));
+            .map(|c| c.driver.clone());
         let Some(driver) = driver else {
             return Ok(());
         };
 
         // Bridge driver lifecycle into the generic start helper.
-        let driver_for_start = Arc::clone(&driver);
+        let driver_for_start = driver.clone();
         let start_fn = move || async move {
             driver_for_start
                 .start()
@@ -79,7 +83,7 @@ impl NGSouthwardManager {
         };
 
         let this = self;
-        let driver_for_wait = Arc::clone(&driver);
+        let driver_for_wait = driver.clone();
         let wait_fn = move |timeout_ms: u64| async move {
             this.wait_for_final(&driver_for_wait, timeout_ms).await
         };
@@ -96,7 +100,8 @@ impl NGSouthwardManager {
 
     /// Stop all installed and quarantined drivers. A failed stop retains its
     /// fenced runtime owner and diagnostics; no failure can authorize replacement.
-    pub async fn shutdown(&self) -> NGResult<()> {
+    /// Every wait uses the caller's original deadline, independent of connection establishment.
+    pub async fn shutdown(&self, deadline: Instant) -> NGResult<()> {
         self.runtime.snapshot_gc.shutdown.cancel();
         let mut failures = Vec::new();
         let channel_ids = self.get_channel_ids();
@@ -106,32 +111,18 @@ impl NGSouthwardManager {
                 failures.push(format!("channel {channel_id}: {error}"));
             }
         }
-        if let Err(error) = self.stop_quarantined_candidates().await {
+        if let Err(error) = self.stop_quarantined_candidates(deadline).await {
             failures.push(error.to_string());
         }
         for channel_id in channel_ids {
             let result = async {
-                let timeout_ms = self
-                    .runtime
-                    .index
-                    .channels
-                    .get(&channel_id)
-                    .map(|channel| channel.config.connection_policy().connect_timeout_ms.max(1))
-                    .ok_or_else(|| {
-                        NGError::InvalidStateError(format!(
-                            "Channel {channel_id} disappeared during shutdown"
+                timeout_at(deadline, self.stop_revoked_channel(channel_id))
+                    .await
+                    .map_err(|_| {
+                        NGError::ShutdownError(format!(
+                            "Channel {channel_id} did not retire before the original process shutdown deadline"
                         ))
-                    })?;
-                timeout(
-                    Duration::from_millis(timeout_ms),
-                    self.stop_revoked_channel(channel_id),
-                )
-                .await
-                .map_err(|_| {
-                    NGError::ShutdownError(format!(
-                        "Channel {channel_id} shutdown timed out after {timeout_ms} ms"
-                    ))
-                })??;
+                    })??;
                 self.remove_revoked_channels(&[channel_id])
             }
             .await;
@@ -139,7 +130,6 @@ impl NGSouthwardManager {
                 failures.push(format!("channel {channel_id}: {error}"));
             }
         }
-        self.refresh_manager_snapshot_from_index().await;
         if failures.is_empty() {
             Ok(())
         } else {

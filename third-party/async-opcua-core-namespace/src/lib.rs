@@ -1,4 +1,6 @@
 pub mod events;
-mod generated;
+/// Materialized standard namespace and its fallible import implementation.
+pub mod namespace;
 
-pub use generated::CoreNamespace;
+#[cfg(test)]
+mod argument_contracts;

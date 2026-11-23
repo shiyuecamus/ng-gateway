@@ -7,12 +7,26 @@ use ng_gateway_sdk::{
     value::{NGValue, NGValueCastError},
 };
 use ng_proto_mc::device::{Address, Unit};
-use std::sync::Arc;
+use std::{alloc::Layout, sync::Arc};
 
 /// Exact gateway scalar representation; transforms are owned by Core for downlink values.
 pub struct McCodec;
 
 impl McCodec {
+    /// Bound UTF-8 Arc construction before projection; native numeric values allocate no backing.
+    pub fn projection_heap_bytes(data_type: DataType, payload_bytes: usize) -> DriverResult<usize> {
+        if data_type != DataType::String {
+            return Ok(0);
+        }
+        Layout::new::<[usize; 2]>()
+            .extend(
+                Layout::array::<u8>(payload_bytes)
+                    .map_err(|_| invalid("String layout exceeds address space"))?,
+            )
+            .map(|(layout, _)| layout.pad_to_align().size())
+            .map_err(|_| invalid("String Arc layout exceeds address space"))
+    }
+
     /// Determine the complete native observation shape before planning.
     pub fn value_bytes(
         address: Address,

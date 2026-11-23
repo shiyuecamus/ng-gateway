@@ -38,6 +38,7 @@ services:
 
   gateway:
     image: ${GATEWAY_IMAGE:-shiyuecamus/ng-gateway}:${GATEWAY_TAG:-latest}
+    stop_grace_period: 5m1s
     container_name: ng-gateway
     restart: unless-stopped
     ports:

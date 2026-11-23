@@ -1,5 +1,6 @@
 //! Topic subscriptions
 
+mod association;
 mod batched_message_iterator;
 pub mod builder;
 pub mod config;
@@ -17,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+pub use association::ExactConsumerBuild;
 pub use builder::ConsumerBuilder;
 use chrono::{DateTime, Utc};
 pub use data::{DeadLetterPolicy, EngineMessage};
@@ -28,6 +30,8 @@ use futures::{
 pub use initial_position::InitialPosition;
 pub use message::Message;
 use multi::MultiTopicConsumer;
+mod message_limits;
+pub use message_limits::ConsumerMessageLimits;
 pub use options::ConsumerOptions;
 pub use topic::TopicConsumer;
 use url::Url;
@@ -193,26 +197,50 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
             InnerConsumer::Single(c) => {
                 c.seek(message_id, timestamp).await?;
                 let topic = c.topic().to_string();
-                let addr = client.lookup_topic(&topic).await?;
+                let addr = client.lookup_topic_route(&topic).await?;
                 let config = c.config().clone();
-                InnerConsumer::Single(TopicConsumer::new(client, topic, addr, config).await?)
+                let resolution = c.resolution();
+                if matches!(resolution, builder::TopicResolution::Exact) {
+                    c.close().await?;
+                }
+                let mut consumer =
+                    TopicConsumer::new(client, topic, addr, config, resolution, None).await?;
+                consumer.finish_build();
+                InnerConsumer::Single(consumer)
             }
             InnerConsumer::Multi(c) => {
                 c.seek(consumer_ids, message_id, timestamp).await?;
                 let topics = c.topics();
                 let config = c.config().clone();
+                let resolution = c.topic_resolution;
+                if matches!(resolution, builder::TopicResolution::Exact) {
+                    c.close().await?;
+                }
 
                 //currently, pulsar only supports seek for non partitioned topics
-                let addrs =
-                    try_join_all(topics.into_iter().map(|topic| client.lookup_topic(topic)))
-                        .await?;
+                let addrs = try_join_all(
+                    topics
+                        .into_iter()
+                        .map(|topic| client.lookup_topic_route(topic)),
+                )
+                .await?;
 
                 let topic_addr_pair = c.topics.iter().cloned().zip(addrs.iter().cloned());
 
-                let consumers = try_join_all(topic_addr_pair.map(|(topic, addr)| {
-                    TopicConsumer::new(client.clone(), topic, addr, config.clone())
+                let mut consumers = try_join_all(topic_addr_pair.map(|(topic, addr)| {
+                    TopicConsumer::new(
+                        client.clone(),
+                        topic,
+                        addr,
+                        config.clone(),
+                        resolution,
+                        None,
+                    )
                 }))
                 .await?;
+                for consumer in &mut consumers {
+                    consumer.finish_build();
+                }
 
                 let consumers: BTreeMap<_, _> = consumers
                     .into_iter()
@@ -228,6 +256,7 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
                 InnerConsumer::Multi(MultiTopicConsumer {
                     namespace,
                     topic_regex,
+                    topic_resolution: c.topic_resolution,
                     pulsar: client,
                     consumers,
                     topics,
@@ -426,7 +455,7 @@ impl<T: DeserializeMessage + 'static, Exe: Executor> Stream for Consumer<T, Exe>
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         iter,
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -437,19 +466,11 @@ mod tests {
     };
     use log::LevelFilter;
     use regex::Regex;
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     use tokio::time::timeout;
 
     use super::*;
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     use crate::executor::TokioExecutor;
     use crate::{
         consumer::initial_position::InitialPosition, producer, proto, tests::TEST_LOGGER,
@@ -460,6 +481,14 @@ mod tests {
     pub struct TestData {
         topic: String,
         msg: u32,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct TestMessageMetadata {
+        properties: HashMap<String, String>,
+        partition_key: Option<String>,
+        ordering_key: Option<Vec<u8>>,
+        event_time: Option<u64>,
     }
 
     impl SerializeMessage for &TestData {
@@ -501,11 +530,7 @@ mod tests {
         tag: "multi_consumer",
     };
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn multi_consumer() {
         let _result = log::set_logger(&MULTI_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -580,7 +605,7 @@ mod tests {
             debug!(
                 "connected topics for {}: {:?}",
                 consumer.subscription(),
-                &connected_topics
+                connected_topics
             );
             assert_eq!(connected_topics.len(), 2);
             assert!(connected_topics.iter().any(|t| t.ends_with(&topic1)));
@@ -680,11 +705,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn consumer_zero_receiver_queue_size() {
         let _result = log::set_logger(&TEST_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -714,11 +735,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn consumer_dropped_with_lingering_acks() {
         use rand::{distributions::Alphanumeric, Rng};
         let _result = log::set_logger(&TEST_LOGGER);
@@ -828,11 +845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn dead_letter_queue() {
         let _result = log::set_logger(&TEST_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -842,10 +855,25 @@ mod tests {
         let topic = format!("dead_letter_queue_test_{test_id}");
         let test_msg: u32 = rand::random();
 
-        let message = TestData {
+        let message_data = TestData {
             topic: topic.clone(),
             msg: test_msg,
         };
+        let message_metadata = TestMessageMetadata {
+            properties: HashMap::from([
+                ("k_1".to_string(), "v_1".to_string()),
+                ("k_2".to_string(), "v_2".to_string()),
+            ]),
+            partition_key: Some("partition_key".to_string()),
+            ordering_key: Some(b"ordering_key".to_vec()),
+            event_time: Some(rand::random()),
+        };
+
+        let mut message = <&TestData>::serialize_message(&message_data).unwrap();
+        message.properties = message_metadata.properties.clone();
+        message.partition_key = message_metadata.partition_key.clone();
+        message.ordering_key = message_metadata.ordering_key.clone();
+        message.event_time = message_metadata.event_time;
 
         let dead_letter_topic = format!("{topic}_dlq");
 
@@ -882,7 +910,7 @@ mod tests {
 
         println!("created second consumer");
 
-        client.send(&topic, &message).await.unwrap().await.unwrap();
+        client.send(&topic, message).await.unwrap().await.unwrap();
         println!("producer sends done");
 
         let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
@@ -891,7 +919,7 @@ mod tests {
 
         println!("got message: {:?}", msg.payload);
         assert_eq!(
-            message,
+            message_data,
             msg.deserialize().unwrap(),
             "we probably received a message from a previous run of the test"
         );
@@ -902,21 +930,56 @@ mod tests {
             .await
             .unwrap();
 
-        println!("got message: {:?}", msg.payload);
+        println!("got message: {:?}", dlq_msg.payload);
         assert_eq!(
-            message,
+            message_data,
             dlq_msg.deserialize().unwrap(),
             "we probably received a message from a previous run of the test"
+        );
+        let mut expected_properties = message_metadata.properties;
+        expected_properties
+            .entry("REAL_TOPIC".to_string())
+            .or_insert_with(|| topic.clone());
+        expected_properties
+            .entry("ORIGIN_MESSAGE_ID".to_string())
+            .or_insert_with(|| {
+                format!(
+                    "{}:{}:{}",
+                    msg.message_id().ledger_id,
+                    msg.message_id().entry_id,
+                    msg.message_id().partition.unwrap_or(-1)
+                )
+            });
+        assert_eq!(
+            expected_properties,
+            dlq_msg
+                .metadata()
+                .properties
+                .iter()
+                .map(|p| (p.key.clone(), p.value.clone()))
+                .collect::<HashMap<_, _>>(),
+            "message properties should be preserved when the message is sent to the DLQ"
+        );
+        assert_eq!(
+            message_metadata.partition_key,
+            dlq_msg.metadata().partition_key,
+            "message partition key should be preserved when the message is sent to the DLQ"
+        );
+        assert_eq!(
+            message_metadata.ordering_key,
+            dlq_msg.metadata().ordering_key,
+            "message ordering key should be preserved when the message is sent to the DLQ"
+        );
+        assert_eq!(
+            message_metadata.event_time,
+            dlq_msg.metadata().event_time,
+            "message event time should be preserved when the message is sent to the DLQ"
         );
         dlq_consumer.ack(&dlq_msg).await.unwrap();
     }
 
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn dead_letter_queue_batched() {
         use crate::ProducerOptions;
 
@@ -973,28 +1036,61 @@ mod tests {
             .await
             .unwrap();
 
-        let messages = vec![
-            TestData {
-                topic: topic.clone(),
-                msg: rand::random(),
-            },
-            TestData {
-                topic: topic.clone(),
-                msg: rand::random(),
-            },
+        let message_datas = vec![
+            (
+                TestData {
+                    topic: topic.clone(),
+                    msg: rand::random(),
+                },
+                TestMessageMetadata {
+                    properties: HashMap::from([
+                        ("k_1_1".to_string(), "v_1_1".to_string()),
+                        ("k_2_1".to_string(), "v_2_1".to_string()),
+                    ]),
+                    partition_key: Some("partition_key_1".to_string()),
+                    ordering_key: Some(b"ordering_key_1".to_vec()),
+                    event_time: Some(rand::random()),
+                },
+            ),
+            (
+                TestData {
+                    topic: topic.clone(),
+                    msg: rand::random(),
+                },
+                TestMessageMetadata {
+                    properties: HashMap::from([
+                        ("k_1_2".to_string(), "v_1_2".to_string()),
+                        ("k_2_2".to_string(), "v_2_2".to_string()),
+                    ]),
+                    partition_key: Some("partition_key_2".to_string()),
+                    ordering_key: Some(b"ordering_key_2".to_vec()),
+                    event_time: Some(rand::random()),
+                },
+            ),
         ];
-        let receipts = producer.send_all(&messages).await.unwrap();
+        let messages = message_datas
+            .iter()
+            .map(|(data, metadata)| {
+                let mut message = <&TestData>::serialize_message(data).unwrap();
+                message.properties = metadata.properties.clone();
+                message.partition_key = metadata.partition_key.clone();
+                message.ordering_key = metadata.ordering_key.clone();
+                message.event_time = metadata.event_time;
+                message
+            })
+            .collect::<Vec<_>>();
+        let receipts = producer.send_all(messages).await.unwrap();
         producer.send_batch().await.unwrap();
         try_join_all(receipts).await.unwrap();
         println!("producer sends done");
 
-        for message in messages {
+        for (message_data, message_metadata) in message_datas {
             let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
                 .await
                 .unwrap();
             println!("got message: {:?}", msg.payload);
             assert_eq!(
-                message,
+                message_data,
                 msg.deserialize().unwrap(),
                 "we probably received a message from a previous run of the test"
             );
@@ -1006,20 +1102,143 @@ mod tests {
                 .unwrap();
             println!("got message: {:?}", dlq_msg.payload);
             assert_eq!(
-                message,
+                message_data,
                 dlq_msg.deserialize().unwrap(),
                 "we probably received a message from a previous run of the test"
+            );
+            let mut expected_properties = message_metadata.properties;
+            expected_properties
+                .entry("REAL_TOPIC".to_string())
+                .or_insert_with(|| topic.clone());
+            expected_properties
+                .entry("ORIGIN_MESSAGE_ID".to_string())
+                .or_insert_with(|| {
+                    format!(
+                        "{}:{}:{}:{}",
+                        msg.message_id().ledger_id,
+                        msg.message_id().entry_id,
+                        msg.message_id().partition.unwrap_or(-1),
+                        msg.message_id().batch_index.unwrap_or(-1)
+                    )
+                });
+            assert_eq!(
+                expected_properties,
+                dlq_msg
+                    .metadata()
+                    .properties
+                    .iter()
+                    .map(|p| (p.key.clone(), p.value.clone()))
+                    .collect::<HashMap<_, _>>(),
+                "message properties should be preserved when the message is sent to the DLQ"
+            );
+            assert_eq!(
+                message_metadata.partition_key,
+                dlq_msg.metadata().partition_key,
+                "message partition key should be preserved when the message is sent to the DLQ"
+            );
+            assert_eq!(
+                message_metadata.ordering_key,
+                dlq_msg.metadata().ordering_key,
+                "message ordering key should be preserved when the message is sent to the DLQ"
+            );
+            assert_eq!(
+                message_metadata.event_time,
+                dlq_msg.metadata().event_time,
+                "message event time should be preserved when the message is sent to the DLQ"
             );
             dlq_consumer.ack(&dlq_msg).await.unwrap();
         }
     }
 
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    async fn dead_letter_queue_preserves_key_bytes_flag() {
+        use base64::Engine;
+
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let addr = "pulsar://127.0.0.1:6650";
+
+        let test_id: u16 = rand::random();
+        let topic = format!("dead_letter_queue_key_bytes_test_{test_id}");
+        let raw_key = b"\x00\x01binary-dlq-key";
+        let encoded_key = base64::engine::general_purpose::STANDARD.encode(raw_key);
+
+        let message_data = TestData {
+            topic: topic.clone(),
+            msg: rand::random(),
+        };
+
+        let mut message = <&TestData>::serialize_message(&message_data).unwrap();
+        message.partition_key = Some(encoded_key.clone());
+        message.partition_key_b64_encoded = Some(true);
+        message.ordering_key = Some(b"ordering_key".to_vec());
+
+        let dead_letter_topic = format!("{topic}_dlq");
+        let dead_letter_policy = DeadLetterPolicy {
+            max_redeliver_count: 1,
+            dead_letter_topic: dead_letter_topic.clone(),
+        };
+
+        let client: Pulsar<_> = Pulsar::builder(addr, TokioExecutor).build().await.unwrap();
+
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topic(topic.clone())
+            .with_subscription("nack_key_bytes")
+            .with_subscription_type(SubType::Shared)
+            .with_dead_letter_policy(dead_letter_policy)
+            .build()
+            .await
+            .unwrap();
+
+        let mut dlq_consumer: Consumer<TestData, _> = client
+            .clone()
+            .consumer()
+            .with_topic(dead_letter_topic)
+            .with_subscription("dead_letter_topic_key_bytes")
+            .with_subscription_type(SubType::Shared)
+            .build()
+            .await
+            .unwrap();
+
+        client.send(&topic, message).await.unwrap().await.unwrap();
+
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(message_data, msg.deserialize().unwrap());
+        assert!(msg.has_base64_encoded_key());
+        assert_eq!(
+            msg.key_bytes().unwrap().as_deref(),
+            Some(raw_key.as_slice())
+        );
+        consumer.nack(&msg).await.unwrap();
+
+        let dlq_msg = recv_within(&mut dlq_consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(message_data, dlq_msg.deserialize().unwrap());
+        assert_eq!(
+            dlq_msg.metadata().partition_key.as_deref(),
+            Some(encoded_key.as_str()),
+            "Base64 partition key should be preserved when the message is sent to the DLQ"
+        );
+        assert_eq!(
+            dlq_msg.metadata().partition_key_b64_encoded,
+            Some(true),
+            "partition key b64 flag should be preserved when the message is sent to the DLQ"
+        );
+        assert!(dlq_msg.has_base64_encoded_key());
+        assert_eq!(
+            dlq_msg.key_bytes().unwrap().as_deref(),
+            Some(raw_key.as_slice())
+        );
+        dlq_consumer.ack(&dlq_msg).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn failover() {
         let _result = log::set_logger(&MULTI_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -1079,11 +1298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn seek_single_consumer() {
         let _result = log::set_logger(&MULTI_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -1193,11 +1408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     async fn schema_test() {
         #[derive(Serialize, Deserialize)]
         struct TestData {
@@ -1313,5 +1524,366 @@ mod tests {
             .unwrap();
 
         join_handle.await.unwrap();
+    }
+
+    // ── schema_version test helpers ───────────────────────────────────
+
+    #[derive(Serialize, Deserialize)]
+    struct SchemaTestData {
+        age: i32,
+        name: String,
+    }
+
+    impl SerializeMessage for SchemaTestData {
+        fn serialize_message(input: Self) -> Result<producer::Message, PulsarError> {
+            let payload =
+                serde_json::to_vec(&input).map_err(|e| PulsarError::Custom(e.to_string()))?;
+            Ok(producer::Message {
+                payload,
+                ..Default::default()
+            })
+        }
+    }
+
+    impl DeserializeMessage for SchemaTestData {
+        type Output = Result<SchemaTestData, serde_json::Error>;
+
+        fn deserialize_message(payload: &Payload) -> Self::Output {
+            serde_json::from_slice(&payload.data)
+        }
+    }
+
+    fn test_json_schema(name: &str) -> Vec<u8> {
+        let json_schema = serde_json::json!({
+          "type": "record",
+          "name": name,
+          "namespace": "com.example",
+          "fields": [
+            { "name": "name", "type": "string" },
+            { "name": "age", "type": "int" }
+          ]
+        });
+        serde_json::to_vec(&json_schema).unwrap()
+    }
+
+    fn init_logger() {
+        let _result = log::set_logger(&MULTI_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+    }
+
+    async fn new_client() -> Pulsar<TokioExecutor> {
+        let addr = "pulsar://127.0.0.1:6650";
+        Pulsar::builder(addr, TokioExecutor).build().await.unwrap()
+    }
+
+    /// Build a producer with a JSON schema (and optional extra options like
+    /// `batch_size`).
+    async fn schema_producer(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        name: &str,
+        schema_name: &str,
+        extra: impl FnOnce(&mut producer::ProducerOptions),
+    ) -> producer::Producer<TokioExecutor> {
+        let mut opts = producer::ProducerOptions {
+            schema: Some(proto::Schema {
+                r#type: proto::schema::Type::Json as i32,
+                schema_data: test_json_schema(schema_name),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        extra(&mut opts);
+        client
+            .producer()
+            .with_topic(topic)
+            .with_name(name)
+            .with_options(opts)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// Build an Exclusive consumer that starts from Earliest.
+    async fn earliest_consumer<T: DeserializeMessage>(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        name: &str,
+        sub: &str,
+    ) -> Consumer<T, TokioExecutor> {
+        client
+            .consumer()
+            .with_consumer_name(name)
+            .with_subscription(sub)
+            .with_subscription_type(SubType::Exclusive)
+            .with_topic(topic)
+            .with_options(ConsumerOptions {
+                initial_position: InitialPosition::Earliest,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap()
+    }
+
+    // ── schema_version tests ────────────────────────────────────────
+
+    #[tokio::test]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    async fn schema_version_set_on_produced_messages() {
+        init_logger();
+        let topic = format!("schema_version_test_{}", rand::random::<u16>());
+        let client = new_client().await;
+
+        let mut producer = schema_producer(
+            &client,
+            &topic,
+            "schema_version_producer",
+            "SchemaVersionTest",
+            |_| {},
+        )
+        .await;
+
+        let mut consumer: Consumer<SchemaTestData, _> = earliest_consumer(
+            &client,
+            &topic,
+            "schema_version_consumer",
+            "schema_version_sub",
+        )
+        .await;
+
+        #[allow(deprecated)]
+        producer
+            .send(SchemaTestData {
+                age: 30,
+                name: "test".to_string(),
+            })
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+
+        // The producer attaches the schema_version from CommandProducerSuccess
+        // when the message does not already have one set.
+        assert!(
+            msg.payload
+                .metadata
+                .schema_version
+                .as_ref()
+                .is_some_and(|sv| !sv.is_empty()),
+            "schema_version should be a non-empty byte sequence, got {:?}",
+            msg.payload.metadata.schema_version
+        );
+
+        consumer.ack(&msg).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    async fn schema_version_set_on_batched_messages() {
+        init_logger();
+        let topic = format!("schema_version_batch_test_{}", rand::random::<u16>());
+        let client = new_client().await;
+
+        let mut producer = schema_producer(
+            &client,
+            &topic,
+            "schema_version_batch_producer",
+            "SchemaVersionBatchTest",
+            |opts| {
+                opts.batch_size = Some(2);
+            },
+        )
+        .await;
+
+        let mut consumer: Consumer<SchemaTestData, _> = earliest_consumer(
+            &client,
+            &topic,
+            "schema_version_batch_consumer",
+            "schema_version_batch_sub",
+        )
+        .await;
+
+        // Send 2 messages to trigger batch flush (batch_size=2).
+        // Use send_non_blocking to queue both before awaiting receipts,
+        // otherwise the deprecated send() method awaits the receipt inline,
+        // which deadlocks because the batch won't flush until both messages
+        // are queued.
+        let receipt1 = producer
+            .send_non_blocking(SchemaTestData {
+                age: 25,
+                name: "batch1".to_string(),
+            })
+            .await
+            .unwrap();
+        let receipt2 = producer
+            .send_non_blocking(SchemaTestData {
+                age: 35,
+                name: "batch2".to_string(),
+            })
+            .await
+            .unwrap();
+        futures::try_join!(receipt1, receipt2).unwrap();
+
+        let mut schema_versions = Vec::new();
+        for _ in 0..2 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+
+            let sv = msg.payload.metadata.schema_version.clone();
+            assert!(
+                sv.is_some(),
+                "schema_version should be set on batched messages produced with a schema"
+            );
+            schema_versions.push(sv.unwrap());
+
+            consumer.ack(&msg).await.unwrap();
+        }
+        // Both messages in the same batch should carry the same schema_version.
+        assert_eq!(
+            schema_versions[0], schema_versions[1],
+            "both messages in the same batch should carry the same schema_version"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    async fn user_provided_schema_version_not_overwritten() {
+        // A custom SerializeMessage impl that explicitly sets schema_version
+        // on the outgoing message. The producer should preserve this value
+        // instead of overwriting it with the broker-assigned version.
+        #[derive(Serialize, Deserialize)]
+        struct DataWithCustomSchemaVersion {
+            value: String,
+        }
+
+        const CUSTOM_SCHEMA_VERSION: &[u8] = &[42, 42, 42, 42];
+
+        impl SerializeMessage for DataWithCustomSchemaVersion {
+            fn serialize_message(input: Self) -> Result<producer::Message, PulsarError> {
+                let payload =
+                    serde_json::to_vec(&input).map_err(|e| PulsarError::Custom(e.to_string()))?;
+                Ok(producer::Message {
+                    payload,
+                    schema_version: Some(CUSTOM_SCHEMA_VERSION.to_vec()),
+                    ..Default::default()
+                })
+            }
+        }
+
+        impl DeserializeMessage for DataWithCustomSchemaVersion {
+            type Output = Result<DataWithCustomSchemaVersion, serde_json::Error>;
+
+            fn deserialize_message(payload: &Payload) -> Self::Output {
+                serde_json::from_slice(&payload.data)
+            }
+        }
+
+        init_logger();
+        let topic = format!("schema_version_override_test_{}", rand::random::<u16>());
+        let client = new_client().await;
+
+        let mut producer = schema_producer(
+            &client,
+            &topic,
+            "schema_version_override_producer",
+            "SchemaVersionOverrideTest",
+            |_| {},
+        )
+        .await;
+
+        let mut consumer: Consumer<DataWithCustomSchemaVersion, _> = earliest_consumer(
+            &client,
+            &topic,
+            "schema_version_override_consumer",
+            "schema_version_override_sub",
+        )
+        .await;
+
+        #[allow(deprecated)]
+        producer
+            .send(DataWithCustomSchemaVersion {
+                value: "override_test".to_string(),
+            })
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+
+        // The user-provided schema_version should be preserved, not replaced
+        // by the broker-assigned version.
+        assert_eq!(
+            msg.payload.metadata.schema_version.as_deref(),
+            Some(CUSTOM_SCHEMA_VERSION),
+            "user-provided schema_version should not be overwritten by the broker-assigned version"
+        );
+
+        consumer.ack(&msg).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    async fn schemaless_producer_has_no_schema_version() {
+        init_logger();
+        let topic = format!("schemaless_sv_test_{}", rand::random::<u16>());
+        let client = new_client().await;
+
+        // Producer created without a schema — the broker returns an empty
+        // schema_version (Some([])), not a meaningful version byte sequence.
+        let mut producer = client
+            .producer()
+            .with_topic(&topic)
+            .with_name("schemaless_sv_producer")
+            .build()
+            .await
+            .unwrap();
+
+        let mut consumer: Consumer<TestData, _> = earliest_consumer(
+            &client,
+            &topic,
+            "schemaless_sv_consumer",
+            "schemaless_sv_sub",
+        )
+        .await;
+
+        #[allow(deprecated)]
+        producer
+            .send(&TestData {
+                topic: "schemaless".to_string(),
+                msg: 1,
+            })
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+
+        // The broker returns schema_version = Some([]) for schemaless topics,
+        // which is distinct from the non-empty version assigned to schema-ed
+        // topics. Verify the version is either absent or empty.
+        let sv = msg
+            .payload
+            .metadata
+            .schema_version
+            .as_deref()
+            .unwrap_or(&[]);
+        assert!(
+            sv.is_empty(),
+            "schemaless producer should not carry a non-empty schema_version, got {sv:?}"
+        );
+
+        consumer.ack(&msg).await.unwrap();
     }
 }

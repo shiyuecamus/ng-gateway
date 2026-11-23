@@ -1,8 +1,10 @@
 use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{RelationDelete, RelationInfo, RelationQuery},
-    entities::prelude::{Relation, RelationActiveModel, RelationColumn},
+    domain::relation::{RelationDelete, RelationQuery},
+    entities::relation::{
+        ActiveModel as RelationActiveModel, Column as RelationColumn, Entity as Relation,
+    },
     enums::{
         common::{EntityType, ToFromType},
         relation::RelationType,
@@ -141,46 +143,6 @@ impl RelationRepository {
             }
         }
         Ok(query.into_values::<_, QueryAs>().all(&db).await?)
-    }
-
-    pub async fn find_one_by_query(query: RelationQuery) -> StorageResult<Option<RelationInfo>> {
-        let db = get_db_connection().await?;
-        Ok(Relation::find()
-            .apply_if(query.from_id, |q, from_id| {
-                q.filter(RelationColumn::FromId.eq(from_id))
-            })
-            .apply_if(query.from_type, |q, from_type| {
-                q.filter(RelationColumn::FromType.eq(from_type))
-            })
-            .apply_if(query.to_id, |q, to_id| {
-                q.filter(RelationColumn::ToId.eq(to_id))
-            })
-            .apply_if(query.to_type, |q, to_type| {
-                q.filter(RelationColumn::ToType.eq(to_type))
-            })
-            .into_partial_model::<RelationInfo>()
-            .one(&db)
-            .await?)
-    }
-
-    pub async fn find_by_query(query: RelationQuery) -> StorageResult<Vec<RelationInfo>> {
-        let db = get_db_connection().await?;
-        Ok(Relation::find()
-            .apply_if(query.from_id, |q, from_id| {
-                q.filter(RelationColumn::FromId.eq(from_id))
-            })
-            .apply_if(query.from_type, |q, from_type| {
-                q.filter(RelationColumn::FromType.eq(from_type))
-            })
-            .apply_if(query.to_id, |q, to_id| {
-                q.filter(RelationColumn::ToId.eq(to_id))
-            })
-            .apply_if(query.to_type, |q, to_type| {
-                q.filter(RelationColumn::ToType.eq(to_type))
-            })
-            .into_partial_model::<RelationInfo>()
-            .all(&db)
-            .await?)
     }
 
     pub async fn count_by_query(query: RelationQuery) -> StorageResult<u64> {

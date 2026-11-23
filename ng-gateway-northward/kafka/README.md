@@ -3,8 +3,10 @@
 `ng-plugin-kafka` 是 ng-gateway 的 **Kafka 北向插件**（动态库 `cdylib`），实现方式对齐 `ng-plugin-pulsar`：
 
 - **热路径**：`process_data()` 只做编码与入队（无网络 I/O）
-- **publisher task**：统一负责 Kafka produce + delivery receipt（有界 inflight）
+- 原生生产者线程负责发送、轮询与投递回调，并持有尚未回收的消息额度。
 - **supervisor**：负责连接状态机、重连与（可选）downlink consumer 生命周期
+
+生产者会在开始关闭原生客户端前报告操作失败。生产者和消费者的 `finished()` 负责观察操作失败或线程退出。`shutdown()` 等待原生线程 join，再读取独立的关闭结果。关闭未确认时，supervisor 保留 `ShutdownIncomplete`，阻止替换当前连接。
 
 ### 构建
 

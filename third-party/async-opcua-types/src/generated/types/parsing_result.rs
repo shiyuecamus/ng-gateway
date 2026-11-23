@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.10.3/#5.10.3.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParsingResult {
-    pub status_code: opcua::types::status_code::StatusCode,
-    pub data_status_codes: Option<Vec<opcua::types::status_code::StatusCode>>,
-    pub data_diagnostic_infos: Option<Vec<opcua::types::diagnostic_info::DiagnosticInfo>>,
+    pub status_code: crate::status_code::StatusCode,
+    pub data_status_codes: Option<Vec<crate::status_code::StatusCode>>,
+    pub data_diagnostic_infos: Option<Vec<crate::diagnostic_info::DiagnosticInfo>>,
 }
-impl opcua::types::MessageInfo for ParsingResult {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ParsingResult_Encoding_DefaultBinary
+impl crate::MessageInfo for ParsingResult {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ParsingResultEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ParsingResult_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ParsingResultEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ParsingResult_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ParsingResultEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ParsingResult
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ParsingResult
     }
 }

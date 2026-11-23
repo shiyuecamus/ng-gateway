@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionlessInvokeRequestType {
-    pub uris_version: opcua::types::VersionTime,
-    pub namespace_uris: Option<Vec<opcua::types::string::UAString>>,
-    pub server_uris: Option<Vec<opcua::types::string::UAString>>,
-    pub locale_ids: Option<Vec<opcua::types::LocaleId>>,
+    pub uris_version: crate::VersionTime,
+    pub namespace_uris: Option<Vec<crate::string::UAString>>,
+    pub server_uris: Option<Vec<crate::string::UAString>>,
+    pub locale_ids: Option<Vec<crate::LocaleId>>,
     pub service_id: u32,
 }
-impl opcua::types::MessageInfo for SessionlessInvokeRequestType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionlessInvokeRequestType_Encoding_DefaultBinary
+impl crate::MessageInfo for SessionlessInvokeRequestType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionlessInvokeRequestTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionlessInvokeRequestType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionlessInvokeRequestTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionlessInvokeRequestType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionlessInvokeRequestTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::SessionlessInvokeRequestType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::SessionlessInvokeRequestType
     }
 }

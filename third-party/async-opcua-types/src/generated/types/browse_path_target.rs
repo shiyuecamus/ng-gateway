@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.9.4/#5.9.4.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrowsePathTarget {
-    pub target_id: opcua::types::expanded_node_id::ExpandedNodeId,
-    pub remaining_path_index: opcua::types::Index,
+    pub target_id: crate::expanded_node_id::ExpandedNodeId,
+    pub remaining_path_index: crate::Index,
 }
-impl opcua::types::MessageInfo for BrowsePathTarget {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrowsePathTarget_Encoding_DefaultBinary
+impl crate::MessageInfo for BrowsePathTarget {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrowsePathTargetEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrowsePathTarget_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrowsePathTargetEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrowsePathTarget_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrowsePathTargetEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::BrowsePathTarget
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::BrowsePathTarget
     }
 }

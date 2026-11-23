@@ -5,35 +5,33 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.7.2/#5.7.2.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CreateSessionRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
+    pub request_header: crate::request_header::RequestHeader,
     pub client_description: super::application_description::ApplicationDescription,
-    pub server_uri: opcua::types::string::UAString,
-    pub endpoint_url: opcua::types::string::UAString,
-    pub session_name: opcua::types::string::UAString,
-    pub client_nonce: opcua::types::byte_string::ByteString,
-    pub client_certificate: opcua::types::ApplicationInstanceCertificate,
-    pub requested_session_timeout: opcua::types::data_types::Duration,
+    pub server_uri: crate::string::UAString,
+    pub endpoint_url: crate::string::UAString,
+    pub session_name: crate::string::UAString,
+    pub client_nonce: crate::byte_string::ByteString,
+    pub client_certificate: crate::ApplicationInstanceCertificate,
+    pub requested_session_timeout: crate::data_types::Duration,
     pub max_response_message_size: u32,
 }
-impl opcua::types::MessageInfo for CreateSessionRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CreateSessionRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for CreateSessionRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CreateSessionRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CreateSessionRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CreateSessionRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CreateSessionRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CreateSessionRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::CreateSessionRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::CreateSessionRequest
     }
 }

@@ -6,6 +6,7 @@
 # starts the AP hotspot so that a field technician can reach the Web UI
 # via the AP to configure the device.
 #
+# Interface cleanup belongs to ng-gateway-ap-setup.service, including boot starts.
 # The script exits immediately if the device is not in exclusive mode or if a
 # WiFi connection is already established.
 #
@@ -21,7 +22,6 @@ Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=/etc/ng-gateway/ap-env
 ExecStart=/opt/ng-gateway/scripts/ap-auto-provision.sh
-ExecStop=/opt/ng-gateway/scripts/ap-teardown.sh
 
 [Install]
 WantedBy=multi-user.target

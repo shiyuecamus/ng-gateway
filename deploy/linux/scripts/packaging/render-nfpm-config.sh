@@ -35,9 +35,41 @@ replace() {
 replace "PKG_VERSION" "${PKG_VERSION:-}"
 replace "ROOTFS_DIR" "${ROOTFS_DIR:-}"
 replace "SYSTEMD_UNIT" "${SYSTEMD_UNIT:-}"
-replace "POSTINSTALL" "${POSTINSTALL:-}"
-replace "PREREMOVE" "${PREREMOVE:-}"
-replace "POSTREMOVE" "${POSTREMOVE:-}"
+
+postinstall="${POSTINSTALL:?missing POSTINSTALL}"
+preremove="${PREREMOVE:?missing PREREMOVE}"
+postremove="${POSTREMOVE:?missing POSTREMOVE}"
+
+write_rpm_scriptlet() {
+  local original="$1"
+  local output="$2"
+  shift 2
+  {
+    # nFPM assigns /bin/sh as the RPM interpreter regardless of the source shebang.
+    cat <<'RPM_SH'
+#!/bin/sh
+[ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
+RPM_SH
+    printf '%s\n' "$@"
+    tail -n +2 "$original"
+  } > "$output"
+}
+
+if grep -Fq "{{RPM_PREINSTALL}}" "${out}"; then
+  rpm_preinstall="${out}.rpm-preinstall.sh"
+  write_rpm_scriptlet "$preremove" "$rpm_preinstall" 'set -- --stop-gateway'
+  write_rpm_scriptlet "$postinstall" "${out}.rpm-posttrans.sh"
+  write_rpm_scriptlet "$preremove" "${out}.rpm-preremove.sh"
+  write_rpm_scriptlet "$postremove" "${out}.rpm-postremove.sh"
+  replace "RPM_PREINSTALL" "$rpm_preinstall"
+  postinstall="${out}.rpm-posttrans.sh"
+  preremove="${out}.rpm-preremove.sh"
+  postremove="${out}.rpm-postremove.sh"
+fi
+
+replace "POSTINSTALL" "$postinstall"
+replace "PREREMOVE" "$preremove"
+replace "POSTREMOVE" "$postremove"
 
 if grep -q "{{DEB_ARCH}}" "${out}"; then
   replace "DEB_ARCH" "${DEB_ARCH:-}"

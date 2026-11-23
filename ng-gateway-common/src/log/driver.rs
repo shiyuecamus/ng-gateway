@@ -11,7 +11,6 @@
 use crate::log::control;
 use dashmap::DashMap;
 use ng_gateway_sdk::log::{fields as log_fields, LogSink};
-use once_cell::sync::OnceCell;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
@@ -20,7 +19,7 @@ use std::{
     slice,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 use tokio::sync::Notify;
@@ -63,7 +62,7 @@ struct HostBridge {
     started: AtomicBool,
 }
 
-static HOST_BRIDGE: OnceCell<Arc<HostBridge>> = OnceCell::new();
+static HOST_BRIDGE: OnceLock<Arc<HostBridge>> = OnceLock::new();
 
 /// Resolve current driver ingest queue capacity from runtime settings.
 ///

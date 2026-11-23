@@ -1,5 +1,11 @@
 //! Role management API endpoints
+pub(super) mod receiver;
 
+use crate::ingress::RequestArrival;
+use ng_gateway_models::web::input::RequestInput;
+
+use crate::extractors::{ValidatedJson, ValidatedPath, ValidatedQuery};
+use crate::ingress::{ApiJsonLimits, RequestJson};
 use crate::{
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
@@ -9,14 +15,14 @@ use actix_web::{
     http::Method,
     web::{self},
 };
-use actix_web_validator::{Json, Path, Query};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     authentication::{IdentityMutation, RolePermission},
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{
-        ChangeRoleStatus, NewRole, PageResult, PathId, RoleInfo, RolePageParams, UpdateRole,
+    domain::{
+        common::{PageResult, PathId},
+        role::{ChangeRoleStatus, NewRole, RoleInfo, RolePageParams, UpdateRole},
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
@@ -43,14 +49,18 @@ pub(super) const ROUTER_PREFIX: &str = "/role";
 /// - PUT `/update`: Update role information
 /// - DELETE `/delete/{id}`: Delete role
 /// - POST `/change-status`: Change role status
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
     cfg.route("", web::post().to(create))
         .route("", web::put().to(update))
         .route("/list", web::get().to(list))
         .route("/page", web::get().to(page))
         .route("/detail/{id}", web::get().to(get_by_id))
         .route("/change-status", web::put().to(change_status))
-        .route("/{id}/permissions", web::put().to(set_permissions))
+        .service(
+            web::resource("/{id}/permissions")
+                .app_data(limits.permissions)
+                .route(web::put().to(set_permissions)),
+        )
         .route("/{id}", web::delete().to(delete));
 }
 
@@ -139,8 +149,15 @@ pub(crate) async fn init_rbac_rules(
 /// # Returns
 /// - `WebResult<WebResponse<Vec<RoleInfo>>>`: List of all roles on success
 ///   or appropriate error response
-async fn list() -> WebResult<WebResponse<Vec<RoleInfo>>> {
-    Ok(WebResponse::ok(RoleRepository::find_all().await?))
+async fn list(
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<RoleInfo>>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match RoleRepository::list(input.storage_credit()).await {
+        Ok(value) => value,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_list(snapshot, input))
 }
 
 /// Retrieve paginated list of roles
@@ -164,10 +181,21 @@ async fn list() -> WebResult<WebResponse<Vec<RoleInfo>>> {
 /// # Returns
 /// - `WebResult<WebResponse<PageResult<RoleInfo>>>`: Paginated role list on success
 ///   or appropriate error response
-async fn page(params: Query<RolePageParams>) -> WebResult<WebResponse<PageResult<RoleInfo>>> {
-    Ok(WebResponse::ok(
-        RoleRepository::page(params.into_inner()).await?,
-    ))
+async fn page(
+    params: ValidatedQuery<RolePageParams>,
+) -> RequestInput<WebResult<WebResponse<PageResult<RoleInfo>>>> {
+    let input = params.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|params| async { RoleRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    match result.transpose() {
+        Ok(snapshot) => {
+            let parts = snapshot.into_parts();
+            receiver::receive_page(parts.value, parts.retention.wrap(()))
+        }
+        Err(error) => error.map(|error| Err(receiver::failure(error))),
+    }
 }
 
 /// Retrieve role details by ID
@@ -184,12 +212,19 @@ async fn page(params: Query<RolePageParams>) -> WebResult<WebResponse<PageResult
 ///
 /// # Errors
 /// - Not Found (404): When role is not found
-async fn get_by_id(params: Path<PathId>) -> WebResult<WebResponse<RoleInfo>> {
-    Ok(WebResponse::ok(
-        RoleRepository::find_role_info(params.id)
-            .await?
-            .ok_or(WebError::NotFound(EntityType::Role.to_string()))?,
-    ))
+async fn get_by_id(
+    params: ValidatedPath<PathId>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<RoleInfo>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match RoleRepository::detail(params.id, input.storage_credit()).await {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return Ok(input.map(|()| Err(WebError::NotFound(EntityType::Role.to_string()))))
+        }
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_detail(snapshot, input))
 }
 
 /// Create a new role
@@ -207,24 +242,34 @@ async fn get_by_id(params: Path<PathId>) -> WebResult<WebResponse<RoleInfo>> {
 /// # Errors
 /// - Bad Request (400): When role data is invalid
 async fn create(
-    role: Json<NewRole>,
+    role: ValidatedJson<NewRole>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
-    let role = role.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = role.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&role.clone().into_active_model(), Operation::Create)
-        .await?;
+        .validate_input(&input, Operation::Create, |value| {
+            Ok(value.into_active_model())
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::CreateRole(role),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input.map(IdentityMutation::CreateRole))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Update role information
@@ -243,24 +288,34 @@ async fn create(
 /// - Bad Request (400): When role data is invalid
 /// - Not Found (404): When role is not found
 async fn update(
-    role: Json<UpdateRole>,
+    role: ValidatedJson<UpdateRole>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
-    let role = role.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = role.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&role.clone().into_active_model(), Operation::Write)
-        .await?;
+        .validate_input(&input, Operation::Write, |value| {
+            Ok(value.into_active_model())
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::UpdateRole(role),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input.map(IdentityMutation::UpdateRole))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Delete role
@@ -278,19 +333,23 @@ async fn update(
 /// # Errors
 /// - Not Found (404): When role is not found
 async fn delete(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
-    state
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let principal = ctx.principal.ok_or(WebError::Unauthorized)?;
+    let input = arrival.fixed(params.id)?.map(IdentityMutation::DeleteRole);
+    Ok(state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::DeleteRole(params.id),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input)
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        }))
 }
 
 /// Change role status
@@ -308,38 +367,53 @@ async fn delete(
 /// # Errors
 /// - Not Found (404): When role is not found
 async fn change_status(
-    req: Json<ChangeRoleStatus>,
+    req: ValidatedJson<ChangeRoleStatus>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = req.into_inner();
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
-        .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::SetRoleStatus(req.into_inner()),
-        )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .mutate(&principal, input.map(IdentityMutation::SetRoleStatus))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Replace declared permissions; all affected live consumers re-evaluate the committed revision.
 async fn set_permissions(
-    params: Path<PathId>,
-    permissions: web::Json<Vec<RolePermission>>,
+    params: ValidatedPath<PathId>,
+    permissions: RequestJson<Vec<RolePermission>>,
     state: web::Data<Arc<AppState>>,
     ctx: RequestContext,
-) -> WebResult<WebResponse<bool>> {
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = permissions.into_inner();
+    let principal = match ctx.principal {
+        Some(principal) => principal,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
     state
         .gateway
         .authentication()
         .mutate(
-            &ctx.principal.ok_or(WebError::Unauthorized)?,
-            IdentityMutation::SetRolePermissions {
+            &principal,
+            input.map(|values| IdentityMutation::SetRolePermissions {
                 role_id: params.id,
-                permissions: permissions.into_inner(),
-            },
+                permissions: values,
+            }),
         )
-        .await?;
-    Ok(WebResponse::ok(true))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }

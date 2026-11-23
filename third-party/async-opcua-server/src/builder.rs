@@ -4,6 +4,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{constants, node_manager::TypeTreeForUser};
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_core::config::Config;
 use opcua_crypto::SecurityPolicy;
 use opcua_types::{BuildInfo, MessageSecurityMode, TypeLoader, TypeLoaderCollection};
@@ -18,6 +19,8 @@ use super::{
 /// and type collections.
 pub struct ServerBuilder {
     pub(crate) config: ServerConfig,
+    pub(crate) allocation_budget: ByteBudget,
+    pub(crate) expected_certificate_sha256: Option<[u8; 32]>,
     pub(crate) node_managers: Vec<Box<dyn NodeManagerBuilder>>,
     pub(crate) authenticator: Option<Arc<dyn AuthManager>>,
     pub(crate) type_tree_getter: Option<Arc<dyn TypeTreeForUser>>,
@@ -26,10 +29,15 @@ pub struct ServerBuilder {
     pub(crate) build_info: BuildInfo,
 }
 
-impl Default for ServerBuilder {
-    fn default() -> Self {
+impl ServerBuilder {
+    /// Create a builder in the host's original domain before creating builder state.
+    /// Generated address spaces add the core and diagnostic node managers.
+    /// Callers admit the root explicitly; no Default or replacement-domain setter exists.
+    pub fn new(allocation_budget: ByteBudget) -> Self {
         let builder = Self {
             config: Default::default(),
+            allocation_budget,
+            expected_certificate_sha256: None,
             node_managers: Default::default(),
             authenticator: None,
             token: CancellationToken::new(),
@@ -50,28 +58,20 @@ impl Default for ServerBuilder {
         #[cfg(not(feature = "generated-address-space"))]
         builder
     }
-}
-
-impl ServerBuilder {
-    /// Create a new server builder.
-    ///
-    /// If the generated address space is enabled, this will add the core and
-    /// diagnostic node managers.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Create a server builder from a config object.
-    pub fn from_config(config: ServerConfig) -> Self {
+    pub fn from_config(config: ServerConfig, allocation_budget: ByteBudget) -> Self {
         Self {
             config,
-            ..Default::default()
+            ..Self::new(allocation_budget)
         }
     }
 
     /// Creates a simple endpoint that accepts anonymous connections.
-    pub fn new_anonymous(application_name: impl Into<String>) -> Self {
-        Self::new()
+    pub fn new_anonymous(
+        application_name: impl Into<String>,
+        allocation_budget: ByteBudget,
+    ) -> Self {
+        Self::new(allocation_budget)
             .application_name(application_name)
             .add_endpoint(
                 "none",
@@ -82,7 +82,7 @@ impl ServerBuilder {
 
     /// Creates and yields a builder which is configured with the sample server configuration.
     /// Use this for testing and similar reasons. Do not rely upon this in production code because it could change.
-    pub fn new_sample() -> Self {
+    pub fn new_sample(allocation_budget: ByteBudget) -> Self {
         warn!("Sample configuration is for testing purposes only. Use a proper configuration in your production environment");
 
         let user_token_ids = vec![
@@ -91,7 +91,7 @@ impl ServerBuilder {
             "sample_x509_user",
         ];
         let endpoint_path = "/";
-        Self::new()
+        Self::new(allocation_budget)
             .application_name("OPC UA Sample Server")
             .application_uri("urn:OPC UA Sample Server")
             .product_uri("urn:OPC UA Sample Server Testkit")
@@ -327,6 +327,13 @@ impl ServerBuilder {
     /// Path to a custom private key, used instead of the default private key.
     pub fn private_key_path(mut self, private_key_path: impl Into<PathBuf>) -> Self {
         self.config.private_key_path = Some(private_key_path.into());
+        self
+    }
+
+    /// Require the loaded application certificate to match its producer's captured identity.
+    /// This check runs before node managers or other server runtime owners are constructed.
+    pub fn expected_certificate_sha256(mut self, fingerprint: [u8; 32]) -> Self {
+        self.expected_certificate_sha256 = Some(fingerprint);
         self
     }
 

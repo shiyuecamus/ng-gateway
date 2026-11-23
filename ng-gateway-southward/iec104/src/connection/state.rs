@@ -3,6 +3,7 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionLifecycle {
@@ -57,6 +58,35 @@ pub struct ConnectionConfig {
     pub merge_low_priority: bool,
     // low-priority flush age threshold; if Some and exceeded, force send once when window allows
     pub low_prio_flush_max_age_ms: u64,
+}
+
+impl ConnectionConfig {
+    /// Both count and byte reservations use u32 acquisition counts and a Tokio semaphore.
+    pub(crate) const MAX_CONTROL_CAPACITY: usize = if Semaphore::MAX_PERMITS < u32::MAX as usize {
+        Semaphore::MAX_PERMITS
+    } else {
+        u32::MAX as usize
+    };
+}
+
+impl From<&crate::types::Iec104ChannelConfig> for ConnectionConfig {
+    /// Convert immutable channel settings once without creating another deadline or owner.
+    fn from(config: &crate::types::Iec104ChannelConfig) -> Self {
+        Self {
+            t0_ms: u64::from(config.t0_ms),
+            t1_ms: u64::from(config.t1_ms),
+            t2_ms: u64::from(config.t2_ms),
+            t3_ms: u64::from(config.t3_ms),
+            k_window: config.k_window,
+            w_threshold: config.w_threshold,
+            send_queue_capacity: config.send_queue_capacity,
+            tcp_nodelay: config.tcp_nodelay,
+            max_pending_asdu_bytes: config.max_pending_asdu_bytes,
+            discard_low_priority_when_window_full: config.discard_low_priority_when_window_full,
+            merge_low_priority: config.merge_low_priority,
+            low_prio_flush_max_age_ms: config.low_prio_flush_max_age_ms,
+        }
+    }
 }
 
 impl Default for ConnectionConfig {

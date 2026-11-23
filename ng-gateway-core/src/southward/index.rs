@@ -5,6 +5,7 @@ use super::{
     ChannelInstance, DeviceDriverSnapshot, DeviceInstance,
 };
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     northward::model::PointMeta,
     southward::{Driver, DriverFactory, RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint},
@@ -18,11 +19,31 @@ pub type RuntimePointSlice = Arc<[Arc<dyn RuntimePoint>]>;
 /// Shared runtime action slice stored in the index.
 pub type RuntimeActionSlice = Arc<[Arc<dyn RuntimeAction>]>;
 
-/// device_id -> points
-pub type DevicePointsIndex = Arc<DashMap<i32, RuntimePointSlice>>;
-
 /// device_id -> actions
 pub type DeviceActionsIndex = Arc<DashMap<i32, RuntimeActionSlice>>;
+
+/// All points and the allocation-free collection view for one topology revision.
+struct DevicePointSnapshot {
+    all: RuntimePointSlice,
+    readable: RuntimePointSlice,
+}
+
+impl DevicePointSnapshot {
+    fn new(points: Vec<Arc<dyn RuntimePoint>>) -> Self {
+        let all: RuntimePointSlice = Arc::from(points.into_boxed_slice());
+        let count = all.iter().filter(|point| point.readable()).count();
+        let readable = if count == all.len() {
+            Arc::clone(&all)
+        } else if count == 0 {
+            empty_runtime_points()
+        } else {
+            let mut points = Vec::with_capacity(count);
+            points.extend(all.iter().filter(|point| point.readable()).cloned());
+            Arc::from(points.into_boxed_slice())
+        };
+        Self { all, readable }
+    }
+}
 
 /// Unified point entry stored in the runtime index.
 ///
@@ -49,8 +70,8 @@ pub struct RuntimeIndex {
     pub device_name_index: Arc<DashMap<Arc<str>, i32>>,
     // channel_id -> set of device_id
     pub channel_devices: Arc<DashMap<i32, Arc<[i32]>>>,
-    // device_id -> points (stored as Arc slice to avoid per-read Vec allocations)
-    pub device_points: DevicePointsIndex,
+    // Publish both views through the same entry so collection never sees a stale subset.
+    device_points: Arc<DashMap<i32, DevicePointSnapshot>>,
     /// point_id -> point entry (point + meta) for control-plane and northward lookups.
     pub point_entries_by_id: Arc<DashMap<i32, Arc<PointEntry>>>,
     // device_id -> actions (stored as Arc slice to avoid per-read Vec allocations)
@@ -162,20 +183,29 @@ impl RuntimeIndex {
     pub fn device_points_slice(&self, device_id: i32) -> Option<RuntimePointSlice> {
         self.device_points
             .get(&device_id)
-            .map(|e| Arc::clone(e.value()))
+            .map(|entry| Arc::clone(&entry.all))
     }
 
     /// Replace a device's points with a new slice (atomic write).
     #[inline]
     pub fn set_device_points(&self, device_id: i32, points: Vec<Arc<dyn RuntimePoint>>) {
-        match self.device_points.entry(device_id) {
-            DashEntry::Occupied(mut occ) => {
-                *occ.get_mut() = Arc::from(points.into_boxed_slice());
-            }
-            DashEntry::Vacant(vac) => {
-                vac.insert(Arc::from(points.into_boxed_slice()));
-            }
-        }
+        self.device_points
+            .insert(device_id, DevicePointSnapshot::new(points));
+    }
+
+    /// Remove both point views together and return all points for topology retirement.
+    pub(super) fn remove_device_points(&self, device_id: i32) -> Option<RuntimePointSlice> {
+        self.device_points
+            .remove(&device_id)
+            .map(|(_, points)| points.all)
+    }
+
+    /// Snapshot the precomputed readable points for a collection tick.
+    pub(crate) fn readable_device_points(&self, device_id: i32) -> RuntimePointSlice {
+        self.device_points
+            .get(&device_id)
+            .map(|entry| Arc::clone(&entry.readable))
+            .unwrap_or_else(empty_runtime_points)
     }
 
     /// Atomically mutate device points under the DashMap entry guard.
@@ -190,16 +220,16 @@ impl RuntimeIndex {
     ) -> R {
         match self.device_points.entry(device_id) {
             DashEntry::Occupied(mut occ) => {
-                let mut v: Vec<Arc<dyn RuntimePoint>> = occ.get().iter().cloned().collect();
-                let r = f(&mut v);
-                *occ.get_mut() = Arc::from(v.into_boxed_slice());
-                r
+                let mut points = occ.get().all.to_vec();
+                let result = f(&mut points);
+                *occ.get_mut() = DevicePointSnapshot::new(points);
+                result
             }
             DashEntry::Vacant(vac) => {
-                let mut v: Vec<Arc<dyn RuntimePoint>> = Vec::new();
-                let r = f(&mut v);
-                vac.insert(Arc::from(v.into_boxed_slice()));
-                r
+                let mut points = Vec::new();
+                let result = f(&mut points);
+                vac.insert(DevicePointSnapshot::new(points));
+                result
             }
         }
     }
@@ -268,11 +298,7 @@ impl RuntimeIndex {
     /// Get readable points for a device (best-effort snapshot).
     #[inline]
     pub fn get_readable_data_points(&self, device_id: i32) -> Vec<Arc<dyn RuntimePoint>> {
-        self.get_device_points(device_id)
-            .iter()
-            .filter(|&p| p.readable())
-            .cloned()
-            .collect()
+        self.readable_device_points(device_id).to_vec()
     }
 
     /// Get writable points for a device (best-effort snapshot).
@@ -360,10 +386,11 @@ impl RuntimeIndex {
 
     /// Snapshot the driver for a channel.
     #[inline]
-    pub fn snapshot_channel_driver(&self, channel_id: i32) -> Option<Arc<dyn Driver>> {
-        self.channels
-            .get(&channel_id)
-            .map(|c| Arc::clone(&c.driver))
+    pub fn snapshot_channel_driver(
+        &self,
+        channel_id: i32,
+    ) -> Option<ng_gateway_runtime::allocation::Shared<dyn Driver>> {
+        self.channels.get(&channel_id).map(|c| c.driver.clone())
     }
 
     /// Snapshot device runtime, its driver and channel id by device id.
@@ -382,10 +409,10 @@ impl RuntimeIndex {
     pub fn snapshot_driver_factory_for_channel(
         &self,
         channel_id: i32,
-    ) -> Option<Arc<dyn DriverFactory>> {
+    ) -> Option<Shared<dyn DriverFactory>> {
         self.channels
             .get(&channel_id)
-            .map(|c| Arc::clone(&c.driver_factory))
+            .map(|c| c.driver_factory.clone())
     }
 
     /// Snapshot driver factory for a device, returning also its channel id.
@@ -393,7 +420,7 @@ impl RuntimeIndex {
     pub fn snapshot_driver_factory_for_device(
         &self,
         device_id: i32,
-    ) -> Option<(Arc<dyn DriverFactory>, i32)> {
+    ) -> Option<(Shared<dyn DriverFactory>, i32)> {
         let dev = self.devices.get(&device_id)?;
         let channel_id = dev.config.channel_id();
         drop(dev);

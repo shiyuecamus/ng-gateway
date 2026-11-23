@@ -1,6 +1,15 @@
 //! Authoritative, generation-fenced admission of southward point state.
 
+pub(crate) mod capacity;
 pub(crate) mod collection;
+mod collection_fences;
+mod preparation;
+
+use self::{
+    capacity::{BatchReservation, ChannelRetainedBudget},
+    collection_fences::CollectionFences,
+    preparation::{BatchInput, PreparedBatches},
+};
 
 use super::{
     bus::SouthwardDataBus,
@@ -8,27 +17,22 @@ use super::{
     snapshot_cache::{SampleRejection, SnapshotScope},
     DeviceDataSnapshot, PointSnapshotEntry, SouthwardRuntime,
 };
-use bytes::Bytes;
 use chrono::Utc;
-use ng_gateway_common::metrics::southward::SouthwardChannelMetricHandles;
-use ng_gateway_sdk::ingress::SourceTimeUpdate;
-use ng_gateway_sdk::sample::time::SourceTimeStatus;
+use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
+use ng_gateway_models::domain::resource_quota::southward_retained_state::ChannelRetainedStateQuotaSnapshot;
 use ng_gateway_sdk::{
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
-    northward::{
-        model::{AttributeData, PointMeta, TelemetryData},
-        NorthwardData,
-    },
+    northward::{model::PointMeta, NorthwardData},
     sample::{Freshness, PointSample, RawQuality, SampleUpdateKind},
     southward::types::{DataPointType, DeviceState},
-    supervision::state::{ConnectionState, Phase},
+    supervision::state::{ConnectionState, FailureKind, FailurePhase, FailureReport, Phase},
     value::NGValue,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::HashMap,
     fmt,
     mem::size_of,
     sync::{
@@ -45,13 +49,13 @@ pub(crate) struct SampleAllocation {
     bytes: usize,
     channel_id: i32,
     global: Arc<AtomicUsize>,
-    channel: Arc<AtomicUsize>,
+    channel: Arc<ChannelRetainedBudget>,
 }
 
 impl SampleAllocation {
-    fn transfer_to(&mut self, channel: &Arc<AtomicUsize>) {
+    fn transfer_to(&mut self, channel: &Arc<ChannelRetainedBudget>) {
         if !Arc::ptr_eq(&self.channel, channel) {
-            self.channel.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.channel.used.fetch_sub(self.bytes, Ordering::AcqRel);
         }
         self.bytes = 0;
     }
@@ -61,89 +65,9 @@ impl Drop for SampleAllocation {
     fn drop(&mut self) {
         if self.bytes != 0 {
             self.global.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.channel.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.channel.used.fetch_sub(self.bytes, Ordering::AcqRel);
         }
     }
-}
-
-struct BatchReservation {
-    global: Arc<AtomicUsize>,
-    channel: Arc<AtomicUsize>,
-    global_increase: usize,
-    global_decrease: usize,
-    channel_increase: usize,
-    channel_decrease: usize,
-}
-
-impl BatchReservation {
-    fn new(
-        global: Arc<AtomicUsize>,
-        channel: Arc<AtomicUsize>,
-        old_global: usize,
-        old_channel: usize,
-        new: usize,
-        global_limit: usize,
-        channel_limit: usize,
-    ) -> Result<Self, IngressError> {
-        let global_increase = new.saturating_sub(old_global);
-        let channel_increase = new.saturating_sub(old_channel);
-        reserve_bytes(&global, global_increase, global_limit, "gateway")?;
-        if let Err(error) = reserve_bytes(&channel, channel_increase, channel_limit, "channel") {
-            global.fetch_sub(global_increase, Ordering::AcqRel);
-            return Err(error);
-        }
-        Ok(Self {
-            global,
-            channel,
-            global_increase,
-            global_decrease: old_global.saturating_sub(new),
-            channel_increase,
-            channel_decrease: old_channel.saturating_sub(new),
-        })
-    }
-
-    fn commit(mut self) {
-        if self.global_decrease != 0 {
-            self.global
-                .fetch_sub(self.global_decrease, Ordering::AcqRel);
-        }
-        if self.channel_decrease != 0 {
-            self.channel
-                .fetch_sub(self.channel_decrease, Ordering::AcqRel);
-        }
-        self.global_increase = 0;
-        self.channel_increase = 0;
-    }
-}
-
-impl Drop for BatchReservation {
-    fn drop(&mut self) {
-        if self.global_increase != 0 {
-            self.global
-                .fetch_sub(self.global_increase, Ordering::AcqRel);
-        }
-        if self.channel_increase != 0 {
-            self.channel
-                .fetch_sub(self.channel_increase, Ordering::AcqRel);
-        }
-    }
-}
-
-fn reserve_bytes(
-    counter: &AtomicUsize,
-    bytes: usize,
-    limit: usize,
-    scope: &'static str,
-) -> Result<(), IngressError> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            current.checked_add(bytes).filter(|next| *next <= limit)
-        })
-        .map(|_| ())
-        .map_err(|_| IngressError::BudgetExceeded { scope, limit })
 }
 
 #[derive(Debug)]
@@ -154,7 +78,7 @@ struct SessionFence {
     shutdown_confirmed: bool,
     phase: Phase,
     next_collection: u64,
-    collections: HashMap<i32, u64>,
+    collections: CollectionFences,
 }
 
 struct PreparedBatch {
@@ -176,7 +100,7 @@ pub(crate) struct ChannelSampleIngress {
     config_epoch: u64,
     session: Mutex<SessionFence>,
     pub(crate) snapshot_group_gate: parking_lot::RwLock<()>,
-    retained_bytes: Arc<AtomicUsize>,
+    retained_budget: Arc<ChannelRetainedBudget>,
     #[cfg(test)]
     pub(crate) commit_pause: Mutex<Option<Arc<CommitPause>>>,
 }
@@ -212,11 +136,11 @@ impl ChannelSampleIngress {
         // A configuration replacement retains the channel's current samples.
         // Reuse their accounting domain even if the old ChannelInstance has
         // already been removed during restart.
-        let retained_bytes = runtime
+        let retained_budget = runtime
             .index
             .channels
             .get(&channel_id)
-            .map(|channel| Arc::clone(&channel.ingress.retained_bytes))
+            .map(|channel| Arc::clone(&channel.ingress.retained_budget))
             .or_else(|| {
                 runtime.device_snapshots.iter().find_map(|snapshot| {
                     [
@@ -232,7 +156,7 @@ impl ChannelSampleIngress {
                     .map(|allocation| Arc::clone(&allocation.channel))
                 })
             })
-            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+            .unwrap_or_else(|| Arc::new(ChannelRetainedBudget::new()));
         Ok(Arc::new(Self {
             runtime: Arc::downgrade(runtime),
             bus,
@@ -246,13 +170,33 @@ impl ChannelSampleIngress {
                 shutdown_confirmed: false,
                 phase: Phase::Disconnected,
                 next_collection: 0,
-                collections: HashMap::new(),
+                collections: CollectionFences::new(&runtime.pending_ingress_budget)?,
             }),
             snapshot_group_gate: parking_lot::RwLock::new(()),
-            retained_bytes,
+            retained_budget,
             #[cfg(test)]
             commit_pause: Mutex::new(None),
         }))
+    }
+
+    /// Read the active topology without waiting behind report publication or policy changes.
+    pub(crate) fn retained_quota_snapshot(
+        &self,
+        runtime: &SouthwardRuntime,
+        configuration_revision: u64,
+        gateway_accepting: bool,
+    ) -> Option<ChannelRetainedStateQuotaSnapshot> {
+        let session = self.session.try_lock().ok()?;
+        if session.revoked {
+            return None;
+        }
+        runtime.retained_state_quota.channel_snapshot(
+            self.channel_id,
+            &self.retained_budget,
+            configuration_revision,
+            self.config_epoch,
+            session.active && gateway_accepting,
+        )
     }
 
     fn runtime(&self) -> Result<Arc<SouthwardRuntime>, IngressError> {
@@ -271,7 +215,11 @@ impl ChannelSampleIngress {
 
     /// Update the session fence and authoritative lifecycle as one serialized
     /// transition. Connected does not invalidate the token captured by init.
-    pub(crate) fn on_state(&self, state: &ConnectionState) -> Result<(), IngressError> {
+    pub(crate) fn on_state(
+        &self,
+        state: &ConnectionState,
+        metrics: &NGMetricsHub,
+    ) -> Result<(), IngressError> {
         let runtime = self.runtime()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         if session.revoked {
@@ -316,23 +264,30 @@ impl ChannelSampleIngress {
                 self.mark_freshness(&runtime, freshness)?;
             }
         }
+        let mut activated = 0;
+        let mut deactivated = 0;
         for device_id in runtime.index.channel_device_ids(self.channel_id) {
             if let Some(mut device) = runtime.index.devices.get_mut(&device_id) {
-                device.state = if phase == Phase::Connected
-                    && device.status == ng_gateway_sdk::southward::types::Status::Enabled
-                {
+                let was_active = device.state == DeviceState::Active;
+                let active = phase == Phase::Connected
+                    && device.status == ng_gateway_sdk::southward::types::Status::Enabled;
+                device.state = if active {
                     DeviceState::Active
                 } else {
                     DeviceState::Inactive
                 };
+                activated += u64::from(active && !was_active);
+                deactivated += u64::from(was_active && !active);
             }
         }
+        // Publish before releasing this generation fence so revoke cannot overtake the delta.
+        metrics.record_southward_device_activity(activated, deactivated);
         Ok(())
     }
 
     /// Permanently revoke a configuration binding before replacing its topology.
     /// Returning true means its authoritative phase was Connected before revoke.
-    pub(crate) fn revoke(&self) -> Result<bool, IngressError> {
+    pub(crate) fn revoke(&self, metrics: &NGMetricsHub) -> Result<bool, IngressError> {
         let runtime = self.runtime()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         session.revoked = true;
@@ -352,11 +307,14 @@ impl ChannelSampleIngress {
             connected
         };
         self.mark_freshness(&runtime, Freshness::Recovering)?;
+        let mut deactivated = 0;
         for device_id in runtime.index.channel_device_ids(self.channel_id) {
             if let Some(mut device) = runtime.index.devices.get_mut(&device_id) {
+                deactivated += u64::from(device.state == DeviceState::Active);
                 device.state = DeviceState::Inactive;
             }
         }
+        metrics.record_southward_device_activity(0, deactivated);
         self.prom.set_connected(false);
         self.bus.notify_lifecycle();
         Ok(was_connected)
@@ -387,11 +345,43 @@ impl ChannelSampleIngress {
             .map_err(|_| IngressError::Unavailable)
     }
 
-    pub(crate) fn mark_stale(&self) -> Result<(), IngressError> {
+    /// Close the activation state of the revoked generation. An error from a
+    /// discarded activation cannot overwrite a replacement's live state.
+    pub(super) fn record_activation_failure(&self, reason: &str) -> Result<(), IngressError> {
         let runtime = self.runtime()?;
-        let session_guard = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        if !session.revoked {
+            return Ok(());
+        }
+        let state = ConnectionState::arc_now_with_failure(
+            Phase::Failed,
+            0,
+            Some(Arc::new(FailureReport {
+                phase: FailurePhase::Init,
+                kind: FailureKind::Fatal,
+                summary: Arc::from(reason),
+                code: Some(Arc::from("configuration_activation_failed")),
+            })),
+        );
+        {
+            let mut channel = runtime
+                .index
+                .channels
+                .get_mut(&self.channel_id)
+                .ok_or(IngressError::Inactive)?;
+            if channel.ingress.config_epoch != self.config_epoch {
+                return Err(IngressError::ObsoleteGeneration);
+            }
+            channel.state = Arc::clone(&state);
+            channel.touch_activity(Utc::now());
+        }
+        session.phase = Phase::Failed;
+        self.prom.set_connected(false);
+        self.prom.set_state_value(state.as_value());
+        self.prom.record_state_change_ms(state.emitted_at_unix_ms);
         let result = self.mark_freshness(&runtime, Freshness::Stale);
-        drop(session_guard);
+        drop(session);
+        self.notify();
         result
     }
 
@@ -513,6 +503,82 @@ impl ChannelSampleIngress {
         Ok((known_lost, changed))
     }
 
+    /// Rejection has authority only over the established points from the same source.
+    fn mark_rejected_patches_stale(
+        &self,
+        runtime: &SouthwardRuntime,
+        generation: IngressGeneration,
+        patches: &[PointPatch],
+    ) -> Result<(), IngressError> {
+        let publication = (patches.len() > 1).then(|| self.snapshot_group_gate.write());
+        let now = Utc::now();
+        let mut any_changed = false;
+        for patch in patches {
+            if (patch.value.is_none()
+                && patch.source_quality.is_none()
+                && patch.source_time.is_none())
+                || patch.origin.config_epoch != Some(generation.config_epoch)
+                || patch.origin.session_epoch != Some(generation.session_epoch)
+                || patch.origin.source_id.is_none()
+                || patch.origin.source_epoch.is_none()
+            {
+                continue;
+            }
+            let registered = runtime
+                .index
+                .point_entries_by_id
+                .get(&patch.point_id)
+                .filter(|entry| {
+                    entry.meta.channel_id == self.channel_id
+                        && entry.meta.device_id == patch.device_id
+                        && entry.meta.point_key == patch.point_key
+                })
+                .map(|entry| entry.meta.point_type);
+            let Some(kind) = registered else { continue };
+            let Some(mut snapshot) = runtime.device_snapshots.get_mut(&patch.device_id) else {
+                continue;
+            };
+            let mut changed = false;
+            let mut lost = false;
+            for scope in [
+                SnapshotScope::Telemetry,
+                SnapshotScope::ClientAttribute,
+                SnapshotScope::SharedAttribute,
+                SnapshotScope::ServerAttribute,
+            ] {
+                if (kind == DataPointType::Telemetry) != (scope == SnapshotScope::Telemetry) {
+                    continue;
+                }
+                let Some(entry) = entries_for(&mut snapshot, scope).get_mut(&patch.point_id) else {
+                    continue;
+                };
+                if entry.sample.point_key != patch.point_key || entry.sample.origin != patch.origin
+                {
+                    continue;
+                }
+                lost = true;
+                let stale = entry.sample.with_freshness(Freshness::Stale, now);
+                changed |= entry
+                    .apply(&stale, snapshot_now_ms())
+                    .map_err(map_rejection)?;
+            }
+            if changed {
+                snapshot.last_update = now;
+                snapshot.wake_pending = true;
+                any_changed = true;
+            }
+            drop(snapshot);
+            if lost {
+                self.prom.note_report_drop(patch.device_id);
+            }
+        }
+        drop(publication);
+        if any_changed {
+            self.bus.notify();
+        }
+        Ok(())
+    }
+
     /// Lifecycle changes and admissions share the same session guard, so a
     /// detached producer cannot restore Current after the host marks it stale.
     fn accept_inner(
@@ -520,66 +586,77 @@ impl ChannelSampleIngress {
         generation: IngressGeneration,
         data: &[NorthwardData],
         deadline: Option<Instant>,
+        work: Option<&mut IngressWork>,
     ) -> Result<TimedIngressReceipt, IngressError> {
-        let runtime = self.runtime()?;
-        let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
-        if session.revoked
-            || generation.config_epoch != self.config_epoch
-            || generation.session_epoch != session.session_epoch
-        {
-            return Err(IngressError::ObsoleteGeneration);
-        }
-        if !session.active {
-            return Err(IngressError::Inactive);
-        }
-        if data.is_empty() {
-            return Err(IngressError::InvalidSample {
-                point_id: 0,
-                reason: "ingress observation batch is empty",
-            });
-        }
-        let result = self.admit_batches(&runtime, generation, data, deadline);
-        if matches!(
-            &result,
-            Err(IngressError::BudgetExceeded { .. }
-                | IngressError::TypeMismatch { .. }
-                | IngressError::AdmissionExpired)
-        ) {
-            let publication_guard = (data.len() > 1).then(|| self.snapshot_group_gate.write());
-            for envelope in data {
-                match self.mark_rejected_observations_stale(&runtime, generation, envelope) {
-                    Ok((known_lost, changed)) => {
-                        if known_lost != 0 {
-                            self.prom.record_device_report_dropped(
-                                envelope.device_id(),
-                                Utc::now().timestamp_millis().max(0) as u64,
-                            );
-                        }
-                        if changed != 0 {
-                            tracing::warn!(
+        let runtime = self
+            .runtime()
+            .inspect_err(|_| self.prom.record_report_fail())?;
+        let mut session = self.session.lock().map_err(|_| {
+            self.prom.record_report_fail();
+            IngressError::Unavailable
+        })?;
+        let result = (|| {
+            if session.revoked
+                || generation.config_epoch != self.config_epoch
+                || generation.session_epoch != session.session_epoch
+            {
+                return Err(IngressError::ObsoleteGeneration);
+            }
+            if !session.active {
+                return Err(IngressError::Inactive);
+            }
+            if data.is_empty() {
+                return Err(IngressError::InvalidSample {
+                    point_id: 0,
+                    reason: "ingress observation batch is empty",
+                });
+            }
+            let result = self.admit_batches(&runtime, generation, data, deadline, work);
+            if matches!(
+                &result,
+                Err(IngressError::BudgetExceeded { .. }
+                    | IngressError::TypeMismatch { .. }
+                    | IngressError::AdmissionExpired)
+            ) {
+                let publication_guard = (data.len() > 1).then(|| self.snapshot_group_gate.write());
+                for envelope in data {
+                    match self.mark_rejected_observations_stale(&runtime, generation, envelope) {
+                        Ok((known_lost, changed)) => {
+                            if known_lost != 0 {
+                                self.prom.note_report_drop(envelope.device_id());
+                            }
+                            if changed != 0 {
+                                tracing::warn!(
                                 channel_id = self.channel_id,
                                 device_id = envelope.device_id(),
                                 stale_points = changed,
                                 "Rejected observations invalidated matching current-source freshness"
                             );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(channel_id = self.channel_id, %error, "Unable to invalidate rejected observation freshness")
                         }
                     }
-                    Err(error) => {
-                        tracing::error!(channel_id = self.channel_id, %error, "Unable to invalidate rejected observation freshness")
+                }
+                drop(publication_guard);
+            }
+            if result.is_ok() {
+                for envelope in data {
+                    for group in sample_groups(envelope)? {
+                        for sample in group {
+                            session.collections.invalidate(sample.point_id);
+                        }
                     }
                 }
             }
-            drop(publication_guard);
-        }
-        if result.is_ok() {
-            for envelope in data {
-                for group in sample_groups(envelope)? {
-                    for sample in group {
-                        session.collections.remove(&sample.point_id);
-                    }
-                }
-            }
-        }
+            result
+        })();
+        self.prom.record_report_batch(
+            data.iter().map(NorthwardData::device_id),
+            result.is_ok(),
+            Utc::now().timestamp_millis().max(0) as u64,
+        );
         result
     }
 
@@ -588,434 +665,63 @@ impl ChannelSampleIngress {
         generation: IngressGeneration,
         patches: &[PointPatch],
     ) -> Result<IngressReceipt, IngressError> {
-        let runtime = self.runtime()?;
-        let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
-        if session.revoked
-            || generation.config_epoch != self.config_epoch
-            || generation.session_epoch != session.session_epoch
-        {
-            return Err(IngressError::ObsoleteGeneration);
-        }
-        if !session.active {
-            return Err(IngressError::Inactive);
-        }
-        if patches.is_empty() {
-            return Err(IngressError::InvalidSample {
-                point_id: 0,
-                reason: "partial observation batch is empty",
-            });
-        }
-        if patches.len() > runtime.index.point_entries_by_id.len() {
-            self.mark_freshness(&runtime, Freshness::Stale)?;
-            self.bus.notify();
-            return Err(IngressError::BudgetExceeded {
-                scope: "partial observation batch",
-                limit: runtime.pending_ingress_budget.limit(),
-            });
-        }
-        let Some(patch_bytes) = patches.len().checked_mul(size_of::<PointPatch>()) else {
-            self.mark_freshness(&runtime, Freshness::Stale)?;
-            self.bus.notify();
-            return Err(IngressError::BudgetExceeded {
-                scope: "pending ingress bytes",
-                limit: runtime.pending_ingress_budget.limit(),
-            });
-        };
-        let Some(mut staging) = runtime.pending_ingress_budget.reserve(patch_bytes) else {
-            self.mark_freshness(&runtime, Freshness::Stale)?;
-            self.bus.notify();
-            return Err(IngressError::BudgetExceeded {
-                scope: "pending ingress bytes",
-                limit: runtime.pending_ingress_budget.limit(),
-            });
-        };
-        let mut unique = HashSet::new();
-        if unique.try_reserve(patches.len()).is_err() {
-            self.mark_freshness(&runtime, Freshness::Stale)?;
-            self.bus.notify();
-            return Err(IngressError::Unavailable);
-        }
-        let mut groups = BTreeMap::<i32, (Vec<PointSample>, Vec<PointSample>)>::new();
-        for patch in patches {
-            if !unique.insert(patch.point_id) {
-                return Err(IngressError::InvalidSample {
-                    point_id: patch.point_id,
-                    reason: "duplicate point in partial observation batch",
-                });
-            }
-            if patch.value.is_none()
-                && patch.source_quality.is_none()
-                && patch.source_time.is_none()
-            {
-                return Err(IngressError::InvalidSample {
-                    point_id: patch.point_id,
-                    reason: "partial observation carries no source field",
-                });
-            }
-            let meta = runtime
-                .index
-                .point_entries_by_id
-                .get(&patch.point_id)
-                .map(|entry| Arc::clone(&entry.meta))
-                .ok_or(IngressError::UnregisteredPoint {
-                    point_id: patch.point_id,
-                })?;
-            if meta.channel_id != self.channel_id
-                || meta.device_id != patch.device_id
-                || meta.point_key != patch.point_key
-            {
-                return Err(IngressError::InvalidSample {
-                    point_id: patch.point_id,
-                    reason: "partial observation differs from registered point",
-                });
-            }
-            if patch.origin.config_epoch != Some(generation.config_epoch)
-                || patch.origin.session_epoch != Some(generation.session_epoch)
-                || patch.origin.source_id.is_none()
-                || patch.origin.source_epoch.is_none()
+        let runtime = self
+            .runtime()
+            .inspect_err(|_| self.prom.record_report_fail())?;
+        let mut session = self.session.lock().map_err(|_| {
+            self.prom.record_report_fail();
+            IngressError::Unavailable
+        })?;
+        let result = (|| {
+            if session.revoked
+                || generation.config_epoch != self.config_epoch
+                || generation.session_epoch != session.session_epoch
             {
                 return Err(IngressError::ObsoleteGeneration);
             }
-            let snapshot = runtime.device_snapshots.get(&patch.device_id);
-            let current = snapshot
-                .as_ref()
-                .and_then(|snapshot| find_entry(snapshot.value(), patch.point_id))
-                .ok_or(IngressError::MissingBaseline {
-                    point_id: patch.point_id,
-                })?;
-            if current.sample.freshness != Freshness::Current
-                || current.sample.value.is_none()
-                || current.sample.origin != patch.origin
-            {
-                return Err(IngressError::MissingBaseline {
-                    point_id: patch.point_id,
-                });
+            if !session.active {
+                return Err(IngressError::Inactive);
             }
-            let mut sample = current.sample.clone();
-            drop(snapshot);
-            if patch
-                .value
-                .as_ref()
-                .is_some_and(|value| !sample.has_same_value(Some(value)))
-                && patch.source_time.is_none()
-            {
-                sample.source_time = None;
-                sample.time_quality = None;
-                sample.source_time_status = SourceTimeStatus::NotProvided;
-            }
-            if let Some(value) = &patch.value {
-                sample.value_type = Some(value.data_type());
-                sample.value = Some(value.clone());
-            }
-            if let Some(quality) = &patch.source_quality {
-                sample.source_quality = quality.clone();
-            }
-            if let Some(update) = &patch.source_time {
-                match update {
-                    SourceTimeUpdate::Provided(source) => {
-                        sample.source_time = Some(source.time);
-                        sample.source_time_status = SourceTimeStatus::Provided;
-                        sample.time_quality = source.quality.clone();
-                    }
-                    SourceTimeUpdate::Unavailable(status) => {
-                        sample.source_time = None;
-                        sample.source_time_status = *status;
-                        sample.time_quality = None;
-                    }
-                }
-            }
-            sample.protocol_time = patch.protocol_time;
-            sample.received_time = Some(patch.received_time);
-            sample.state_changed_at = patch.received_time;
-            sample.update_kind = SampleUpdateKind::Observation;
-            let bytes = sample_bytes(&sample);
-            if bytes > runtime.snapshot_gc.cfg.ingress_max_sample_bytes() {
-                self.mark_freshness(&runtime, Freshness::Stale)?;
-                self.bus.notify();
-                return Err(IngressError::BudgetExceeded {
-                    scope: "sample",
-                    limit: runtime.snapshot_gc.cfg.ingress_max_sample_bytes(),
-                });
-            }
-            if !staging.grow(bytes) {
-                self.mark_freshness(&runtime, Freshness::Stale)?;
-                self.bus.notify();
-                return Err(IngressError::BudgetExceeded {
-                    scope: "pending ingress bytes",
-                    limit: runtime.pending_ingress_budget.limit(),
-                });
-            }
-            let scope = if meta.point_type == DataPointType::Telemetry {
-                SnapshotScope::Telemetry
-            } else {
-                SnapshotScope::ClientAttribute
-            };
-            let group = groups.entry(patch.device_id).or_default();
-            if scope == SnapshotScope::Telemetry {
-                group.0.push(sample);
-            } else {
-                group.1.push(sample);
-            }
-        }
-        let mut envelopes = Vec::with_capacity(groups.len().saturating_mul(2));
-        for (device_id, (telemetry, attributes)) in groups {
-            if !telemetry.is_empty() {
-                let timestamp = telemetry
-                    .iter()
-                    .filter_map(|sample| sample.received_time)
-                    .max()
-                    .ok_or(IngressError::InvalidSample {
-                        point_id: 0,
-                        reason: "partial telemetry lacks receipt time",
-                    })?;
-                envelopes.push(NorthwardData::Telemetry(TelemetryData::new_with_ts(
-                    device_id,
-                    String::new(),
-                    timestamp,
-                    telemetry,
-                )));
-            }
-            if !attributes.is_empty() {
-                let timestamp = attributes
-                    .iter()
-                    .filter_map(|sample| sample.received_time)
-                    .max()
-                    .ok_or(IngressError::InvalidSample {
-                        point_id: 0,
-                        reason: "partial attributes lack receipt time",
-                    })?;
-                envelopes.push(NorthwardData::Attributes(AttributeData {
-                    device_id,
-                    device_name: String::new(),
-                    timestamp,
-                    client_attributes: attributes,
-                    shared_attributes: Vec::new(),
-                    server_attributes: Vec::new(),
-                }));
-            }
-        }
-        let result = self
-            .admit_batches(&runtime, generation, &envelopes, None)
-            .map(|accepted| accepted.receipt);
-        if matches!(
-            &result,
-            Err(IngressError::BudgetExceeded { .. }
-                | IngressError::TypeMismatch { .. }
-                | IngressError::InvalidSample { .. })
-        ) {
-            let publication_guard = (envelopes.len() > 1).then(|| self.snapshot_group_gate.write());
-            for envelope in &envelopes {
-                if let Err(error) =
-                    self.mark_rejected_observations_stale(&runtime, generation, envelope)
-                {
-                    tracing::error!(channel_id = self.channel_id, %error, "Unable to invalidate rejected partial observations");
-                }
-            }
-            drop(publication_guard);
-        }
-        if result.is_ok() {
-            for patch in patches {
-                session.collections.remove(&patch.point_id);
-            }
-        }
-        result
-    }
-
-    fn prepare_batch(
-        &self,
-        runtime: &SouthwardRuntime,
-        generation: IngressGeneration,
-        data: &NorthwardData,
-    ) -> Result<PreparedBatch, IngressError> {
-        let device_id = data.device_id();
-        let device_name = runtime
-            .index
-            .devices
-            .get(&device_id)
-            .filter(|device| {
-                device.config.channel_id() == self.channel_id
-                    && device.status == ng_gateway_sdk::southward::types::Status::Enabled
-            })
-            .map(|device| device.config.device_name().to_string())
-            .ok_or(IngressError::UnregisteredDevice { device_id })?;
-        let sample_count = match data {
-            NorthwardData::Telemetry(data) => data.values.len(),
-            NorthwardData::Attributes(data) => data
-                .client_attributes
-                .len()
-                .checked_add(data.shared_attributes.len())
-                .and_then(|count| count.checked_add(data.server_attributes.len()))
-                .ok_or(IngressError::RevisionExhausted)?,
-            _ => return Err(IngressError::UnsupportedEnvelope),
-        };
-        let configured = runtime
-            .index
-            .device_points_slice(device_id)
-            .map(|points| points.len())
-            .unwrap_or(0);
-        if sample_count > configured {
-            return Err(IngressError::InvalidSample {
-                point_id: 0,
-                reason: "batch exceeds configured point count",
-            });
-        }
-        let mut input = Vec::with_capacity(sample_count);
-        match data {
-            NorthwardData::Telemetry(data) => input.extend(
-                data.values
-                    .iter()
-                    .map(|sample| (SnapshotScope::Telemetry, sample)),
-            ),
-            NorthwardData::Attributes(data) => {
-                input.extend(
-                    data.client_attributes
-                        .iter()
-                        .map(|sample| (SnapshotScope::ClientAttribute, sample)),
-                );
-                input.extend(
-                    data.shared_attributes
-                        .iter()
-                        .map(|sample| (SnapshotScope::SharedAttribute, sample)),
-                );
-                input.extend(
-                    data.server_attributes
-                        .iter()
-                        .map(|sample| (SnapshotScope::ServerAttribute, sample)),
-                );
-            }
-            _ => return Err(IngressError::UnsupportedEnvelope),
-        }
-        let mut unique = HashSet::with_capacity(input.len());
-        let mut prepared = Vec::with_capacity(input.len());
-        for (scope, sample) in input {
-            if !unique.insert(sample.point_id) {
+            if patches.is_empty() {
                 return Err(IngressError::InvalidSample {
-                    point_id: sample.point_id,
-                    reason: "duplicate point in batch",
+                    point_id: 0,
+                    reason: "partial observation batch is empty",
                 });
             }
-            let meta = runtime
-                .index
-                .point_entries_by_id
-                .get(&sample.point_id)
-                .map(|entry| Arc::clone(&entry.meta))
-                .ok_or(IngressError::UnregisteredPoint {
-                    point_id: sample.point_id,
-                })?;
-            validate_sample(sample, &meta, self.channel_id, device_id, scope, generation)?;
-            let bytes = sample_bytes(sample);
-            let max_sample = runtime.snapshot_gc.cfg.ingress_max_sample_bytes();
-            if bytes > max_sample {
-                return Err(IngressError::BudgetExceeded {
-                    scope: "sample",
-                    limit: max_sample,
-                });
-            }
-            prepared.push((scope, sample, meta, bytes));
-        }
-        let snapshot = runtime.device_snapshots.get(&device_id);
-        // Revalidate topology under the snapshot guard. A concurrent removal
-        // subsequently prunes this same guard, so it cannot resurrect a point.
-        for (_, sample, meta, _) in &prepared {
-            let current = runtime
-                .index
-                .point_entries_by_id
-                .get(&sample.point_id)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.meta, meta));
-            if !current {
-                return Err(IngressError::UnregisteredPoint {
-                    point_id: sample.point_id,
-                });
-            }
-        }
-        let mut staged = Vec::with_capacity(prepared.len());
-        let mut old_bytes = 0usize;
-        let mut old_channel_bytes = 0usize;
-        let mut new_bytes = 0usize;
-        let mut changed_samples = 0;
-        for (scope, sample, meta, _) in prepared {
-            let mut sample = sample.clone();
-            sample.point_key = Arc::clone(&meta.point_key);
-            sample.origin.config_epoch = Some(generation.config_epoch);
-            sample.origin.session_epoch = Some(generation.session_epoch);
-            let current = snapshot
-                .as_ref()
-                .and_then(|snapshot| find_entry(snapshot.value(), sample.point_id));
-            if let Some(entry) = current {
-                if let Some(allocation) = &entry.allocation {
-                    if Arc::ptr_eq(&allocation.channel, &self.retained_bytes) {
-                        old_channel_bytes = old_channel_bytes
-                            .checked_add(allocation.bytes)
-                            .ok_or(IngressError::RevisionExhausted)?;
+            let prepared = match PreparedBatches::from_patches(self, &runtime, generation, patches)
+            {
+                Ok(prepared) => prepared,
+                Err(failure) => {
+                    if failure.invalidate {
+                        self.mark_rejected_patches_stale(&runtime, generation, patches)?;
                     }
+                    return Err(failure.cause);
                 }
-                old_bytes = old_bytes
-                    .checked_add(
-                        entry
-                            .allocation
-                            .as_ref()
-                            .map_or(0, |allocation| allocation.bytes),
-                    )
-                    .ok_or(IngressError::RevisionExhausted)?;
-            }
-            let mut next = current
-                .cloned()
-                .unwrap_or_else(|| PointSnapshotEntry::new(sample.clone(), snapshot_now_ms()));
-            let changed = if current.is_some() {
-                next.apply(&sample, snapshot_now_ms())
-                    .map_err(map_rejection)?
-            } else {
-                true
             };
-            changed_samples += usize::from(changed);
-            // Freshness updates retain the current value and source evidence;
-            // charge what will actually be retained, not the incoming envelope.
-            let bytes = sample_bytes(&next.sample);
-            new_bytes = new_bytes
-                .checked_add(bytes)
-                .ok_or(IngressError::RevisionExhausted)?;
-            if new_bytes > runtime.snapshot_gc.cfg.ingress_max_channel_bytes() {
-                return Err(IngressError::BudgetExceeded {
-                    scope: "channel",
-                    limit: runtime.snapshot_gc.cfg.ingress_max_channel_bytes(),
-                });
+            let result = self
+                .commit_batches(&runtime, prepared, None)
+                .map(|accepted| accepted.receipt);
+            if matches!(
+                &result,
+                Err(IngressError::BudgetExceeded { .. }
+                    | IngressError::TypeMismatch { .. }
+                    | IngressError::InvalidSample { .. })
+            ) {
+                self.mark_rejected_patches_stale(&runtime, generation, patches)?;
             }
-            staged.push((scope, next, bytes));
-        }
-        Ok(PreparedBatch {
-            device_id,
-            device_name,
-            staged,
-            old_bytes,
-            old_channel_bytes,
-            new_bytes,
-            changed_samples,
-        })
-    }
-
-    /// Validate and reserve the entire bounded group before committing any values.
-    /// The caller holds the channel session guard across preparation and commit.
-    fn prepare_batches(
-        &self,
-        runtime: &SouthwardRuntime,
-        generation: IngressGeneration,
-        data: &[NorthwardData],
-    ) -> Result<Vec<PreparedBatch>, IngressError> {
-        let mut batches = Vec::with_capacity(data.len());
-        let mut unique = HashSet::new();
-        for data in data {
-            let batch = self.prepare_batch(runtime, generation, data)?;
-            for (_, entry, _) in &batch.staged {
-                if !unique.insert(entry.sample.point_id) {
-                    return Err(IngressError::InvalidSample {
-                        point_id: entry.sample.point_id,
-                        reason: "duplicate point across collection envelopes",
-                    });
+            if result.is_ok() {
+                for patch in patches {
+                    session.collections.invalidate(patch.point_id);
                 }
             }
-            batches.push(batch);
-        }
-        Ok(batches)
+            result
+        })();
+        self.prom.record_report_batch(
+            patches.iter().map(|patch| patch.device_id),
+            result.is_ok(),
+            Utc::now().timestamp_millis().max(0) as u64,
+        );
+        result
     }
 
     fn admit_batches(
@@ -1024,13 +730,20 @@ impl ChannelSampleIngress {
         generation: IngressGeneration,
         data: &[NorthwardData],
         deadline: Option<Instant>,
+        work: Option<&mut IngressWork>,
     ) -> Result<TimedIngressReceipt, IngressError> {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(IngressError::AdmissionExpired);
         }
         self.commit_batches(
             runtime,
-            self.prepare_batches(runtime, generation, data)?,
+            PreparedBatches::new(
+                self,
+                runtime,
+                generation,
+                BatchInput::Observations(data),
+                work,
+            )?,
             deadline,
         )
     }
@@ -1038,17 +751,17 @@ impl ChannelSampleIngress {
     fn commit_batches(
         &self,
         runtime: &SouthwardRuntime,
-        batches: Vec<PreparedBatch>,
+        mut batches: PreparedBatches<'_>,
         deadline: Option<Instant>,
     ) -> Result<TimedIngressReceipt, IngressError> {
-        let publication_guard =
-            (deadline.is_some() || batches.len() > 1).then(|| self.snapshot_group_gate.write());
+        let publication_guard = (deadline.is_some() || batches.batches.len() > 1)
+            .then(|| self.snapshot_group_gate.write());
         let mut old_bytes = 0usize;
         let mut old_channel_bytes = 0usize;
         let mut new_bytes = 0usize;
         let mut accepted_samples = 0usize;
         let mut changed_samples = 0usize;
-        for batch in &batches {
+        for batch in &batches.batches {
             old_bytes = old_bytes
                 .checked_add(batch.old_bytes)
                 .ok_or(IngressError::RevisionExhausted)?;
@@ -1066,14 +779,14 @@ impl ChannelSampleIngress {
                 .ok_or(IngressError::RevisionExhausted)?;
         }
         let reservation = BatchReservation::new(
+            &runtime.retained_state_quota,
             Arc::clone(&runtime.ingress_bytes),
-            Arc::clone(&self.retained_bytes),
+            Arc::clone(&self.retained_budget),
             old_bytes,
             old_channel_bytes,
             new_bytes,
-            runtime.snapshot_gc.cfg.ingress_max_state_bytes(),
-            runtime.snapshot_gc.cfg.ingress_max_channel_bytes(),
         )?;
+        batches.compact()?;
         let now = Utc::now();
         #[cfg(test)]
         let mut first_batch = true;
@@ -1090,7 +803,7 @@ impl ChannelSampleIngress {
         if deadline.is_some_and(|deadline| admitted_at >= deadline) {
             return Err(IngressError::AdmissionExpired);
         }
-        for batch in batches {
+        for batch in batches.batches.drain(..) {
             let mut snapshot = runtime
                 .device_snapshots
                 .entry(batch.device_id)
@@ -1100,11 +813,6 @@ impl ChannelSampleIngress {
             let snapshot = snapshot.value_mut();
             let has_samples = !batch.staged.is_empty();
             for (scope, mut entry, bytes) in batch.staged {
-                if entry.sample.update_kind == SampleUpdateKind::Observation {
-                    if let Some(NGValue::Binary(value)) = &mut entry.sample.value {
-                        *value = Bytes::copy_from_slice(value);
-                    }
-                }
                 let point_id = entry.sample.point_id;
                 let mut previous_revision = None;
                 for entries in [
@@ -1116,7 +824,7 @@ impl ChannelSampleIngress {
                     if let Some(mut old) = entries.remove(&point_id) {
                         previous_revision = Some(old.revision);
                         if let Some(allocation) = &mut old.allocation {
-                            allocation.transfer_to(&self.retained_bytes);
+                            allocation.transfer_to(&self.retained_budget);
                         }
                     }
                 }
@@ -1129,7 +837,7 @@ impl ChannelSampleIngress {
                     bytes,
                     channel_id: self.channel_id,
                     global: Arc::clone(&runtime.ingress_bytes),
-                    channel: Arc::clone(&self.retained_bytes),
+                    channel: Arc::clone(&self.retained_budget),
                 });
                 snapshot
                     .point_key_by_id
@@ -1163,20 +871,9 @@ impl ChannelSampleIngress {
         generation: IngressGeneration,
         data: &[NorthwardData],
         deadline: Option<Instant>,
+        work: Option<&mut IngressWork>,
     ) -> Result<TimedIngressReceipt, IngressError> {
-        let result = self.accept_inner(generation, data, deadline);
-        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let devices = data
-            .iter()
-            .map(NorthwardData::device_id)
-            .collect::<HashSet<_>>();
-        for device_id in devices {
-            if result.is_ok() {
-                self.prom.record_device_report_success(device_id, now_ms);
-            } else {
-                self.prom.record_device_report_fail(device_id, now_ms);
-            }
-        }
+        let result = self.accept_inner(generation, data, deadline, work);
         if result.is_ok() {
             self.bus.notify();
         }
@@ -1263,7 +960,7 @@ impl SampleIngress for ChannelSampleIngress {
         generation: IngressGeneration,
         data: &[NorthwardData],
     ) -> Result<IngressReceipt, IngressError> {
-        self.accept_tracked(generation, data, None)
+        self.accept_tracked(generation, data, None, None)
             .map(|accepted| accepted.receipt)
     }
 
@@ -1273,7 +970,24 @@ impl SampleIngress for ChannelSampleIngress {
         data: &[NorthwardData],
         deadline: Instant,
     ) -> Result<TimedIngressReceipt, IngressError> {
-        self.accept_tracked(generation, data, Some(deadline))
+        self.accept_tracked(generation, data, Some(deadline), None)
+    }
+
+    fn accept_with_work(
+        &self,
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
+        let before = work.reserved_bytes();
+        let result = self.accept_tracked(generation, data, deadline, Some(work));
+        // accept_tracked has retired every temporary observation batch; metrics use configured storage.
+        // A rejected baseline must not pin newly acquired source capacity.
+        if result.is_err() {
+            work.rollback_to(before)?;
+        }
+        result
     }
 
     fn accept_patches(
@@ -1282,18 +996,6 @@ impl SampleIngress for ChannelSampleIngress {
         patches: &[PointPatch],
     ) -> Result<IngressReceipt, IngressError> {
         let result = self.accept_patches_inner(generation, patches);
-        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let devices = patches
-            .iter()
-            .map(|patch| patch.device_id)
-            .collect::<HashSet<_>>();
-        for device_id in devices {
-            if result.is_ok() {
-                self.prom.record_device_report_success(device_id, now_ms);
-            } else {
-                self.prom.record_device_report_fail(device_id, now_ms);
-            }
-        }
         if result.is_ok() {
             self.bus.notify();
         }

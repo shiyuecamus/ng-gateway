@@ -49,7 +49,7 @@ pub fn fingerprint(inputs: &BTreeMap<String, Vec<u8>>) -> String {
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
     }
-    format!("{:x}", hash.finalize())
+    hex::encode(hash.finalize())
 }
 
 /// Derive one SDK identity shared by every consumer in a Cargo build.
@@ -172,8 +172,8 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
             || key.starts_with("CARGO_TARGET_")
             || TRACKED_ENV.contains(&key)
         {
-            // Absolute workspace/compiler locations are not build semantics.
-            if !matches!(key, "NG_GATEWAY_BUILD_ROOT" | "RUSTC") {
+            // Workspace, compiler and output locations are not build semantics.
+            if !matches!(key, "NG_GATEWAY_BUILD_ROOT" | "RUSTC" | "CARGO_TARGET_DIR") {
                 println!("cargo:rerun-if-env-changed={key}");
                 // The parsed, normalized JSON is already fingerprinted as
                 // build-context. Key order and whitespace are not build inputs.
@@ -539,6 +539,20 @@ fn environment_value(name: &str) -> BuildResult<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Preserve domain framing and lowercase output across digest representation changes.
+    #[test]
+    fn fingerprint_matches_independent_utf8_binary_vector() {
+        let fields = BTreeMap::from([
+            ("binary".to_owned(), vec![0, 255, 10]),
+            ("name".to_owned(), "Ω:source".as_bytes().to_vec()),
+        ]);
+        // Independently derived with Python hashlib and explicit eight-byte big-endian lengths.
+        assert_eq!(
+            fingerprint(&fields),
+            "f218a0601a1f0c1e2219dc2b951d37000b6c53714109b933c0f8a2eda30e17be"
+        );
+    }
 
     /// Local package declarations gather arbitrary include roots and reject misspelled contracts.
     #[test]

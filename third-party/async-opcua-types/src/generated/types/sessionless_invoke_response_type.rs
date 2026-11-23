@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionlessInvokeResponseType {
-    pub namespace_uris: Option<Vec<opcua::types::string::UAString>>,
-    pub server_uris: Option<Vec<opcua::types::string::UAString>>,
+    pub namespace_uris: Option<Vec<crate::string::UAString>>,
+    pub server_uris: Option<Vec<crate::string::UAString>>,
     pub service_id: u32,
 }
-impl opcua::types::MessageInfo for SessionlessInvokeResponseType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionlessInvokeResponseType_Encoding_DefaultBinary
+impl crate::MessageInfo for SessionlessInvokeResponseType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionlessInvokeResponseTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionlessInvokeResponseType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionlessInvokeResponseTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SessionlessInvokeResponseType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SessionlessInvokeResponseTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::SessionlessInvokeResponseType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::SessionlessInvokeResponseType
     }
 }

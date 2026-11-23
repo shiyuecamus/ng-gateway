@@ -1,14 +1,29 @@
 use super::*;
 
-async fn unknown(db: &DatabaseConnection, key: &str) -> Result<Uuid, Box<dyn Error>> {
-    let id = operation(Repository::register(db, request(key, key), &limits()).await?).operation_id;
-    Repository::record_dispatch(db, id, State::Registered, None, Phase::Operate, None).await?;
+async fn unknown(
+    db: &DatabaseConnection,
+    key: &str,
+    receiving: &Shared<DataLease>,
+) -> Result<Uuid, Box<dyn Error>> {
+    let id = operation(Repository::register(db, &request(key, key), &limits(), receiving).await?)
+        .operation_id;
+    Repository::record_dispatch(
+        db,
+        id,
+        State::Registered,
+        None,
+        Phase::Operate,
+        None,
+        receiving,
+    )
+    .await?;
     Repository::record_transition(
         db,
         id,
         State::Dispatching,
         Some(Phase::Operate),
         evidence(State::Indeterminate),
+        receiving,
     )
     .await?;
     Ok(id)
@@ -17,6 +32,7 @@ async fn unknown(db: &DatabaseConnection, key: &str) -> Result<Uuid, Box<dyn Err
 async fn operator_resolve(
     db: &DatabaseConnection,
     id: Uuid,
+    receiving: &Shared<DataLease>,
 ) -> Result<ControlOperation, ControlError> {
     Repository::reconcile_unresolved(
         db,
@@ -26,6 +42,7 @@ async fn operator_resolve(
             reason: "Independent field verification completed".into(),
             evidence: json!({"inspectedOutput":false}),
         },
+        receiving,
     )
     .await
 }
@@ -34,21 +51,23 @@ async fn operator_resolve(
 async fn late_completion_does_not_resolve_unknown_and_canonical_replay_is_idempotent(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let id = unknown(&db, "late-completion").await?;
+    let id = unknown(&db, "late-completion", &receiving).await?;
     let report =
         json!({"acceptedRequests":1,"notAttemptedRequests":2,"outcome":"partialServiceAcceptance"});
-    let completed = Repository::record_completion_evidence(&db, id, report.clone()).await?;
+    let completed =
+        Repository::record_completion_evidence(&db, id, report.clone(), &receiving).await?;
     assert_eq!(completed.state, State::Indeterminate);
     assert_eq!(completed.phase, Some(Phase::Operate));
     assert_eq!(completed.event_count, 4);
     assert!(completed.completion_fingerprint.is_some());
     assert!(Repository::has_unresolved_channel(&db, 1).await?);
-    let replay=Repository::record_completion_evidence(&db,id,serde_json::from_str(r#"{"outcome":"partialServiceAcceptance","notAttemptedRequests":2,"acceptedRequests":1}"#)?).await?;
+    let replay=Repository::record_completion_evidence(&db,id,serde_json::from_str(r#"{"outcome":"partialServiceAcceptance","notAttemptedRequests":2,"acceptedRequests":1}"#)?, &receiving).await?;
     assert_eq!(replay.event_count, 4);
     assert_eq!(replay.updated_at, completed.updated_at);
     assert!(
-        matches!(Repository::record_completion_evidence(&db,id,json!({"acceptedRequests":2})).await,Err(ControlError::CompletionEvidenceConflict(value)) if value==id)
+        matches!(Repository::record_completion_evidence(&db,id,json!({"acceptedRequests":2}), &receiving).await,Err(ControlError::CompletionEvidenceConflict(value)) if value==id)
     );
     let events = Repository::get_events(&db, id).await?;
     assert_eq!(events[2].state, State::Indeterminate);
@@ -56,7 +75,7 @@ async fn late_completion_does_not_resolve_unknown_and_canonical_replay_is_idempo
     assert_eq!(events[3].previous_state, Some(State::Indeterminate));
     assert_eq!(events[3].evidence, Some(report));
     assert!(events[3].actor.is_none());
-    operator_resolve(&db, id).await?;
+    operator_resolve(&db, id, &receiving).await?;
     assert!(!Repository::has_unresolved_channel(&db, 1).await?);
     Ok(())
 }
@@ -65,9 +84,10 @@ async fn late_completion_does_not_resolve_unknown_and_canonical_replay_is_idempo
 async fn manual_resolution_before_late_completion_retains_history_and_reserved_capacity(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let id = unknown(&db, "operator-first").await?;
-    let resolved = operator_resolve(&db, id).await?;
+    let id = unknown(&db, "operator-first", &receiving).await?;
+    let resolved = operator_resolve(&db, id, &receiving).await?;
     let reserve_sql =
         format!("SELECT remaining_bytes AS n FROM control_operation WHERE operation_id='{id}'");
     assert_eq!(
@@ -80,9 +100,13 @@ async fn manual_resolution_before_late_completion_retains_history_and_reserved_c
         "n",
     )
     .await?;
-    let completed =
-        Repository::record_completion_evidence(&db, id, json!({"outcome":"serviceAccepted"}))
-            .await?;
+    let completed = Repository::record_completion_evidence(
+        &db,
+        id,
+        json!({"outcome":"serviceAccepted"}),
+        &receiving,
+    )
+    .await?;
     assert_eq!(completed.state, State::ResolvedByOperator);
     assert_eq!(completed.phase_mask, resolved.phase_mask);
     assert!(!Repository::has_unresolved_channel(&db, 1).await?);
@@ -109,8 +133,9 @@ async fn manual_resolution_before_late_completion_retains_history_and_reserved_c
 async fn completion_uses_pre_reserved_bytes_when_new_admission_is_full_and_readonly_fails_closed(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let id = unknown(&db, "reserved-completion").await?;
+    let id = unknown(&db, "reserved-completion", &receiving).await?;
     let bytes = number(
         &db,
         "SELECT used_bytes AS n FROM control_operation_capacity",
@@ -120,19 +145,25 @@ async fn completion_uses_pre_reserved_bytes_when_new_admission_is_full_and_reado
     let mut full = limits();
     full.max_bytes = bytes as u64;
     assert!(matches!(
-        Repository::register(&db, request("no-room", "independent-target"), &full).await,
+        Repository::register(
+            &db,
+            &request("no-room", "independent-target"),
+            &full,
+            &receiving
+        )
+        .await,
         Err(ControlError::CapacityExhausted)
     ));
     execute(&db, "PRAGMA query_only=ON").await?;
     assert!(matches!(
-        Repository::record_completion_evidence(&db, id, json!({"done":true})).await,
+        Repository::record_completion_evidence(&db, id, json!({"done":true}), &receiving).await,
         Err(ControlError::Database(_))
     ));
     let unchanged = Repository::get(&db, id).await?.ok_or("operation")?;
     assert_eq!(unchanged.event_count, 3);
     assert!(unchanged.completion_fingerprint.is_none());
     execute(&db, "PRAGMA query_only=OFF").await?;
-    Repository::record_completion_evidence(&db, id, json!({"done":true})).await?;
+    Repository::record_completion_evidence(&db, id, json!({"done":true}), &receiving).await?;
     let event_bytes=number(&db,&format!("SELECT encoded_bytes AS n FROM control_operation_event WHERE operation_id='{id}' AND completion_fingerprint IS NOT NULL"),"n").await?;
     assert_eq!(
         number(
@@ -151,26 +182,28 @@ async fn completion_uses_pre_reserved_bytes_when_new_admission_is_full_and_reado
 async fn completion_cannot_change_state_or_be_forged_by_a_general_transition(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let id = unknown(&db, "strict-completion").await?;
+    let id = unknown(&db, "strict-completion", &receiving).await?;
     assert!(Repository::record_transition(
         &db,
         id,
         State::Indeterminate,
         Some(Phase::Operate),
-        evidence(State::Indeterminate)
+        evidence(State::Indeterminate),
+        &receiving
     )
     .await
     .is_err());
     assert!(
-        Repository::record_completion_evidence(&db, id, serde_json::Value::Null)
+        Repository::record_completion_evidence(&db, id, serde_json::Value::Null, &receiving)
             .await
             .is_err()
     );
     let digest = "a".repeat(64);
     assert!(execute(&db,&format!("INSERT INTO control_operation_event(operation_id,sequence,completion_fingerprint,previous_state,state,phase,phase_mask,reason,evidence,recorded_at,encoded_bytes) VALUES('{id}',4,'{digest}','indeterminate','protocolSucceeded','operate',16,'forged completion','{{\"complete\":true}}',CURRENT_TIMESTAMP,256)")).await.is_err());
     assert!(execute(&db,&format!("UPDATE control_operation SET completion_fingerprint='{digest}' WHERE operation_id='{id}'")).await.is_err());
-    Repository::record_completion_evidence(&db, id, json!({"real":"report"})).await?;
+    Repository::record_completion_evidence(&db, id, json!({"real":"report"}), &receiving).await?;
     assert!(execute(&db,&format!("INSERT INTO control_operation_event(operation_id,sequence,completion_fingerprint,previous_state,state,phase,phase_mask,reason,evidence,recorded_at,encoded_bytes) VALUES('{id}',5,'{digest}','indeterminate','indeterminate','operate',16,'duplicate completion','{{\"complete\":true}}',CURRENT_TIMESTAMP,256)")).await.is_err());
     assert!(Repository::has_unresolved_channel(&db, 1).await?);
     Ok(())
@@ -180,11 +213,19 @@ async fn completion_cannot_change_state_or_be_forged_by_a_general_transition(
 async fn restart_keeps_one_finite_completion_reservation_without_manufacturing_evidence(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let id =
-        operation(Repository::register(&db, request("never-completed", "idle"), &limits()).await?)
-            .operation_id;
-    Repository::recover_after_restart(&db, Utc::now()).await?;
+    let id = operation(
+        Repository::register(
+            &db,
+            &request("never-completed", "idle"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
+    )
+    .operation_id;
+    Repository::recover_after_restart(&db, Utc::now(), &receiving).await?;
     let operation = Repository::get(&db, id).await?.ok_or("operation")?;
     assert_eq!(operation.state, State::Cancelled);
     assert!(operation.completion_fingerprint.is_none());
@@ -200,7 +241,7 @@ async fn restart_keeps_one_finite_completion_reservation_without_manufacturing_e
         "n",
     )
     .await?;
-    Repository::recover_after_restart(&db, Utc::now()).await?;
+    Repository::recover_after_restart(&db, Utc::now(), &receiving).await?;
     assert_eq!(
         number(
             &db,
@@ -218,13 +259,14 @@ async fn restart_keeps_one_finite_completion_reservation_without_manufacturing_e
 async fn concurrent_different_completions_have_one_owner_and_preserve_unknown(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let directory = fixture.directory();
     let db = fixture.connection();
     let other = connection(&directory.path().join("control.db")).await?;
-    let id = unknown(&db, "concurrent-completion").await?;
+    let id = unknown(&db, "concurrent-completion", &receiving).await?;
     let (first, second) = tokio::join!(
-        Repository::record_completion_evidence(&db, id, json!({"owner":"first"})),
-        Repository::record_completion_evidence(&other, id, json!({"owner":"second"})),
+        Repository::record_completion_evidence(&db, id, json!({"owner":"first"}), &receiving),
+        Repository::record_completion_evidence(&other, id, json!({"owner":"second"}), &receiving),
     );
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
     let rejected = if first.is_err() { first } else { second };

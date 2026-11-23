@@ -1,4 +1,5 @@
 //! Manual device controls require native acceptance, exact readback and confirmed shutdown.
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 mod common;
 #[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
 mod control_context;
@@ -6,10 +7,11 @@ use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
 use ng_driver_ethernet_ip::{connector::EthernetIpConnector, types::EthernetIpAction};
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+    collection::{CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
-    ingress::{IngressGeneration, PendingIngressBudget},
+    ingress::IngressGeneration,
     northward::NorthwardData,
     southward::{
         supervised::SupervisedDriver,
@@ -65,14 +67,16 @@ async fn downlink_write_point() -> anyhow::Result<()> {
                 Arc::clone(&device),
                 point,
                 &value,
-                control_context::context(
-                    device.as_ref(),
-                    binding,
-                    Duration::from_secs(3),
-                    Some(Arc::new(control_context::JournalProbe::new(Some(
-                        16 * 1024,
-                    )))),
-                ),
+                control_context::Input::new()
+                    .expect("standalone original control input")
+                    .context(
+                        device.as_ref(),
+                        binding,
+                        Duration::from_secs(3),
+                        Some(Arc::new(control_context::JournalProbe::new(Some(
+                            16 * 1024,
+                        )))),
+                    ),
             )
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
@@ -94,6 +98,8 @@ async fn downlink_write_point() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires explicitly configured manual PLC; never included in the loopback gate"]
 async fn downlink_execute_action_two_parameters() -> anyhow::Result<()> {
+    let control_input =
+        control_context::Input::new().expect("original input/context receiving fixture");
     init_tracing();
     let tags = vec![
         ("MyTag1".into(), DataType::Int32),
@@ -140,7 +146,7 @@ async fn downlink_execute_action_two_parameters() -> anyhow::Result<()> {
                 Some(&serde_json::json!({"MyTag1":123,"MyTag2":456.789f32})),
                 ActionInputLimits::new(64, 64 * 1024)?,
             )?
-            .resolve()?;
+            .resolve(control_input.receiving())?;
             let binding = driver.resolve_control_binding(
                 control_context::authority_id(),
                 ControlBindingRequest::Action {
@@ -153,8 +159,10 @@ async fn downlink_execute_action_two_parameters() -> anyhow::Result<()> {
                 .execute_action(
                     Arc::clone(&device),
                     Arc::new(action),
-                    typed,
-                    control_context::context(
+                    typed
+                        .transfer(control_input.receiving())
+                        .expect("actual driver input receiving domain"),
+                    control_input.context(
                         device.as_ref(),
                         binding,
                         Duration::from_secs(3),
@@ -208,9 +216,15 @@ fn collection_context(
             },
             attempt: 1,
         },
-        CollectionPoint::from_items(items)?,
+        CollectionPlan::from_items(items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(3),
         CancellationToken::new(),
-        Arc::new(PendingIngressBudget::new(16 * 1024 * 1024)),
     )
 }

@@ -26,15 +26,16 @@ if [[ -z "${ROOTFS_DIR}" ]]; then
   echo "error: missing ROOTFS_DIR (staging directory path)"
   exit 1
 fi
-
-# UI embedding contract:
-# When we build with `ui-embedded`, the binary expects `ng-gateway-web/ui-dist.zip`
-# to exist at compile-time. In CI we build it once and download it before packaging.
-if [[ ! -f "${REPO_ROOT}/ng-gateway-web/ui-dist.zip" ]]; then
-  echo "error: missing prebuilt UI zip: ${REPO_ROOT}/ng-gateway-web/ui-dist.zip"
-  echo "hint: download the workflow artifact to this path before building"
+cd "${REPO_ROOT}"
+opt_root="${ROOTFS_DIR}/opt"
+if [[ -e "${opt_root}/ng-gateway" || -L "${opt_root}/ng-gateway" ]]; then
+  echo "error: package payload already exists in ${opt_root}/ng-gateway" >&2
   exit 1
 fi
+
+
+# CI supplies an immutable public tree. Verify its complete identity before building.
+cargo xtask verify-ui --dir ng-gateway-web/ui-dist
 
 echo "=========================================="
 echo "Linux staging rootfs"
@@ -45,51 +46,44 @@ echo "ROOTFS_DIR:    ${ROOTFS_DIR}"
 echo "=========================================="
 echo ""
 
-cd "${REPO_ROOT}"
-
-# Build (drivers/plugins + deploy) for the given target.
-# - We skip UI build because ui-dist.zip is already present.
+# Build one host and module cohort for the given target.
+# - We skip the frontend build because the selected UI tree was verified above.
 # - We enable `ui-embedded` so Linux packages contain embedded UI by default.
+mkdir -p "${opt_root}"
+staging_dir="$(mktemp -d "${opt_root}/.ng-gateway-stage.XXXXXXXX")"
+trap 'rm -rf -- "${staging_dir}"' EXIT
 cargo xtask build \
   --profile "${PROFILE}" \
   --without-ui \
+  --no-deploy \
+  --cohort-path-file "${staging_dir}/cohort" \
   -- \
+  --locked \
   --target "${TARGET_TRIPLE}" \
   --features ng-gateway-bin/ui-embedded
+IFS= read -r cohort < "${staging_dir}/cohort"
 
 target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
-bin_path="${target_dir}/${TARGET_TRIPLE}/${PROFILE}/ng-gateway-bin"
-if [[ ! -f "${bin_path}" ]]; then
-  echo "error: binary not found: ${bin_path}"
-  exit 1
-fi
+opt_dir="${staging_dir}/ng-gateway"
+python3 -B "${REPO_ROOT}/scripts/stage-build-cohort.py" \
+  --source "$cohort" --output "${opt_dir}" --target "${TARGET_TRIPLE}"
+mkdir -p "${opt_dir}/data"
 
-opt_dir="${ROOTFS_DIR}/opt/ng-gateway"
-mkdir -p "${opt_dir}/bin" "${opt_dir}/data" "${opt_dir}/drivers/builtin" "${opt_dir}/plugins/builtin"
-
-# Build a pinned self-contained backend; the actual target header is checked before staging.
-xsd_output="${target_dir}/xsd-validator/${TARGET_TRIPLE}"
-xsd_arguments=(--target "${TARGET_TRIPLE}" --output "${xsd_output}")
+# Build directly into this package's private payload, sharing only the pinned archive.
+xsd_cache="${target_dir}/xsd-validator/${TARGET_TRIPLE}/build"
+xsd_arguments=(--target "${TARGET_TRIPLE}" --output "${opt_dir}/libexec" --cache-dir "${xsd_cache}")
 if [[ -n "${XSD_VALIDATOR_SOURCE_ARCHIVE:-}" ]]; then
   xsd_arguments+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
 fi
 if [[ -n "${XSD_VALIDATOR_CMAKE_TOOLCHAIN:-}" ]]; then
   xsd_arguments+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
 fi
-python3 "${REPO_ROOT}/scripts/build-xsd-validator.py" "${xsd_arguments[@]}"
-mkdir -p "${opt_dir}/libexec"
-for resource in xmllint libxml2-Copyright xsd-validator-manifest.json; do
-  cp -f "${xsd_output}/${resource}" "${opt_dir}/libexec/${resource}"
-done
+python3 -B "${REPO_ROOT}/scripts/build-xsd-validator.py" "${xsd_arguments[@]}"
 
 # Config and runtime directories (/etc/ng-gateway, /var/lib/ng-gateway) are
 # created by postinstall.sh at install time — NOT included in the package
 # payload. This avoids dpkg claiming ownership of parent directories like
 # /opt and /etc, which causes "not empty" warnings on purge.
-
-echo "[stage] binary"
-cp -f "${bin_path}" "${opt_dir}/bin/ng-gateway-bin"
-chmod +x "${opt_dir}/bin/ng-gateway-bin"
 
 echo "[stage] default config"
 linux_cfg="${REPO_ROOT}/deploy/linux/resources/gateway.toml"
@@ -103,15 +97,11 @@ else
   exit 1
 fi
 
-# Builtin drivers/plugins (shared objects) were deployed by xtask into
-# `drivers/builtin` and `plugins/builtin`.
-echo "[stage] builtin drivers/plugins"
-cp -f "${REPO_ROOT}/drivers/builtin/"*.so "${opt_dir}/drivers/builtin/" 2>/dev/null || true
-cp -f "${REPO_ROOT}/plugins/builtin/"*.so "${opt_dir}/plugins/builtin/" 2>/dev/null || true
-
 # Runtime scripts required by postinstall/systemd on the installed device.
 echo "[stage] runtime scripts"
 mkdir -p "${opt_dir}/systemd" "${opt_dir}/scripts"
+install -m 0644 "${REPO_ROOT}/deploy/linux/systemd/ng-gateway-ap-bootstrap.service" \
+  "${opt_dir}/systemd/ng-gateway-ap-bootstrap.service"
 for unit in ng-gateway-ap-setup.service ng-gateway-hostapd.service ng-gateway-dnsmasq.service ng-gateway-ap-auto.service ng-gateway-first-boot.service; do
   src="${REPO_ROOT}/deploy/linux/systemd/${unit}"
   if [[ -f "$src" ]]; then
@@ -120,6 +110,7 @@ for unit in ng-gateway-ap-setup.service ng-gateway-hostapd.service ng-gateway-dn
 done
 cp -f "${REPO_ROOT}/deploy/linux/scripts/shared/_common.sh" "${opt_dir}/scripts/_common.sh"
 chmod +x "${opt_dir}/scripts/_common.sh"
+install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/runtime/verify-builtin.sh" "${opt_dir}/scripts/verify-builtin.sh"
 for script in init-network.sh ap-setup.sh ap-teardown.sh ap-auto-provision.sh first-boot-resize.sh verify-image.sh; do
   src="${REPO_ROOT}/deploy/linux/scripts/runtime/${script}"
   if [[ -f "$src" ]]; then
@@ -134,4 +125,5 @@ if [[ -f "$main_unit" ]]; then
   cp -f "$main_unit" "${opt_dir}/systemd/ng-gateway.service"
 fi
 
+mv "${opt_dir}" "${opt_root}/"
 echo "[ok] staged rootfs at: ${ROOTFS_DIR}"

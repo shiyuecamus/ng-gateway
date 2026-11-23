@@ -20,6 +20,107 @@ for NG Gateway.
   structured state snapshots for UI/ops.
 - **Exact build cohort**: host, drivers, and plugins use `0.0.0-boot`, the `boot` contract, and the same build fingerprint. Rust trait objects are not a stable ABI across builds.
 
+## Template reader migration
+
+Import `TemplateReadLimits` from `ng_gateway_sdk::ui_schema::workbook`. `DriverSchemas::parse_template` requires that policy and a caller work-check callback. The parser checks the original archive before calamine opens shared strings and styles, then bounds sparse cells and the dense worksheet rectangle before constructing a Range.
+
+`ParsedDriverTemplate.rows` contains `TemplateRow` values with original physical Excel row numbers, including gaps and offset headers. `DriverEntityTemplate::validate_and_normalize_rows` now returns `Result<RowValidation, DriverError>` and accepts the same limits/check callback. `summary` and `error_count` describe the complete input; `errors` is a count/byte-bounded diagnostic projection. A caller must reject an invalid whole batch before publication rather than commit its valid prefix. HTTP callers retain their original arrival, data credit, deadline/cancellation and actual blocking join through the final result/response; a new numeric quota is not a replacement origin.
+
+Nonempty invalid scalar text now remains visible to field validation, including optional fields. Integer cells must be integral and within `i64`; fractional or overflowing numeric cells are rejected instead of truncated or saturated. Use text cells for large exact integers. `Any` preserves exact `u64` text values, keeps larger integer and nonfinite text as strings, and retains explicit `null`. Empty/whitespace cells and documented Boolean aliases/nonzero numeric coercion retain their existing behavior. Native Excel error/nonfinite cells and date/duration cells in numeric/Boolean columns report the original physical row and field before mapping. String/`Any` date cells retain their existing serial-text representation.
+
+`build_template` qualifies colliding localized headers with a unique column marker and machine key; noncolliding headers stay unchanged. This includes combined device/point schemas sharing the same field labels. Download a fresh template for an affected schema: unqualified ambiguous headers are rejected. The returned `DriverEntityTemplate` now carries `ambiguous_headers` for this admission check; construct it through `DriverSchemas::build_template`.
+
+Union selectors reuse their existing typed field and normalize before branch fields are read, independently of worksheet order. Only active branches own data properties; inactive aliases cannot overwrite or remove an active value. Nested selectors retain their complete parent scope, and missing/unknown active tags reject the row. `FlattenColumn::union_condition` replaces the former single `union_discriminator`/`union_case_value` pair; `DriverEntityTemplate::discriminators` replaces `discriminator_keys`. Migrate consumers and rebuild the matching cohort. The HTTP producer reserves additional schema-copy capacity for this shared selector/ancestry metadata in its existing original domain.
+
+## Native runtime resource ownership
+
+The host passes its original process `Arc<ByteBudget>` through Gateway preparation
+and the process-native registry. Native initialization uses
+`ng_driver_initialize_factory` / `ng_plugin_initialize_factory`; remove the former
+zero-argument factory and tracing initialization calls. Both sides must verify the
+complete image and SDK build identity before calling this Rust cohort adapter.
+
+The initialization call borrows `ffi::runtime::Bootstrap` and writes one typed
+`io::Result<ng_gateway_runtime::allocation::Shared<dyn DriverFactory/PluginFactory>>` into the
+host's initialized empty output slot. A managed library runtime and both concrete
+factory controls are admitted before the factory implementation is constructed.
+There is no unavailable-runtime factory or host-runtime tracing fallback. Copied
+factory views and construction tasks keep the original domain through their real
+allocation lifetime. Native image policy, domain identity and failed initialization
+remain frozen until process restart; cached callbacks and mapped code stay resident.
+
+`NativeImageRegistry::process` also takes the admitted host runtime's applied
+`Handle::metrics().num_workers()`. It freezes that count with the original byte
+owner. `Bootstrap::new` carries the original `Arc<ByteBudget>` and this nonzero
+worker count; the former budget-only `From<Arc<ByteBudget>>` is removed. Native
+`LibraryRuntime::initialize` consumes this policy and calls the public Builder
+worker setting, so it does not reread or allocate `TOKIO_WORKER_THREADS` inside
+the factory boundary. A different worker policy cannot rebind an existing image.
+The process runtime still resolves its usual environment/CPU default once;
+embedding hosts propagate their explicitly applied count. This is a cohort API
+change: migrate all callers and rebuild host and every native plugin together.
+
+This remains a matching-source/toolchain build cohort, not a stable multiversion
+C ABI. Arbitrary factory captures, actor/mailbox/metadata/residency controls and
+native stacks/TLS still require their own original ownership and final acceptance.
+
+## Runtime-bound actor execution
+
+Runtime-aware actors retain their factory's exact original process domain.
+Startup replies, actor/stop task cells, operation replies and the fixed real
+collection/control task registries are admitted before native callbacks. Startup
+quota refusal leaves the mailbox receiver in place for a later retry. Stop
+refusal reports incomplete cleanup and keeps the retained join/result policy;
+losing a startup or shutdown waiter does not discard the actual task owner.
+
+Collection work may be cancelled during shutdown. Accepted controls retain their
+original deadline, cancellation and observed evidence until their actual handles
+are joined. Fixed cancellation metadata uses canonical physical storage in the
+same domain; no replacement executor, queue or quota is created. Reply data uses
+admitted oneshot storage and is retired before its original allocation credit.
+Both construction contexts require `allocation_budget`, the exact original process
+owner already retained by the real factory. Runtime-aware factories reject a
+foreign owner even when its numeric limit is equal. `DriverFactory::create_driver`
+and `PluginFactory::create_plugin` return canonical `Shared` views; callers retain
+those views directly. The former Box output and Box-to-Arc receiving conversion
+are removed. Concrete macro outputs and runtime-aware outer outputs prepare their
+actual final storage before invoking the asynchronous constructor or publishing.
+
+`Shared`, `PreparedShared`, and fixed `Buffer` are defined by the existing
+`ng-gateway-runtime` owner. Tokio's native storage stays private; SDK and FFI
+signatures use the project types directly. The runtime keeps its unsafe-code
+prohibition and uses pinned official safe components with source-bound layouts.
+Factory macro consumers declare `ng-gateway-runtime = { workspace = true }`
+directly in the same host build workspace; no SDK re-export provides a legacy
+Tokio container path.
+
+Custom factories prepare concrete output with `PreparedShared::try_new` before
+construction and handle its fallible `initialize` result only after success; error/cancellation
+releases the unpublished physical storage before its original receipt. This is a
+clean source-cohort migration: recreate every context and rebuild the host and all
+drivers/plugins together. Actual mpsc backing, variable payload, metadata/opaque/
+native OS/global ownership and full lifecycle acceptance remain required.
+
+## Registered observation contract
+
+Registered observations use `ng_gateway_sdk::capability::{Context, Definition, Reply}`.
+The former `southward::capability` module is removed; update every import and factory
+registration to the common path. Observation errors convert explicitly into the existing
+driver, northward and host error types while preserving resource, deadline and cancellation classes.
+
+The host `ResponseReservation` supplies one original `ByteBudget` and transfers prepaid
+response credit with `reserve_response`. Native temporary allocations use
+`context.allocation_budget()`. Response encoding counts output before allocating it.
+`Context::respond` creates an opaque `Reply`; `AsRef<[u8]>` borrows its JSON and
+`Bytes::from(reply)` transfers the encoded body with its actual admission owner.
+Every body alias retains the original count/byte responsibility until its final release.
+`Context::retain` verifies exact invocation identity and refuses a foreign reply origin.
+
+Absolute deadlines are retained across observation, including a final successful poll.
+An observed native failure keeps its original cause. The observation context grants no
+protocol Write or control stage. Northward dispatch and final HTTP/export ownership must
+use the same registered contract when their caller migration is complete.
+
 ## Point observation clocks
 
 The `boot` sample contract keeps source evidence and gateway clocks independent:

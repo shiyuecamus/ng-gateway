@@ -5,27 +5,25 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.4.1/#6.4.1.1.6.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReceiveQosPriorityDataType {
-    pub priority_label: opcua::types::string::UAString,
+    pub priority_label: crate::string::UAString,
 }
-impl opcua::types::MessageInfo for ReceiveQosPriorityDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReceiveQosPriorityDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for ReceiveQosPriorityDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReceiveQosPriorityDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReceiveQosPriorityDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReceiveQosPriorityDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReceiveQosPriorityDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReceiveQosPriorityDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ReceiveQosPriorityDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ReceiveQosPriorityDataType
     }
 }

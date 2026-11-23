@@ -339,3 +339,39 @@ fn build_action_nodes() -> Vec<Node> {
         when: None,
     }))]
 }
+
+#[cfg(test)]
+mod import_profile_tests {
+    use super::build_metadata;
+    use ng_gateway_sdk::ui_schema::{workbook::TemplateReadLimits, FlattenEntity};
+    use std::io::Cursor;
+
+    #[test]
+    fn retained_4096_point_workbook_remains_valid_with_current_s7_metadata_and_web_profile(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let limits: TemplateReadLimits =
+            serde_json::from_str(include_str!("../tests/fixtures/import-profile.json"))?;
+        let schemas = build_metadata();
+        let parsed = schemas.parse_template(
+            Cursor::new(include_bytes!("../tests/fixtures/import-point-4096.xlsx").as_slice()),
+            "s7",
+            FlattenEntity::Point,
+            &limits,
+            || Ok(()),
+        )?;
+        assert_eq!(parsed.metadata.locale, "en-US");
+        assert_eq!(parsed.rows.len(), 4096);
+        let validation = parsed.template.validate_and_normalize_rows(
+            parsed.rows,
+            "en-US",
+            &limits,
+            || Ok(()),
+        )?;
+        assert_eq!(validation.summary.total, 4096);
+        assert_eq!(validation.summary.valid, 4096);
+        assert_eq!(validation.summary.invalid, 0);
+        assert_eq!(validation.error_count, 0);
+        assert!(validation.errors.is_empty());
+        Ok(())
+    }
+}

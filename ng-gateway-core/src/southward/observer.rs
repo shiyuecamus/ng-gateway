@@ -117,7 +117,7 @@ struct SouthwardChannelObserver {
 
 impl Observer for SouthwardChannelObserver {
     fn on_state(&self, state: &ConnectionState) {
-        if let Err(error) = self.ingress.on_state(state) {
+        if let Err(error) = self.ingress.on_state(state, &self.metrics_hub) {
             tracing::debug!(channel_id = self.channel_id, %error, "Ignoring state from inactive or replaced ingress binding");
             return;
         }

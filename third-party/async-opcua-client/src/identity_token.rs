@@ -1,8 +1,11 @@
 use std::{path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use opcua_crypto::{CertificateStore, PrivateKey, X509};
-use opcua_types::{ByteString, Error, StatusCode};
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_crypto::rsa_key::PrivateKey;
+use opcua_crypto::secret::SecretBytes;
+use opcua_crypto::{CertificateStore, X509};
+use opcua_types::{admission::DecodeScope, Error, StatusCode};
 
 #[async_trait]
 /// Source for an issued token. Since each re-authentication when using
@@ -10,12 +13,21 @@ use opcua_types::{ByteString, Error, StatusCode};
 pub trait IssuedTokenSource: Send + Sync {
     /// Get a valid issued token. This may be a cached token,
     /// or a new one if the cache is empty or expired.
-    async fn get_issued_token(&self) -> Result<ByteString, Error>;
+    async fn get_issued_token(&self, allocation_budget: &ByteBudget) -> Result<SecretBytes, Error>;
 }
 
 #[async_trait]
-impl IssuedTokenSource for ByteString {
-    async fn get_issued_token(&self) -> Result<ByteString, Error> {
+impl IssuedTokenSource for SecretBytes {
+    async fn get_issued_token(&self, allocation_budget: &ByteBudget) -> Result<SecretBytes, Error> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            self.allocation_budget(),
+            allocation_budget,
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Issued token belongs to another allocation domain",
+            ));
+        }
         Ok(self.clone())
     }
 }
@@ -101,11 +113,10 @@ impl IdentityToken {
     pub fn new_x509_path(
         cert_path: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
+        scope: DecodeScope,
     ) -> Result<Self, Error> {
-        let cert = CertificateStore::read_cert(cert_path.as_ref())
-            .map_err(|e| Error::new(StatusCode::Bad, e))?;
-        let private_key = CertificateStore::read_pkey(key_path.as_ref())
-            .map_err(|e| Error::new(StatusCode::Bad, e))?;
+        let cert = CertificateStore::read_cert(cert_path.as_ref(), scope.child()?)?;
+        let private_key = CertificateStore::read_private_key(key_path.as_ref(), scope)?;
         Ok(IdentityToken::X509(Box::new(cert), Box::new(private_key)))
     }
 

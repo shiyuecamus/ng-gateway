@@ -3,12 +3,91 @@ use crate::{
     southward::{types::DataType, RuntimeParameter},
     value::NGValue,
 };
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::BackingOwner,
+};
 use std::{
+    alloc::Layout,
     any,
     collections::HashSet,
+    fmt,
     io::{self, Write},
+    ops::Deref,
     sync::Arc,
 };
+
+/// The actual typed parameter vector and its original-domain payload responsibility.
+/// Borrowed selection indexes remain count-bound; no private Arc/HashSet layout is charged here.
+pub struct ResolvedActionInputs {
+    /// Actual values retire before their backing receipt on every exit path.
+    parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
+    /// One receipt follows the vector and all newly decoded variable payloads.
+    backing: ByteLease,
+}
+
+impl fmt::Debug for ResolvedActionInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedActionInputs")
+            .field("parameters", &self.parameters.len())
+            .finish()
+    }
+}
+
+impl Deref for ResolvedActionInputs {
+    type Target = [(Arc<dyn RuntimeParameter>, NGValue)];
+    fn deref(&self) -> &Self::Target {
+        &self.parameters
+    }
+}
+
+impl ResolvedActionInputs {
+    /// Reuse the paid logical vector after the original codec made its one wire conversion.
+    /// New variable allocations cannot be smuggled into this receipt as equal-looking values.
+    pub fn apply_wire(mut self, wire: &mut [NGValue]) -> DriverResult<Self> {
+        if self.parameters.len() != wire.len()
+            || self
+                .parameters
+                .iter()
+                .zip(wire.iter())
+                .any(|((_, logical), wire)| !logical.shares_backing(wire))
+        {
+            return Err(DriverError::DataAdmission);
+        }
+        for ((_, logical), wire) in self.parameters.iter_mut().zip(wire) {
+            std::mem::swap(logical, wire);
+        }
+        Ok(self)
+    }
+
+    /// Move actual parameters into the native driver's existing receiving context without recharging.
+    pub fn transfer(
+        self,
+        receiving: &DataLease,
+    ) -> DriverResult<Vec<(Arc<dyn RuntimeParameter>, NGValue)>> {
+        let Self {
+            parameters,
+            backing,
+        } = self;
+        BackingOwner::new(parameters, backing)
+            .transfer(receiving)
+            .map_err(|_| DriverError::DataAdmission)
+    }
+}
+
+/// Stream the original ordered join without constructing another temporary String.
+struct RangeErrors<'a>(&'a [BackingOwner<String, ByteLease>]);
+impl fmt::Display for RangeErrors<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, text) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            f.write_str(text)?;
+        }
+        Ok(())
+    }
+}
 
 /// Explicit count and canonical resolved-input byte admission. Defaults consume
 /// the same limit as supplied values; no implicit process-wide limit is guessed.
@@ -180,17 +259,38 @@ impl<'a> ActionInputs<'a> {
     }
 
     /// Convert only sources already admitted as a complete stable ordered set.
-    pub fn resolve(self) -> DriverResult<Vec<(Arc<dyn RuntimeParameter>, NGValue)>> {
-        let mut out = Vec::with_capacity(self.selected.len());
+    pub fn resolve(self, receiving: &DataLease) -> DriverResult<ResolvedActionInputs> {
+        let original = receiving.budget();
+        let bytes = Layout::array::<(Arc<dyn RuntimeParameter>, NGValue)>(self.selected.len())
+            .map_err(|_| DriverError::DataAdmission)?
+            .size();
+        let mut backing = original.reserve(bytes).ok_or(DriverError::DataAdmission)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.selected.len())
+            .map_err(|_| DriverError::DataAdmission)?;
+        if out.capacity() != self.selected.len() {
+            return Err(DriverError::DataAdmission);
+        }
         let mut range_errors = Vec::new();
         for selected in self.selected {
             let param = selected.parameter;
             let key = param.key();
             let expected = selected.expected;
-            let ng = NGValue::try_from_json_scalar(expected, selected.source).ok_or_else(|| {
-                DriverError::ValidationError(format!(
+            let ng = NGValue::receive_json_scalar_into(
+                expected,
+                selected.source,
+                original,
+                &mut backing,
+            )
+            .map_err(|_| DriverError::DataAdmission)?
+            .ok_or_else(|| {
+                let message = receiving.format(format_args!(
                     "Parameter '{key}' type conversion failed (expected {expected:?})"
-                ))
+                ));
+                match message {
+                    Ok(message) => DriverError::ValidationError(message),
+                    Err(_) => DriverError::DataAdmission,
+                }
             })?;
             // Numeric range checks (only when declared on the parameter).
             let need_range = param.min_value().is_some() || param.max_value().is_some();
@@ -199,9 +299,9 @@ impl<'a> ActionInputs<'a> {
                     ng,
                     NGValue::Int64(_) | NGValue::UInt64(_) | NGValue::Int128(_)
                 ) {
-                    return Err(DriverError::ConfigurationError(format!(
-                    "Parameter '{key}' cannot use floating-point range bounds with a wide integer"
-                )));
+                    return Err(match receiving.format(format_args!(
+                        "Parameter '{key}' cannot use floating-point range bounds with a wide integer"
+                    )) { Ok(message) => DriverError::ConfigurationError(message), Err(_) => DriverError::DataAdmission });
                 }
                 let numeric_value: Option<f64> = match &ng {
                     NGValue::Int8(v) => Some(*v as f64),
@@ -219,12 +319,20 @@ impl<'a> ActionInputs<'a> {
                 if let Some(v) = numeric_value {
                     if let Some(min) = param.min_value() {
                         if v < min {
-                            range_errors.push(format!("{key} < min_value ({min})"));
+                            range_errors.push(
+                                original
+                                    .format(format_args!("{key} < min_value ({min})"))
+                                    .map_err(|_| DriverError::DataAdmission)?,
+                            );
                         }
                     }
                     if let Some(max) = param.max_value() {
                         if v > max {
-                            range_errors.push(format!("{key} > max_value ({max})"));
+                            range_errors.push(
+                                original
+                                    .format(format_args!("{key} > max_value ({max})"))
+                                    .map_err(|_| DriverError::DataAdmission)?,
+                            );
                         }
                     }
                 }
@@ -233,12 +341,20 @@ impl<'a> ActionInputs<'a> {
             out.push((Arc::clone(param), ng));
         }
         if range_errors.is_empty() {
-            Ok(out)
+            Ok(ResolvedActionInputs {
+                parameters: out,
+                backing,
+            })
         } else {
-            Err(DriverError::ValidationError(format!(
-                "Parameter validation failed: {}",
-                range_errors.join("; ")
-            )))
+            Err(
+                match receiving.format(format_args!(
+                    "Parameter validation failed: {}",
+                    RangeErrors(&range_errors)
+                )) {
+                    Ok(message) => DriverError::ValidationError(message),
+                    Err(_) => DriverError::DataAdmission,
+                },
+            )
         }
     }
 }
@@ -320,8 +436,25 @@ pub fn downcast_parameters<P: RuntimeParameter + 'static>(
 
 #[cfg(test)]
 mod tests {
+    /// One genuine original domain belongs to this pure codec fixture.
+    struct InputsFixture {
+        receiving: Shared<DataLease>,
+    }
+    impl InputsFixture {
+        fn new() -> DriverResult<Self> {
+            let original =
+                ByteBudget::try_new(64 * 1024 * 1024).map_err(|_| DriverError::DataAdmission)?;
+            let receiving = Shared::try_new(&original, || {
+                DataLease::from(ByteLease::new(original.clone()))
+            })
+            .map_err(|_| DriverError::DataAdmission)?;
+            Ok(Self { receiving })
+        }
+    }
+
     use super::*;
     use crate::{southward::types::DataType, transform::Transform};
+    use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
     use serde_json::{json, Value};
 
     #[derive(Debug)]
@@ -378,6 +511,8 @@ mod tests {
 
     #[test]
     fn wide_integer_controls_cannot_bypass_bounds_through_f64_rounding() {
+        let fixture = InputsFixture::new().expect("original action-input receiving fixture");
+        let receiving = &fixture.receiving;
         let boundary = 9_007_199_254_740_992.0;
         for (data_type, value, minimum, maximum) in [
             (
@@ -432,7 +567,7 @@ mod tests {
                     Some(&params),
                     ActionInputLimits::new(64, 65536).expect("valid test limits"),
                 )
-                .and_then(ActionInputs::resolve);
+                .and_then(|inputs| inputs.resolve(receiving));
                 assert!(
                     matches!(result, Err(DriverError::ConfigurationError(_))),
                     "wide bound accepted for {data_type:?}"
@@ -443,6 +578,8 @@ mod tests {
 
     #[test]
     fn unbounded_wide_values_retain_their_exact_native_integer_value() -> DriverResult<()> {
+        let fixture = InputsFixture::new().expect("original action-input receiving fixture");
+        let receiving = &fixture.receiving;
         for (data_type, json, expected) in [
             (
                 DataType::UInt64,
@@ -467,7 +604,7 @@ mod tests {
                 Some(&json),
                 ActionInputLimits::new(64, 65536)?,
             )?
-            .resolve()?;
+            .resolve(receiving)?;
             assert_eq!(resolved.len(), 1);
             assert_eq!(resolved[0].1, expected);
         }
@@ -476,6 +613,8 @@ mod tests {
 
     #[test]
     fn exactly_representable_bounds_continue_to_enforce_both_endpoints() -> DriverResult<()> {
+        let fixture = InputsFixture::new().expect("original action-input receiving fixture");
+        let receiving = &fixture.receiving;
         let parameter: Arc<dyn RuntimeParameter> =
             Arc::new(Parameter::new(DataType::Int32, Some(10.0), Some(20.0)));
         for value in [10_i32, 20] {
@@ -484,7 +623,7 @@ mod tests {
                 Some(&json!({"setpoint":value})),
                 ActionInputLimits::new(64, 65536)?,
             )?
-            .resolve()?;
+            .resolve(receiving)?;
             assert_eq!(resolved[0].1, NGValue::Int32(value));
         }
         for value in [9, 21] {
@@ -494,7 +633,7 @@ mod tests {
                     Some(&json!({"setpoint":value})),
                     ActionInputLimits::new(64, 65536)?
                 )
-                .and_then(ActionInputs::resolve),
+                .and_then(|inputs| inputs.resolve(receiving)),
                 Err(DriverError::ValidationError(_))
             ));
         }
@@ -522,6 +661,8 @@ mod tests {
     #[test]
     fn default_sources_are_borrowed_once_and_escaped_bytes_are_admitted_exactly() -> DriverResult<()>
     {
+        let fixture = InputsFixture::new().expect("original action-input receiving fixture");
+        let receiving = &fixture.receiving;
         let mut configured = Parameter::new(DataType::String, None, None);
         configured.required = false;
         configured.default_value = Some(json!("\0"));
@@ -535,7 +676,7 @@ mod tests {
             ActionInputs::new(&inputs, None, ActionInputLimits::new(1, 20)?),
             Err(DriverError::ResourceExhausted { .. })
         ));
-        let output = admitted.resolve()?;
+        let output = admitted.resolve(receiving)?;
         assert_eq!(output[0].1, NGValue::String(Arc::from("\0")));
         Ok(())
     }
@@ -543,6 +684,8 @@ mod tests {
     #[test]
     fn unused_large_defaults_are_not_copied_or_charged_and_duplicate_definitions_are_denied(
     ) -> DriverResult<()> {
+        let fixture = InputsFixture::new().expect("original action-input receiving fixture");
+        let receiving = &fixture.receiving;
         let mut configured = Parameter::new(DataType::String, None, None);
         configured.required = false;
         configured.default_value = Some(json!("x".repeat(1024 * 1024)));
@@ -550,7 +693,7 @@ mod tests {
         let inputs = [Arc::clone(&input)];
         let supplied = json!("ok");
         let output = ActionInputs::new(&inputs, Some(&supplied), ActionInputLimits::new(1, 32)?)?
-            .resolve()?;
+            .resolve(receiving)?;
         assert_eq!(output[0].1, NGValue::String(Arc::from("ok")));
         assert!(matches!(
             ActionInputs::new(
@@ -591,6 +734,89 @@ mod tests {
             ActionInputs::new(&inputs, None, ActionInputLimits::new(2, 20)?),
             Err(DriverError::ResourceExhausted { .. })
         ));
+        Ok(())
+    }
+    #[test]
+    fn received_inputs_refuse_recover_reuse_the_vector_and_reject_unfunded_equal_payloads(
+    ) -> DriverResult<()> {
+        let fixture = InputsFixture::new()?;
+        let receiving = &fixture.receiving;
+        let original = receiving.budget();
+        let source = json!("z".repeat(4096));
+        let parameter: Arc<dyn RuntimeParameter> =
+            Arc::new(Parameter::new(DataType::String, None, None));
+        let inputs = [parameter];
+        let stable = original.used_bytes();
+        let pressure = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or(DriverError::DataAdmission)?;
+        let prepared =
+            ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 65536)?)?;
+        assert!(matches!(
+            prepared.resolve(receiving),
+            Err(DriverError::DataAdmission)
+        ));
+        drop(pressure);
+        let logical = ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 65536)?)?
+            .resolve(receiving)?;
+        let pointer = logical.as_ptr();
+        let mut wire = vec![logical[0].1.clone()];
+        let ready = logical.apply_wire(&mut wire)?;
+        assert_eq!(ready.as_ptr(), pointer);
+        drop(wire);
+        assert!(original.used_bytes() > stable);
+        drop(ready);
+        assert_eq!(original.used_bytes(), stable);
+        let logical = ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 65536)?)?
+            .resolve(receiving)?;
+        let mut foreign = vec![NGValue::String(Arc::from(
+            source.as_str().ok_or(DriverError::DataAdmission)?,
+        ))];
+        assert!(matches!(
+            logical.apply_wire(&mut foreign),
+            Err(DriverError::DataAdmission)
+        ));
+        assert_eq!(original.used_bytes(), stable);
+        Ok(())
+    }
+
+    #[test]
+    fn received_inputs_preserve_one_inverse_and_transfer_only_to_the_original_domain(
+    ) -> DriverResult<()> {
+        let fixture = InputsFixture::new()?;
+        let receiving = &fixture.receiving;
+        let parameter: Arc<dyn RuntimeParameter> =
+            Arc::new(Parameter::new(DataType::Float64, None, None));
+        let inputs = [parameter];
+        let source = json!(100.0);
+        let logical = ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 65536)?)?
+            .resolve(receiving)?;
+        let transform = crate::transform::Transform {
+            transform_scale: Some(2.0),
+            transform_offset: Some(3.0),
+            ..Default::default()
+        };
+        let wire = crate::southward::codec::ValueCodec::logical_to_wire_value(
+            &logical[0].1,
+            DataType::Float64,
+            DataType::Float64,
+            &transform,
+        )?;
+        let mut wire = vec![wire];
+        let ready = logical.apply_wire(&mut wire)?;
+        assert_eq!(ready[0].1, NGValue::Float64(48.5));
+        drop(wire);
+        let foreign = InputsFixture::new()?;
+        assert!(matches!(
+            ready.transfer(&foreign.receiving),
+            Err(DriverError::DataAdmission)
+        ));
+        let ready = ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 65536)?)?
+            .resolve(receiving)?;
+        let before = receiving.budget().used_bytes();
+        let actual = ready.transfer(receiving)?;
+        assert_eq!(receiving.budget().used_bytes(), before);
+        assert_eq!(actual[0].1, NGValue::Float64(100.0));
         Ok(())
     }
 }

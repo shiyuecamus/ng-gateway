@@ -271,15 +271,13 @@ impl Layout {
         let reservation = self.value(values, Field::Resv)?.map(boolean).transpose()?;
         let data_set = visible(self.required(values, Field::DatSet)?)?;
         let conf_rev = unsigned32(self.required(values, Field::ConfRev)?)?;
-        let options = match self.required(values, Field::OptFlds)? {
+        let mut options = match self.required(values, Field::OptFlds)? {
             Data::BitString(bits) => ReportedOptions::try_from(bits.clone())?,
             _ => return Err(ProtocolError::InvalidMms("RCB OptFlds is not a BIT STRING")),
         };
-        if options.segmentation {
-            return Err(ProtocolError::InvalidMms(
-                "RCB OptFlds segmentation bit is reserved",
-            ));
-        }
+        // A peer can retain the last report's segmentation bit in RCB readback.
+        // Segmentation is interpreted independently in each InformationReport.
+        options.segmentation = false;
         let buffer_time_ms = unsigned32(self.required(values, Field::BufTm)?)?;
         let sequence_number = match self.required(values, Field::SqNum)? {
             Data::Unsigned(value) => {
@@ -365,6 +363,7 @@ pub struct State<'a> {
     pub reservation: Option<bool>,
     pub data_set: &'a str,
     pub conf_rev: u32,
+    /// Configured options observed in the RCB, excluding the report-only segmentation bit.
     pub options: ReportedOptions,
     pub buffer_time_ms: u32,
     pub sequence_number: u16,

@@ -199,12 +199,12 @@ impl ActiveSource {
             context.generation,
             source_epoch,
         )?;
-        if !patches.is_empty() {
+        if !patches.data().is_empty() {
             let accepted = context
                 .ingress
-                .accept_patches(context.generation, &patches)
+                .accept_patches(context.generation, patches.data())
                 .map_err(|cause| error(format!("report host patch admission failed: {cause}")))?;
-            if accepted.accepted_samples != patches.len() {
+            if accepted.accepted_samples != patches.data().len() {
                 return Err(error(
                     "report host receipt differs from projected patch count",
                 ));
@@ -677,7 +677,7 @@ pub(crate) async fn run(
                                     work.lost(DriverError::InvalidStateError(
                                         "IEC CO object already has an active association owner".into()));
                                 } else {
-                                    watchers.push(crate::session::watch_work(work.cancellation(), work.done()));
+                                    watchers.push(crate::session::watch_work(work.cancellation().into(), work.done()));
                                     co.push(work);
                                 }
                             }

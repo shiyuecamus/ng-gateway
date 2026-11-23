@@ -1,20 +1,19 @@
-//! Checked row-major range selection shared by native array reads and writes.
-
-use std::ops::Range;
-
-use crate::{NumericRange, StatusCode, VariantScalarTypeId};
+//! Checked row-major selection owns every temporary cursor and result dimension allocation.
 
 use super::Array;
+use crate::{
+    admission::{buffer::StagedVec, cloning::AdmittedClone, DecodeScope, Decoded},
+    NumericRange, StatusCode, VariantScalarTypeId,
+};
+use std::ops::Range;
 
-/// Reads clip upper bounds; writes require the complete requested interval.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
 }
 
-/// One validated axis and its mixed-radix cursor.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Axis {
     start: usize,
     count: usize,
@@ -22,94 +21,110 @@ struct Axis {
     position: usize,
 }
 
-/// A validated array selection, including an optional String/ByteString suffix.
 #[derive(Debug)]
-pub(super) struct Selection {
-    pub(super) length: usize,
-    pub(super) dimensions: Option<Vec<u32>>,
-    pub(super) text_range: Option<(usize, usize)>,
-    pub(super) blocks: Blocks,
+pub(crate) struct Selection {
+    pub(crate) length: usize,
+    pub(crate) dimensions: Option<Decoded<Vec<u32>>>,
+    pub(crate) text_range: Option<(usize, usize)>,
+    pub(crate) blocks: Blocks,
+}
+
+/// Borrowed native shape shared by owned arrays and homogeneous event field slices.
+pub(crate) struct Shape<'a> {
+    pub(crate) length: usize,
+    pub(crate) dimensions: Option<&'a [u32]>,
+    pub(crate) kind: VariantScalarTypeId,
+}
+impl<'a> From<&'a Array> for Shape<'a> {
+    fn from(array: &'a Array) -> Self {
+        Self {
+            length: array.len(),
+            dimensions: array.dimensions(),
+            kind: array.values().value_type(),
+        }
+    }
 }
 
 impl Selection {
-    /// Validate every axis before allocating or mutating selected element storage.
-    pub(super) fn new(
-        array: &Array,
+    /// Cursor slots are admitted as one known batch before any axis factory.
+    pub(crate) fn new(
+        shape: Shape<'_>,
         range: &NumericRange,
         access: Access,
+        scope: &DecodeScope,
     ) -> Result<Self, StatusCode> {
         let ranges = range.axes();
-        if ranges.is_empty() {
+        if ranges.is_empty() || shape.length == 0 {
             return Err(StatusCode::BadIndexRangeNoData);
         }
-        let rank = array.dimensions().map_or(1, <[u32]>::len);
-        let supports_text = matches!(
-            array.values().value_type(),
-            VariantScalarTypeId::String | VariantScalarTypeId::ByteString
-        );
-        let text_range = if ranges.len() == rank + 1 && supports_text {
+        let rank = shape.dimensions.map_or(1, <[u32]>::len);
+        let text_range = if ranges.len() == rank + 1
+            && matches!(
+                shape.kind,
+                VariantScalarTypeId::String | VariantScalarTypeId::ByteString
+            ) {
             Some((ranges[rank].first() as usize, ranges[rank].last() as usize))
         } else if ranges.len() == rank {
             None
         } else {
             return Err(StatusCode::BadIndexRangeNoData);
         };
-        if array.is_empty() {
-            return Err(StatusCode::BadIndexRangeNoData);
-        }
-
-        let mut axes = Vec::new();
-        axes.try_reserve_exact(rank)
-            .map_err(|_| StatusCode::BadOutOfMemory)?;
-        let mut stride = 1_usize;
-        let mut length = 1_usize;
+        let mut axes = StagedVec::new(scope, rank).map_err(|error| error.status())?;
+        axes.reserve(rank)?;
+        let mut stride = 1usize;
+        let mut length = 1usize;
         for index in (0..rank).rev() {
-            let extent = array
-                .dimensions()
-                .map_or(array.len(), |dimensions| dimensions[index] as usize);
+            let extent = shape
+                .dimensions
+                .map_or(shape.length, |dimensions| dimensions[index] as usize);
             let first = ranges[index].first() as usize;
-            let requested_last = ranges[index].last() as usize;
-            if first >= extent || matches!(access, Access::Write) && requested_last >= extent {
+            let last = ranges[index].last() as usize;
+            if first >= extent || matches!(access, Access::Write) && last >= extent {
                 return Err(StatusCode::BadIndexRangeNoData);
             }
-            let last = requested_last.min(extent - 1);
-            let count = last - first + 1;
+            let count = last.min(extent - 1) - first + 1;
             length = length
                 .checked_mul(count)
                 .ok_or(StatusCode::BadIndexRangeNoData)?;
-            axes.push(Axis {
-                start: first,
-                count,
-                stride,
-                position: 0,
-            });
+            axes.push_with(|| {
+                Ok(Axis {
+                    start: first,
+                    count,
+                    stride,
+                    position: 0,
+                })
+            })
+            .map_err(|error| error.status())?;
             stride = stride
                 .checked_mul(extent)
                 .ok_or(StatusCode::BadIndexRangeNoData)?;
         }
-        if stride != array.len() {
+        if stride != shape.length {
             return Err(StatusCode::BadIndexRangeNoData);
         }
-        axes.reverse();
-        let dimensions = if array.dimensions().is_some() {
-            let mut dimensions = Vec::new();
-            dimensions
-                .try_reserve_exact(rank)
-                .map_err(|_| StatusCode::BadOutOfMemory)?;
-            for axis in &axes {
+        axes.as_mut_slice().reverse();
+        let dimensions = if shape.dimensions.is_some() {
+            let mut dimensions = StagedVec::new(scope, rank).map_err(|error| error.status())?;
+            dimensions.reserve(rank)?;
+            for axis in axes.as_slice() {
+                let count =
+                    u32::try_from(axis.count).map_err(|_| StatusCode::BadIndexRangeNoData)?;
                 dimensions
-                    .push(u32::try_from(axis.count).map_err(|_| StatusCode::BadIndexRangeNoData)?);
+                    .push_with(|| Ok(count))
+                    .map_err(|error| error.status())?;
             }
-            Some(dimensions)
+            Some(dimensions.finish().map_err(|error| error.status())?)
         } else {
             None
         };
-
         let last = axes.pop().ok_or(StatusCode::BadIndexRangeNoData)?;
         let mut base = last.start;
         let mut block_length = last.count;
-        // Fully selected trailing axes are one contiguous span, not one copy per element.
-        while axes.last().is_some_and(|axis| axis.stride == block_length) {
+        while axes
+            .as_slice()
+            .last()
+            .is_some_and(|axis| axis.stride == block_length)
+        {
             let axis = axes.pop().ok_or(StatusCode::BadIndexRangeNoData)?;
             base += axis.start * axis.stride;
             block_length *= axis.count;
@@ -128,10 +143,10 @@ impl Selection {
     }
 }
 
-/// Allocation-free iterator over contiguous, in-bounds row-major source spans.
-#[derive(Debug, Clone)]
-pub(super) struct Blocks {
-    axes: Vec<Axis>,
+/// Iteration never allocates; the actual cursor backing retains its original scratch lease.
+#[derive(Debug)]
+pub(crate) struct Blocks {
+    axes: StagedVec<Axis>,
     base: usize,
     block_length: usize,
     remaining: usize,
@@ -139,17 +154,15 @@ pub(super) struct Blocks {
 
 impl Iterator for Blocks {
     type Item = Range<usize>;
-
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
         }
-        // Construction proves these offsets lie within the original array's exact shape.
-        let start = self.axes.iter().fold(self.base, |offset, axis| {
+        let start = self.axes.as_slice().iter().fold(self.base, |offset, axis| {
             offset + (axis.start + axis.position) * axis.stride
         });
         self.remaining -= 1;
-        for axis in self.axes.iter_mut().rev() {
+        for axis in self.axes.as_mut_slice().iter_mut().rev() {
             axis.position += 1;
             if axis.position < axis.count {
                 break;
@@ -158,80 +171,100 @@ impl Iterator for Blocks {
         }
         Some(start..start + self.block_length)
     }
-
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
 }
-
 impl ExactSizeIterator for Blocks {}
 impl std::iter::FusedIterator for Blocks {}
 
 impl Blocks {
-    /// Materialize selected native elements without per-element Variant wrappers.
-    pub(super) fn collect_values<T: Clone>(
+    /// Admit all result slots before copying any native element or variable backing.
+    pub(crate) fn collect_values<T: AdmittedClone>(
         self,
         source: &[T],
         length: usize,
+        scope: &DecodeScope,
     ) -> Result<Vec<T>, StatusCode> {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(length)
-            .map_err(|_| StatusCode::BadOutOfMemory)?;
-        for span in self {
-            let part = source.get(span).ok_or(StatusCode::BadIndexRangeNoData)?;
-            values.extend_from_slice(part);
-        }
-        if values.len() != length {
-            return Err(StatusCode::BadIndexRangeNoData);
-        }
-        Ok(values)
+        self.collect_mapped(source, length, scope, |value, scope| {
+            value.try_clone(scope).map_err(|error| error.status())
+        })
     }
 
-    /// Copy a prevalidated exact replacement into its original row-major spans.
-    pub(super) fn replace_values<T: Clone>(
+    /// Text suffixes are produced directly, without an unneeded whole-string temporary clone.
+    pub(crate) fn collect_mapped<T, U>(
         self,
-        destination: &mut [T],
         source: &[T],
-    ) -> Result<(), StatusCode> {
-        let mut consumed = 0_usize;
+        length: usize,
+        scope: &DecodeScope,
+        mut map: impl FnMut(&T, &DecodeScope) -> Result<U, StatusCode>,
+    ) -> Result<Vec<U>, StatusCode> {
+        let mut values = StagedVec::new(scope, length).map_err(|error| error.status())?;
+        values.reserve(length)?;
         for span in self {
-            let length = span.end - span.start;
-            let input = source
-                .get(consumed..consumed + length)
-                .ok_or(StatusCode::BadIndexRangeDataMismatch)?;
-            let output = destination
-                .get_mut(span)
-                .ok_or(StatusCode::BadIndexRangeNoData)?;
-            output.clone_from_slice(input);
-            consumed += length;
-        }
-        if consumed != source.len() {
-            return Err(StatusCode::BadIndexRangeDataMismatch);
-        }
-        Ok(())
-    }
-}
-
-impl Blocks {
-    /// Move staged replacements into prevalidated spans without cloning their payloads.
-    pub(super) fn replace_owned_values<T>(
-        self,
-        destination: &mut [T],
-        source: Vec<T>,
-    ) -> Result<(), StatusCode> {
-        if self.remaining.checked_mul(self.block_length) != Some(source.len()) {
-            return Err(StatusCode::BadIndexRangeDataMismatch);
-        }
-        let mut input = source.into_iter();
-        for span in self {
-            let output = destination
-                .get_mut(span)
-                .ok_or(StatusCode::BadIndexRangeNoData)?;
-            for value in output {
-                *value = input.next().ok_or(StatusCode::BadIndexRangeDataMismatch)?;
+            for value in source.get(span).ok_or(StatusCode::BadIndexRangeNoData)? {
+                values
+                    .push_with(|| {
+                        map(value, scope).map_err(|status| {
+                            crate::Error::new(status, "Cannot construct selected native element")
+                        })
+                    })
+                    .map_err(|error| error.status())?;
             }
         }
-        Ok(())
+        if values.as_slice().len() != length {
+            return Err(StatusCode::BadIndexRangeNoData);
+        }
+        scope
+            .adopt(values.finish().map_err(|error| error.status())?)
+            .map_err(|error| error.status())
+    }
+
+    /// Construct one complete immutable replacement; the original is never mutated on failure.
+    pub(crate) fn replaced_values<T: AdmittedClone>(
+        self,
+        source: &[T],
+        patch: &[T],
+        scope: &DecodeScope,
+        mut replace: impl FnMut(&T, &T, &DecodeScope) -> Result<T, StatusCode>,
+    ) -> Result<Vec<T>, StatusCode> {
+        if self.remaining.checked_mul(self.block_length) != Some(patch.len()) {
+            return Err(StatusCode::BadIndexRangeDataMismatch);
+        }
+        let mut spans = self;
+        let mut selected = spans.next();
+        let mut consumed = 0usize;
+        let mut values = StagedVec::new(scope, source.len()).map_err(|error| error.status())?;
+        values.reserve(source.len())?;
+        for (index, original) in source.iter().enumerate() {
+            if selected.as_ref().is_some_and(|span| index >= span.end) {
+                selected = spans.next();
+            }
+            values
+                .push_with(|| {
+                    let copied = if selected.as_ref().is_some_and(|span| span.contains(&index)) {
+                        let value = patch
+                            .get(consumed)
+                            .ok_or(StatusCode::BadIndexRangeDataMismatch)
+                            .map_err(|status| {
+                                crate::Error::new(status, "Native replacement cardinality mismatch")
+                            })?;
+                        consumed += 1;
+                        replace(original, value, scope).map_err(|status| {
+                            crate::Error::new(status, "Cannot construct native replacement")
+                        })?
+                    } else {
+                        original.try_clone(scope)?
+                    };
+                    Ok(copied)
+                })
+                .map_err(|error| error.status())?;
+        }
+        if consumed != patch.len() || spans.next().is_some() {
+            return Err(StatusCode::BadIndexRangeDataMismatch);
+        }
+        scope
+            .adopt(values.finish().map_err(|error| error.status())?)
+            .map_err(|error| error.status())
     }
 }

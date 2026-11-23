@@ -9,6 +9,9 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+bytes = { workspace = true }
+ng-gateway-pki = { workspace = true }
+ng-gateway-runtime = { workspace = true }
 ng-gateway-sdk = "=0.0.0-boot"
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-util = { workspace = true, features = ["rt", "io"] }
@@ -16,25 +19,20 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-bytes = { workspace = true }
-thiserror = { workspace = true }
 chrono = { workspace = true }
-futures = { workspace = true }
 futures-util = { workspace = true }
-backoff = { workspace = true }
-arc-swap = { workspace = true }
-dashmap = { workspace = true }
-once_cell = { workspace = true }
-handlebars = "6.3.2"
+libc = { workspace = true }
+rustls = { workspace = true }
+url = { workspace = true }
 
 # Pulsar client
-pulsar = { version = "=6.6.0", default-features = false, features = [
-  "tokio-runtime",
+pulsar = { version = "=6.9.1", default-features = false, features = [
+  "tokio-rustls-runtime-aws-lc-rs",
   "compression",
 ] }
 
 [dev-dependencies]
 # Match the patched Pulsar client's generated protocol messages in local peer tests.
-prost = "0.13.4"
+prost = "0.14.4"
 reqwest = { workspace = true }
+rcgen = { workspace = true }

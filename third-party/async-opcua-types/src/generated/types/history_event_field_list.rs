@@ -5,27 +5,25 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.6.4
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryEventFieldList {
-    pub event_fields: Option<Vec<opcua::types::variant::Variant>>,
+    pub event_fields: Option<Vec<crate::variant::Variant>>,
 }
-impl opcua::types::MessageInfo for HistoryEventFieldList {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryEventFieldList_Encoding_DefaultBinary
+impl crate::MessageInfo for HistoryEventFieldList {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryEventFieldListEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryEventFieldList_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryEventFieldListEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryEventFieldList_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryEventFieldListEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::HistoryEventFieldList
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::HistoryEventFieldList
     }
 }

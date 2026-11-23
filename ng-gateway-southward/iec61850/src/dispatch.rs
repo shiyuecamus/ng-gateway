@@ -10,12 +10,12 @@ use crate::{
     model::GooseChannel,
 };
 use ng_gateway_sdk::{
+    capability::{Context as CapabilityContext, Definition, Reply},
     collection::{CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
     southward::{
-        capability::{Context as CapabilityContext, Definition, Reply},
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
         preparation::{Context, Resources},

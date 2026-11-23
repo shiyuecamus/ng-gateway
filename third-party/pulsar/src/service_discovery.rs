@@ -4,7 +4,7 @@ use futures::{future::try_join_all, FutureExt};
 use url::Url;
 
 use crate::{
-    connection_manager::{BrokerAddress, ConnectionManager},
+    connection_manager::{BrokerRoute, ConnectionManager},
     error::{ConnectionError, ServiceDiscoveryError},
     executor::Executor,
     message::proto::{
@@ -31,23 +31,24 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
 
     /// get the broker address for a topic
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    pub async fn lookup_topic<S: Into<String>>(
+    pub(crate) async fn lookup_topic_route<S: Into<String>>(
         &self,
         topic: S,
-    ) -> Result<BrokerAddress, ServiceDiscoveryError> {
+    ) -> Result<Arc<BrokerRoute>, ServiceDiscoveryError> {
         let topic = topic.into();
         let mut proxied_query = false;
         let mut conn = self.manager.get_base_connection().await?;
-        let base_url = self.manager.url.clone();
+        let base_route = self.manager.base_route();
+        let base_url = &base_route.address.url;
         let mut is_authoritative = false;
-        let mut broker_address = self.manager.get_base_address();
+        let mut broker_route = Arc::clone(base_route);
 
         let mut current_retries = 0u32;
         let start = std::time::Instant::now();
         let operation_retry_options = self.manager.operation_retry_options.clone();
 
         loop {
-            let response = match conn
+            let mut received = match conn
                 .sender()
                 .lookup_topic(topic.to_string(), is_authoritative)
                 .await
@@ -55,7 +56,7 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                 Ok(res) => res,
                 Err(ConnectionError::Disconnected) => {
                     error!("tried to lookup a topic but connection was closed, reconnecting...");
-                    conn = self.manager.get_connection(&broker_address).await?;
+                    conn = self.manager.get_connection(&broker_route).await?;
                     conn.sender()
                         .lookup_topic(topic.to_string(), is_authoritative)
                         .await?
@@ -66,17 +67,25 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                 }
             };
 
+            let response = &mut received.response;
             if response.response.is_none()
                 || response.response
                     == Some(command_lookup_topic_response::LookupType::Failed as i32)
             {
                 let error = response.error.and_then(crate::error::server_error);
-                if error == Some(crate::message::proto::ServerError::ServiceNotReady) {
+                if matches!(
+                    error,
+                    Some(
+                        crate::message::proto::ServerError::ServiceNotReady
+                            | crate::message::proto::ServerError::MetadataError,
+                    )
+                ) {
                     if operation_retry_options.max_retries.is_none()
                         || operation_retry_options.max_retries.unwrap() > current_retries
                     {
-                        error!("lookup({}) answered ServiceNotReady, retrying request after {}ms (max_retries = {:?})", topic, operation_retry_options.retry_delay.as_millis(), operation_retry_options.max_retries);
+                        error!("lookup({}) failed with {:?}, retrying request after {}ms (max_retries = {:?})", topic, error, operation_retry_options.retry_delay.as_millis(), operation_retry_options.max_retries);
                         current_retries += 1;
+                        drop(received);
                         self.manager
                             .executor
                             .delay(operation_retry_options.retry_delay)
@@ -92,10 +101,7 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                     line!(),
                     error
                 );
-                return Err(ServiceDiscoveryError::Query(
-                    error,
-                    response.message.clone(),
-                ));
+                return Err(ServiceDiscoveryError::Query(error, response.message.take()));
             }
 
             if current_retries > 0 {
@@ -113,7 +119,7 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                 proxy,
                 redirect,
                 authoritative,
-            } = convert_lookup_response(&response)?;
+            } = convert_lookup_response(response)?;
             is_authoritative = authoritative;
 
             // Use broker url with the same schema of url in setting
@@ -126,46 +132,29 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                 }
             };
 
-            let (connection_url, broker_url) = if let Some(u) = broker_url_maybe_none {
-                (
-                    u.clone(),
-                    format!(
-                        "{}:{}",
-                        u.host_str().unwrap(),
-                        u.port().unwrap_or(broker_port)
-                    ),
-                )
-            } else {
-                return Err(ServiceDiscoveryError::NotFound);
-            };
+            let target = broker_url_maybe_none
+                .as_ref()
+                .ok_or(ServiceDiscoveryError::NotFound)?;
+            let proxy = proxied_query || proxy;
+            let dial = if proxy { base_url } else { target };
+            let resolved = BrokerRoute::new(
+                dial,
+                target,
+                broker_port,
+                proxy,
+                self.manager.payload_admission.as_ref(),
+            )?;
+            // The new route is admitted while the original response still owns its URLs.
+            drop(broker_url);
+            drop(broker_url_tls);
+            drop(received);
+            conn = self.manager.get_connection(&resolved).await?;
+            broker_route = Arc::clone(conn.route());
 
-            // if going through a proxy, we use the base URL
-            let url = if proxied_query || proxy {
-                base_url.clone()
-            } else {
-                connection_url.clone()
-            };
-
-            broker_address = BrokerAddress {
-                url,
-                broker_url,
-                proxy: proxied_query || proxy,
-            };
-
-            // if the response indicated a redirect, do another query
-            // to the target broker
             if redirect {
-                conn = self.manager.get_connection(&broker_address).await?;
-                proxied_query = broker_address.proxy;
-                continue;
+                proxied_query = broker_route.address.proxy;
             } else {
-                let res = self
-                    .manager
-                    .get_connection(&broker_address)
-                    .await
-                    .map(|_| broker_address)
-                    .map_err(ServiceDiscoveryError::Connection);
-                break res;
+                return Ok(broker_route);
             }
         }
     }
@@ -178,13 +167,8 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
     ) -> Result<u32, ServiceDiscoveryError> {
         let topic = topic.into();
 
-        // This is a fast path to reduce the number of lookup requests for topic partition metadata
-        // and as a side effect reduce amplification on zookeeper.
-        // For example, for a topic with 12 partitions, before this patch we did 13 lookup requests
-        // and now, we only did once.
-        // Only a numeric suffix on the local topic name denotes a physical
-        // partition. The marker elsewhere (including tenant/namespace names)
-        // must not suppress metadata lookup for an ordinary logical topic.
+        // Skip the metadata query only for a local topic name with the broker's
+        // canonical nonnegative 32-bit partition index.
         let physical_partition = topic
             .rsplit('/')
             .next()
@@ -192,8 +176,9 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
             .is_some_and(|(base, index)| {
                 !base.is_empty()
                     && !index.is_empty()
+                    && (index == "0" || !index.starts_with('0'))
                     && index.bytes().all(|byte| byte.is_ascii_digit())
-                    && index.parse::<u32>().is_ok()
+                    && index.parse::<i32>().is_ok()
             });
         if physical_partition {
             return Ok(0);
@@ -272,22 +257,22 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
     /// Lookup a topic, returning a list of the partitions (if partitioned) and addresses
     /// associated with that topic.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    pub async fn lookup_partitioned_topic<S: Into<String>>(
+    pub(crate) async fn lookup_partitioned_topic_routes<S: Into<String>>(
         &self,
         topic: S,
-    ) -> Result<Vec<(String, BrokerAddress)>, ServiceDiscoveryError> {
+    ) -> Result<Vec<(String, Arc<BrokerRoute>)>, ServiceDiscoveryError> {
         let topic = topic.into();
         let partitions = self.lookup_partitioned_topic_number(&topic).await?;
 
-        trace!("Partitions for topic {}: {}", &topic, &partitions);
+        trace!("Partitions for topic {}: {}", topic, partitions);
         let topics = match partitions {
             0 => vec![topic],
             _ => (0..partitions)
-                .map(|n| format!("{}-partition-{}", &topic, n))
+                .map(|n| format!("{}-partition-{}", topic, n))
                 .collect(),
         };
         try_join_all(topics.into_iter().map(|topic| {
-            self.lookup_topic(topic.clone())
+            self.lookup_topic_route(topic.clone())
                 .map(move |address_res| match address_res {
                     Err(e) => Err(e),
                     Ok(address) => Ok((topic, address)),
@@ -315,13 +300,11 @@ fn convert_lookup_response(
     let redirect =
         response.response == Some(command_lookup_topic_response::LookupType::Redirect as i32);
 
-    let broker_url = match response.broker_service_url.as_ref() {
-        Some(_u) => Some(
-            Url::parse(&response.broker_service_url.clone().unwrap()).map_err(|e| {
-                error!("error parsing URL: {:?}", e);
-                ServiceDiscoveryError::NotFound
-            })?,
-        ),
+    let broker_url = match response.broker_service_url.as_deref() {
+        Some(url) => Some(Url::parse(url).map_err(|e| {
+            error!("error parsing URL: {:?}", e);
+            ServiceDiscoveryError::NotFound
+        })?),
         None => None,
     };
 

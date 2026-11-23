@@ -1,33 +1,25 @@
-use crate::{
-    get_db_connection,
-    sort::{apply_sort_with_tiebreaker, effective_order},
-};
+pub mod read;
+
+use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{PageResult, PointInfo, PointPageParams},
+    domain::point::PointPageParams,
     entities::{
+        device::{Column as DeviceColumn, Entity as Device},
         point::{
             ActiveModel as PointActiveModel, Column as PointColumn, Entity as Point,
             Model as PointModel,
         },
-        prelude::{Device, DeviceColumn},
     },
     enums::common::{AccessMode, DataPointType, DataType},
 };
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use sea_orm::{
-    prelude::Expr, sea_query::Query, ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend,
-    EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    prelude::Expr,
+    sea_query::{ExprTrait, Query},
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect,
 };
-use std::mem;
-
-/// Resolve `sortBy` field name to a point column.
-fn resolve_point_sort_column(sort_by: &str) -> Option<PointColumn> {
-    match sort_by {
-        "name" => Some(PointColumn::Name),
-        "id" => Some(PointColumn::Id),
-        _ => None,
-    }
-}
 
 /// Repository for point operations
 pub struct PointRepository;
@@ -78,44 +70,6 @@ impl PointRepository {
         }
     }
 
-    /// Insert point rows in batches to avoid exceeding backend SQL variable limits.
-    ///
-    /// # Notes
-    /// - On SQLite, `insert_many` can easily exceed `SQLITE_MAX_VARIABLE_NUMBER` (commonly 999).
-    /// - We intentionally do not wrap this into a long transaction because the gateway layer
-    ///   already implements compensation logic, and smaller statements reduce lock contention.
-    async fn insert_many_in_batches<C>(
-        conn: &C,
-        points: Vec<PointActiveModel>,
-    ) -> StorageResult<Vec<PointModel>>
-    where
-        C: ConnectionTrait,
-    {
-        let batch_rows = Self::insert_batch_rows_for_backend(conn.get_database_backend()).max(1);
-        let mut created: Vec<PointModel> = Vec::with_capacity(points.len());
-        let mut batch: Vec<PointActiveModel> = Vec::with_capacity(batch_rows);
-
-        for p in points.into_iter() {
-            batch.push(p);
-            if batch.len() >= batch_rows {
-                let to_insert = mem::take(&mut batch);
-                let inserted = Point::insert_many(to_insert)
-                    .exec_with_returning_many(conn)
-                    .await?;
-                created.extend(inserted);
-            }
-        }
-
-        if !batch.is_empty() {
-            let inserted = Point::insert_many(batch)
-                .exec_with_returning_many(conn)
-                .await?;
-            created.extend(inserted);
-        }
-
-        Ok(created)
-    }
-
     /// Delete point rows by ids in batches to avoid exceeding backend SQL variable limits.
     async fn delete_by_ids_in_batches<C>(conn: &C, ids: Vec<i32>) -> StorageResult<Vec<PointModel>>
     where
@@ -149,25 +103,35 @@ impl PointRepository {
         }
     }
 
-    /// Create new points
-    pub async fn create_many<C>(
+    /// Insert the declared rows in the caller's transaction and verify every affected-row footprint.
+    pub(crate) async fn create_many(
         points: Vec<PointActiveModel>,
-        db: Option<&C>,
-    ) -> StorageResult<Vec<PointModel>>
-    where
-        C: ConnectionTrait,
-    {
-        if points.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        match db {
-            Some(conn) => Self::insert_many_in_batches(conn, points).await,
-            None => {
-                let conn = get_db_connection().await?;
-                Self::insert_many_in_batches(&conn, points).await
+        transaction: &sea_orm::DatabaseTransaction,
+    ) -> StorageResult<u64> {
+        let batch_rows =
+            Self::insert_batch_rows_for_backend(transaction.get_database_backend()).max(1);
+        let mut points = points.into_iter();
+        let mut total = 0_u64;
+        while !points.as_slice().is_empty() {
+            let expected = u64::try_from(points.len().min(batch_rows))
+                .map_err(|_| sea_orm::DbErr::Custom("bulk insert count overflow".into()))?;
+            let affected = Point::insert_many(points.by_ref().take(batch_rows))
+                .exec_without_returning(transaction)
+                .await?;
+            if affected != expected {
+                return Err(
+                    ng_gateway_error::storage::StorageError::UnexpectedMutationCount {
+                        entity: "point",
+                        expected,
+                        affected,
+                    },
+                );
             }
+            total = total
+                .checked_add(affected)
+                .ok_or_else(|| sea_orm::DbErr::Custom("bulk affected count overflow".into()))?;
         }
+        Ok(total)
     }
 
     /// Update existing point
@@ -225,15 +189,6 @@ impl PointRepository {
         Ok(Point::find_by_id(id).one(&conn).await?)
     }
 
-    /// Find point info by ID
-    pub async fn find_info_by_id(id: i32) -> StorageResult<Option<PointInfo>> {
-        let conn = get_db_connection().await?;
-        Ok(Point::find_by_id(id)
-            .into_partial_model::<PointInfo>()
-            .one(&conn)
-            .await?)
-    }
-
     /// Find points by IDs
     pub async fn find_by_ids(ids: Vec<i32>) -> StorageResult<Vec<PointModel>> {
         let conn = get_db_connection().await?;
@@ -243,31 +198,11 @@ impl PointRepository {
             .await?)
     }
 
-    /// Find points by IDs (read-only info)
-    pub async fn find_info_by_ids(ids: Vec<i32>) -> StorageResult<Vec<PointInfo>> {
-        let conn = get_db_connection().await?;
-        Ok(Point::find()
-            .filter(PointColumn::Id.is_in(ids))
-            .into_partial_model::<PointInfo>()
-            .all(&conn)
-            .await?)
-    }
-
     /// Find all points
     pub async fn find_all() -> StorageResult<Vec<PointModel>> {
         let conn = get_db_connection().await?;
         Ok(Point::find()
             .order_by_asc(PointColumn::Id)
-            .all(&conn)
-            .await?)
-    }
-
-    /// Find all points (read-only info)
-    pub async fn find_all_info() -> StorageResult<Vec<PointInfo>> {
-        let conn = get_db_connection().await?;
-        Ok(Point::find()
-            .order_by_asc(PointColumn::Id)
-            .into_partial_model::<PointInfo>()
             .all(&conn)
             .await?)
     }
@@ -515,54 +450,26 @@ impl PointRepository {
         Ok(())
     }
 
-    /// Page query for points
-    pub async fn page(params: PointPageParams) -> StorageResult<PageResult<PointInfo>> {
-        let db = get_db_connection().await?;
+    /// Receive complete point pages in the caller's original byte domain.
+    pub async fn page(
+        params: PointPageParams,
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::PointSnapshot, read::ReadError> {
+        read::PointSnapshot::page(get_db_connection().await?, params, receiving).await
+    }
 
-        let filtered = Point::find()
-            .apply_if(params.name.as_ref(), |q, name| {
-                q.filter(PointColumn::Name.like(format!("%{name}%")))
-            })
-            .apply_if(params.key.as_ref(), |q, key| {
-                q.filter(PointColumn::Key.eq(key))
-            })
-            .apply_if(params.device_id, |q, device_id| {
-                q.filter(PointColumn::DeviceId.eq(device_id))
-            })
-            .apply_if(params.r#type, |q, t| q.filter(PointColumn::Type.eq(t)))
-            .apply_if(params.data_type, |q, dt| {
-                q.filter(PointColumn::DataType.eq(dt))
-            })
-            .apply_if(params.access_mode, |q, am| {
-                q.filter(PointColumn::AccessMode.eq(am))
-            });
+    /// Receive the complete original id-ordered list.
+    pub async fn list(
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::PointSnapshot, read::ReadError> {
+        read::PointSnapshot::list(get_db_connection().await?, receiving).await
+    }
 
-        let query = if let Some(col) = params
-            .sort
-            .sort_by
-            .as_deref()
-            .and_then(resolve_point_sort_column)
-        {
-            let order = effective_order(&params.sort, Order::Asc);
-            apply_sort_with_tiebreaker(filtered, col, order, PointColumn::Id)
-        } else {
-            filtered.order_by(PointColumn::Id, Order::Desc)
-        };
-
-        let (page, page_size) = (params.page.page.unwrap(), params.page.page_size.unwrap());
-        let total = query.clone().count(&db).await?;
-        let records = query
-            .into_partial_model::<PointInfo>()
-            .paginate(&db, page_size as u64)
-            .fetch_page((page - 1) as u64)
-            .await?;
-
-        Ok(PageResult {
-            records,
-            total,
-            pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-            page,
-            page_size,
-        })
+    /// Capture one complete point projection while keeping absent ids distinct.
+    pub async fn detail(
+        id: i32,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Option<read::PointSnapshot>, read::ReadError> {
+        read::PointSnapshot::detail(get_db_connection().await?, id, receiving).await
     }
 }

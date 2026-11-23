@@ -160,6 +160,38 @@ apt install ./ng-gateway_*.deb
 
 源码包使用 `0.0.0-boot`；`.deb/.rpm` 元数据使用包管理器可接受的 `0.0.0~boot`。两者均表示同一个 `boot` 契约，实际构建以制品 SHA-256 和数据库内的构建身份区分。
 
+配置软件包时会先校验宿主、14 个内置模块及包内 XSD 校验器的 SHA-256。XSD 校验范围包括可执行文件、版权和构建清单。运行目录的
+`drivers/builtin` 和 `plugins/builtin` 指向 `/opt/ng-gateway` 中的软件包目录。
+首次迁移会将旧内置目录保留为相邻的 `builtin.pre-package`。如果迁移中断，
+可重新配置同一个软件包，已有链接和已保留目录可继续使用。系统服务会在
+每次启动前重新核对制品摘要和两个目录的指向。
+
+在线配置时，systemd 重载、启用或启动 Gateway 失败会使配置脚本返回非零状态。启动请求
+完成后，可通过 `/health` 确认网关已就绪。首次初始化管理员时，Gateway 会在启动
+日志中报告受保护的 `bootstrap-admin.json` 路径，其中保存一次性登录凭据。
+
+离线安装只在目标根内启用服务单元，并记录待处理的 AP 初始化。目标启动后，
+`ng-gateway-ap-bootstrap.service` 执行初始化，成功后清除标记，失败时保留标记以便重试。
+普通离线安装已标记工厂首次启动步骤完成，延迟 AP 初始化不会扩展分区或重置系统身份。
+RPM 离线根应与宿主的 `/run/systemd` 隔离。Oracle Linux 的 `systemd` 软件包自带文件触发器，检测到 `/run/systemd/system` 时会独立发出重载请求。
+
+`ng-gateway.service` 将停机信号发给 Gateway 主进程，由主进程排空其子任务。
+systemd 最多等待 301 秒，覆盖应用允许的 300 秒停机预算。主进程退出或超时时，
+systemd 会清理服务组中剩余的进程。
+
+在使用 systemd 的运行环境中，包的预移除脚本先确认 Gateway 主服务已停止。
+状态查询或停机失败会中止后续清理。
+
+安装本版后，Debian 升级钩子只停止并确认 Gateway 主服务，保留 AP 配置、服务单元及启用状态。最后一次移除软件包仍会执行原有清理。
+从仍会清理 AP 的旧软件包首次迁移时，dpkg 先执行旧钩子。若需保留现有 AP 配置，先备份 `/etc/ng-gateway/ap-env`、`hostapd.conf` 和 `dnsmasq-ap.conf`，在 `dpkg --unpack <包路径>` 和 `dpkg --configure ng-gateway` 之间恢复这些文件。
+
+RPM 在解包前确认旧 Gateway 已停止，并在 `%posttrans` 完成配置和启动。
+从本版起，RPM 被替换时保留共享运行资源，最后一次卸载仍执行清理。
+Oracle Linux 9.8 的 `rpm` 可在记录 `%posttrans` 失败警告后仍以 0 退出。
+遇到该警告时，修复日志所示的原因，用同一个包执行 `rpm --reinstall <包路径>`，
+然后运行 `/opt/ng-gateway/scripts/verify-builtin.sh` 核对制品和运行目录。
+在线安装还需通过 `/health` 确认服务已就绪。
+
 ### 首次启动
 
 ```text

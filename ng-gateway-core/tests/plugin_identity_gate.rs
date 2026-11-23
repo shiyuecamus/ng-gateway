@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "../../ng-gateway-sdk/tests/support/native_budget.rs"]
+mod native_budget;
+
 #[path = "../../ng-gateway-sdk/tests/support/identity_fixture.rs"]
 mod identity_fixture;
 
@@ -21,12 +24,16 @@ use std::sync::Arc;
 #[tokio::test]
 async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let images = NativeImageRegistry::process(NativeImageLimits {
-        max_images: 8,
-        max_total_bytes: 128 * 1024 * 1024,
-        max_image_bytes: 32 * 1024 * 1024,
-        max_concurrent_loads: 1,
-    })?;
+    let images = NativeImageRegistry::process(
+        NativeImageLimits {
+            max_images: 8,
+            max_total_bytes: 128 * 1024 * 1024,
+            max_image_bytes: 32 * 1024 * 1024,
+            max_concurrent_loads: 1,
+        },
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let different_id = if SDK_BUILD_ID.starts_with('0') {
         "1"
     } else {

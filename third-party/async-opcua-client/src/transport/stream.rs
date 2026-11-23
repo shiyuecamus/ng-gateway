@@ -1,20 +1,25 @@
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_core::comms::frame_buffer::FrameBuffer;
+use opcua_core::comms::url::EndpointUrl;
+use opcua_core::messages::OutboundMessage;
+use opcua_types::admission::{DecodeScope, Decoded};
 use std::{future::Future, sync::Arc, time::Instant};
 
 use futures::StreamExt;
+use opcua_core::comms::frame_reader::FrameReader;
 use opcua_core::{
     comms::{
         buffer::SendBuffer,
         secure_channel::SecureChannel,
-        tcp_codec::{FrameSizeLimit, Message, TcpCodec},
-        tcp_types::{AcknowledgeMessage, HelloMessage, ReverseHelloMessage},
+        tcp_codec::{FrameSizeLimit, Message},
+        tcp_types::{AcknowledgeMessage, HelloMessage, ReverseHelloMessage, MIN_CHUNK_SIZE},
     },
     sync::RwLock,
-    trace_read_lock, RequestMessage,
+    trace_read_lock,
 };
 use opcua_crypto::SecurityPolicy;
 use opcua_types::{DecodingOptions, Error, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio_util::codec::FramedRead;
 use tracing::error;
 
 use crate::transport::{
@@ -22,20 +27,20 @@ use crate::transport::{
     core::{TransportCloseState, TransportState},
     state::SecureChannelState,
     tcp::TransportConfiguration,
-    Connector, OutgoingMessage, Transport, TransportPollResult,
+    Connector, Transport, TransportPollResult,
 };
 
 /// Result of a stream connection attempt, containing the read and write streams, and the
 /// actual endpoint URL used.
 pub struct StreamConnection<R, W> {
-    reader: FramedRead<R, TcpCodec>,
+    reader: FrameReader<R>,
     writer: W,
-    endpoint_url: String,
+    endpoint_url: EndpointUrl,
 }
 
 impl<R, W> StreamConnection<R, W> {
     /// Create a new `StreamConnection`.
-    pub fn new(reader: FramedRead<R, TcpCodec>, writer: W, endpoint_url: String) -> Self {
+    pub fn new(reader: FrameReader<R>, writer: W, endpoint_url: EndpointUrl) -> Self {
         Self {
             reader,
             writer,
@@ -70,7 +75,7 @@ impl<R, W> StreamConnection<R, W> {
 /// data is lost.
 pub struct StreamConnector<R, W, C, F> {
     connector: C,
-    default_endpoint_url: String,
+    default_endpoint_url: EndpointUrl,
     // fn() -> T is covariant in T, so this makes the struct
     // covariant in R, W, F.
     _f: std::marker::PhantomData<fn() -> F>,
@@ -82,11 +87,11 @@ impl<R, W, C, F> StreamConnector<R, W, C, F>
 where
     R: AsyncRead + Unpin + Send + Sync + 'static,
     W: AsyncWrite + Unpin + Send + Sync + 'static,
-    C: Fn(String, DecodingOptions, FrameSizeLimit) -> F + Send + Sync,
+    C: Fn(EndpointUrl, DecodingOptions<'static>, FrameSizeLimit, ByteBudget) -> F + Send + Sync,
     F: Future<Output = Result<StreamConnection<R, W>, Error>> + Send + Sync,
 {
     /// Create a new `StreamConnector` with the given connector function and default endpoint URL.
-    pub fn new(connector: C, default_endpoint_url: String) -> Self {
+    pub fn new(connector: C, default_endpoint_url: EndpointUrl) -> Self {
         Self {
             connector,
             default_endpoint_url,
@@ -97,7 +102,7 @@ where
     }
 
     async fn hello_exchange(
-        reader: &mut FramedRead<R, TcpCodec>,
+        reader: &mut FrameReader<R>,
         writer: &mut W,
         endpoint_url: &str,
         config: &TransportConfiguration,
@@ -111,16 +116,14 @@ where
         );
         tracing::trace!("Send hello message: {hello:?}");
 
-        writer
-            .write_all(&opcua_types::SimpleBinaryEncodable::encode_to_vec(&hello))
-            .await
-            .map_err(|err| {
-                error!("Cannot send hello to server, err = {}", err);
-                Error::new(
-                    StatusCode::BadCommunicationError,
-                    format!("Cannot send hello to server, err = {}", err),
-                )
-            })?;
+        let encoded = FrameBuffer::encode(&hello, reader.allocation_budget())?;
+        writer.write_all(encoded.as_ref()).await.map_err(|err| {
+            error!("Cannot send hello to server, err = {}", err);
+            Error::new(
+                StatusCode::BadCommunicationError,
+                format!("Cannot send hello to server, err = {}", err),
+            )
+        })?;
         writer.flush().await.map_err(|err| {
             Error::new(
                 StatusCode::BadCommunicationError,
@@ -129,12 +132,7 @@ where
         })?;
         match reader.next().await {
             Some(Ok(Message::Acknowledge(ack))) => {
-                if ack.send_buffer_size > hello.receive_buffer_size {
-                    tracing::warn!("Acknowledged send buffer size is greater than receive buffer size in hello message!")
-                }
-                if ack.receive_buffer_size > hello.send_buffer_size {
-                    tracing::warn!("Acknowledged receive buffer size is greater than send buffer size in hello message!")
-                }
+                validate_acknowledge(&hello, &ack)?;
                 tracing::trace!("Received acknowledgement: {:?}", ack);
                 Ok(ack)
             }
@@ -159,29 +157,38 @@ where
         secure_channel: &RwLock<SecureChannel>,
         config: &TransportConfiguration,
     ) -> Result<(StreamConnection<R, W>, AcknowledgeMessage, SecurityPolicy), Error> {
-        let (decoding_options, policy) = {
+        let (decoding_options, policy, budget) = {
             let secure_channel = trace_read_lock!(secure_channel);
+            let budget = secure_channel.context().allocation_budget().clone();
             (
                 secure_channel.decoding_options(),
                 secure_channel.security_policy(),
+                budget,
             )
         };
+        if !self.default_endpoint_url.is_admitted_by(&budget) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
         let mut connection = (self.connector)(
             self.default_endpoint_url.clone(),
             decoding_options,
             FrameSizeLimit::try_from(config.recv_buffer_size)
                 .map_err(|status| Error::new(status, "Invalid local receive-frame size"))?,
+            budget.clone(),
         )
         .await?;
 
+        if !connection.endpoint_url.is_admitted_by(&budget) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
         let ack = Self::hello_exchange(
             &mut connection.reader,
             &mut connection.writer,
-            &connection.endpoint_url,
+            connection.endpoint_url.as_ref(),
             config,
         )
         .await?;
-        connection.reader.decoder_mut().restrict_frame_size(
+        connection.reader.codec_mut().restrict_frame_size(
             FrameSizeLimit::try_from(ack.send_buffer_size)
                 .map_err(|status| Error::new(status, "Invalid negotiated receive-frame size"))?,
         );
@@ -194,7 +201,7 @@ impl<R, W, C, F> Connector for StreamConnector<R, W, C, F>
 where
     R: AsyncRead + Unpin + Send + Sync + 'static,
     W: AsyncWrite + Unpin + Send + Sync + 'static,
-    C: Fn(String, DecodingOptions, FrameSizeLimit) -> F + Send + Sync,
+    C: Fn(EndpointUrl, DecodingOptions<'static>, FrameSizeLimit, ByteBudget) -> F + Send + Sync,
     F: Future<Output = Result<StreamConnection<R, W>, Error>> + Send + Sync,
 {
     type Transport = StreamTransport<R, W>;
@@ -202,13 +209,12 @@ where
     async fn connect(
         &self,
         channel: Arc<SecureChannelState>,
-        outgoing_recv: tokio::sync::mpsc::Receiver<OutgoingMessage>,
+        outgoing_recv: crate::transport::admission::RequestRecv,
         config: TransportConfiguration,
-    ) -> Result<StreamTransport<R, W>, StatusCode> {
+    ) -> Result<StreamTransport<R, W>, Error> {
         let (connection, ack, policy) = self
             .connect_inner(channel.secure_channel(), &config)
-            .await
-            .map_err(|e| e.status())?;
+            .await?;
         let mut buffer = SendBuffer::new(
             config.send_buffer_size,
             config.max_message_size,
@@ -222,7 +228,7 @@ where
         );
 
         Ok(StreamTransport {
-            state: TransportState::new(channel, outgoing_recv, &config),
+            state: TransportState::new(channel, outgoing_recv, &config)?,
             read: Some(connection.reader),
             write: Some(connection.writer),
             active_send: None,
@@ -234,8 +240,17 @@ where
         })
     }
 
-    fn default_endpoint(&self) -> opcua_types::EndpointDescription {
-        opcua_types::EndpointDescription::from(self.default_endpoint_url.as_str())
+    fn default_endpoint(
+        &self,
+        budget: &ByteBudget,
+    ) -> Result<Decoded<opcua_types::EndpointDescription>, Error> {
+        if !self.default_endpoint_url.is_admitted_by(budget) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
+        opcua_types::EndpointDescription::unsecured(
+            self.default_endpoint_url.as_ref(),
+            DecodeScope::new(budget),
+        )
     }
 }
 
@@ -243,7 +258,7 @@ where
 struct ActiveSend {
     request_id: u32,
     deadline: Instant,
-    _admission: Arc<RequestAdmission>,
+    _admission: RequestAdmission,
 }
 
 /// Stream-based transport implementation.
@@ -251,7 +266,7 @@ struct ActiveSend {
 /// sending and receiving framed messages over a raw binary stream.
 pub struct StreamTransport<R, W> {
     state: TransportState,
-    read: Option<FramedRead<R, TcpCodec>>,
+    read: Option<FrameReader<R>>,
     write: Option<W>,
     send_buffer: SendBuffer,
     // Declare send guards after the buffer: field drop order releases payloads first.
@@ -259,7 +274,7 @@ pub struct StreamTransport<R, W> {
     retired_send: Option<ActiveSend>,
     should_close: bool,
     closed: TransportCloseState,
-    connected_url: String,
+    connected_url: EndpointUrl,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StreamTransport<R, W> {
@@ -275,7 +290,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StreamTransport<R, W> {
 
     fn handle_incoming_message(
         &mut self,
-        incoming: Option<Result<Message, std::io::Error>>,
+        incoming: Option<Result<Message, Error>>,
     ) -> TransportPollResult {
         let Some(incoming) = incoming else {
             return TransportPollResult::Closed(StatusCode::BadCommunicationError);
@@ -283,14 +298,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StreamTransport<R, W> {
         match incoming {
             Ok(message) => {
                 if let Err(e) = self.state.handle_incoming_message(message) {
-                    TransportPollResult::Closed(e)
+                    TransportPollResult::Closed(e.status())
                 } else {
                     TransportPollResult::IncomingMessage
                 }
             }
             Err(err) => {
                 error!("Error reading from stream {}", err);
-                TransportPollResult::Closed(StatusCode::BadConnectionClosed)
+                TransportPollResult::Closed(err.status())
             }
         }
     }
@@ -299,7 +314,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StreamTransport<R, W> {
         if let Some(active) = &self.active_send {
             let (request_id, deadline) = (active.request_id, active.deadline);
             if let Some(status) = self.state.send_abandoned(request_id, deadline) {
-                self.state.message_send_failed(request_id, status);
+                self.state.message_send_failed(request_id, status.into());
                 // Chunk sequence numbers may already be assigned. Never resume
                 // this association or attempt to flush its remaining bytes.
                 return TransportPollResult::Closed(StatusCode::BadConnectionClosed);
@@ -322,16 +337,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StreamTransport<R, W> {
                 return TransportPollResult::Closed(StatusCode::BadInvalidState);
             };
             let (request_id, deadline) = (active.request_id, active.deadline);
+            let write_channel = Arc::clone(&self.state.channel_state);
             tokio::select! {
                 biased;
                 status = self.state.wait_for_send_abandonment(request_id, deadline) => {
-                    self.state.message_send_failed(request_id, status);
+                    self.state.message_send_failed(request_id, status.into());
                     TransportPollResult::Closed(StatusCode::BadConnectionClosed)
                 }
-                result = self.send_buffer.read_into_async(write) => {
+                result = self.send_buffer.read_into_async(write, write_channel.secure_channel()) => {
                     if let Err(error) = result {
                         error!("write bytes task failed: {}", error);
-                        return TransportPollResult::Closed(StatusCode::BadCommunicationError);
+                        return TransportPollResult::Closed(error.status());
                     }
                     TransportPollResult::OutgoingMessageSent
                 }
@@ -348,15 +364,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StreamTransport<R, W> {
                         Ok(None) => return TransportPollResult::Closed(StatusCode::Good),
                         Err(status) => return TransportPollResult::Closed(status),
                     };
-                    let close_connection = matches!(outgoing, RequestMessage::CloseSecureChannel(_));
+                    let close_connection = outgoing.message_type() == opcua_core::comms::message_chunk::MessageChunkType::CloseSecureChannel;
                     self.active_send = Some(ActiveSend { request_id, deadline, _admission: admission });
                     let secure_channel = trace_read_lock!(self.state.channel_state.secure_channel());
                     if let Err(error) = self.send_buffer.write(request_id, outgoing, &secure_channel) {
                         drop(secure_channel);
-                        self.state.message_send_failed(request_id, error.status());
+                        let status=error.status();
+                        self.state.message_send_failed(request_id, error);
                         // The association cannot retain a partly encoded command
                         // after releasing its native request admission.
-                        TransportPollResult::Closed(error.status())
+                        TransportPollResult::Closed(status)
                     } else {
                         self.should_close = close_connection;
                         TransportPollResult::OutgoingMessage
@@ -420,14 +437,14 @@ where
     }
 
     fn connected_url(&self) -> &str {
-        &self.connected_url
+        self.connected_url.as_ref()
     }
 }
 
 /// Wait for a ReverseHello message from the given stream.
 pub async fn wait_for_reverse_hello<R: AsyncRead + Unpin>(
-    framed_read: &mut FramedRead<R, TcpCodec>,
-) -> Result<ReverseHelloMessage, Error> {
+    framed_read: &mut FrameReader<R>,
+) -> Result<Decoded<ReverseHelloMessage>, Error> {
     match framed_read.next().await {
         Some(Ok(Message::ReverseHello(rev_hello))) => {
             tracing::trace!("Received ReverseHello message: {:?}", rev_hello);
@@ -451,22 +468,24 @@ pub async fn wait_for_reverse_hello<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
-    use crate::transport::admission::{ReplySender, RequestResponse, RequestSend};
-    use arc_swap::ArcSwap;
+    use crate::transport::admission::{
+        reply::{ReplyReceiver, ReplySender},
+        RequestSend,
+    };
+    use crate::transport::OutgoingMessage;
     use opcua_core::comms::secure_channel::Role;
+    use opcua_core::comms::tcp_codec::TcpCodec;
+    use opcua_core::RequestMessage;
     use opcua_crypto::CertificateStore;
     use opcua_types::{
         DataValue, DateTime, NodeId, RequestHeader, Variant, WriteRequest, WriteValue,
     };
     use std::{path::Path, time::Duration};
-    use tokio::{
-        io::{split, AsyncReadExt, DuplexStream, ReadHalf, WriteHalf},
-        sync::oneshot,
-    };
+    use tokio::io::{split, AsyncReadExt, DuplexStream, ReadHalf, WriteHalf};
 
     fn request(size: usize) -> RequestMessage {
         WriteRequest {
-            request_header: RequestHeader::new(&NodeId::null(), &DateTime::null(), 1),
+            request_header: RequestHeader::new(Default::default(), &DateTime::null(), 1),
             nodes_to_write: Some(vec![WriteValue {
                 node_id: NodeId::new(1, "deadline-test"),
                 attribute_id: 13,
@@ -485,22 +504,50 @@ mod deadline_tests {
         RequestSend,
     ) {
         let secure = Arc::new(RwLock::new(SecureChannel::new(
-            Arc::new(RwLock::new(CertificateStore::new(Path::new(
-                "unused-test-pki",
-            )))),
+            Arc::new(RwLock::new(CertificateStore::new(
+                Path::new("unused-test-pki"),
+                {
+                    let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                        .expect("test root layout");
+                    ng_gateway_runtime::admission::ByteBudget::try_new(
+                        root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                            .expect("test quota total"),
+                    )
+                    .expect("test budget admission")
+                },
+            ))),
             Role::Client,
-            Default::default(),
+            Arc::new(RwLock::new(opcua_types::ContextOwned::new_default(
+                opcua_types::namespaces::NamespaceMap::try_default()
+                    .expect("test namespace root admission"),
+                Default::default(),
+            ))),
         )));
-        let channel = Arc::new(SecureChannelState::new(
-            false,
-            secure,
-            Arc::new(ArcSwap::from_pointee(NodeId::null())),
-        ));
+        secure
+            .write()
+            .install_security_token(
+                opcua_types::ChannelSecurityToken {
+                    channel_id: 1,
+                    token_id: 1,
+                    created_at: DateTime::now(),
+                    revised_lifetime: 600_000,
+                },
+                &opcua_types::ByteString::null(),
+            )
+            .expect("Admitted None token for stream deadline fixture");
+        let channel = Arc::new(SecureChannelState::new(false, secure));
         let (sender, receiver) = RequestSend::new(
             RequestSend::DEFAULT_SERVICE_LIMIT,
             crate::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
+            channel.secure_channel().read().context_arc(),
         )
         .expect("valid native stream admission fixture");
+        let frame_budget = channel
+            .secure_channel()
+            .read()
+            .context()
+            .allocation_budget()
+            .clone();
         let (socket, peer) = tokio::io::duplex(capacity);
         let (read, write) = split(socket);
         (
@@ -516,14 +563,13 @@ mod deadline_tests {
                         max_pending_service_requests: RequestSend::DEFAULT_SERVICE_LIMIT,
                         max_pending_publish_requests: crate::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
                     },
-                ),
-                read: Some(FramedRead::new(
+                ).expect("admitted native stream metadata"),
+                read: Some(FrameReader::new(
                     read,
                     TcpCodec::new(
                         DecodingOptions::default(),
                         FrameSizeLimit::try_from(8192_usize)
-                            .expect("valid native test receive buffer"),
-                    ),
+                            .expect("valid native test receive buffer"), frame_budget.clone()),
                 )),
                 write: Some(write),
                 active_send: None,
@@ -543,35 +589,52 @@ mod deadline_tests {
     fn enqueue(
         sender: &RequestSend,
         request: RequestMessage,
-        callback: Option<oneshot::Sender<RequestResponse>>,
+        with_reply: bool,
         deadline: Instant,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<Option<ReplyReceiver>, StatusCode> {
         let admission = sender.admit(&request)?;
-        let callback = callback.map(|callback| ReplySender::new(callback, Arc::clone(&admission)));
+        let request =
+            opcua_core::messages::body::MessageBody::new(&request, &sender.encoding_context.read())
+                .map_err(|e| e.status())?;
+        let (callback, response) = if with_reply {
+            let (callback, response) = ReplySender::new(admission.clone())?;
+            (Some(callback), Some(response))
+        } else {
+            (None, None)
+        };
         sender.enqueue(OutgoingMessage {
             request,
             callback,
             deadline,
             admission,
-        })
+        })?;
+        Ok(response)
     }
 
     #[tokio::test]
     async fn frame_admission_rejects_oversized_header_without_peer_eof(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (reader, mut peer) = tokio::io::duplex(16);
-        let mut stream = FramedRead::new(
+        let mut stream = FrameReader::new(
             reader,
             TcpCodec::new(
                 DecodingOptions::default(),
                 FrameSizeLimit::try_from(8192_usize).expect("valid native test receive buffer"),
+                {
+                    let root = ByteBudget::control_bytes().expect("test root layout");
+                    ByteBudget::try_new(
+                        root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                            .expect("test quota total"),
+                    )
+                    .expect("test budget admission")
+                },
             ),
         );
         let header = [b'M', b'S', b'G', b'F', 255, 255, 255, 255];
         peer.write_all(&header).await?;
         let result = tokio::time::timeout(Duration::from_millis(100), stream.next()).await?;
         assert!(
-            matches!(result, Some(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData)
+            matches!(result, Some(Err(ref error)) if error.status() == StatusCode::BadTcpMessageTooLarge)
         );
         drop(peer);
         Ok(())
@@ -581,31 +644,31 @@ mod deadline_tests {
     async fn expired_alive_callback_and_closed_callback_are_skipped_before_sequence_assignment(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (mut transport, _peer, sender) = fixture(8);
-        let (expired, expired_rx) = oneshot::channel();
-        enqueue(
+        let expired_rx = enqueue(
             &sender,
             request(1),
-            Some(expired),
+            true,
             Instant::now() - Duration::from_secs(1),
         )
-        .map_err(|_| "queue closed")?;
-        let (cancelled, cancelled_rx) = oneshot::channel();
-        drop(cancelled_rx);
-        enqueue(
+        .map_err(|_| "queue closed")?
+        .ok_or("missing native callback")?;
+        let cancelled_rx = enqueue(
             &sender,
             request(2),
-            Some(cancelled),
+            true,
             Instant::now() + Duration::from_secs(1),
         )
-        .map_err(|_| "queue closed")?;
-        let (valid, _valid_rx) = oneshot::channel();
-        enqueue(
+        .map_err(|_| "queue closed")?
+        .ok_or("missing native callback")?;
+        drop(cancelled_rx);
+        let _valid_rx = enqueue(
             &sender,
             request(3),
-            Some(valid),
+            true,
             Instant::now() + Duration::from_secs(1),
         )
-        .map_err(|_| "queue closed")?;
+        .map_err(|_| "queue closed")?
+        .ok_or("missing native callback")?;
         let admitted = transport
             .state
             .wait_for_outgoing_message()
@@ -617,7 +680,7 @@ mod deadline_tests {
         );
         assert!(matches!(
             expired_rx.await?.result,
-            Err(StatusCode::BadTimeout)
+            Err(ref error) if error.status() == StatusCode::BadTimeout
         ));
         Ok(())
     }
@@ -627,14 +690,14 @@ mod deadline_tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         for cancel_receiver in [false, true] {
             let (mut transport, mut peer, sender) = fixture(8);
-            let (callback, response) = oneshot::channel();
-            enqueue(
+            let response = enqueue(
                 &sender,
                 request(32768),
-                Some(callback),
+                true,
                 Instant::now() + Duration::from_millis(50),
             )
-            .map_err(|_| "queue closed")?;
+            .map_err(|_| "queue closed")?
+            .ok_or("missing native callback")?;
             assert!(matches!(
                 transport.poll().await,
                 TransportPollResult::OutgoingMessage
@@ -671,7 +734,7 @@ mod deadline_tests {
             if let Some(response) = response {
                 assert!(matches!(
                     response.await?.result,
-                    Err(StatusCode::BadTimeout)
+                    Err(ref error) if error.status() == StatusCode::BadTimeout
                 ));
             }
         }
@@ -682,14 +745,14 @@ mod deadline_tests {
     async fn deadline_is_rechecked_between_chunks_without_caller_cancellation(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (mut transport, mut peer, sender) = fixture(8192);
-        let (callback, response) = oneshot::channel();
-        enqueue(
+        let response = enqueue(
             &sender,
             request(32768),
-            Some(callback),
+            true,
             Instant::now() + Duration::from_millis(30),
         )
-        .map_err(|_| "queue closed")?;
+        .map_err(|_| "queue closed")?
+        .ok_or("missing native callback")?;
         assert!(matches!(
             transport.poll().await,
             TransportPollResult::OutgoingMessage
@@ -713,15 +776,21 @@ mod deadline_tests {
         assert_eq!(&bytes[..4], b"MSGC");
         assert!(matches!(
             response.await?.result,
-            Err(StatusCode::BadTimeout)
+            Err(ref error) if error.status() == StatusCode::BadTimeout
         ));
         Ok(())
     }
     #[tokio::test]
     async fn request_uses_the_absolute_deadline_while_transport_is_not_polled(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (sender, mut receiver) =
-            RequestSend::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)?;
+        let (sender, mut receiver) = RequestSend::new(
+            std::num::NonZeroUsize::MIN,
+            std::num::NonZeroUsize::MIN,
+            Arc::new(RwLock::new(opcua_types::ContextOwned::new_default(
+                opcua_types::namespaces::NamespaceMap::try_default()?,
+                Default::default(),
+            ))),
+        )?;
         let deadline = Instant::now() + Duration::from_millis(40);
         let request =
             crate::transport::state::Request::new(request(1), sender, Duration::from_secs(30))?
@@ -733,12 +802,107 @@ mod deadline_tests {
         assert!(!callback.is_closed());
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), pending).await??,
-            Err(StatusCode::BadTimeout)
+            Err(ref error) if error.status() == StatusCode::BadTimeout
         ));
         assert!(
             callback.is_closed(),
             "timed-out request retained its response receiver"
         );
+        Ok(())
+    }
+}
+
+fn validate_acknowledge(hello: &HelloMessage, ack: &AcknowledgeMessage) -> Result<(), Error> {
+    if ack.protocol_version > hello.protocol_version {
+        return Err(Error::new(
+            StatusCode::BadProtocolVersionUnsupported,
+            format!(
+                "Server returned protocol_version {}, higher than client's {}",
+                ack.protocol_version, hello.protocol_version
+            ),
+        ));
+    }
+    let min = MIN_CHUNK_SIZE as u32;
+    if ack.send_buffer_size < min || ack.receive_buffer_size < min {
+        return Err(Error::new(
+            StatusCode::BadTcpInternalError,
+            format!(
+                "ACK buffer sizes (send={}, recv={}) below minimum chunk size {}",
+                ack.send_buffer_size, ack.receive_buffer_size, MIN_CHUNK_SIZE
+            ),
+        ));
+    }
+    if ack.send_buffer_size > hello.receive_buffer_size {
+        tracing::warn!(
+            "ACK send_buffer_size {} exceeds client receive_buffer_size {}; will use client value",
+            ack.send_buffer_size,
+            hello.receive_buffer_size
+        );
+    }
+    if ack.receive_buffer_size > hello.send_buffer_size {
+        tracing::warn!(
+            "ACK receive_buffer_size {} exceeds client send_buffer_size {}; will use client value",
+            ack.receive_buffer_size,
+            hello.send_buffer_size
+        );
+    }
+    if hello.max_chunk_count != 0
+        && ack.max_chunk_count != 0
+        && ack.max_chunk_count > hello.max_chunk_count
+    {
+        tracing::warn!(
+            "ACK max_chunk_count {} exceeds client value {}; will use client value",
+            ack.max_chunk_count,
+            hello.max_chunk_count
+        );
+    }
+    if hello.max_message_size != 0
+        && ack.max_message_size != 0
+        && ack.max_message_size > hello.max_message_size
+    {
+        tracing::warn!(
+            "ACK max_message_size {} exceeds client value {}; will use client value",
+            ack.max_message_size,
+            hello.max_message_size
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod ack_contracts {
+    use super::{validate_acknowledge, AcknowledgeMessage, HelloMessage};
+    use opcua_types::StatusCode;
+
+    #[test]
+    fn native_ack_projection_rejects_version_and_buffer_limits_in_original_order() {
+        let hello = HelloMessage::new("opc.tcp://localhost:4840/", 16384, 16384, 65536, 8);
+        for (version, receive, send, expected) in [
+            (1, 8192, 8192, StatusCode::BadProtocolVersionUnsupported),
+            (1, 0, 0, StatusCode::BadProtocolVersionUnsupported),
+            (0, 8191, 8192, StatusCode::BadTcpInternalError),
+            (0, 8192, 8191, StatusCode::BadTcpInternalError),
+            (0, 0, 0, StatusCode::BadTcpInternalError),
+        ] {
+            let ack = AcknowledgeMessage::new(version, receive, send, 0, 0);
+            assert!(
+                matches!(validate_acknowledge(&hello, &ack),
+                Err(error) if error.status() == expected),
+                "version={version} receive={receive} send={send}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_ack_projection_accepts_minimum_and_advisory_larger_peer_limits(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let hello = HelloMessage::new("opc.tcp://localhost:4840/", 16384, 16384, 65536, 8);
+        for ack in [
+            AcknowledgeMessage::new(0, 8192, 8192, 0, 0),
+            AcknowledgeMessage::new(0, 32768, 32768, 131072, 16),
+        ] {
+            validate_acknowledge(&hello, &ack)?;
+        }
         Ok(())
     }
 }

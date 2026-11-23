@@ -7,7 +7,12 @@
 //! The security header is part of an OPC-UA message containing information about
 //! the security token and encryption used.
 
-use std::io::{Read, Write};
+use ng_gateway_runtime::admission::ByteLease;
+use std::{
+    io::{Read, Write},
+    ops::Deref,
+    time::Instant,
+};
 
 use opcua_types::{
     ByteString, DecodingOptions, EncodingResult, Error, SimpleBinaryDecodable,
@@ -16,7 +21,36 @@ use opcua_types::{
 
 use opcua_types::{constants, status_code::StatusCode};
 
-use opcua_crypto::{SecurityPolicy, Thumbprint, X509};
+use super::secure_channel::{incarnation::ChannelIncarnation, keys::ChannelKeys};
+use opcua_crypto::{SecurityPolicy, Thumbprint};
+
+/// Security-header metadata retains admission before creating variable DER/URI backing.
+pub struct PreparedSecurityHeader {
+    pub(crate) value: SecurityHeader,
+    pub(crate) outbound_key: Option<ChannelKeys>,
+    pub(crate) expires_at: Option<Instant>,
+    /// Original issuance order; independent of numeric token-id reuse or wrap.
+    pub(crate) token_generation: Option<u64>,
+    pub(crate) policy: SecurityPolicy,
+    pub(crate) mode: opcua_types::MessageSecurityMode,
+    pub(crate) channel_id: u32,
+    pub(crate) incarnation: ChannelIncarnation,
+    pub(crate) _lease: ByteLease,
+}
+
+impl std::fmt::Debug for PreparedSecurityHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSecurityHeader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Deref for PreparedSecurityHeader {
+    type Target = SecurityHeader;
+    fn deref(&self) -> &SecurityHeader {
+        &self.value
+    }
+}
 
 /// Holds the security header associated with the chunk. Secure channel requests use an asymmetric
 /// security header, regular messages use a symmetric security header.
@@ -195,19 +229,6 @@ impl AsymmetricSecurityHeader {
             security_policy_uri: UAString::from(SecurityPolicy::None.to_uri()),
             sender_certificate: ByteString::null(),
             receiver_certificate_thumbprint: ByteString::null(),
-        }
-    }
-
-    /// Create a new asymmetric security header.
-    pub fn new(
-        security_policy: SecurityPolicy,
-        sender_certificate: &X509,
-        receiver_certificate_thumbprint: ByteString,
-    ) -> AsymmetricSecurityHeader {
-        AsymmetricSecurityHeader {
-            security_policy_uri: UAString::from(security_policy.to_uri()),
-            sender_certificate: sender_certificate.as_byte_string(),
-            receiver_certificate_thumbprint,
         }
     }
 }

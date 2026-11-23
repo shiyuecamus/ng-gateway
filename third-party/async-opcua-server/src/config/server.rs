@@ -7,6 +7,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -85,17 +86,24 @@ impl ServerUserToken {
     }
 
     /// Read an X509 user token's certificate from disk and then hold onto the thumbprint for it.
-    pub fn read_thumbprint(&mut self) {
+    pub fn read_thumbprint(
+        &mut self,
+        scope: opcua_types::admission::DecodeScope,
+    ) -> Result<(), String> {
         if self.is_x509() && self.thumbprint.is_none() {
             // As part of validation, we're going to try and load the x509 certificate from disk, and
             // obtain its thumbprint. This will be used when a session is activated.
             if let Some(ref x509_path) = self.x509 {
                 let path = PathBuf::from(x509_path);
-                if let Ok(x509) = CertificateStore::read_cert(&path) {
-                    self.thumbprint = Some(x509.thumbprint());
-                }
+                let x509 = CertificateStore::read_cert(&path, scope)
+                    .map_err(|error| format!("Cannot read X509 user certificate: {error}"))?;
+                self.thumbprint =
+                    Some(x509.thumbprint().map_err(|error| {
+                        format!("Cannot encode X509 user certificate: {error}")
+                    })?);
             }
         }
+        Ok(())
     }
 
     /// Test if the token is valid. This does not care for x509 tokens if the cert is present on
@@ -149,7 +157,7 @@ pub struct CertificateValidation {
     /// Auto trusts client certificates. For testing/samples only unless you're sure what you're
     /// doing.
     pub trust_client_certs: bool,
-    /// Check the valid from/to fields of a certificate
+    /// The validated application profile requires certificate validity checks.
     pub check_time: bool,
 }
 
@@ -210,6 +218,10 @@ pub struct ServerConfig {
     /// Interval in milliseconds between each time the subscriptions are polled.
     #[serde(default = "defaults::subscription_poll_interval_ms")]
     pub subscription_poll_interval_ms: u64,
+    /// Graceful connection drain time before aborting and joining remaining connection tasks.
+    /// The cooperative task futures must finish retirement before the server returns.
+    #[serde(default = "defaults::connection_shutdown_grace_ms")]
+    pub connection_shutdown_grace_ms: u64,
     /// Default publish request timeout.
     #[serde(default = "defaults::publish_timeout_default_ms")]
     pub publish_timeout_default_ms: u64,
@@ -248,6 +260,11 @@ pub struct ServerConfig {
 mod defaults {
     use crate::constants;
 
+    /// A separate connection lifecycle deadline, independent of request/session timeouts.
+    pub(super) fn connection_shutdown_grace_ms() -> u64 {
+        5_000
+    }
+
     pub(super) fn subscription_poll_interval_ms() -> u64 {
         constants::SUBSCRIPTION_TIMER_RATE_MS
     }
@@ -280,6 +297,22 @@ mod defaults {
 impl Config for ServerConfig {
     fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if !self.certificate_validation.check_time {
+            errors.push("Certificate validity verification cannot be disabled in the validated application profile".to_owned());
+        }
+        if self.connection_shutdown_grace_ms == 0
+            || Instant::now()
+                .checked_add(Duration::from_millis(self.connection_shutdown_grace_ms))
+                .is_none()
+        {
+            errors.push("Connection shutdown grace must be positive and schedulable".to_owned());
+        }
+        if !(opcua_types::session::SessionNonce::MIN_LENGTH
+            ..=opcua_types::session::SessionNonce::MAX_LENGTH)
+            .contains(&self.session_nonce_length)
+        {
+            errors.push("Session nonce length must be in 32..=128 octets".to_owned());
+        }
         if self.application_name.is_empty() {
             warn!("No application was set");
         }
@@ -399,6 +432,7 @@ impl Default for ServerConfig {
             default_endpoint: None,
             endpoints: BTreeMap::new(),
             subscription_poll_interval_ms: defaults::subscription_poll_interval_ms(),
+            connection_shutdown_grace_ms: defaults::connection_shutdown_grace_ms(),
             publish_timeout_default_ms: defaults::publish_timeout_default_ms(),
             max_timeout_ms: defaults::max_timeout_ms(),
             max_secure_channel_token_lifetime_ms: defaults::max_secure_channel_token_lifetime_ms(),
@@ -461,7 +495,7 @@ impl ServerConfig {
     }
 
     /// Decoding options given by this config.
-    pub fn decoding_options(&self) -> DecodingOptions {
+    pub fn decoding_options(&self) -> DecodingOptions<'static> {
         DecodingOptions {
             client_offset: chrono::Duration::zero(),
             max_message_size: self.limits.max_message_size,
@@ -479,10 +513,13 @@ impl ServerConfig {
     }
 
     /// Get x509 thumbprints from registered server user tokens.
-    pub fn read_x509_thumbprints(&mut self) {
-        self.user_tokens
-            .iter_mut()
-            .for_each(|(_, token)| token.read_thumbprint());
+    pub fn read_x509_thumbprints(
+        &mut self,
+        scope: opcua_types::admission::DecodeScope,
+    ) -> Result<(), String> {
+        self.user_tokens.values_mut().try_for_each(|token| {
+            token.read_thumbprint(scope.child().map_err(|error| error.to_string())?)
+        })
     }
 
     /// Find the default endpoint

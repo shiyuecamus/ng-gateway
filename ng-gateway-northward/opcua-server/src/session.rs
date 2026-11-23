@@ -29,7 +29,7 @@ use ng_gateway_sdk::{
     southward::RuntimeDelta,
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
-use opcua::types::{NodeId, StatusCode};
+use opcua_types::StatusCode;
 use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -80,9 +80,9 @@ impl OpcuaServerSession {
     }
 
     fn remove_point(node_cache: &NodeCache, server: &OpcuaServerRuntime, point_id: i32) {
-        if let Some(node_id) = node_cache.remove_by_point(point_id) {
-            server.remove_node(&node_id);
-        }
+        node_cache.remove(server.incarnation(), point_id, |node_id| {
+            server.remove_node(node_id)
+        });
     }
 
     fn materialize_point(
@@ -90,15 +90,33 @@ impl OpcuaServerSession {
         server: &OpcuaServerRuntime,
         namespace_index: u16,
         meta: &PointMeta,
-    ) -> Result<NodeId, StatusCode> {
-        let node_id = make_node_id(namespace_index, meta);
-        if node_cache.get_node_id(meta.point_id).as_ref() == Some(&node_id) {
-            return Ok(node_id);
+        refresh: bool,
+    ) -> Result<
+        opcua_types::admission::shared::SharedDecoded<super::node_cache::NodeBinding>,
+        StatusCode,
+    > {
+        if !refresh {
+            if let Some(binding) = node_cache.binding(server.incarnation(), meta.point_id) {
+                if &binding.meta == meta {
+                    return Ok(binding);
+                }
+            }
         }
-        Self::remove_point(node_cache, server, meta.point_id);
-        server.upsert_point_node(meta, &node_id)?;
-        node_cache.upsert(meta.point_id, node_id.clone());
-        Ok(node_id)
+        let node_id = make_node_id(
+            namespace_index,
+            meta,
+            opcua_types::admission::DecodeScope::new(node_cache.allocation_budget()),
+        )
+        .map_err(StatusCode::from)?;
+        node_cache
+            .materialize(server.incarnation(), meta, node_id, |binding, old| {
+                server.upsert_point_node(
+                    &binding.meta,
+                    binding.node_id.as_ref(),
+                    old.map(|binding| binding.node_id.as_ref()),
+                )
+            })
+            .map_err(StatusCode::from)
     }
 
     async fn reconcile_scope(
@@ -110,18 +128,20 @@ impl OpcuaServerSession {
         let points = runtime.list_point_meta();
         let authorized: HashSet<i32> = points.iter().map(|point| point.point_id).collect();
         for (index, meta) in points.iter().enumerate() {
-            if let Err(error) = Self::materialize_point(node_cache, server, namespace_index, meta) {
+            if let Err(error) =
+                Self::materialize_point(node_cache, server, namespace_index, meta, false)
+            {
                 tracing::warn!(point_id = meta.point_id, %error, "OPC UA scoped point materialization failed");
             }
             if index % 128 == 127 {
                 tokio::task::yield_now().await;
             }
         }
-        for (point_id, _) in node_cache.snapshot_materialized() {
-            if !authorized.contains(&point_id) {
-                Self::remove_point(node_cache, server, point_id);
-            }
-        }
+        node_cache.retain(
+            server.incarnation(),
+            |point_id| authorized.contains(&point_id),
+            |node_id| server.remove_node(node_id),
+        );
     }
 
     async fn run_scope_listener(
@@ -163,14 +183,11 @@ impl OpcuaServerSession {
             _ = shutdown.cancelled() => None,
             v = rx.recv() => v,
         } {
-            if node_cache.get_node_id(point_id).is_some() {
-                continue;
-            }
             let Some(meta) = runtime.get_point_meta(point_id) else {
                 continue;
             };
             if let Err(error) =
-                Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref())
+                Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref(), false)
             {
                 tracing::warn!(point_id = meta.point_id, %error, "OPC UA point materialization failed");
             }
@@ -197,7 +214,7 @@ impl OpcuaServerSession {
                         RuntimeDelta::PointsChanged { added, updated, removed, .. } => {
                             for p in &added {
                                 if let Some(meta) = runtime.get_point_meta(p.id()) {
-                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref()) {
+                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref(), false) {
                                         tracing::warn!(point_id = meta.point_id, %error, "OPC UA point materialization failed");
                                     }
                                 } else {
@@ -205,11 +222,12 @@ impl OpcuaServerSession {
                                 }
                             }
                             for p in &updated {
-                                Self::remove_point(&node_cache, &server, p.id());
                                 if let Some(meta) = runtime.get_point_meta(p.id()) {
-                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref()) {
+                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref(), true) {
                                         tracing::warn!(point_id = meta.point_id, %error, "OPC UA point reconfiguration failed");
                                     }
+                                } else {
+                                    Self::remove_point(&node_cache, &server, p.id());
                                 }
                             }
                             for p in removed.iter() {
@@ -266,25 +284,45 @@ async fn apply_batch(
         }
         let Some(meta) = runtime.get_point_meta(pv.point_id) else {
             OpcuaServerSession::remove_point(node_cache, server, pv.point_id);
-            return Err(DeliveryError::Permanent(format!(
+            return Err(DeliveryError::PayloadRejected(format!(
                 "point {} is outside this application's current subscription",
                 pv.point_id
             )));
         };
-        let node_id: NodeId = match node_cache.get_node_id(pv.point_id) {
-            Some(id) => id,
-            None => OpcuaServerSession::materialize_point(
-                node_cache,
-                server,
-                namespace_index,
-                meta.as_ref(),
-            )
-            .map_err(|error| DeliveryError::Transient(error.to_string()))?,
-        };
-        if let Err(error) = server.set_sample(&node_id, pv) {
-            node_cache.remove_by_point(pv.point_id);
-            return Err(DeliveryError::Transient(error.to_string()));
+        match node_cache.with_binding(server.incarnation(), pv.point_id, |binding| {
+            if &binding.meta != meta.as_ref() {
+                return Err(StatusCode::BadInvalidState);
+            }
+            server.set_sample(binding.node_id.as_ref(), pv)
+        }) {
+            Some(Ok(())) => continue,
+            Some(Err(error))
+                if !matches!(
+                    error,
+                    StatusCode::BadNodeIdUnknown | StatusCode::BadInvalidState
+                ) =>
+            {
+                return Err(DeliveryError::Transient(error.to_string()));
+            }
+            Some(Err(_)) | None => {}
         }
+        OpcuaServerSession::materialize_point(
+            node_cache,
+            server,
+            namespace_index,
+            meta.as_ref(),
+            true,
+        )
+        .map_err(|error| DeliveryError::Transient(error.to_string()))?;
+        node_cache
+            .with_binding(server.incarnation(), pv.point_id, |binding| {
+                if &binding.meta != meta.as_ref() {
+                    return Err(StatusCode::BadInvalidState);
+                }
+                server.set_sample(binding.node_id.as_ref(), pv)
+            })
+            .ok_or_else(|| DeliveryError::Transient("OPC UA point model was retired".into()))?
+            .map_err(|error| DeliveryError::Transient(error.to_string()))?;
     }
     Ok(())
 }
@@ -309,6 +347,7 @@ impl Session for OpcuaServerSession {
         // instead of stale data from this attempt.
         let metadata = self.server.metadata().clone();
         let publication = RuntimePublication {
+            incarnation: self.server.incarnation(),
             namespace_index,
             bind_addr: metadata.bind_addr,
             advertised_endpoints: metadata.advertised_endpoints,
@@ -419,6 +458,9 @@ impl Session for OpcuaServerSession {
     async fn shutdown(&mut self) -> Result<(), Self::Error> {
         self.publication_guard = None;
         self.cancellation.cancel();
+        self.handle
+            .node_cache
+            .end_attempt(self.server.incarnation());
         while let Some(result) = self.tasks.join_next().await {
             if let Err(error) = result {
                 self.shutdown_error = Some(format!("OPC UA application task failed: {error}"));

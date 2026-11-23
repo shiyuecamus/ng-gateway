@@ -3,10 +3,7 @@ use crate::{
     enums::{common::Status, menu::MenuType},
     initializer::SeedableTrait,
 };
-use ng_gateway_utils::tree::TreeNode;
-use sea_orm::{
-    DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, IntoActiveModel, ModelTrait,
-};
+use sea_orm::{DeriveIntoActiveModel, IntoActiveModel};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -47,8 +44,8 @@ impl SeedableTrait for NewMenuWithId {
     type ActiveModel = ActiveModel;
     type Entity = MenuEntity;
 
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+        Ok(self.clone().into_active_model())
     }
 }
 
@@ -104,31 +101,9 @@ pub struct MenuMeta {
     pub hide_children_in_menu: Option<bool>,
 }
 
-/// Menu tree structure
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MenuTree {
-    /// Menu ID
-    pub id: i32,
-    /// Parent menu ID
-    pub parent_id: i32,
-    /// Menu name
-    pub name: String,
-    /// Menu path
-    pub path: String,
-    /// Component path
-    pub component: Option<String>,
-    /// Menu metadata
-    pub meta: MenuMeta,
-    /// Child menus
-    pub children: Vec<MenuTree>,
-    /// Whether this node has children
-    pub has_children: bool,
-}
-
-/// Information about menu model to implement BuildTree trait
-#[derive(Debug, Serialize, Deserialize, DerivePartialModel, FromQueryResult)]
+/// Complete stored menu projection received before endpoint filtering.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[sea_orm(entity = "<crate::entities::prelude::MenuModel as ModelTrait>::Entity")]
 pub struct MenuInfo {
     /// Menu ID
     pub id: i32,
@@ -156,64 +131,4 @@ pub struct MenuInfo {
     pub hide_in_menu: bool,
     /// Whether to hide children in menu
     pub hide_children_in_menu: bool,
-}
-
-impl TreeNode for MenuTree {
-    type Id = i32;
-
-    fn id(&self) -> Self::Id {
-        self.id
-    }
-
-    fn parent_id(&self) -> Self::Id {
-        self.parent_id
-    }
-
-    fn children(&self) -> &[Self] {
-        &self.children
-    }
-
-    fn children_mut(&mut self) -> &mut Vec<Self> {
-        &mut self.children
-    }
-
-    fn has_children(&self) -> bool {
-        !self.children.is_empty()
-    }
-
-    fn has_children_mut(&mut self) -> &mut bool {
-        &mut self.has_children
-    }
-
-    fn sort_key(&self) -> i32 {
-        self.meta.sort.unwrap_or(0)
-    }
-}
-
-impl From<MenuInfo> for MenuTree {
-    fn from(info: MenuInfo) -> Self {
-        MenuTree {
-            id: info.id,
-            parent_id: info.parent_id,
-            name: info.name,
-            path: info.path.clone().unwrap_or_default(),
-            component: info.component.clone(),
-            meta: MenuMeta {
-                sort: info.sort,
-                title: info.title.clone().unwrap_or_default(),
-                affix_tab: if info.affix_tab { Some(true) } else { None },
-                keep_alive: if info.keep_alive { Some(true) } else { None },
-                icon: info.icon.clone(),
-                no_basic_layout: None,
-                hide_in_menu: if info.hide_in_menu { Some(true) } else { None },
-                hide_children_in_menu: if info.hide_children_in_menu {
-                    Some(true)
-                } else {
-                    None
-                },
-            },
-            children: Vec::new(),
-            has_children: false,
-        }
-    }
 }

@@ -5,10 +5,14 @@
 //! Contains the most of the implementation of `Variant`. Some substantial chunks like JSON serialization
 //! are moved off into their own files due to the complexity of this functionality.
 
+mod admitted;
 mod from;
 mod into;
 #[cfg(feature = "json")]
 mod json;
+/// Received forward-compatible binary Variant types.
+pub mod reserved;
+mod scalar;
 mod type_id;
 #[cfg(feature = "xml")]
 mod xml;
@@ -21,7 +25,9 @@ pub use from::TryFromVariant;
 pub use into::IntoVariant;
 pub use type_id::*;
 
+use crate::admission::cloning::AdmittedClone;
 use crate::array::values::Values;
+use reserved::{ReservedTypeId, ReservedVariant};
 use std::{
     convert::TryFrom,
     fmt,
@@ -31,6 +37,7 @@ use std::{
 
 use uuid::Uuid;
 
+use crate::extension_object::DynEncodable;
 use crate::{
     array::*,
     byte_string::ByteString,
@@ -45,7 +52,7 @@ use crate::{
     qualified_name::QualifiedName,
     status_code::StatusCode,
     string::UAString,
-    write_i32, write_u8, DataTypeId, DataValue, DiagnosticInfo, DynEncodable, Error, UaNullable,
+    write_i32, write_u8, DataTypeId, DataValue, DiagnosticInfo, Error, UaNullable,
 };
 /// A `Variant` holds built-in OPC UA data types, including single and multi dimensional arrays,
 /// data values and extension objects.
@@ -54,6 +61,8 @@ use crate::{
 /// keep the size of this type down a bit, especially when used in arrays.
 #[derive(PartialEq, Debug, Clone, Default)]
 pub enum Variant {
+    /// Received unassigned built-in identity and its bounded native bytes.
+    Reserved(ReservedVariant),
     /// Empty type has no value. It is equivalent to a Null value (part 6 5.1.6)
     #[default]
     Empty,
@@ -126,6 +135,12 @@ impl<T> VariantType for T
 where
     T: DynEncodable,
 {
+    fn variant_type_id() -> VariantScalarTypeId {
+        VariantScalarTypeId::ExtensionObject
+    }
+}
+
+impl<T> VariantType for crate::extension_object::body::ExtensionBody<T> {
     fn variant_type_id() -> VariantScalarTypeId {
         VariantScalarTypeId::ExtensionObject
     }
@@ -215,6 +230,7 @@ impl Variant {
     /// [`BinaryEncodable::encode`]
     pub fn value_byte_len(&self, ctx: &crate::Context<'_>) -> usize {
         match self {
+            Variant::Reserved(value) => value.received_body_bytes(ctx),
             Variant::Empty => 0,
             Variant::Boolean(value) => value.byte_len(ctx),
             Variant::SByte(value) => value.byte_len(ctx),
@@ -264,6 +280,7 @@ impl Variant {
         ctx: &crate::Context<'_>,
     ) -> EncodingResult<()> {
         match self {
+            Variant::Reserved(_) => Err(Error::encoding("reserved Variant IDs cannot be encoded")),
             Variant::Empty => Ok(()),
             Variant::Boolean(value) => value.encode(stream, ctx),
             Variant::SByte(value) => value.encode(stream, ctx),
@@ -332,6 +349,9 @@ impl BinaryEncodable for Variant {
         stream: &mut S,
         ctx: &crate::Context<'_>,
     ) -> EncodingResult<()> {
+        if matches!(self, Self::Reserved(_)) {
+            return Err(Error::encoding("reserved Variant IDs cannot be encoded"));
+        }
         // Encoding mask will include the array bits if applicable for the type
         let encoding_mask = self.encoding_mask();
         write_u8(stream, encoding_mask)?;
@@ -343,6 +363,9 @@ impl BinaryEncodable for Variant {
 impl BinaryDecodable for Variant {
     fn decode<S: Read + ?Sized>(stream: &mut S, ctx: &crate::Context<'_>) -> EncodingResult<Self> {
         let encoding_mask = u8::decode(stream, ctx)?;
+        if ReservedTypeId::try_from(encoding_mask & !EncodingMask::ARRAY_MASK).is_ok() {
+            return ReservedVariant::decode(stream, encoding_mask, ctx).map(Self::Reserved);
+        }
         let element_encoding_mask = encoding_mask & !EncodingMask::ARRAY_MASK;
 
         // Decode directly into native typed storage and validate matrix shape before retention.
@@ -413,6 +436,9 @@ impl BinaryDecodable for Variant {
 impl fmt::Display for Variant {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Variant::Reserved(value) => {
+                write!(f, "ReservedVariant({})", u8::from(value.identity()))
+            }
             Variant::SByte(v) => write!(f, "{v}"),
             Variant::Byte(v) => write!(f, "{v}"),
             Variant::Int16(v) => write!(f, "{v}"),
@@ -500,7 +526,7 @@ impl Variant {
         } else if Self::test_encoding_flag(encoding_mask, EncodingMask::DIAGNOSTIC_INFO) {
             Self::from(DiagnosticInfo::decode(stream, ctx)?)
         } else {
-            Variant::Empty
+            return Err(Error::decoding("unknown or prohibited scalar Variant type"));
         };
         Ok(result)
     }
@@ -578,7 +604,7 @@ impl Variant {
             }
             Variant::Guid(ref v) => match target_type {
                 VariantScalarTypeId::String => format!("{}", *v).into(),
-                VariantScalarTypeId::ByteString => ByteString::from(v.as_ref().clone()).into(),
+                VariantScalarTypeId::ByteString => ByteString::from(*v.as_ref()).into(),
                 _ => Variant::Empty,
             },
             Variant::Int16(v) => match target_type {
@@ -751,6 +777,9 @@ impl Variant {
     /// Performs an EXPLICIT cast from one type to another. This will first attempt an implicit
     /// conversion and only then attempt to cast. Casting is potentially lossy.
     pub fn cast<'a>(&self, target_type: impl Into<VariantTypeId<'a>>) -> Variant {
+        if matches!(self, Self::Reserved(_)) {
+            return self.clone();
+        }
         let target_type: VariantTypeId = target_type.into();
         let self_type = self.type_id();
         if self_type == target_type {
@@ -763,6 +792,7 @@ impl Variant {
         }
 
         match target_type {
+            VariantTypeId::ReservedScalar(_) | VariantTypeId::ReservedArray(_, _) => self.clone(),
             VariantTypeId::Empty => Variant::Empty,
             VariantTypeId::Scalar(s) => self.cast_scalar(s),
             VariantTypeId::Array(s, d) => self.cast_array(s, d),
@@ -1073,12 +1103,16 @@ impl Variant {
 
     /// Performs an IMPLICIT conversion from one type to another
     pub fn convert<'a>(&self, target_type: impl Into<VariantTypeId<'a>>) -> Variant {
+        if matches!(self, Self::Reserved(_)) {
+            return self.clone();
+        }
         let target_type: VariantTypeId = target_type.into();
         if self.type_id() == target_type {
             return self.clone();
         }
 
         match target_type {
+            VariantTypeId::ReservedScalar(_) | VariantTypeId::ReservedArray(_, _) => self.clone(),
             VariantTypeId::Empty => Variant::Empty,
             VariantTypeId::Scalar(s) => self.convert_scalar(s),
             VariantTypeId::Array(s, d) => self.convert_array(s, d),
@@ -1090,6 +1124,13 @@ impl Variant {
     /// of the expected type and dimensions.
     pub fn type_id(&self) -> VariantTypeId<'_> {
         match self {
+            Variant::Reserved(value) => {
+                if value.is_array() {
+                    VariantTypeId::ReservedArray(value.identity(), value.dimensions())
+                } else {
+                    VariantTypeId::ReservedScalar(value.identity())
+                }
+            }
             Variant::Empty => VariantTypeId::Empty,
             Variant::Boolean(_) => VariantTypeId::Scalar(VariantScalarTypeId::Boolean),
             Variant::SByte(_) => VariantTypeId::Scalar(VariantScalarTypeId::SByte),
@@ -1128,10 +1169,12 @@ impl Variant {
 
     /// Get the scalar type id of this variant, if present.
     ///
-    /// This returns None only if the variant is empty.
+    /// Reserved binary IDs have no known scalar DataType identity and return None.
     pub fn scalar_type_id(&self) -> Option<VariantScalarTypeId> {
         match self.type_id() {
-            VariantTypeId::Empty => None,
+            VariantTypeId::ReservedScalar(_)
+            | VariantTypeId::ReservedArray(_, _)
+            | VariantTypeId::Empty => None,
             VariantTypeId::Scalar(s) => Some(s),
             VariantTypeId::Array(s, _) => Some(s),
         }
@@ -1162,12 +1205,17 @@ impl Variant {
     /// Test if the variant holds an array
     pub fn is_array(&self) -> bool {
         matches!(self, Variant::Array(_))
+            || matches!(self, Self::Reserved(value) if value.is_array())
     }
 
-    /// Try to get the inner array if this is an array variant.
+    /// Borrow native element storage; reserved arrays keep their original identity in this Variant.
     pub fn as_array(&self) -> Option<&Array> {
         match self {
             Variant::Array(a) => Some(a),
+            Variant::Reserved(value) => match value.value() {
+                reserved::ReservedValue::Array { value, .. } => Some(value),
+                reserved::ReservedValue::Scalar(_) => None,
+            },
             _ => None,
         }
     }
@@ -1203,7 +1251,7 @@ impl Variant {
         }
     }
 
-    /// Returns the scalar data type. Returns None if the variant is Empty.
+    /// Return a known scalar DataType; empty and reserved binary identities have no such NodeId.
     pub fn data_type(&self) -> Option<ExpandedNodeId> {
         match self {
             Variant::Boolean(_) => Some(DataTypeId::Boolean.into()),
@@ -1232,13 +1280,26 @@ impl Variant {
             Variant::DiagnosticInfo(_) => Some(DataTypeId::DiagnosticInfo.into()),
             Variant::ExtensionObject(extension_object) => extension_object.data_type(),
             Variant::Array(array) => Some(NodeId::from(array.values().value_type() as u32).into()),
-            Variant::Empty => None,
+            Variant::Reserved(_) | Variant::Empty => None,
         }
     }
 
     // Gets the encoding mask to write the variant to disk
     pub(crate) fn encoding_mask(&self) -> u8 {
         match self {
+            Variant::Reserved(value) => {
+                u8::from(value.identity())
+                    | if value.is_array() {
+                        EncodingMask::ARRAY_VALUES_BIT
+                    } else {
+                        0
+                    }
+                    | if value.dimensions().is_some() {
+                        EncodingMask::ARRAY_DIMENSIONS_BIT
+                    } else {
+                        0
+                    }
+            }
             Variant::Empty => 0,
             Variant::Boolean(_) => EncodingMask::BOOLEAN,
             Variant::SByte(_) => EncodingMask::SBYTE,
@@ -1270,83 +1331,185 @@ impl Variant {
     }
 
     /// This function returns a substring of a ByteString or a UAString
-    fn substring(&self, min: usize, max: usize) -> Result<Variant, StatusCode> {
-        match self {
-            Variant::ByteString(v) => v
-                .substring(min, max)
-                .map(Variant::from)
-                .map_err(|_| StatusCode::BadIndexRangeNoData),
-            Variant::String(v) => v
-                .substring(min, max)
-                .map(Variant::from)
-                .map_err(|_| StatusCode::BadIndexRangeNoData),
-            _ => Err(StatusCode::BadTypeMismatch),
-        }
-    }
-    /// Set a range of values in this variant using a different variant.
-    pub fn set_range_of(
-        &mut self,
+    /// Construct one complete replacement and retain its actual original-domain owner.
+    pub fn with_range(
+        &self,
         range: &NumericRange,
-        other: &Variant,
-    ) -> Result<(), StatusCode> {
-        if range.is_none() {
-            self.clone_from(other);
-            return Ok(());
-        }
-        match (self, other) {
-            (Variant::Array(array), Variant::Array(other)) => array.write_range(range, other),
-            (Variant::String(value), Variant::String(other)) => match range.axes() {
-                [axis] => {
-                    *value = value.replaced_substring(
+        other: &Self,
+        scope: crate::admission::DecodeScope,
+    ) -> Result<crate::admission::Decoded<Self>, StatusCode> {
+        let value = if range.is_none() {
+            other.try_clone(&scope).map_err(|error| error.status())?
+        } else {
+            match (self, other) {
+                (Self::Array(array), Self::Array(other)) => {
+                    scope
+                        .reserve_array::<Array>(1)
+                        .map_err(|error| error.status())?;
+                    Self::Array(Box::new(array.with_range(range, other, &scope)?))
+                }
+                (Self::String(value), Self::String(other)) => match range.axes() {
+                    [axis] => Self::String(value.replaced_substring(
                         axis.first() as usize,
                         axis.last() as usize,
                         other,
-                    )?;
-                    Ok(())
+                        &scope,
+                    )?),
+                    _ => return Err(StatusCode::BadIndexRangeNoData),
+                },
+                (Self::ByteString(value), Self::ByteString(other)) => match range.axes() {
+                    [axis] => Self::ByteString(value.replaced_substring(
+                        axis.first() as usize,
+                        axis.last() as usize,
+                        other,
+                        &scope,
+                    )?),
+                    _ => return Err(StatusCode::BadIndexRangeNoData),
+                },
+                (Self::Array(_) | Self::String(_) | Self::ByteString(_), _) => {
+                    return Err(StatusCode::BadTypeMismatch)
                 }
-                _ => Err(StatusCode::BadIndexRangeNoData),
-            },
-            (Variant::ByteString(value), Variant::ByteString(other)) => match range.axes() {
-                [axis] => {
-                    value.replace_substring(axis.first() as usize, axis.last() as usize, other)
-                }
-                _ => Err(StatusCode::BadIndexRangeNoData),
-            },
-            (Variant::Array(_) | Variant::String(_) | Variant::ByteString(_), _) => {
-                Err(StatusCode::BadTypeMismatch)
+                _ => return Err(StatusCode::BadWriteNotSupported),
             }
-            _ => Err(StatusCode::BadWriteNotSupported),
-        }
+        };
+        Ok(scope.finish(value))
     }
 
-    /// This function gets a range of values from the variant if it is an array,
-    /// or returns the variant itself.
-    pub fn range_of_owned(self, range: &NumericRange) -> Result<Variant, StatusCode> {
-        if range.is_none() {
-            Ok(self)
+    /// Read one native selection; failure retires all result and scratch credit before returning.
+    pub fn range_of(
+        &self,
+        range: &NumericRange,
+        scope: crate::admission::DecodeScope,
+    ) -> Result<crate::admission::Decoded<Self>, StatusCode> {
+        let value = if range.is_none() {
+            self.try_clone(&scope).map_err(|error| error.status())?
         } else {
-            self.range_of(range)
-        }
-    }
-
-    /// This function gets a range of values from the variant if it is an array, or returns a clone
-    /// of the variant itself.
-    pub fn range_of(&self, range: &NumericRange) -> Result<Variant, StatusCode> {
-        if range.is_none() {
-            return Ok(self.clone());
-        }
-        match self {
-            Variant::Array(array) => array.read_range(range).map(Variant::from),
-            Variant::String(_) | Variant::ByteString(_) => match range.axes() {
-                [axis] => self.substring(axis.first() as usize, axis.last() as usize),
-                _ => Err(StatusCode::BadIndexRangeNoData),
-            },
-            _ => Err(StatusCode::BadIndexRangeNoData),
-        }
+            match self {
+                Self::Array(array) => {
+                    scope
+                        .reserve_array::<Array>(1)
+                        .map_err(|error| error.status())?;
+                    Self::Array(Box::new(array.read_range(range, &scope)?))
+                }
+                Self::String(value) => match range.axes() {
+                    [axis] => Self::String(value.substring(
+                        axis.first() as usize,
+                        axis.last() as usize,
+                        &scope,
+                    )?),
+                    _ => return Err(StatusCode::BadIndexRangeNoData),
+                },
+                Self::ByteString(value) => match range.axes() {
+                    [axis] => Self::ByteString(value.substring(
+                        axis.first() as usize,
+                        axis.last() as usize,
+                        &scope,
+                    )?),
+                    _ => return Err(StatusCode::BadIndexRangeNoData),
+                },
+                _ => return Err(StatusCode::BadIndexRangeNoData),
+            }
+        };
+        Ok(scope.finish(value))
     }
 
     /// Try to cast this variant to the type `T`.
     pub fn try_cast_to<T: TryFromVariant>(self) -> Result<T, Error> {
         T::try_from_variant(self)
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for Variant {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        match self {
+            Self::Reserved(value) => Ok(Self::Reserved(value.try_clone(scope)?)),
+            Self::Empty => Ok(Self::Empty),
+            Self::Boolean(value) => Ok(Self::Boolean(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::SByte(value) => Ok(Self::SByte(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Byte(value) => Ok(Self::Byte(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Int16(value) => Ok(Self::Int16(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::UInt16(value) => Ok(Self::UInt16(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Int32(value) => Ok(Self::Int32(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::UInt32(value) => Ok(Self::UInt32(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Int64(value) => Ok(Self::Int64(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::UInt64(value) => Ok(Self::UInt64(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Float(value) => Ok(Self::Float(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Double(value) => Ok(Self::Double(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::String(value) => Ok(Self::String(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::DateTime(value) => Ok(Self::DateTime(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Guid(value) => Ok(Self::Guid(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::StatusCode(value) => Ok(Self::StatusCode(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::ByteString(value) => Ok(Self::ByteString(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::XmlElement(value) => Ok(Self::XmlElement(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::QualifiedName(value) => Ok(Self::QualifiedName(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::LocalizedText(value) => Ok(Self::LocalizedText(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::NodeId(value) => Ok(Self::NodeId(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::ExpandedNodeId(value) => Ok(Self::ExpandedNodeId(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::ExtensionObject(value) => Ok(Self::ExtensionObject(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::DataValue(value) => Ok(Self::DataValue(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::DiagnosticInfo(value) => Ok(Self::DiagnosticInfo(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+            Self::Array(value) => Ok(Self::Array(
+                crate::admission::cloning::AdmittedClone::try_clone(value, scope)?,
+            )),
+        }
+    }
+}
+
+impl crate::admission::Decoded<Variant> {
+    /// Move a complete owned value without copying when no selection is requested.
+    pub fn range_of(self, range: &NumericRange) -> Result<Self, StatusCode> {
+        if range.is_none() {
+            return Ok(self);
+        }
+        let scope = crate::admission::DecodeScope::new(self.allocation_budget());
+        self.as_ref().range_of(range, scope)
     }
 }

@@ -1,3 +1,4 @@
+use opcua_types::EncodingResult;
 use std::sync::Arc;
 
 use super::{DynNodeManager, NodeManager, ServerContext};
@@ -6,19 +7,18 @@ use super::{DynNodeManager, NodeManager, ServerContext};
 /// after it has been configured, so each custom node manager needs to defined a builder type
 /// that implements this trait.
 ///
-/// Build is infallible, if you need anything to fail, you need to either panic or
-/// propagate that failure to the user when creating the builder.
+/// Admission or construction failures abort server construction before it accepts IO.
 pub trait NodeManagerBuilder {
     /// Build the node manager, you can store data from `context`, but you should not
     /// hold any locks when this method has finished.
-    fn build(self: Box<Self>, context: ServerContext) -> Arc<DynNodeManager>;
+    fn build(self: Box<Self>, context: ServerContext) -> EncodingResult<Arc<DynNodeManager>>;
 }
 
 impl<T, R: NodeManager + Send + Sync + 'static> NodeManagerBuilder for T
 where
-    T: FnOnce(ServerContext) -> R,
+    T: FnOnce(ServerContext) -> EncodingResult<R>,
 {
-    fn build(self: Box<Self>, context: ServerContext) -> Arc<DynNodeManager> {
-        Arc::new(self(context))
+    fn build(self: Box<Self>, context: ServerContext) -> EncodingResult<Arc<DynNodeManager>> {
+        Ok(Arc::new(self(context)?))
     }
 }

@@ -7,6 +7,8 @@ use super::{
     ingress::ChannelSampleIngress, DeviceDataSnapshot, NGSouthwardManager, PointSnapshotEntry,
 };
 use chrono::{DateTime, Utc};
+use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_runtime::admission::DataLease;
 use ng_gateway_sdk::{
     northward::{
         model::{AttributeData, TelemetryData},
@@ -154,6 +156,30 @@ fn validate_origin(current: &SampleOrigin, incoming: &SampleOrigin) -> Result<()
 }
 
 impl DeviceDataSnapshot {
+    /// Receive only the selected complete sample, preserving namespace priority.
+    /// The caller retains its original receipt beyond this publication borrow.
+    pub(crate) fn receive_point(
+        &self,
+        point_id: i32,
+        receiving: &DataLease,
+    ) -> NGResult<Option<PointSample>> {
+        let Some(sample) = [
+            &self.telemetry,
+            &self.client_attributes,
+            &self.shared_attributes,
+            &self.server_attributes,
+        ]
+        .into_iter()
+        .find_map(|entries| entries.get(&point_id).map(|entry| &entry.sample)) else {
+            return Ok(None);
+        };
+        let retained = sample.retained_heap_bytes().ok_or(NGError::DataAdmission)?;
+        receiving
+            .grow(retained)
+            .map_err(|_| NGError::DataAdmission)?;
+        Ok(Some(sample.clone()))
+    }
+
     pub(crate) fn new(device_id: i32, device_name: &str, now: DateTime<Utc>) -> Self {
         Self {
             wake_pending: false,
@@ -471,3 +497,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_cache/history_receiving_tests.rs"]
+mod history_receiving_tests;

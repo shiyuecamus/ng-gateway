@@ -1,4 +1,5 @@
 pub mod bin_inspect;
+pub mod capability;
 pub mod collection;
 pub mod control;
 pub mod control_binding;

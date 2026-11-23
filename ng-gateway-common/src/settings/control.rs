@@ -2,20 +2,19 @@ use crate::log::control::{self as log_control, LogControlSettings};
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
     constants::{DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR},
-    domain::prelude::{
-        ApplySystemSettingsResult, CollectorSettingsView, LoggingCleanupSettingsView,
-        LoggingControlSettingsView, LoggingFileOutputSettingsView,
+    domain::system_settings::{
+        ApplySystemSettingsResult, CollectorSettingsView, EventLimitsView, IngressLimitsView,
+        LoggingCleanupSettingsView, LoggingControlSettingsView, LoggingFileOutputSettingsView,
         LoggingFileRetentionSettingsView, LoggingFileRotationSettingsView, LoggingOutputFormat,
         LoggingOutputSettingsView, LoggingRotationMode, LoggingTimeRotation, NorthwardSettingsView,
         PatchCollectorSettingsRequest, PatchLoggingCleanupSettingsRequest,
         PatchLoggingControlSettingsRequest, PatchLoggingOutputSettingsRequest,
-        PatchNorthwardSettingsRequest, PatchRetryPolicyRequest, PatchSouthwardSettingsRequest,
-        RetryPolicySettingsView, RuntimeSettingKey, SettingField, SettingValueSource,
-        SouthwardSettingsView, SystemSettingsDomain, SystemSettingsImpact,
+        PatchNorthwardSettingsRequest, PatchSouthwardSettingsRequest, RetryPolicySettingsView,
+        RuntimeSettingKey, SettingField, SettingValueSource, SouthwardSettingsView,
+        SystemSettingsDomain, SystemSettingsImpact,
     },
     settings::Settings,
 };
-use ng_gateway_sdk::retry::RetryPolicy;
 use std::{env, fs, io, path::Path};
 use toml_edit::{value as toml_value, DocumentMut, Item};
 
@@ -453,63 +452,6 @@ fn setting_field_copy<T: Copy>(
     }
 }
 
-#[inline]
-fn apply_retry_policy_patch(cur: RetryPolicy, patch: &PatchRetryPolicyRequest) -> RetryPolicy {
-    let mut next = cur;
-    if let Some(v) = patch.max_attempts {
-        next.max_attempts = v;
-    }
-    if let Some(v) = patch.initial_interval_ms {
-        next.initial_interval_ms = v;
-    }
-    if let Some(v) = patch.max_interval_ms {
-        next.max_interval_ms = v;
-    }
-    if let Some(v) = patch.randomization_factor {
-        next.randomization_factor = v;
-    }
-    if let Some(v) = patch.multiplier {
-        next.multiplier = v;
-    }
-    if let Some(v) = patch.max_elapsed_time_ms {
-        next.max_elapsed_time_ms = v;
-    }
-    next
-}
-
-#[inline]
-fn validate_retry_policy_patch(_cur: RetryPolicy, next: RetryPolicy) -> NGResult<()> {
-    if next.initial_interval_ms == 0 {
-        return Err(NGError::from(
-            "retry_policy.initial_interval_ms must be > 0",
-        ));
-    }
-    if next.max_interval_ms == 0 {
-        return Err(NGError::from("retry_policy.max_interval_ms must be > 0"));
-    }
-    if next.max_interval_ms < next.initial_interval_ms {
-        return Err(NGError::from(
-            "retry_policy.max_interval_ms must be >= retry_policy.initial_interval_ms",
-        ));
-    }
-    if !(0.0..=1.0).contains(&next.randomization_factor) {
-        return Err(NGError::from(
-            "retry_policy.randomization_factor must be within [0.0, 1.0]",
-        ));
-    }
-    if next.multiplier < 1.0 {
-        return Err(NGError::from("retry_policy.multiplier must be >= 1.0"));
-    }
-    if let Some(ms) = next.max_elapsed_time_ms {
-        if ms == 0 {
-            return Err(NGError::from(
-                "retry_policy.max_elapsed_time_ms must be > 0",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn atomic_rewrite(path: &Path, content: &str) -> NGResult<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let file_name = path
@@ -598,21 +540,18 @@ pub fn build_collector_view(settings: &Settings) -> NGResult<CollectorSettingsVi
 }
 
 /// Build northward settings view with value + source + env override.
-pub fn build_northward_view(settings: &Settings) -> NGResult<NorthwardSettingsView> {
+pub fn build_northward_view(
+    settings: &Settings,
+    event_limits: EventLimitsView,
+    effective_queue_capacity: u64,
+) -> NGResult<NorthwardSettingsView> {
     let doc = read_gateway_toml_doc(settings.config_path())?;
     Ok(NorthwardSettingsView {
-        event_limits: ng_gateway_models::domain::system_settings::EventLimitsView {
-            max_depth: settings.general.northward.event_max_depth(),
-            max_pending: settings.general.northward.events_max_pending(),
-            max_bytes: settings.general.northward.events_max_bytes(),
-            max_event_bytes: settings.general.northward.event_max_bytes(),
-            max_in_flight: settings.general.northward.events_max_in_flight(),
-            restart_required: true,
-        },
+        event_limits,
         queue_capacity: setting_field_u64(
             &doc,
             RuntimeSettingKey::GeneralNorthwardQueueCapacity,
-            settings.general.northward.queue_capacity() as u64,
+            effective_queue_capacity,
         ),
         start_timeout_ms: setting_field_u64(
             &doc,
@@ -623,15 +562,13 @@ pub fn build_northward_view(settings: &Settings) -> NGResult<NorthwardSettingsVi
 }
 
 /// Build southward settings view (value + source + env override).
-pub fn build_southward_view(settings: &Settings) -> NGResult<SouthwardSettingsView> {
+pub fn build_southward_view(
+    settings: &Settings,
+    ingress_limits: IngressLimitsView,
+) -> NGResult<SouthwardSettingsView> {
     let doc = read_gateway_toml_doc(settings.config_path())?;
     Ok(SouthwardSettingsView {
-        ingress_limits: ng_gateway_models::domain::system_settings::IngressLimitsView {
-            max_sample_bytes: settings.general.southward.ingress_max_sample_bytes(),
-            max_channel_bytes: settings.general.southward.ingress_max_channel_bytes(),
-            max_state_bytes: settings.general.southward.ingress_max_state_bytes(),
-            restart_required: true,
-        },
+        ingress_limits,
         start_timeout_ms: setting_field_u64(
             &doc,
             RuntimeSettingKey::GeneralSouthwardStartTimeoutMs,
@@ -1206,21 +1143,13 @@ pub fn apply_logging_cleanup_settings(
     })
 }
 
-/// Apply + persist northward settings.
-///
-/// Phase 3 supports `general.northward.queue_capacity` with restart_component semantics.
+/// Apply and persist the existing northward start timeout setting.
 pub fn apply_northward_settings(
     settings: &Settings,
     mut req: PatchNorthwardSettingsRequest,
 ) -> NGResult<ApplySystemSettingsResult> {
     // Filter out env-controlled fields.
     let mut blocked_by_env = Vec::new();
-    if req.queue_capacity.is_some()
-        && env_overridden(RuntimeSettingKey::GeneralNorthwardQueueCapacity)
-    {
-        blocked_by_env.push(RuntimeSettingKey::GeneralNorthwardQueueCapacity);
-        req.queue_capacity = None;
-    }
     if req.start_timeout_ms.is_some()
         && env_overridden(RuntimeSettingKey::GeneralNorthwardStartTimeoutMs)
     {
@@ -1237,28 +1166,18 @@ pub fn apply_northward_settings(
     let mut persisted = true;
     let mut persistence_warning = None;
 
-    if !changed_keys.is_empty() {
+    let timeout = RuntimeSettingKey::GeneralNorthwardStartTimeoutMs;
+    if changed_keys.contains(&timeout) {
         let mut doc = read_gateway_toml_doc(settings.config_path())?;
-        for key in &changed_keys {
-            match key {
-                RuntimeSettingKey::GeneralNorthwardQueueCapacity => {
-                    toml_set_int(
-                        &mut doc,
-                        key_path_segments(*key),
-                        (settings.general.northward.queue_capacity() as u64).min(i64::MAX as u64)
-                            as i64,
-                    );
-                }
-                RuntimeSettingKey::GeneralNorthwardStartTimeoutMs => {
-                    toml_set_int(
-                        &mut doc,
-                        key_path_segments(*key),
-                        (settings.general.northward.start_timeout_ms()).min(i64::MAX as u64) as i64,
-                    );
-                }
-                _ => {}
-            }
-        }
+        toml_set_int(
+            &mut doc,
+            key_path_segments(timeout),
+            settings
+                .general
+                .northward
+                .start_timeout_ms()
+                .min(i64::MAX as u64) as i64,
+        );
 
         let out = doc.to_string();
         if let Err(e) = atomic_rewrite(settings.config_path(), &out) {
@@ -1270,15 +1189,6 @@ pub fn apply_northward_settings(
         }
     }
 
-    let mut impact = SystemSettingsImpact::HotApply;
-    let mut restart_targets: Vec<String> = Vec::new();
-    if changed_keys.contains(&RuntimeSettingKey::GeneralNorthwardQueueCapacity) {
-        impact = SystemSettingsImpact::RestartComponent {
-            components: vec!["northward_events_pipeline".to_string()],
-        };
-        restart_targets.push("northward_events_pipeline".to_string());
-    }
-
     Ok(ApplySystemSettingsResult {
         applied,
         persisted,
@@ -1287,8 +1197,8 @@ pub fn apply_northward_settings(
         blocked_by_env,
         persistence_warning,
         runtime_warning: None,
-        impact,
-        restart_targets,
+        impact: SystemSettingsImpact::HotApply,
+        restart_targets: Vec::new(),
     })
 }
 
@@ -1413,12 +1323,6 @@ pub fn apply_collector_settings(
     settings: &Settings,
     mut req: PatchCollectorSettingsRequest,
 ) -> NGResult<ApplySystemSettingsResult> {
-    if let Some(rp) = &req.retry_policy {
-        let cur = settings.general.collector.retry_policy();
-        let next = apply_retry_policy_patch(cur, rp);
-        validate_retry_policy_patch(cur, next)?;
-    }
-
     // Filter out env-controlled fields.
     let mut blocked_by_env = Vec::new();
 
@@ -1474,7 +1378,7 @@ pub fn apply_collector_settings(
     }
 
     // Apply to runtime (atomic).
-    let changed_keys = settings.general.collector.apply_runtime_patch(&req);
+    let changed_keys = settings.general.collector.apply_runtime_patch(&req)?;
     let applied = true;
 
     // Persist changed keys only.
@@ -1512,14 +1416,14 @@ pub fn apply_collector_settings(
                     toml_set_int(
                         &mut doc,
                         key_path_segments(*key),
-                        retry_policy.initial_interval_ms.min(i64::MAX as u64) as i64,
+                        i64::try_from(retry_policy.initial_interval_ms)?,
                     );
                 }
                 RuntimeSettingKey::GeneralCollectorRetryPolicyMaxIntervalMs => {
                     toml_set_int(
                         &mut doc,
                         key_path_segments(*key),
-                        retry_policy.max_interval_ms.min(i64::MAX as u64) as i64,
+                        i64::try_from(retry_policy.max_interval_ms)?,
                     );
                 }
                 RuntimeSettingKey::GeneralCollectorRetryPolicyRandomizationFactor => {
@@ -1535,11 +1439,7 @@ pub fn apply_collector_settings(
                 RuntimeSettingKey::GeneralCollectorRetryPolicyMaxAttempts => {
                     match retry_policy.max_attempts {
                         Some(v) => {
-                            toml_set_int(
-                                &mut doc,
-                                key_path_segments(*key),
-                                (v as u64).min(i64::MAX as u64) as i64,
-                            );
+                            toml_set_int(&mut doc, key_path_segments(*key), i64::from(v));
                         }
                         None => toml_remove(&mut doc, key_path_segments(*key)),
                     }
@@ -1547,11 +1447,7 @@ pub fn apply_collector_settings(
                 RuntimeSettingKey::GeneralCollectorRetryPolicyMaxElapsedTimeMs => {
                     match retry_policy.max_elapsed_time_ms {
                         Some(v) => {
-                            toml_set_int(
-                                &mut doc,
-                                key_path_segments(*key),
-                                v.min(i64::MAX as u64) as i64,
-                            );
+                            toml_set_int(&mut doc, key_path_segments(*key), i64::try_from(v)?);
                         }
                         None => toml_remove(&mut doc, key_path_segments(*key)),
                     }

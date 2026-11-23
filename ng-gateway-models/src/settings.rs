@@ -1,18 +1,21 @@
 use crate::{
-    constants::{CERT_DIR, DATA_DIR, ENV_PREFIX, ENV_SEPARATOR},
-    domain::prelude::{
-        LoggingOutputFormat as ApiLoggingOutputFormat,
-        LoggingRotationMode as ApiLoggingRotationMode,
-        LoggingTimeRotation as ApiLoggingTimeRotation, PatchCollectorSettingsRequest,
-        PatchLoggingCleanupSettingsRequest, PatchLoggingOutputSettingsRequest,
-        PatchNorthwardSettingsRequest, PatchRetryPolicyRequest, PatchSouthwardSettingsRequest,
-        RuntimeSettingKey,
+    constants::{DATA_DIR, ENV_PREFIX, ENV_SEPARATOR},
+    domain::{
+        resource_quota::northward_queue::NorthwardEventQueueLimit,
+        system_settings::{
+            LoggingOutputFormat as ApiLoggingOutputFormat,
+            LoggingRotationMode as ApiLoggingRotationMode,
+            LoggingTimeRotation as ApiLoggingTimeRotation, PatchCollectorSettingsRequest,
+            PatchLoggingCleanupSettingsRequest, PatchLoggingOutputSettingsRequest,
+            PatchNorthwardSettingsRequest, PatchSouthwardSettingsRequest, RuntimeSettingKey,
+        },
     },
 };
-use arc_swap::ArcSwap;
-use config::{Config, File};
+use arc_swap::ArcSwapAny;
+use config::{builder::DefaultState, Config, ConfigBuilder, File, FileFormat};
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_sdk::retry::RetryPolicy;
+use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_sdk::{retry::RetryPolicy, ui_schema::workbook::TemplateReadLimits};
 use serde::{self, Deserialize, Serialize};
 use std::{
     cmp,
@@ -20,7 +23,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, RwLock,
     },
 };
 use sysinfo::System;
@@ -43,28 +46,84 @@ impl Deref for Settings {
 
 impl Settings {
     pub fn new(config_path: String) -> NGResult<Self> {
-        let config_path_buf = PathBuf::from(config_path.clone());
-        let builder = Config::builder()
-            .add_source(File::with_name(config_path.as_str()).required(false)) // 加载文件配置
-            .add_source(
-                config::Environment::with_prefix(ENV_PREFIX)
-                    .separator(ENV_SEPARATOR)
-                    .try_parsing(true)
-                    .list_separator(",") // list separator
-                    .with_list_parse_key("db.cache.redis.cluster.nodes")
-                    .with_list_parse_key("web.cors.whitelist.origins")
-                    .with_list_parse_key("web.authentication.allowed_ws_origins")
-                    .with_list_parse_key("web.cors.whitelist.methods")
-                    .with_list_parse_key("web.cors.whitelist.headers")
-                    .with_list_parse_key("web.cors.whitelist.expose_headers"),
-            );
+        let mut path = PathBuf::from(&config_path);
+        if path.is_relative() {
+            path = std::env::current_dir()
+                .map_err(|error| {
+                    NGError::ConfigurationError(format!(
+                        "Cannot resolve configuration path: {error}"
+                    ))
+                })?
+                .join(path);
+        }
+        // The enabled config file format can discover an appended TOML extension.
+        // Retain the same selected path for later reads and writes.
+        if !path.is_file() {
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(".toml");
+            let candidate = PathBuf::from(candidate);
+            if candidate.is_file() {
+                path = candidate;
+            }
+        }
+        Self::load(
+            path,
+            Config::builder().add_source(File::with_name(&config_path).required(false)),
+        )
+    }
+
+    /// Validate captured TOML with the same environment and constraints as process startup.
+    pub fn from_toml(config_path: PathBuf, content: &str) -> NGResult<Self> {
+        Self::load(
+            config_path,
+            Config::builder().add_source(File::from_str(content, FileFormat::Toml)),
+        )
+    }
+
+    /// Load the canonical environment overlay after the selected file source.
+    fn load(config_path: PathBuf, builder: ConfigBuilder<DefaultState>) -> NGResult<Self> {
+        let builder = builder.add_source(
+            config::Environment::with_prefix(ENV_PREFIX)
+                .separator(ENV_SEPARATOR)
+                .try_parsing(true)
+                .list_separator(",")
+                .with_list_parse_key("db.cache.redis.cluster.nodes")
+                .with_list_parse_key("web.cors.whitelist.origins")
+                .with_list_parse_key("web.authentication.allowed_ws_origins")
+                .with_list_parse_key("web.tls.dns_names")
+                .with_list_parse_key("web.tls.ip_addresses")
+                .with_list_parse_key("web.cors.whitelist.methods")
+                .with_list_parse_key("web.cors.whitelist.headers")
+                .with_list_parse_key("web.cors.whitelist.expose_headers"),
+        );
         let inner: Inner = builder.build()?.try_deserialize()?;
         inner.general.southward.validate_ingress_limits()?;
         inner.general.northward.validate_event_limits()?;
+        NorthwardEventQueueLimit(inner.general.northward.queue_capacity()).validate()?;
         inner.general.northward.extension_store.validate()?;
         inner.general.control.validate()?;
         inner.general.engineering.validate()?;
+        inner.general.native_libraries.validate()?;
         inner.general.capabilities.validate()?;
+        inner.general.runtime.validate()?;
+        inner.general.network_probe.validate()?;
+        inner.general.network_status.validate()?;
+        inner.general.network_service.validate()?;
+        inner.general.network_bus.validate()?;
+        inner
+            .web
+            .authentication
+            .validate(&inner.web.jwt)
+            .map_err(|err| NGError::ConfigurationError(err.to_string()))?;
+        inner.web.ui.validate()?;
+        inner.web.tls.validate(inner.web.port)?;
+        inner.web.validate_json_limits()?;
+        inner.db.sqlite.validate()?;
+        if !(1..=900_000).contains(&inner.general.startup_timeout_ms) {
+            return Err(NGError::ConfigurationError(
+                "general.startup_timeout_ms must be in 1..=900000".into(),
+            ));
+        }
         if !(1..=300_000).contains(&inner.general.shutdown_timeout_ms) {
             return Err(NGError::ConfigurationError(
                 "general.shutdown_timeout_ms must be in 1..=300000".into(),
@@ -72,7 +131,7 @@ impl Settings {
         }
         Ok(Self {
             inner: Arc::new(inner),
-            config_path: Arc::new(config_path_buf),
+            config_path: Arc::new(config_path),
         })
     }
 
@@ -149,20 +208,68 @@ impl<'de> Deserialize<'de> for AtomicUsizeSetting {
     }
 }
 
-/// Lock-free runtime setting wrapper for structured `RetryPolicy`.
+/// Canonical snake_case configuration input, separate from the SDK JSON contract.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CollectorRetryPolicyInput {
+    max_attempts: Option<u32>,
+    initial_interval_ms: u64,
+    max_interval_ms: u64,
+    randomization_factor: f64,
+    multiplier: f64,
+    max_elapsed_time_ms: Option<u64>,
+}
+
+impl Default for CollectorRetryPolicyInput {
+    fn default() -> Self {
+        let policy = RetryPolicy::default();
+        Self {
+            max_attempts: policy.max_attempts,
+            initial_interval_ms: policy.initial_interval_ms,
+            max_interval_ms: policy.max_interval_ms,
+            randomization_factor: policy.randomization_factor,
+            multiplier: policy.multiplier,
+            max_elapsed_time_ms: policy.max_elapsed_time_ms,
+        }
+    }
+}
+
+impl TryFrom<CollectorRetryPolicyInput> for RetryPolicy {
+    type Error = ng_gateway_sdk::error::DriverError;
+
+    fn try_from(input: CollectorRetryPolicyInput) -> Result<Self, Self::Error> {
+        let policy = Self {
+            max_attempts: input.max_attempts,
+            initial_interval_ms: input.initial_interval_ms,
+            max_interval_ms: input.max_interval_ms,
+            randomization_factor: input.randomization_factor,
+            multiplier: input.multiplier,
+            max_elapsed_time_ms: input.max_elapsed_time_ms,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+}
+
+/// Coherent runtime setting wrapper for structured `RetryPolicy`.
+/// Uses the official reader-lock strategy; no debt node is created on retirement.
 ///
 /// # Design
 /// - Clone is cheap (internally swaps an `Arc<RetryPolicy>`).
-/// - Deserializes from the `RetryPolicy` TOML/env structure directly.
+/// - Decodes snake_case TOML/env through the checked SDK policy boundary.
 #[derive(Debug)]
-pub struct RetryPolicySetting(ArcSwap<RetryPolicy>);
+pub struct RetryPolicySetting(ArcSwapAny<Arc<RetryPolicy>, RwLock<()>>);
+
+impl Default for RetryPolicySetting {
+    fn default() -> Self {
+        Self(ArcSwapAny::with_strategy(
+            Arc::new(RetryPolicy::default()),
+            RwLock::new(()),
+        ))
+    }
+}
 
 impl RetryPolicySetting {
-    #[inline]
-    pub fn new(value: RetryPolicy) -> Self {
-        Self(ArcSwap::from_pointee(value))
-    }
-
     #[inline]
     pub fn get(&self) -> RetryPolicy {
         *self.0.load().as_ref()
@@ -177,7 +284,10 @@ impl RetryPolicySetting {
 impl Clone for RetryPolicySetting {
     #[inline]
     fn clone(&self) -> Self {
-        Self(ArcSwap::new(self.0.load_full()))
+        Self(ArcSwapAny::with_strategy(
+            self.0.load_full(),
+            RwLock::new(()),
+        ))
     }
 }
 
@@ -186,8 +296,12 @@ impl<'de> Deserialize<'de> for RetryPolicySetting {
     where
         D: serde::Deserializer<'de>,
     {
-        let v = RetryPolicy::deserialize(deserializer)?;
-        Ok(Self::new(v))
+        let input = CollectorRetryPolicyInput::deserialize(deserializer)?;
+        let policy = RetryPolicy::try_from(input).map_err(serde::de::Error::custom)?;
+        Ok(Self(ArcSwapAny::with_strategy(
+            Arc::new(policy),
+            RwLock::new(()),
+        )))
     }
 }
 
@@ -206,7 +320,11 @@ pub struct Inner {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct General {
+    /// Original process runtime storage admission, loaded before runtime creation.
+    #[serde(default)]
+    pub runtime: RuntimeSettings,
     /// Persistent issuer/scope revocation knowledge and owned admission budgets.
     #[serde(default)]
     pub revocation: crate::domain::revocation::RevocationLimits,
@@ -219,9 +337,24 @@ pub struct General {
     /// Process-resident native artifact admission limits. These are not RSS limits.
     #[serde(default)]
     pub native_libraries: NativeLibrarySettings,
+    /// Native temporary-AP probe deadlines and durable uncertainty fence.
+    #[serde(default)]
+    pub network_probe: NetworkProbeSettings,
+    /// Read-only AP status query deadlines and admitted complete control replies.
+    #[serde(default)]
+    pub network_status: NetworkStatusSettings,
+    /// Startup-only AP native service job/deadline/receive and durable uncertainty limits.
+    #[serde(default)]
+    pub network_service: NetworkServiceSettings,
+    /// Shared native bus admission, authentication and complete wire-message limits.
+    #[serde(default)]
+    pub network_bus: NetworkBusSettings,
     /// Durable control admission and execution limits; there is no global enable switch.
     #[serde(default)]
     pub control: ControlSettings,
+    /// One process startup deadline; late activation can never become ready.
+    #[serde(default = "General::startup_timeout_ms_default")]
+    pub startup_timeout_ms: u64,
     /// Total gateway shutdown budget; timeout preserves unconfirmed runtime owners.
     #[serde(default = "General::shutdown_timeout_ms_default")]
     pub shutdown_timeout_ms: u64,
@@ -240,10 +373,6 @@ pub struct General {
     /// - `NG__GENERAL__RUNTIME_DIR=/var/lib/ng-gateway`
     #[serde(default = "General::runtime_dir_default")]
     pub runtime_dir: String,
-    #[serde(default = "General::ca_cert_path_default")]
-    pub ca_cert_path: String,
-    #[serde(default = "General::ca_key_path_default")]
-    pub ca_key_path: String,
     /// ISO 3166-1 alpha-2 Wi-Fi regulatory country code (e.g. "CN", "US", "JP").
     ///
     /// This is passed to `hostapd` as `country_code` + `ieee80211d=1` when the AP
@@ -269,15 +398,19 @@ pub struct General {
 impl Default for General {
     fn default() -> Self {
         General {
+            runtime: RuntimeSettings::default(),
             revocation: crate::domain::revocation::RevocationLimits::default(),
             engineering: EngineeringSettings::default(),
             capabilities: CapabilitySettings::default(),
             native_libraries: NativeLibrarySettings::default(),
+            network_probe: NetworkProbeSettings::default(),
+            network_status: NetworkStatusSettings::default(),
+            network_service: NetworkServiceSettings::default(),
+            network_bus: NetworkBusSettings::default(),
             control: ControlSettings::default(),
+            startup_timeout_ms: General::startup_timeout_ms_default(),
             shutdown_timeout_ms: General::shutdown_timeout_ms_default(),
             runtime_dir: General::runtime_dir_default(),
-            ca_cert_path: General::ca_cert_path_default(),
-            ca_key_path: General::ca_key_path_default(),
             wifi_country_code: General::wifi_country_code_default(),
             collector: Collector::default(),
             northward: Northward::default(),
@@ -286,8 +419,37 @@ impl Default for General {
     }
 }
 
-/// Observational admission is independent of telemetry and physical control queues.
+/// Startup-only aggregate admission for explicitly managed process runtime storage.
+/// This is independent of request domains and is not a process RSS/stack limit.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeSettings {
+    /// Actual admitted registry/control/task bytes retained by process owners.
+    pub storage_bytes: usize,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            storage_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl RuntimeSettings {
+    /// Reject an invalid policy before constructing any runtime or worker.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=isize::MAX as usize).contains(&self.storage_bytes) {
+            return Err(NGError::ConfigurationError(
+                "general.runtime.storage_bytes must be in 1..=isize::MAX".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Observational admission is independent of telemetry and physical control queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CapabilitySettings {
     /// Queued, active and uncollected responses share this operation count.
@@ -361,7 +523,7 @@ pub struct EngineeringSettings {
     pub max_comparison_bytes: usize,
     /// Semantic traversal bound including native selectors and source string comparisons.
     pub max_comparison_work: usize,
-    /// Complete GOOSE source relationship/type traversal work per admitted preflight.
+    /// Cumulative NSD compilation and source relationship/type work per admitted job.
     pub max_source_work: usize,
     /// Independent scratch and retained-output byte ceiling for one source preflight.
     pub max_source_bytes: usize,
@@ -411,39 +573,384 @@ impl Default for EngineeringSettings {
 impl EngineeringSettings {
     /// Validate arithmetic, process boundaries and storage admission before startup.
     pub fn validate(&self) -> NGResult<()> {
+        EngineeringAdmissionQuotaLimits::from(self).validate()?;
+        EngineeringAssetQuotaLimits::from(self).validate()?;
+        EngineeringBrowseQuotaLimits::from(self).validate()?;
+        EngineeringComparisonQuotaLimits::from(self).validate()?;
+        EngineeringMappingQuotaLimits::from(self).validate()?;
+        EngineeringPublicationQuotaLimits::from(self).validate()?;
+        EngineeringSourceQuotaLimits::from(self).validate()?;
+        EngineeringValidatorQuotaLimits::from(self).validate()?;
         if self.asset_dir.as_os_str().is_empty()
             || !self.validator_path.is_absolute()
             || !self.prlimit_path.is_absolute()
-            || !(1..=16).contains(&self.max_jobs)
-            || !(1..=1024).contains(&self.max_cached_models)
-            || self.max_input_bytes == 0
-            || self.max_input_bytes > 64 * 1024 * 1024
-            || self.max_model_bytes == 0
-            || self.max_model_bytes > 512 * 1024 * 1024
-            || self.model_pool_bytes < self.max_model_bytes
-            || self.model_pool_bytes > u32::MAX as usize
-            || self.max_diagnostic_bytes == 0
-            || self.max_diagnostic_bytes > 1024 * 1024
-            || !(1..=300_000).contains(&self.request_timeout_ms)
-            || self.validator_timeout_ms == 0
-            || self.validator_timeout_ms > self.request_timeout_ms
-            || self.validator_heap_bytes == 0
-            || self.validator_heap_bytes > 2 * 1024 * 1024 * 1024
+            || [
+                self.max_input_bytes,
+                self.max_browse_bytes,
+                self.max_mapping_bytes,
+                self.max_source_bytes,
+            ]
+            .into_iter()
+            .any(|bytes| {
+                bytes
+                    .checked_mul(self.max_jobs)
+                    .is_none_or(|pool| pool > tokio::sync::Semaphore::MAX_PERMITS)
+            })
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid general.engineering resource or path limits".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original per-request and native XSD validator resource policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringValidatorQuotaLimits {
+    /// Absolute engineering request lifetime, including work outside validation.
+    pub request_timeout_ms: u64,
+    /// Maximum lifetime of the validator child before cleanup and reap.
+    pub validator_timeout_ms: u64,
+    /// Shared ceiling for captured stdout and stderr.
+    pub max_diagnostic_bytes: usize,
+    /// Configured allocation ceiling for the trusted validator.
+    pub validator_heap_bytes: u64,
+    /// Configured address-space ceiling used by the Linux launcher.
+    pub validator_address_space_bytes: u64,
+}
+
+impl From<&EngineeringSettings> for EngineeringValidatorQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            request_timeout_ms: settings.request_timeout_ms,
+            validator_timeout_ms: settings.validator_timeout_ms,
+            max_diagnostic_bytes: settings.max_diagnostic_bytes,
+            validator_heap_bytes: settings.validator_heap_bytes,
+            validator_address_space_bytes: settings.validator_address_space_bytes,
+        }
+    }
+}
+
+impl EngineeringValidatorQuotaLimits {
+    /// The original portable engineering lifetime ceiling in milliseconds.
+    pub const MAX_TIMEOUT_MS: u64 = 300_000;
+    /// The original maximum total diagnostic capture size.
+    pub const MAX_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
+    /// Largest heap value the pinned xmllint command line can represent.
+    pub const MAX_EDITABLE_HEAP_BYTES: u64 = i32::MAX as u64;
+
+    /// Keep the original startup invariants, including legacy values that may need repair.
+    pub fn validate(self) -> NGResult<()> {
+        if !(1..=Self::MAX_TIMEOUT_MS).contains(&self.request_timeout_ms)
+            || !(1..=self.request_timeout_ms).contains(&self.validator_timeout_ms)
+            || !(1..=Self::MAX_DIAGNOSTIC_BYTES).contains(&self.max_diagnostic_bytes)
+            || !(1..=2 * 1024 * 1024 * 1024).contains(&self.validator_heap_bytes)
             || self.validator_address_space_bytes < self.validator_heap_bytes
-            || self.max_assets == 0
-            || self.max_assets > 100_000
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid engineering request or XSD validator resource limits".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original engineering upload limit and durable asset admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringAssetQuotaLimits {
+    /// Maximum raw and canonical bytes of one newly imported original.
+    pub max_input_bytes: usize,
+    /// Maximum distinct durable original assets.
+    pub max_assets: usize,
+    /// Maximum logical durable original bytes in the catalog.
+    pub max_asset_bytes: u64,
+}
+
+impl From<&EngineeringSettings> for EngineeringAssetQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            max_input_bytes: settings.max_input_bytes,
+            max_assets: settings.max_assets,
+            max_asset_bytes: settings.max_asset_bytes,
+        }
+    }
+}
+
+impl EngineeringAssetQuotaLimits {
+    /// The original portable bound for a complete newly admitted input.
+    pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+    /// The original hard ceiling on the number of retained catalog records.
+    pub const MAX_ASSETS: usize = 100_000;
+
+    /// Validate the original cross-field relationship before saving or creating an owner.
+    pub fn validate(self) -> NGResult<()> {
+        if !(1..=Self::MAX_INPUT_BYTES).contains(&self.max_input_bytes)
+            || !(1..=Self::MAX_ASSETS).contains(&self.max_assets)
             || self.max_asset_bytes < self.max_input_bytes as u64
-            || !(1..=256).contains(&self.max_preview_page)
-            || !(4096..=1024 * 1024).contains(&self.max_browse_bytes)
-            || !(1..=1_000_000).contains(&self.max_comparison_items)
-            || !(4096..=64 * 1024 * 1024).contains(&self.max_comparison_bytes)
-            || !(1..=64 * 1024 * 1024).contains(&self.max_comparison_work)
-            || !(1..=64 * 1024 * 1024).contains(&self.max_source_work)
-            || !(4096..=64 * 1024 * 1024).contains(&self.max_source_bytes)
-            || !(1..=65536).contains(&self.max_mapping_points)
-            || !(4096..=64 * 1024 * 1024).contains(&self.max_mapping_bytes)
-            || !(1..=1_000_000).contains(&self.max_publications)
-            || !(4096..=i64::MAX as u64).contains(&self.max_publication_bytes)
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid engineering asset count or bytes; durable capacity must cover one original input".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Installed bounds shared by engineering preview, browse and comparison output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringBrowseQuotaLimits {
+    /// Maximum records selected by one page request.
+    pub max_preview_page: usize,
+    /// Maximum output bytes reserved for one page.
+    pub max_browse_bytes: usize,
+}
+
+impl From<&EngineeringSettings> for EngineeringBrowseQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            max_preview_page: settings.max_preview_page,
+            max_browse_bytes: settings.max_browse_bytes,
+        }
+    }
+}
+
+impl EngineeringBrowseQuotaLimits {
+    /// Maximum supported count in an original engineering page.
+    pub const MAX_PAGE_ITEMS: usize = 256;
+    /// Minimum encoded page reservation.
+    pub const MIN_PAGE_BYTES: usize = 4096;
+    /// Maximum encoded page reservation.
+    pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
+
+    /// Check the same page bounds for startup settings and quota edits.
+    pub fn validate(self) -> NGResult<()> {
+        if !(1..=Self::MAX_PAGE_ITEMS).contains(&self.max_preview_page)
+            || !(Self::MIN_PAGE_BYTES..=Self::MAX_PAGE_BYTES).contains(&self.max_browse_bytes)
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid general.engineering resource or path limits".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Installed bounds for complete engineering mappings and publication preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringMappingQuotaLimits {
+    /// Maximum point or report intents admitted in one mapping.
+    pub max_mapping_points: usize,
+    /// Per-operation mapping result and publication snapshot reservation.
+    pub max_mapping_bytes: usize,
+}
+
+impl From<&EngineeringSettings> for EngineeringMappingQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            max_mapping_points: settings.max_mapping_points,
+            max_mapping_bytes: settings.max_mapping_bytes,
+        }
+    }
+}
+
+impl EngineeringMappingQuotaLimits {
+    /// Maximum point and report intents admitted by the original policy.
+    pub const MAX_POINTS: usize = 65_536;
+    /// Minimum original mapping reservation.
+    pub const MIN_BYTES: usize = 4096;
+    /// Maximum original mapping reservation.
+    pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    /// Check the installed native policy and the exact settings editor bounds.
+    pub fn validate(self) -> NGResult<()> {
+        if !(1..=Self::MAX_POINTS).contains(&self.max_mapping_points)
+            || !(Self::MIN_BYTES..=Self::MAX_BYTES).contains(&self.max_mapping_bytes)
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid general.engineering resource or path limits".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original per-job SCL versus MMS comparison bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringComparisonQuotaLimits {
+    /// Descriptor count reserved while comparing both complete sources.
+    pub max_comparison_items: usize,
+    /// Scratch bytes including admitted documentary applicability.
+    pub max_comparison_bytes: usize,
+    /// Cumulative native and documentary semantic work.
+    pub max_comparison_work: usize,
+}
+
+impl From<&EngineeringSettings> for EngineeringComparisonQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            max_comparison_items: settings.max_comparison_items,
+            max_comparison_bytes: settings.max_comparison_bytes,
+            max_comparison_work: settings.max_comparison_work,
+        }
+    }
+}
+
+impl EngineeringComparisonQuotaLimits {
+    /// Largest accepted comparison descriptor count.
+    pub const MAX_ITEMS: usize = 1_000_000;
+    /// Smallest accepted comparison scratch capacity.
+    pub const MIN_BYTES: usize = 4096;
+    /// Largest accepted comparison scratch capacity.
+    pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+    /// Largest accepted comparison semantic work allowance.
+    pub const MAX_WORK: usize = 64 * 1024 * 1024;
+
+    /// Validate the same independent bounds for startup and persisted quota intents.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=Self::MAX_ITEMS).contains(&self.max_comparison_items)
+            || !(Self::MIN_BYTES..=Self::MAX_BYTES).contains(&self.max_comparison_bytes)
+            || !(1..=Self::MAX_WORK).contains(&self.max_comparison_work)
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid general.engineering comparison descriptor, scratch or work limits".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original durable engineering publication limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringPublicationQuotaLimits {
+    /// Maximum number of stored publication revisions.
+    pub max_publications: usize,
+    /// Maximum total logical byte charge of stored publication records.
+    pub max_publication_bytes: u64,
+}
+
+impl From<&EngineeringSettings> for EngineeringPublicationQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            max_publications: settings.max_publications,
+            max_publication_bytes: settings.max_publication_bytes,
+        }
+    }
+}
+
+impl EngineeringPublicationQuotaLimits {
+    /// Original maximum count that can enter the SQLite predicate.
+    pub const MAX_PUBLICATIONS: usize = 1_000_000;
+    /// Original minimum durable byte allowance.
+    pub const MIN_BYTES: u64 = 4096;
+    /// Maximum exactly representable by the SQLite integer charge.
+    pub const MAX_BYTES: u64 = i64::MAX as u64;
+
+    /// Verify one exact policy for the writer and startup comparison.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=Self::MAX_PUBLICATIONS).contains(&self.max_publications)
+            || !(Self::MIN_BYTES..=Self::MAX_BYTES).contains(&self.max_publication_bytes)
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid durable engineering publication limits".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original per-job source compilation and preflight bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringSourceQuotaLimits {
+    /// Maximum semantic work for a complete NSD compilation or source preflight.
+    pub max_source_work: usize,
+    /// Maximum scratch and retained-output bytes for one source preflight.
+    pub max_source_bytes: usize,
+}
+
+impl From<&EngineeringSettings> for EngineeringSourceQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            max_source_work: settings.max_source_work,
+            max_source_bytes: settings.max_source_bytes,
+        }
+    }
+}
+
+impl EngineeringSourceQuotaLimits {
+    /// Maximum source work under the original settings contract.
+    pub const MAX_WORK: usize = 64 * 1024 * 1024;
+    /// Minimum source preflight allowance.
+    pub const MIN_BYTES: usize = 4096;
+    /// Maximum source preflight allowance.
+    pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    /// Enforce the same per-job limits for startup and the settings editor.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=Self::MAX_WORK).contains(&self.max_source_work)
+            || !(Self::MIN_BYTES..=Self::MAX_BYTES).contains(&self.max_source_bytes)
+        {
+            return Err(NGError::ConfigurationError(
+                "Invalid general.engineering source work or scratch limits".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original job, cache and model settings editable through the startup quota policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringAdmissionQuotaLimits {
+    /// Actual simultaneous original jobs.
+    pub max_jobs: usize,
+    /// Cached graph entries independent of external readers.
+    pub max_cached_models: usize,
+    /// Total original model and construction allowance.
+    pub model_pool_bytes: usize,
+    /// Complete bytes reserved for a single model or construction.
+    pub max_model_bytes: usize,
+}
+
+impl From<&EngineeringSettings> for EngineeringAdmissionQuotaLimits {
+    fn from(settings: &EngineeringSettings) -> Self {
+        Self {
+            max_jobs: settings.max_jobs,
+            max_cached_models: settings.max_cached_models,
+            model_pool_bytes: settings.model_pool_bytes,
+            max_model_bytes: settings.max_model_bytes,
+        }
+    }
+}
+
+impl EngineeringAdmissionQuotaLimits {
+    /// Original maximum job concurrency.
+    pub const MAX_JOBS: usize = 16;
+    /// Original maximum number of cached graph entries.
+    pub const MAX_CACHED_MODELS: usize = 1024;
+    /// Original constructor's compatible model pool limit.
+    pub const MAX_POOL_BYTES: usize = if tokio::sync::Semaphore::MAX_PERMITS < u32::MAX as usize {
+        tokio::sync::Semaphore::MAX_PERMITS
+    } else {
+        u32::MAX as usize
+    };
+    /// Original individual graph construction ceiling.
+    pub const MAX_MODEL_BYTES: usize = 512 * 1024 * 1024;
+
+    /// Check the same constructor arithmetic before a startup policy is persisted.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=Self::MAX_JOBS).contains(&self.max_jobs)
+            || !(1..=Self::MAX_CACHED_MODELS).contains(&self.max_cached_models)
+            || !(1..=Self::MAX_MODEL_BYTES).contains(&self.max_model_bytes)
+            || self.model_pool_bytes < self.max_model_bytes
+            || self.model_pool_bytes > Self::MAX_POOL_BYTES
         {
             return Err(NGError::ConfigurationError(
                 "invalid general.engineering resource or path limits".into(),
@@ -456,7 +963,7 @@ impl EngineeringSettings {
 /// Startup limits shared by all native driver/plugin loads and metadata probes.
 /// Successfully mapped images remain resident until process exit, including
 /// rejected ABI probes, because foreign initialization may already have run.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NativeLibrarySettings {
     /// Maximum distinct resident artifact digests, including admitted loads.
@@ -497,6 +1004,171 @@ impl NativeLibrarySettings {
         ng_gateway_sdk::plugin_identity::resident::NativeImageLimits::from(self)
             .validate()
             .map_err(|error| NGError::ConfigurationError(error.to_string()))
+    }
+}
+
+/// Limits for the existing Linux capability probe, independent of physical-radio qualification.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NetworkProbeSettings {
+    /// Business time is measured from the original request/startup entry, never from a retry.
+    pub timeout_ms: u64,
+    /// Preaccepted cleanup may retire only this probe's confirmed wireless-device identity.
+    pub cleanup_timeout_ms: u64,
+    /// An unresolved intent blocks later probes, including after process restart.
+    pub intent_path: String,
+}
+
+impl Default for NetworkProbeSettings {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 10_000,
+            cleanup_timeout_ms: 2_000,
+            intent_path: "data/network-capability-probe.intent".into(),
+        }
+    }
+}
+
+impl NetworkProbeSettings {
+    /// Reject unbounded waits and unusable paths before the platform service is constructed.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=300_000).contains(&self.timeout_ms)
+            || !(1..=30_000).contains(&self.cleanup_timeout_ms)
+            || self.intent_path.is_empty()
+            || self.intent_path.contains('\0')
+        {
+            return Err(NGError::ConfigurationError(
+                "general.network_probe requires timeout_ms in 1..=300000, cleanup_timeout_ms in 1..=30000 and a nonempty NUL-free intent_path".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Startup-only limits for the real read-only hostapd status operation.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NetworkStatusSettings {
+    /// Total query time starts at the original request/startup entry, never at each station.
+    pub timeout_ms: u64,
+    /// A complete datagram must fit this admitted receiver; oversized replies are refused.
+    pub max_response_bytes: usize,
+}
+
+impl Default for NetworkStatusSettings {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 30_000,
+            max_response_bytes: 4096,
+        }
+    }
+}
+
+impl NetworkStatusSettings {
+    /// Reject unbounded work and invalid receiving limits before the platform is activated.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=300_000).contains(&self.timeout_ms)
+            || !(1..=1_048_576).contains(&self.max_response_bytes)
+        {
+            return Err(NGError::ConfigurationError(
+                "general.network_status requires timeout_ms in 1..=300000 and max_response_bytes in 1..=1048576".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Startup-only native AP service operation and accepted recovery capacities.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkServiceSettings {
+    /// One deadline begins at the original request/startup entry, before enqueue or authentication.
+    pub timeout_ms: u64,
+    /// Accepted compensation shares one grace period captured before a possible native send.
+    pub cleanup_timeout_ms: u64,
+    /// A complete native reply/event must fit before any business decode or text copy.
+    pub max_response_bytes: usize,
+    /// Fixed receiving capacity for early/unrelated job completions, independent of RSS.
+    pub max_pending_events: usize,
+    /// Durable control uncertainty prevents automatic replay after process restart.
+    pub intent_path: String,
+}
+
+impl Default for NetworkServiceSettings {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 30_000,
+            cleanup_timeout_ms: 5_000,
+            max_response_bytes: 65_536,
+            max_pending_events: 16,
+            intent_path: "data/network-ap-service.intent".into(),
+        }
+    }
+}
+
+impl NetworkServiceSettings {
+    /// Reject an unbounded receiver/work domain before platform activation.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=300_000).contains(&self.timeout_ms)
+            || !(1..=30_000).contains(&self.cleanup_timeout_ms)
+            || !(256..=1_048_576).contains(&self.max_response_bytes)
+            || !(1..=64).contains(&self.max_pending_events)
+            || self.intent_path.is_empty()
+            || self.intent_path.contains('\0')
+            || self.intent_path.len() > 4096
+        {
+            return Err(NGError::ConfigurationError("general.network_service requires bounded timeout_ms, cleanup_timeout_ms, response/event capacities and a nonempty NUL-free intent_path of at most4096 bytes".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Startup-only limits for the single shared NetworkManager/systemd bus connection.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkBusSettings {
+    /// Connecting and authenticating share the original startup deadline.
+    pub connect_timeout_ms: u64,
+    /// Failed startup and first stop retain one bounded native socket-retirement wait.
+    pub shutdown_timeout_ms: u64,
+    /// A declared complete frame must fit before zbus allocates its body.
+    pub max_message_bytes: usize,
+    /// Total bytes received during authentication, including any initial frame prefix.
+    pub max_auth_bytes: usize,
+    /// Capacity of the connection's main incoming queue; filtered queues have their own limits.
+    pub max_queued_messages: usize,
+    /// Accepted Unix descriptors per complete message; native ancillary delivery capacity is separate.
+    pub max_message_fds: usize,
+}
+
+impl Default for NetworkBusSettings {
+    fn default() -> Self {
+        Self {
+            connect_timeout_ms: 30_000,
+            shutdown_timeout_ms: 5_000,
+            max_message_bytes: 1_048_576,
+            max_auth_bytes: 4096,
+            max_queued_messages: 16,
+            max_message_fds: 16,
+        }
+    }
+}
+
+impl NetworkBusSettings {
+    /// Refuse unbounded native input before connecting or allocating receiving storage.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=300_000).contains(&self.connect_timeout_ms)
+            || !(1..=30_000).contains(&self.shutdown_timeout_ms)
+            || !(256..=16_777_216).contains(&self.max_message_bytes)
+            || !(256..=65_536).contains(&self.max_auth_bytes)
+            || !(1..=64).contains(&self.max_queued_messages)
+            || !(1..=64).contains(&self.max_message_fds)
+        {
+            return Err(NGError::ConfigurationError(
+                "general.network_bus requires bounded connection/retirement deadlines, complete frame/authentication bytes, queue slots and Unix descriptors".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -549,19 +1221,8 @@ impl Default for ControlSettings {
 
 impl ControlSettings {
     pub fn validate(&self) -> NGResult<()> {
-        let semaphore_limit = (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS);
-        if self.max_preflight == 0
-            || self.max_preflight > semaphore_limit
-            || self.max_preflight_bytes == 0
-            || self.max_preflight_bytes > semaphore_limit
-            || self.max_request_bytes > self.max_preflight_bytes as u64
-            || self.max_pending == 0
-            || self.max_pending > semaphore_limit
-            || self.max_pending_bytes == 0
-            || self.max_pending_bytes > semaphore_limit
-            || self.max_request_bytes == 0
-            || self.max_request_bytes > self.max_pending_bytes as u64
-            || self.max_operations == 0
+        ControlAdmissionQuotaLimits::from(self).validate()?;
+        if self.max_operations == 0
             || self.max_operations > i64::MAX as u64
             || self.max_retained_bytes == 0
             || self.max_retained_bytes > i64::MAX as u64
@@ -585,6 +1246,70 @@ impl ControlSettings {
             ));
         }
         Ok(())
+    }
+}
+
+/// Admission limits and the captured request-size contract of the original coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAdmissionQuotaLimits {
+    /// Maximum simultaneous preflight operations.
+    pub max_preflight: usize,
+    /// Aggregate logical preflight byte reservations.
+    pub max_preflight_bytes: usize,
+    /// Maximum simultaneous original control executions.
+    pub max_pending: usize,
+    /// Aggregate logical bytes reserved by original control execution owners.
+    pub max_pending_bytes: usize,
+    /// Original request reservation used by both stages.
+    pub max_request_bytes: u64,
+}
+
+impl From<&ControlSettings> for ControlAdmissionQuotaLimits {
+    fn from(settings: &ControlSettings) -> Self {
+        Self {
+            max_preflight: settings.max_preflight,
+            max_preflight_bytes: settings.max_preflight_bytes,
+            max_pending: settings.max_pending,
+            max_pending_bytes: settings.max_pending_bytes,
+            max_request_bytes: settings.max_request_bytes,
+        }
+    }
+}
+
+impl ControlAdmissionQuotaLimits {
+    /// Existing control admission arithmetic bound on this target.
+    pub const MAX: usize = if tokio::sync::Semaphore::MAX_PERMITS < u32::MAX as usize {
+        tokio::sync::Semaphore::MAX_PERMITS
+    } else {
+        u32::MAX as usize
+    };
+
+    /// Validate both stage limits and their shared original request reservation.
+    pub fn validate(&self) -> NGResult<()> {
+        if [
+            self.max_preflight,
+            self.max_preflight_bytes,
+            self.max_pending,
+            self.max_pending_bytes,
+        ]
+        .into_iter()
+        .any(|limit| !(1..=Self::MAX).contains(&limit))
+            || self.max_request_bytes == 0
+            || self.max_request_bytes > self.max_preflight_bytes.min(self.max_pending_bytes) as u64
+        {
+            return Err(NGError::ConfigurationError(
+                "Invalid bounded control, audit or deadline settings".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Required registry slots for both actual stages.
+    pub fn task_capacity(self) -> NGResult<usize> {
+        self.max_pending
+            .checked_add(self.max_preflight)
+            .ok_or_else(|| NGError::ConfigurationError("control registry layout overflow".into()))
     }
 }
 
@@ -737,12 +1462,12 @@ impl LoggingOutput {
 
 /// Hot-swappable logging output setting (used by runtime tuning).
 #[derive(Debug)]
-pub struct LoggingOutputSetting(ArcSwap<LoggingOutput>);
+pub struct LoggingOutputSetting(ArcSwapAny<Arc<LoggingOutput>, RwLock<()>>);
 
 impl LoggingOutputSetting {
     #[inline]
     pub fn new(v: LoggingOutput) -> Self {
-        Self(ArcSwap::from_pointee(v))
+        Self(ArcSwapAny::with_strategy(Arc::new(v), RwLock::new(())))
     }
 
     #[inline]
@@ -765,7 +1490,10 @@ impl Default for LoggingOutputSetting {
 impl Clone for LoggingOutputSetting {
     #[inline]
     fn clone(&self) -> Self {
-        Self(ArcSwap::new(self.0.load_full()))
+        Self(ArcSwapAny::with_strategy(
+            self.0.load_full(),
+            RwLock::new(()),
+        ))
     }
 }
 
@@ -977,12 +1705,12 @@ impl LoggingCleanup {
 
 /// Hot-swappable logging cleanup setting (used by runtime tuning).
 #[derive(Debug)]
-pub struct LoggingCleanupSetting(ArcSwap<LoggingCleanup>);
+pub struct LoggingCleanupSetting(ArcSwapAny<Arc<LoggingCleanup>, RwLock<()>>);
 
 impl LoggingCleanupSetting {
     #[inline]
     pub fn new(v: LoggingCleanup) -> Self {
-        Self(ArcSwap::from_pointee(v))
+        Self(ArcSwapAny::with_strategy(Arc::new(v), RwLock::new(())))
     }
 
     #[inline]
@@ -1005,7 +1733,10 @@ impl Default for LoggingCleanupSetting {
 impl Clone for LoggingCleanupSetting {
     #[inline]
     fn clone(&self) -> Self {
-        Self(ArcSwap::new(self.0.load_full()))
+        Self(ArcSwapAny::with_strategy(
+            self.0.load_full(),
+            RwLock::new(()),
+        ))
     }
 }
 
@@ -1138,6 +1869,9 @@ impl Logging {
 }
 
 impl General {
+    fn startup_timeout_ms_default() -> u64 {
+        120_000
+    }
     fn shutdown_timeout_ms_default() -> u64 {
         60_000
     }
@@ -1145,46 +1879,9 @@ impl General {
         ".".into()
     }
 
-    fn ca_cert_path_default() -> String {
-        "ca.crt".into()
-    }
-
-    fn ca_key_path_default() -> String {
-        "ca.key".into()
-    }
-
     fn wifi_country_code_default() -> String {
         "CN".into()
     }
-
-    /// Resolve CA certificate path under the runtime root.
-    ///
-    /// # Rules
-    /// - If the configured value looks like a path (contains `/` or starts with `.`),
-    ///   it is treated as an explicit path and returned as-is.
-    /// - Otherwise it is treated as a file name under `CERT_DIR` (default: `./certs`).
-    pub fn ca_cert_path_resolved(&self) -> String {
-        resolve_cert_path(&self.ca_cert_path)
-    }
-
-    /// Resolve CA private key path under the runtime root.
-    ///
-    /// See `ca_cert_path_resolved()` for the resolution rules.
-    pub fn ca_key_path_resolved(&self) -> String {
-        resolve_cert_path(&self.ca_key_path)
-    }
-}
-
-/// Resolve a certificate-related path under `CERT_DIR` when a bare file name is provided.
-fn resolve_cert_path(value: &str) -> String {
-    let v = value.trim();
-    if v.is_empty() {
-        return v.to_string();
-    }
-    if v.starts_with('.') || v.contains('/') {
-        return v.to_string();
-    }
-    format!("{}/{}", CERT_DIR, v)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1197,7 +1894,7 @@ pub struct Collector {
     #[serde(default = "Collector::max_concurrent_collections_default")]
     max_concurrent_collections: AtomicUsizeSetting,
     /// Retry policy for failed collections (unified with SDK retry semantics).
-    #[serde(default = "Collector::retry_policy_default")]
+    #[serde(default)]
     retry_policy: RetryPolicySetting,
 }
 
@@ -1206,7 +1903,7 @@ impl Default for Collector {
         Collector {
             collection_timeout_ms: Collector::collection_timeout_ms_default(),
             max_concurrent_collections: Collector::max_concurrent_collections_default(),
-            retry_policy: Collector::retry_policy_default(),
+            retry_policy: RetryPolicySetting::default(),
         }
     }
 }
@@ -1234,7 +1931,19 @@ impl Collector {
     pub fn apply_runtime_patch(
         &self,
         patch: &PatchCollectorSettingsRequest,
-    ) -> Vec<RuntimeSettingKey> {
+    ) -> NGResult<Vec<RuntimeSettingKey>> {
+        let retry_change = patch
+            .retry_policy
+            .as_ref()
+            .map(|edit| {
+                let current = self.retry_policy();
+                edit.apply_to(current)
+                    .map(|next| (current, next))
+                    .map_err(|error| {
+                        ng_gateway_error::NGError::ConfigurationError(error.to_string())
+                    })
+            })
+            .transpose()?;
         let mut changed = Vec::new();
 
         if let Some(v) = patch.collection_timeout_ms {
@@ -1250,16 +1959,14 @@ impl Collector {
                 changed.push(RuntimeSettingKey::GeneralCollectorMaxConcurrentCollections);
             }
         }
-        if let Some(v) = &patch.retry_policy {
-            let cur = self.retry_policy();
-            let next = apply_retry_policy_patch(cur, v);
-            if cur != next {
+        if let Some((current, next)) = retry_change {
+            if current != next {
                 self.retry_policy.set(next);
-                changed.extend(changed_retry_policy_keys(cur, next));
+                changed.extend(changed_retry_policy_keys(current, next));
             }
         }
 
-        changed
+        Ok(changed)
     }
 
     fn collection_timeout_ms_default() -> AtomicU64Setting {
@@ -1269,33 +1976,6 @@ impl Collector {
     fn max_concurrent_collections_default() -> AtomicUsizeSetting {
         AtomicUsizeSetting::new(200)
     }
-
-    fn retry_policy_default() -> RetryPolicySetting {
-        RetryPolicySetting::new(RetryPolicy::default())
-    }
-}
-
-#[inline]
-fn apply_retry_policy_patch(mut cur: RetryPolicy, patch: &PatchRetryPolicyRequest) -> RetryPolicy {
-    if let Some(v) = patch.max_attempts {
-        cur.max_attempts = v;
-    }
-    if let Some(v) = patch.initial_interval_ms {
-        cur.initial_interval_ms = v;
-    }
-    if let Some(v) = patch.max_interval_ms {
-        cur.max_interval_ms = v;
-    }
-    if let Some(v) = patch.randomization_factor {
-        cur.randomization_factor = v;
-    }
-    if let Some(v) = patch.multiplier {
-        cur.multiplier = v;
-    }
-    if let Some(v) = patch.max_elapsed_time_ms {
-        cur.max_elapsed_time_ms = v;
-    }
-    cur
 }
 
 #[inline]
@@ -1322,7 +2002,52 @@ fn changed_retry_policy_keys(old: RetryPolicy, new: RetryPolicy) -> Vec<RuntimeS
     changed
 }
 
+/// Immutable policy installed on the original HTTP admission and JSON reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpIngressQuotaLimits {
+    /// Original API arrivals and their retained work and output.
+    pub max_pending_requests: usize,
+    /// Raw decoded bytes in the ordinary management request policy.
+    pub management_json_bytes: usize,
+    /// Read and decode lifetime of ordinary JSON starting at arrival.
+    pub json_body_timeout_ms: u64,
+}
+
+impl From<&Web> for HttpIngressQuotaLimits {
+    fn from(web: &Web) -> Self {
+        Self {
+            max_pending_requests: web.max_pending_requests,
+            management_json_bytes: web.management_json_bytes,
+            json_body_timeout_ms: web.json_body_timeout_ms,
+        }
+    }
+}
+
+impl HttpIngressQuotaLimits {
+    /// Maximum accepted arrival slots on the original process owner.
+    pub const MAX_PENDING_REQUESTS: usize = 65_536;
+    /// Minimum and maximum ordinary JSON body sizes in bytes.
+    pub const JSON_BYTES: std::ops::RangeInclusive<usize> = 1024..=1024 * 1024;
+    /// Maximum original ordinary read/parse deadline in milliseconds.
+    pub const MAX_JSON_BODY_TIMEOUT_MS: u64 = 300_000;
+
+    /// The same limits used when constructing the actual HTTP owner.
+    pub fn validate(self) -> NGResult<()> {
+        if !(1..=Self::MAX_PENDING_REQUESTS).contains(&self.max_pending_requests)
+            || !Self::JSON_BYTES.contains(&self.management_json_bytes)
+            || !(1..=Self::MAX_JSON_BODY_TIMEOUT_MS).contains(&self.json_body_timeout_ms)
+        {
+            return Err(NGError::ConfigurationError(
+                "Invalid web JSON body policy".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Web {
     #[serde(default = "Web::router_prefix_default")]
     pub router_prefix: String,
@@ -1332,6 +2057,18 @@ pub struct Web {
     pub port: u16,
     #[serde(default = "Web::workers_default")]
     pub workers: i32,
+    /// Original API arrivals remain counted through accepted work and native output.
+    #[serde(default = "Web::max_pending_requests_default")]
+    pub max_pending_requests: usize,
+    /// Original API-entry lifetime for reading and decoding ordinary JSON.
+    #[serde(default = "Web::json_body_timeout_ms_default")]
+    pub json_body_timeout_ms: u64,
+    /// Raw decoded JSON bytes for ordinary management resources.
+    #[serde(default = "Web::management_json_bytes_default")]
+    pub management_json_bytes: usize,
+    /// Bounded template upload, parsing and export policy, immutable until process restart.
+    #[serde(default)]
+    pub template_import: TemplateImport,
     /// Static UI (admin console) serving configuration.
     ///
     /// This enables a "single process / single container" distribution model:
@@ -1339,7 +2076,7 @@ pub struct Web {
     #[serde(default)]
     pub ui: WebUi,
     #[serde(default)]
-    pub ssl: SSLWithCert,
+    pub tls: WebTls,
     #[serde(default)]
     pub cors: Cors,
     #[serde(default)]
@@ -1355,9 +2092,13 @@ impl Default for Web {
             host: Web::host_default(),
             port: Web::port_default(),
             ui: Default::default(),
-            ssl: Default::default(),
+            tls: Default::default(),
             cors: Default::default(),
             workers: Web::workers_default(),
+            max_pending_requests: Self::DEFAULT_MAX_PENDING_REQUESTS,
+            json_body_timeout_ms: Self::DEFAULT_JSON_BODY_TIMEOUT_MS,
+            management_json_bytes: Self::DEFAULT_MANAGEMENT_JSON_BYTES,
+            template_import: TemplateImport::default(),
             jwt: Default::default(),
             authentication: Default::default(),
         }
@@ -1365,6 +2106,29 @@ impl Default for Web {
 }
 
 impl Web {
+    /// One immutable count bound shared by all HTTP workers.
+    pub const DEFAULT_MAX_PENDING_REQUESTS: usize = 256;
+    /// The original management extractor contract, independent of framework defaults.
+    pub const DEFAULT_MANAGEMENT_JSON_BYTES: usize = 32 * 1024;
+    /// The original API-entry JSON read/parse lifetime, including authentication.
+    pub const DEFAULT_JSON_BODY_TIMEOUT_MS: u64 = 15_000;
+
+    fn json_body_timeout_ms_default() -> u64 {
+        Self::DEFAULT_JSON_BODY_TIMEOUT_MS
+    }
+    fn max_pending_requests_default() -> usize {
+        Self::DEFAULT_MAX_PENDING_REQUESTS
+    }
+    fn management_json_bytes_default() -> usize {
+        Self::DEFAULT_MANAGEMENT_JSON_BYTES
+    }
+
+    /// Reject impossible body policies before any HTTP resource is activated.
+    pub fn validate_json_limits(&self) -> NGResult<()> {
+        self.template_import.validate()?;
+        HttpIngressQuotaLimits::from(self).validate()
+    }
+
     fn router_prefix_default() -> String {
         "/api".into()
     }
@@ -1394,8 +2158,91 @@ impl Web {
     }
 }
 
+/// Count, lifetime and capacity reservation for the real workbook consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TemplateImport {
+    /// Upload/parse/export jobs, retained until their real native join finishes.
+    pub max_jobs: usize,
+    /// Absolute lifetime from original HTTP arrival; slow input does not renew it.
+    pub timeout_ms: u64,
+    /// Application capacity reservation retained with parsed results, separate from raw file bytes.
+    /// This is not an exact measurement of opaque library allocations or process RSS.
+    pub capacity_bytes: usize,
+    /// Encoded template and OPC UA point workbook bytes, enforced before writer growth.
+    pub max_export_bytes: usize,
+    /// Actual file/archive/XML/cell consumers use this same immutable policy.
+    pub limits: TemplateReadLimits,
+}
+
+impl Default for TemplateImport {
+    fn default() -> Self {
+        Self {
+            max_jobs: 2,
+            timeout_ms: 30_000,
+            capacity_bytes: 48 * 1024 * 1024,
+            max_export_bytes: 4 * 1024 * 1024,
+            limits: TemplateReadLimits {
+                max_file_bytes: 4 * 1024 * 1024,
+                max_expanded_bytes: 16 * 1024 * 1024,
+                max_entry_bytes: 8 * 1024 * 1024,
+                max_cells: 131_072,
+                max_cell_data_bytes: 8 * 1024 * 1024,
+                max_mapped_bytes: 8 * 1024 * 1024,
+                max_shared_strings: 50_000,
+                max_shared_string_bytes: 1024 * 1024,
+                max_style_bytes: 256 * 1024,
+                max_xml_nodes: 1_000_000,
+                max_xml_token_bytes: 256 * 1024,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl TemplateImport {
+    /// Validate before activating the original process-backed workbook consumers.
+    pub fn validate_under_storage(&self, storage_bytes: usize) -> NGResult<()> {
+        self.validate()?;
+        if self
+            .capacity_bytes
+            .checked_add(self.limits.max_file_bytes)
+            .is_none_or(|required| required > storage_bytes)
+        {
+            return Err(NGError::ConfigurationError(
+                "web.template_import capacity plus file bytes exceeds general.runtime.storage_bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate policy before any workbook/upload resource can be activated.
+    pub fn validate(&self) -> NGResult<()> {
+        self.limits
+            .validate()
+            .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+        let minimum = self
+            .limits
+            .capacity_floor()
+            .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+        if !(1..=64).contains(&self.max_jobs)
+            || !(1..=300_000).contains(&self.timeout_ms)
+            || self.capacity_bytes == 0
+            || self.max_export_bytes == 0
+            || self.max_export_bytes > self.capacity_bytes
+            || self.capacity_bytes < minimum
+        {
+            return Err(NGError::ConfigurationError(
+                "Invalid web template import policy".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Web UI serving configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebUi {
     /// Enable serving UI from the gateway process.
     #[serde(default = "WebUi::enabled_default")]
@@ -1407,9 +2254,13 @@ pub struct WebUi {
 
     /// Filesystem root directory for UI assets when `mode = "filesystem"`.
     ///
-    /// Expected to contain `index.html` plus `css/`, `js/`... (Vite dist output).
+    /// Must be a complete V2 UI artifact store, not a mutable frontend dist directory.
     #[serde(default = "WebUi::filesystem_root_default")]
     pub filesystem_root: String,
+
+    /// Immutable preparation and response resource policy.
+    #[serde(default)]
+    pub limits: WebUiLimits,
 }
 
 impl Default for WebUi {
@@ -1418,28 +2269,163 @@ impl Default for WebUi {
             enabled: WebUi::enabled_default(),
             mode: Default::default(),
             filesystem_root: WebUi::filesystem_root_default(),
+            limits: WebUiLimits::default(),
         }
     }
 }
 
 impl WebUi {
+    /// Validate before creating UI workers, capability handles or retained buffers.
+    pub fn validate(&self) -> NGResult<()> {
+        self.limits.validate()?;
+        if self.filesystem_root.len() > 4096
+            || self.filesystem_root.contains('\0')
+            || (self.enabled
+                && matches!(self.mode, WebUiMode::Filesystem)
+                && self.filesystem_root.trim().is_empty())
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid web.ui.filesystem_root store path".into(),
+            ));
+        }
+        Ok(())
+    }
     fn enabled_default() -> bool {
-        // Safe default for dev/CI: don't assume UI assets are present.
-        true
+        // Headless operation must not assume that UI assets were prepared.
+        false
     }
 
     fn filesystem_root_default() -> String {
         // Convenient default for developer mode when building UI locally.
-        "./ng-gateway-ui/apps/web-antd/dist".into()
+        "./ng-gateway-web/ui-dist".into()
+    }
+}
+
+/// Resource policy for immutable UI preparation and response construction.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebUiLimits {
+    pub max_files: usize,
+    pub max_asset_bytes: u64,
+    pub max_content_bytes: u64,
+    pub max_retained_bytes: usize,
+    pub max_manifest_bytes: usize,
+    pub max_path_bytes: usize,
+    pub max_depth: usize,
+    pub prepare_timeout_ms: u64,
+    pub max_work_bytes: u64,
+    pub native_worker_bytes: usize,
+    pub max_request_path_bytes: usize,
+    pub max_conditional_header_bytes: usize,
+    pub max_range_header_bytes: usize,
+    pub max_ranges: usize,
+    pub max_response_metadata_bytes: usize,
+    pub request_timeout_ms: u64,
+}
+
+impl Default for WebUiLimits {
+    fn default() -> Self {
+        Self {
+            max_files: 20_000,
+            max_asset_bytes: 32 * 1024 * 1024,
+            max_content_bytes: 256 * 1024 * 1024,
+            max_retained_bytes: 384 * 1024 * 1024,
+            max_manifest_bytes: 32 * 1024 * 1024,
+            max_path_bytes: 1024,
+            max_depth: 32,
+            prepare_timeout_ms: 30_000,
+            max_work_bytes: 1024 * 1024 * 1024,
+            native_worker_bytes: 4 * 1024 * 1024,
+            max_request_path_bytes: 8192,
+            max_conditional_header_bytes: 8192,
+            max_range_header_bytes: 2048,
+            max_ranges: 16,
+            max_response_metadata_bytes: 16_384,
+            request_timeout_ms: 1000,
+        }
+    }
+}
+
+impl WebUiLimits {
+    /// Explicit stack requested by the single native preparation worker.
+    pub const NATIVE_STACK_BYTES: usize = 2 * 1024 * 1024;
+    /// Validate all bounds before allocating a resource domain or spawning work.
+    pub fn validate(self) -> NGResult<()> {
+        let invalid =
+            || NGError::ConfigurationError("invalid web.ui.limits resource policy".into());
+        if self.max_files == 0
+            || self.max_asset_bytes == 0
+            || self.max_asset_bytes > self.max_content_bytes
+            || self.max_retained_bytes == 0
+            || self.max_manifest_bytes == 0
+            || self.max_path_bytes == 0
+            || self.max_path_bytes > 4096
+            || self.max_depth == 0
+            || self.max_depth > self.max_path_bytes
+            || !(1..=300_000).contains(&self.prepare_timeout_ms)
+            || !(1..=300_000).contains(&self.request_timeout_ms)
+            || self.max_work_bytes == 0
+            || self.native_worker_bytes < Self::NATIVE_STACK_BYTES + 64 * 1024
+            || self.max_request_path_bytes == 0
+            || self.max_conditional_header_bytes == 0
+            || self.max_range_header_bytes == 0
+            || self.max_ranges == 0
+            || self.max_ranges > 128
+            || self.max_response_metadata_bytes == 0
+        {
+            return Err(invalid());
+        }
+        self.max_path_bytes
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(256))
+            .and_then(|n| n.checked_mul(32))
+            .and_then(|n| n.checked_add(16_384))
+            .ok_or_else(invalid)?;
+        self.max_conditional_header_bytes
+            .checked_mul(64)
+            .and_then(|n| n.checked_add(8192))
+            .ok_or_else(invalid)?;
+        self.max_request_path_bytes
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(1024))
+            .ok_or_else(invalid)?;
+        self.max_files
+            .checked_mul(self.max_path_bytes)
+            .ok_or_else(invalid)?;
+        self.max_ranges
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<[usize; 4]>()))
+            .ok_or_else(invalid)?;
+        if self.max_asset_bytes > isize::MAX as u64
+            || self.max_manifest_bytes > isize::MAX as usize
+            || self.max_retained_bytes > isize::MAX as usize
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+impl From<WebUiLimits> for ng_gateway_ui_manifest::UiManifestLimits {
+    fn from(value: WebUiLimits) -> Self {
+        Self {
+            max_files: value.max_files,
+            max_asset_bytes: value.max_asset_bytes,
+            max_content_bytes: value.max_content_bytes,
+            max_path_bytes: value.max_path_bytes,
+            max_depth: value.max_depth,
+            max_manifest_bytes: value.max_manifest_bytes,
+        }
     }
 }
 
 /// Web UI serving mode.
-#[derive(Default, Debug, Clone, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebUiMode {
-    /// Serve from embedded zip (`ng-gateway-web/ui-dist.zip`) for single-binary distribution.
-    EmbeddedZip,
+    /// Serve a verified immutable public UI tree embedded at compile time.
+    Embedded,
     /// Serve from filesystem directory (`web.ui.filesystem_root`).
     #[default]
     Filesystem,
@@ -1471,48 +2457,265 @@ impl SSL {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct SSLWithCert {
-    #[serde(default = "SSLWithCert::enabled_default")]
-    pub enabled: bool,
-    #[serde(default = "SSLWithCert::port_default")]
-    pub port: u16,
-    #[serde(default)]
-    pub r#type: SSLType,
-    #[serde(default)]
-    pub cert: String,
-    #[serde(default)]
-    pub key: String,
+/// Admission for complete Web TLS PEM files before DER or native construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TlsPemLimits {
+    /// Complete encoded bytes per original file.
+    pub max_encoded_bytes: usize,
+    /// Decoded bytes in one certificate or private key.
+    pub max_der_block_bytes: usize,
+    /// Sum of decoded bytes in one complete file.
+    pub max_der_total_bytes: usize,
+    /// Complete certificate-chain count; a private key remains exactly one.
+    pub max_certificates: usize,
 }
-
-impl Default for SSLWithCert {
+impl Default for TlsPemLimits {
     fn default() -> Self {
-        SSLWithCert {
-            enabled: SSLWithCert::enabled_default(),
-            port: SSLWithCert::port_default(),
-            r#type: Default::default(),
-            cert: Default::default(),
-            key: Default::default(),
+        Self {
+            max_encoded_bytes: 256 * 1024,
+            max_der_block_bytes: 64 * 1024,
+            max_der_total_bytes: 256 * 1024,
+            max_certificates: 16,
         }
     }
 }
-
-impl SSLWithCert {
-    fn enabled_default() -> bool {
-        false
-    }
-
-    fn port_default() -> u16 {
-        5679
+impl TlsPemLimits {
+    /// Reject invalid resource policy before opening any identity material.
+    pub fn validate(self) -> NGResult<()> {
+        if !(1024..=1024 * 1024).contains(&self.max_encoded_bytes)
+            || !(64..=self.max_encoded_bytes).contains(&self.max_der_block_bytes)
+            || !(self.max_der_block_bytes..=self.max_encoded_bytes)
+                .contains(&self.max_der_total_bytes)
+            || !(1..=64).contains(&self.max_certificates)
+        {
+            return Err(NGError::from("Web TLS PEM limits are invalid".to_owned()));
+        }
+        Ok(())
     }
 }
 
+/// TLS identity policy is explicit; HTTP retains its independently configured listener.
 #[derive(Default, Debug, Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SSLType {
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WebTls {
+    /// No HTTPS listener or identity material is opened.
     #[default]
-    Auto,
-    Local,
+    Disabled,
+    /// Operator-provided original identity is read without mutation or automatic import.
+    Provided(ProvidedTls),
+    /// One private authority and leaf record store has a retained exclusive owner.
+    Managed(ManagedTls),
+}
+
+/// Caller/work/native envelopes are separate from encoded material bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TlsWorkLimits {
+    /// Maximum aggregate temporary work admitted before spawning native preparation.
+    pub max_work_bytes: usize,
+    /// One native signing identity's retained envelope, including original cert chain.
+    pub identity_bytes: usize,
+    /// Minimum reservation before selecting a handshake scheme. The active
+    /// key's native workspace class can require a larger reservation.
+    pub signer_bytes: usize,
+    /// Shared retained ceiling, including the budget root and original identity and signer leases.
+    pub max_retained_bytes: usize,
+}
+impl Default for TlsWorkLimits {
+    fn default() -> Self {
+        Self {
+            max_work_bytes: 16 * 1024 * 1024,
+            identity_bytes: 4 * 1024 * 1024,
+            signer_bytes: 16 * 1024,
+            max_retained_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+impl TlsWorkLimits {
+    /// Resource policy cannot bypass staging or retained-identity admission.
+    pub fn validate(self, pem: TlsPemLimits) -> NGResult<()> {
+        let required = pem
+            .max_encoded_bytes
+            .checked_mul(16)
+            .and_then(|n| n.checked_add(4 * 1024 * 1024))
+            .ok_or_else(|| NGError::ConfigurationError("TLS work bound overflow".into()))?;
+        if self.max_work_bytes < required
+            || self.max_work_bytes > 1024 * 1024 * 1024
+            || !(256 * 1024..=64 * 1024 * 1024).contains(&self.identity_bytes)
+            || !(4096..=1024 * 1024).contains(&self.signer_bytes)
+            || self.max_retained_bytes > 1024 * 1024 * 1024
+        {
+            return Err(NGError::ConfigurationError(
+                "TLS work or identity limits are invalid".into(),
+            ));
+        }
+        let retained_control = ByteBudget::control_bytes().map_err(|error| {
+            NGError::ConfigurationError(format!("Cannot size TLS retained budget root: {error}"))
+        })?;
+        let minimum_retained = self
+            .identity_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(retained_control))
+            .ok_or_else(|| {
+                NGError::ConfigurationError("TLS retained budget bound overflow".into())
+            })?;
+        if self.max_retained_bytes < minimum_retained {
+            return Err(NGError::ConfigurationError(format!(
+                "TLS retained budget requires at least {minimum_retained} bytes for two identity reservations and the budget root"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidedTls {
+    #[serde(default = "WebTls::default_port")]
+    pub port: u16,
+    pub certificate: String,
+    pub private_key: String,
+    #[serde(default)]
+    pub pem_limits: TlsPemLimits,
+    #[serde(default)]
+    pub work_limits: TlsWorkLimits,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedTls {
+    #[serde(default = "WebTls::default_port")]
+    pub port: u16,
+    /// Relative paths stay under the declared process runtime root.
+    pub store: String,
+    #[serde(default)]
+    pub dns_names: Vec<String>,
+    #[serde(default)]
+    pub ip_addresses: Vec<String>,
+    #[serde(default = "ManagedTls::default_authority_seconds")]
+    pub authority_valid_seconds: u64,
+    #[serde(default = "ManagedTls::default_leaf_seconds")]
+    pub leaf_valid_seconds: u64,
+    #[serde(default = "ManagedTls::default_renew_seconds")]
+    pub renew_before_seconds: u64,
+    #[serde(default = "ManagedTls::default_check_ms")]
+    pub check_interval_ms: u64,
+    #[serde(default = "ManagedTls::default_operation_ms")]
+    pub operation_timeout_ms: u64,
+    #[serde(default)]
+    pub pem_limits: TlsPemLimits,
+    #[serde(default)]
+    pub work_limits: TlsWorkLimits,
+}
+impl ManagedTls {
+    fn default_authority_seconds() -> u64 {
+        315_360_000
+    }
+    fn default_leaf_seconds() -> u64 {
+        7_776_000
+    }
+    fn default_renew_seconds() -> u64 {
+        2_592_000
+    }
+    fn default_check_ms() -> u64 {
+        3_600_000
+    }
+    fn default_operation_ms() -> u64 {
+        10_000
+    }
+}
+impl WebTls {
+    fn default_port() -> u16 {
+        5679
+    }
+    /// Bind only the HTTPS port declared by an enabled identity policy.
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            Self::Disabled => None,
+            Self::Provided(p) => Some(p.port),
+            Self::Managed(p) => Some(p.port),
+        }
+    }
+    /// Reject obsolete/ambiguous security settings and invalid material/work policy.
+    pub fn validate(&self, http_port: u16) -> NGResult<()> {
+        let path = |p: &str| !p.is_empty() && p.len() <= 4096;
+        if self
+            .port()
+            .is_some_and(|port| port == 0 || port == http_port)
+        {
+            return Err(NGError::ConfigurationError(
+                "TLS port must be nonzero and distinct from the HTTP listener".into(),
+            ));
+        }
+        match self {
+            Self::Disabled => Ok(()),
+            Self::Provided(p) => {
+                p.pem_limits.validate()?;
+                p.work_limits.validate(p.pem_limits)?;
+                if !path(&p.certificate) || !path(&p.private_key) {
+                    return Err(NGError::ConfigurationError(
+                        "Provided TLS requires explicit bounded original paths".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Managed(p) => {
+                p.pem_limits.validate()?;
+                p.work_limits.validate(p.pem_limits)?;
+                let count = p
+                    .dns_names
+                    .len()
+                    .checked_add(p.ip_addresses.len())
+                    .ok_or_else(|| NGError::ConfigurationError("TLS name count overflow".into()))?;
+                if !path(&p.store)
+                    || !(1..=128).contains(&count)
+                    || !(10..=31_536_000).contains(&p.leaf_valid_seconds)
+                    || p.authority_valid_seconds <= p.leaf_valid_seconds
+                    || p.authority_valid_seconds > 630_720_000
+                    || p.renew_before_seconds == 0
+                    || p.renew_before_seconds >= p.leaf_valid_seconds
+                    || !(1000..=86_400_000).contains(&p.check_interval_ms)
+                    || p.check_interval_ms > p.renew_before_seconds.saturating_mul(1000)
+                    || !(1..=300_000).contains(&p.operation_timeout_ms)
+                {
+                    return Err(NGError::ConfigurationError(
+                        "Managed TLS lifecycle policy is invalid".into(),
+                    ));
+                }
+                let mut total = 0usize;
+                for name in &p.dns_names {
+                    total = total.checked_add(name.len()).ok_or_else(|| {
+                        NGError::ConfigurationError("TLS name bytes overflow".into())
+                    })?;
+                    if rustls_pki_types::DnsName::try_from(name.as_str()).is_err() {
+                        return Err(NGError::ConfigurationError(
+                            "Managed TLS DNS identity is invalid".into(),
+                        ));
+                    }
+                }
+                for address in &p.ip_addresses {
+                    total = total.checked_add(address.len()).ok_or_else(|| {
+                        NGError::ConfigurationError("TLS address bytes overflow".into())
+                    })?;
+                    let ip = address.parse::<std::net::IpAddr>().map_err(|_| {
+                        NGError::ConfigurationError("Managed TLS IP identity is invalid".into())
+                    })?;
+                    if ip.is_unspecified() || ip.is_multicast() {
+                        return Err(NGError::ConfigurationError(
+                            "Managed TLS IP identity is not a peer address".into(),
+                        ));
+                    }
+                }
+                if total > 8192 {
+                    return Err(NGError::ConfigurationError(
+                        "Managed TLS identity bytes exceed admission".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Deserialize)]
@@ -1678,35 +2881,270 @@ impl Default for Authentication {
 impl Authentication {
     /// Reject policies that would create unbounded work or impossible stream frames.
     pub fn validate(&self, jwt: &Jwt) -> Result<(), ng_gateway_error::auth::AuthError> {
+        AuthAdmissionQuotaLimits::from(self).validate()?;
+        LoginAdmissionQuotaLimits::from(self).validate()?;
+        SessionAdmissionQuotaLimits::from(self).validate()?;
+        AuthorizationPolicyQuotaLimits::from(self).validate()?;
+        WebSocketAdmissionQuotaLimits::from(self).validate()?;
+        WebSocketTrafficQuotaLimits::from(self).validate()?;
+        if !(1..=86400).contains(&jwt.ttl_seconds)
+            || jwt.issuer.is_empty()
+            || jwt.audience.is_empty()
+        {
+            return Err(ng_gateway_error::auth::AuthError::Configuration(
+                "invalid authentication capacity or token lifetime".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original owned authentication work and crypto defaults before serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthAdmissionQuotaLimits {
+    /// Shared accepted auth work slots.
+    pub max_pending: usize,
+    /// Original native credential work slots.
+    pub max_crypto_workers: usize,
+    /// Request lifetime from its original arrival.
+    pub request_timeout_ms: u64,
+}
+
+impl From<&Authentication> for AuthAdmissionQuotaLimits {
+    fn from(settings: &Authentication) -> Self {
+        Self {
+            max_pending: settings.max_pending,
+            max_crypto_workers: settings.max_crypto_workers,
+            request_timeout_ms: settings.request_timeout_ms,
+        }
+    }
+}
+
+impl AuthAdmissionQuotaLimits {
+    /// Original maximum indexable auth job storage.
+    pub const MAX_PENDING: usize = 65536;
+
+    /// Use the current constructor rules for file, boot and operator input.
+    pub fn validate(&self) -> Result<(), ng_gateway_error::auth::AuthError> {
+        if !(1..=Self::MAX_PENDING).contains(&self.max_pending)
+            || !(1..=self.max_pending).contains(&self.max_crypto_workers)
+            || self.request_timeout_ms == 0
+        {
+            return Err(ng_gateway_error::auth::AuthError::Configuration(
+                "invalid authentication capacity or token lifetime".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable capacities of the original login token buckets and account table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginAdmissionQuotaLimits {
+    /// Maximum available global login tokens.
+    pub login_burst: usize,
+    /// Duration between replenished global tokens in milliseconds.
+    pub login_refill_ms: u64,
+    /// Maximum available login tokens for one account.
+    pub login_account_burst: usize,
+    /// Duration between replenished account tokens in milliseconds.
+    pub login_account_refill_ms: u64,
+    /// Maximum number of account buckets retained by the original login owner.
+    pub max_login_accounts: usize,
+}
+
+impl From<&Authentication> for LoginAdmissionQuotaLimits {
+    fn from(settings: &Authentication) -> Self {
+        Self {
+            login_burst: settings.login_burst,
+            login_refill_ms: settings.login_refill_ms,
+            login_account_burst: settings.login_account_burst,
+            login_account_refill_ms: settings.login_account_refill_ms,
+            max_login_accounts: settings.max_login_accounts,
+        }
+    }
+}
+
+impl LoginAdmissionQuotaLimits {
+    /// Validate the same capacities for startup and the typed file writer.
+    pub fn validate(&self) -> Result<(), ng_gateway_error::auth::AuthError> {
         if self.login_burst == 0
             || self.login_account_burst == 0
             || self.login_refill_ms == 0
             || self.login_account_refill_ms == 0
             || self.max_login_accounts == 0
-            || self.max_pending == 0
-            || self.max_pending > 65536
-            || self.max_crypto_workers == 0
-            || self.max_crypto_workers > self.max_pending
-            || self.request_timeout_ms == 0
-            || self.max_sessions_per_user == 0
-            || self.max_sessions < self.max_sessions_per_user
-            || self.max_policy_entries == 0
-            || self.max_policy_bytes == 0
-            || self.max_ws_tickets_per_session == 0
-            || self.max_ws_tickets < self.max_ws_tickets_per_session
+        {
+            return Err(ng_gateway_error::auth::AuthError::Configuration(
+                "invalid authentication capacity or token lifetime".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original persisted session and per-user issuance bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAdmissionQuotaLimits {
+    /// Total live sessions allowed by the SQLite issuance owner.
+    pub max_sessions: usize,
+    /// Live sessions allowed for each user.
+    pub max_sessions_per_user: usize,
+}
+
+impl From<&Authentication> for SessionAdmissionQuotaLimits {
+    fn from(settings: &Authentication) -> Self {
+        Self {
+            max_sessions: settings.max_sessions,
+            max_sessions_per_user: settings.max_sessions_per_user,
+        }
+    }
+}
+
+impl SessionAdmissionQuotaLimits {
+    /// Validate the original total and per-user relationship.
+    pub fn validate(&self) -> Result<(), ng_gateway_error::auth::AuthError> {
+        if !(1..=self.max_sessions).contains(&self.max_sessions_per_user) {
+            return Err(ng_gateway_error::auth::AuthError::Configuration(
+                "invalid authentication capacity or token lifetime".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original authorization graph inputs and corresponding typed HTTP caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizationPolicyQuotaLimits {
+    /// Maximum charged enabled identity, role, membership and policy entries.
+    pub max_policy_entries: usize,
+    /// Maximum charged logical bytes of the original graph inputs.
+    pub max_policy_bytes: usize,
+}
+
+impl From<&Authentication> for AuthorizationPolicyQuotaLimits {
+    fn from(settings: &Authentication) -> Self {
+        Self {
+            max_policy_entries: settings.max_policy_entries,
+            max_policy_bytes: settings.max_policy_bytes,
+        }
+    }
+}
+
+impl AuthorizationPolicyQuotaLimits {
+    /// One element may use eleven signed i32 characters plus a separator.
+    pub const ROLE_ID_ELEMENT_BYTES: usize = 12;
+    /// The original typed role-list JSON policy must fit in the target address space.
+    pub const MAX_ENTRIES: usize = (isize::MAX as usize - 2) / Self::ROLE_ID_ELEMENT_BYTES;
+    /// The original permissions body and graph input limit must fit the target address space.
+    pub const MAX_BYTES: usize = isize::MAX as usize;
+
+    /// Validate the original consumers' common representable policy.
+    pub fn validate(&self) -> Result<(), ng_gateway_error::auth::AuthError> {
+        if !(1..=Self::MAX_ENTRIES).contains(&self.max_policy_entries)
+            || !(1..=Self::MAX_BYTES).contains(&self.max_policy_bytes)
+        {
+            return Err(ng_gateway_error::auth::AuthError::Configuration(
+                "invalid authorization policy capacity".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Original startup limits for retained upgrade tickets and connection permits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocketAdmissionQuotaLimits {
+    /// Global capacity of the original ticket registry.
+    pub max_ws_tickets: usize,
+    /// Pending tickets permitted for one browser session.
+    pub max_ws_tickets_per_session: usize,
+    /// Configured maximum lifetime of an issued ticket, in milliseconds.
+    pub ws_ticket_ttl_ms: u64,
+    /// Global original connection permit bound.
+    pub max_ws_connections: usize,
+    /// Concurrent connections allowed for one browser session.
+    pub max_ws_connections_per_session: usize,
+}
+
+impl From<&Authentication> for WebSocketAdmissionQuotaLimits {
+    fn from(settings: &Authentication) -> Self {
+        Self {
+            max_ws_tickets: settings.max_ws_tickets,
+            max_ws_tickets_per_session: settings.max_ws_tickets_per_session,
+            ws_ticket_ttl_ms: settings.ws_ticket_ttl_ms,
+            max_ws_connections: settings.max_ws_connections,
+            max_ws_connections_per_session: settings.max_ws_connections_per_session,
+        }
+    }
+}
+
+impl WebSocketAdmissionQuotaLimits {
+    /// Original upper bound of the WebSocket connection semaphore.
+    pub const MAX_CONNECTIONS: usize = 65536;
+
+    /// Validate the original ticket and connection relationships.
+    pub fn validate(&self) -> Result<(), ng_gateway_error::auth::AuthError> {
+        if !(1..=self.max_ws_tickets).contains(&self.max_ws_tickets_per_session)
             || self.ws_ticket_ttl_ms == 0
-            || self.max_ws_connections > 65536
-            || self.max_ws_connections_per_session == 0
-            || self.max_ws_connections < self.max_ws_connections_per_session
-            || self.max_ws_snapshot_entries == 0
+            || self.max_ws_connections > Self::MAX_CONNECTIONS
+            || !(1..=self.max_ws_connections).contains(&self.max_ws_connections_per_session)
+        {
+            return Err(ng_gateway_error::auth::AuthError::Configuration(
+                "invalid authentication capacity or token lifetime".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable limits of the original WebSocket frame and snapshot consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocketTrafficQuotaLimits {
+    /// Per-connection message capacity in the original one-second window.
+    pub max_ws_messages_per_second: usize,
+    /// Maximum admitted subscriptions for one stream connection.
+    pub max_ws_subscriptions: usize,
+    /// Maximum rows in the bounded device-metrics snapshot.
+    pub max_ws_snapshot_entries: usize,
+    /// Byte bound for a standalone frame and incoming message aggregation.
+    pub max_ws_frame_bytes: usize,
+    /// Encoded size limit for a latest-state batch.
+    pub max_ws_batch_bytes: usize,
+    /// Original output and acknowledgement deadline in milliseconds.
+    pub ws_ack_timeout_ms: u64,
+}
+
+impl From<&Authentication> for WebSocketTrafficQuotaLimits {
+    fn from(settings: &Authentication) -> Self {
+        Self {
+            max_ws_messages_per_second: settings.max_ws_messages_per_second,
+            max_ws_subscriptions: settings.max_ws_subscriptions,
+            max_ws_snapshot_entries: settings.max_ws_snapshot_entries,
+            max_ws_frame_bytes: settings.max_ws_frame_bytes,
+            max_ws_batch_bytes: settings.max_ws_batch_bytes,
+            ws_ack_timeout_ms: settings.ws_ack_timeout_ms,
+        }
+    }
+}
+
+impl WebSocketTrafficQuotaLimits {
+    /// The existing minimum including normal control and error frames.
+    pub const MIN_FRAME_BYTES: usize = 1024;
+
+    /// Preserve the original checks on the startup traffic limits.
+    pub fn validate(&self) -> Result<(), ng_gateway_error::auth::AuthError> {
+        if self.max_ws_snapshot_entries == 0
             || self.max_ws_messages_per_second == 0
             || self.max_ws_subscriptions == 0
-            || self.max_ws_frame_bytes < 1024
+            || self.max_ws_frame_bytes < Self::MIN_FRAME_BYTES
             || self.max_ws_batch_bytes < self.max_ws_frame_bytes
             || self.ws_ack_timeout_ms == 0
-            || !(1..=86400).contains(&jwt.ttl_seconds)
-            || jwt.issuer.is_empty()
-            || jwt.audience.is_empty()
         {
             return Err(ng_gateway_error::auth::AuthError::Configuration(
                 "invalid authentication capacity or token lifetime".into(),
@@ -1760,6 +3198,18 @@ pub struct Sqlite {
     pub max_connections: u32,
     #[serde(default = "Sqlite::auto_create_default")]
     pub auto_create: bool,
+    /// Startup-only native string, BLOB, and encoded table-row byte limit.
+    #[serde(default = "Sqlite::max_value_bytes_default")]
+    pub max_value_bytes: u32,
+    /// Startup-only row count returned by one complete query execution.
+    #[serde(default = "Sqlite::max_result_rows_default")]
+    pub max_result_rows: usize,
+    /// Startup-only logical data bytes returned by one complete query execution.
+    #[serde(default = "Sqlite::max_result_bytes_default")]
+    pub max_result_bytes: usize,
+    /// Shared retained native row data/capacity, separate from runtime storage and RSS.
+    #[serde(default = "Sqlite::result_storage_bytes_default")]
+    pub result_storage_bytes: usize,
 }
 
 impl Default for Sqlite {
@@ -1771,6 +3221,10 @@ impl Default for Sqlite {
             max_lifetime: Sqlite::max_lifetime_default(),
             max_connections: Sqlite::max_connections_default(),
             auto_create: Sqlite::auto_create_default(),
+            max_value_bytes: Self::max_value_bytes_default(),
+            max_result_rows: Self::max_result_rows_default(),
+            max_result_bytes: Self::max_result_bytes_default(),
+            result_storage_bytes: Self::result_storage_bytes_default(),
         }
     }
 }
@@ -1806,6 +3260,42 @@ impl NGDbConfig for Sqlite {
 }
 
 impl Sqlite {
+    /// Reject impossible database data policy before opening a native connection.
+    pub fn validate(&self) -> NGResult<()> {
+        if self.max_connections == 0
+            || self.max_value_bytes == 0
+            || i32::try_from(self.max_value_bytes).is_err()
+            || self.max_result_rows == 0
+            || isize::try_from(self.max_result_rows).is_err()
+            || usize::try_from(self.max_value_bytes)
+                .map_or(true, |bytes| self.max_result_bytes < bytes)
+            || isize::try_from(self.max_result_bytes).is_err()
+            || self.result_storage_bytes < self.max_result_bytes
+            || isize::try_from(self.result_storage_bytes).is_err()
+        {
+            return Err(NGError::ConfigurationError(
+                "Invalid SQLite connection/result data policy".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn max_value_bytes_default() -> u32 {
+        16 * 1024 * 1024
+    }
+
+    fn max_result_rows_default() -> usize {
+        1_000_000
+    }
+
+    fn max_result_bytes_default() -> usize {
+        64 * 1024 * 1024
+    }
+
+    fn result_storage_bytes_default() -> usize {
+        256 * 1024 * 1024
+    }
+
     fn path_default() -> String {
         "ng-gateway.db".into()
     }
@@ -2016,31 +3506,18 @@ impl Southward {
     }
     /// Validate resource relations before any channel starts.
     pub fn validate_ingress_limits(&self) -> NGResult<()> {
-        if !(1..=1024).contains(&self.ethernet_capture_max_interfaces)
-            || self.ethernet_capture_max_bytes == 0
-        {
-            return Err(ng_gateway_error::NGError::ConfigurationError(
-                "Ethernet capture requires 1..=1024 interface owners and a positive byte budget"
-                    .into(),
-            ));
-        }
-        if !(100..=60_000).contains(&self.material_prepare_timeout_ms)
-            || !(1..=64).contains(&self.material_max_compiling)
-            || !(1024..=1024 * 1024 * 1024).contains(&self.material_max_bytes)
-            || self.configuration_max_pending == 0
-            || self.configuration_max_pending_bytes == 0
-            || self.ingress_retry_interval_ms == 0
+        EthernetCaptureQuotaLimits::from(self).validate()?;
+        SouthwardMaterialQuotaLimits::from(self).validate()?;
+        if self.ingress_retry_interval_ms == 0
             || self.ingress_retry_interval_ms > 300_000
-            || self.ingress_max_sample_bytes == 0
             || self.ingress_max_pending_bytes < self.ingress_max_sample_bytes
-            || self.ingress_max_sample_bytes > self.ingress_max_channel_bytes
-            || self.ingress_max_channel_bytes > self.ingress_max_state_bytes
         {
             return Err(ng_gateway_error::NGError::ConfigurationError(
                 "ingress budgets require 0 < sample <= channel <= gateway bytes".into(),
             ));
         }
-        Ok(())
+        SouthwardConfigurationQuotaLimits::from(self).validate()?;
+        SouthwardRetainedStateLimits::from(self).validate()
     }
     /// Shared collection-result and concurrent report patch staging budget.
     pub fn ingress_max_pending_bytes(&self) -> usize {
@@ -2123,6 +3600,161 @@ impl Southward {
     }
 }
 
+/// Startup limits for the original host Ethernet capture registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EthernetCaptureQuotaLimits {
+    /// Number of concurrent distinct retained interface owners.
+    pub max_interfaces: usize,
+    /// Total shared native capture, model and runtime byte reservations.
+    pub max_bytes: usize,
+}
+
+impl From<&Southward> for EthernetCaptureQuotaLimits {
+    fn from(settings: &Southward) -> Self {
+        Self {
+            max_interfaces: settings.ethernet_capture_max_interfaces(),
+            max_bytes: settings.ethernet_capture_max_bytes(),
+        }
+    }
+}
+
+impl EthernetCaptureQuotaLimits {
+    /// Actual maximum supported number of interface owners.
+    pub const MAX_INTERFACES: usize = 1024;
+
+    /// Apply the existing native capture constructor limits before touching the file.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=Self::MAX_INTERFACES).contains(&self.max_interfaces) || self.max_bytes == 0 {
+            return Err(NGError::ConfigurationError(
+                "Ethernet capture requires 1..=1024 interface owners and a positive byte budget"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Startup policy for original Southward compilation, verification and retained material bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SouthwardMaterialQuotaLimits {
+    /// Shared compilation and verification concurrency.
+    pub max_compiling: usize,
+    /// Total logical reserved bytes across staging and immutable compiled envelopes.
+    pub max_bytes: usize,
+    /// Absolute configuration preparation allowance.
+    pub prepare_timeout_ms: u64,
+}
+
+impl From<&Southward> for SouthwardMaterialQuotaLimits {
+    fn from(settings: &Southward) -> Self {
+        Self {
+            max_compiling: settings.material_max_compiling(),
+            max_bytes: settings.material_max_bytes(),
+            prepare_timeout_ms: settings.material_prepare_timeout_ms(),
+        }
+    }
+}
+
+impl SouthwardMaterialQuotaLimits {
+    /// Upper concurrency across the existing original workers.
+    pub const MAX_COMPILING: usize = 64;
+    /// Minimum original byte reservation domain.
+    pub const MIN_BYTES: usize = 1024;
+    /// Maximum original byte reservation domain.
+    pub const MAX_BYTES: usize = if tokio::sync::Semaphore::MAX_PERMITS < 1024 * 1024 * 1024 {
+        tokio::sync::Semaphore::MAX_PERMITS
+    } else {
+        1024 * 1024 * 1024
+    };
+    /// Lower configuration preparation deadline, in milliseconds.
+    pub const MIN_TIMEOUT_MS: u64 = 100;
+    /// Upper configuration preparation deadline, in milliseconds.
+    pub const MAX_TIMEOUT_MS: u64 = 60_000;
+
+    /// Use the original preparation bounds at setup and before accepting a file edit.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=Self::MAX_COMPILING).contains(&self.max_compiling)
+            || !(Self::MIN_BYTES..=Self::MAX_BYTES).contains(&self.max_bytes)
+            || !(Self::MIN_TIMEOUT_MS..=Self::MAX_TIMEOUT_MS).contains(&self.prepare_timeout_ms)
+        {
+            return Err(NGError::ConfigurationError(
+                "Invalid Southward material count, bytes or preparation deadline".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Boot-time admission for the original serialized Southward publication owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SouthwardConfigurationQuotaLimits {
+    /// Maximum simultaneous original configuration publications.
+    pub max_pending: usize,
+    /// Maximum total serialized operation reservations.
+    pub max_pending_bytes: usize,
+}
+
+impl From<&Southward> for SouthwardConfigurationQuotaLimits {
+    fn from(settings: &Southward) -> Self {
+        Self {
+            max_pending: settings.configuration_max_pending(),
+            max_pending_bytes: settings.configuration_max_pending_bytes(),
+        }
+    }
+}
+
+impl SouthwardConfigurationQuotaLimits {
+    /// Both actual admission bounds must reserve at least one positive unit.
+    pub fn validate(&self) -> NGResult<()> {
+        if self.max_pending == 0 || self.max_pending_bytes == 0 {
+            return Err(NGError::ConfigurationError(
+                "Southward configuration admission requires positive count and byte budgets".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Policy governing authoritative latest state, shared by every channel generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SouthwardRetainedStateLimits {
+    /// Startup sample-size boundary retained through online changes.
+    pub max_sample_bytes: usize,
+    /// Retained-state share offered to each channel.
+    pub max_channel_bytes: usize,
+    /// Gateway-wide authoritative retained-state budget.
+    pub max_state_bytes: usize,
+}
+
+impl From<&Southward> for SouthwardRetainedStateLimits {
+    fn from(settings: &Southward) -> Self {
+        Self {
+            max_sample_bytes: settings.ingress_max_sample_bytes(),
+            max_channel_bytes: settings.ingress_max_channel_bytes(),
+            max_state_bytes: settings.ingress_max_state_bytes(),
+        }
+    }
+}
+
+impl SouthwardRetainedStateLimits {
+    /// The original parent and per-sample constraints apply to both startup and live admission.
+    pub fn validate(&self) -> NGResult<()> {
+        if self.max_sample_bytes == 0
+            || self.max_sample_bytes > self.max_channel_bytes
+            || self.max_channel_bytes > self.max_state_bytes
+        {
+            return Err(NGError::ConfigurationError(
+                "ingress budgets require 0 < sample <= channel <= gateway bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Northward communication configuration
 #[derive(Debug, Clone, Deserialize)]
 pub struct Northward {
@@ -2149,7 +3781,7 @@ pub struct Northward {
     event_max_depth: usize,
     /// Internal bounded queue capacity for northward manager
     #[serde(default = "Northward::queue_capacity_default")]
-    queue_capacity: AtomicUsizeSetting,
+    queue_capacity: usize,
     /// API synchronous start wait timeout for northward app (milliseconds)
     #[serde(default = "Northward::start_timeout_ms_default")]
     start_timeout_ms: AtomicU64Setting,
@@ -2171,7 +3803,7 @@ impl Default for Northward {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfigurationSettings {
     pub max_pending: usize,
@@ -2188,11 +3820,18 @@ impl Default for AppConfigurationSettings {
 }
 
 impl AppConfigurationSettings {
+    /// Maximum number of original publication tasks and permits.
+    pub const MAX_PENDING: usize = 64;
+    /// Smallest supported encoded app configuration.
+    pub const MIN_REQUEST_BYTES: usize = 1024;
+    /// Maximum individual encoded configuration.
+    pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
     pub fn validate(&self) -> NGResult<()> {
         if self.max_pending == 0
-            || self.max_pending > 64
-            || self.max_request_bytes < 1024
-            || self.max_request_bytes > 16 * 1024 * 1024
+            || self.max_pending > Self::MAX_PENDING
+            || !(Self::MIN_REQUEST_BYTES..=Self::MAX_REQUEST_BYTES)
+                .contains(&self.max_request_bytes)
             || self
                 .max_pending
                 .checked_mul(self.max_request_bytes)
@@ -2206,8 +3845,8 @@ impl AppConfigurationSettings {
     }
 }
 
-/// Startup budgets for plugin storage requests, including queued work and replies.
-#[derive(Debug, Clone, Deserialize)]
+/// Extension-storage policy loaded at boot and captured by the owner per operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExtensionStoreSettings {
     /// Maximum accepted requests whose work or response is still owned by the host.
@@ -2242,21 +3881,35 @@ impl Default for ExtensionStoreSettings {
 }
 
 impl ExtensionStoreSettings {
+    /// Physical upper bound of the original mailbox and all configurable count/byte limits.
+    pub const MAX_PERMITS: usize = if tokio::sync::Semaphore::MAX_PERMITS < u32::MAX as usize {
+        tokio::sync::Semaphore::MAX_PERMITS
+    } else {
+        u32::MAX as usize
+    };
+    /// Minimum result reservation, including the response envelope.
+    pub const MIN_RESULT_BYTES: usize = 64;
+    /// Highest supported number of keys in one admitted operation.
+    pub const MAX_KEYS: usize = 1024;
+    /// Highest supported JSON nesting, including the value root.
+    pub const MAX_JSON_DEPTH: usize = 64;
+    /// Highest supported lifetime for a single operation, in milliseconds.
+    pub const MAX_REQUEST_TIMEOUT_MS: u64 = 300_000;
+
     /// Reject configurations that cannot reserve one bounded request and reply.
     pub fn validate(&self) -> NGResult<()> {
-        let max_permits = (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS);
         if self.max_pending == 0
-            || self.max_pending > max_permits
+            || self.max_pending > Self::MAX_PERMITS
             || self.max_request_bytes == 0
-            || self.max_result_bytes < 64
+            || self.max_result_bytes < Self::MIN_RESULT_BYTES
             || self
                 .max_request_bytes
                 .checked_add(self.max_result_bytes)
                 .is_none_or(|sum| sum > self.max_bytes)
-            || self.max_bytes > max_permits
-            || !(1..=1024).contains(&self.max_keys)
-            || !(1..=64).contains(&self.max_json_depth)
-            || !(1..=300_000).contains(&self.request_timeout_ms)
+            || self.max_bytes > Self::MAX_PERMITS
+            || !(1..=Self::MAX_KEYS).contains(&self.max_keys)
+            || !(1..=Self::MAX_JSON_DEPTH).contains(&self.max_json_depth)
+            || !(1..=Self::MAX_REQUEST_TIMEOUT_MS).contains(&self.request_timeout_ms)
         {
             return Err(NGError::ConfigurationError(
                 "Invalid extension store admission, JSON, response or deadline budget".into(),
@@ -2286,19 +3939,9 @@ impl Northward {
         self.events_max_in_flight
     }
 
+    /// Validate the same policy used by the actual event admission owner.
     pub fn validate_event_limits(&self) -> NGResult<()> {
-        if !(1..=128).contains(&self.event_max_depth)
-            || self.events_max_in_flight == 0
-            || self.events_max_in_flight > self.events_max_pending
-            || self.event_max_bytes == 0
-            || self.event_max_bytes > self.events_max_bytes
-            || self.events_max_bytes > (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
-            || self.events_max_pending
-                > (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
-        {
-            return Err(NGError::ConfigurationError("Northward event limits require 0 < in-flight <= pending and 0 < single bytes <= total bytes, within u32 capacity".into()));
-        }
-        Ok(())
+        NorthwardEventQuotaLimits::from(self).validate()
     }
 
     fn events_max_pending_default() -> usize {
@@ -2316,7 +3959,7 @@ impl Northward {
 
     #[inline]
     pub fn queue_capacity(&self) -> usize {
-        self.queue_capacity.get()
+        self.queue_capacity
     }
 
     #[inline]
@@ -2325,13 +3968,6 @@ impl Northward {
         patch: &PatchNorthwardSettingsRequest,
     ) -> Vec<RuntimeSettingKey> {
         let mut changed = Vec::new();
-        if let Some(v) = patch.queue_capacity {
-            let v = v as usize;
-            if self.queue_capacity() != v {
-                self.queue_capacity.set(v);
-                changed.push(RuntimeSettingKey::GeneralNorthwardQueueCapacity);
-            }
-        }
         if let Some(v) = patch.start_timeout_ms {
             if self.start_timeout_ms() != v {
                 self.start_timeout_ms.set(v);
@@ -2346,11 +3982,178 @@ impl Northward {
         self.start_timeout_ms.get()
     }
 
-    fn queue_capacity_default() -> AtomicUsizeSetting {
-        AtomicUsizeSetting::new(10000)
+    fn queue_capacity_default() -> usize {
+        10000
     }
 
     fn start_timeout_ms_default() -> AtomicU64Setting {
         AtomicU64Setting::new(5000)
+    }
+}
+
+/// Effective validation and admission policy shared by all northward event queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NorthwardEventQuotaLimits {
+    /// Maximum retained events across send, queue and execution stages.
+    pub max_pending: usize,
+    /// Maximum logical encoded bytes retained across all the events.
+    pub max_bytes: usize,
+    /// Maximum encoded bytes validated at the start of one submission.
+    pub max_event_bytes: usize,
+    /// Maximum concurrently dispatched handlers.
+    pub max_in_flight: usize,
+    /// Maximum JSON nesting validated at the start of one submission.
+    pub max_json_depth: usize,
+}
+
+impl From<&Northward> for NorthwardEventQuotaLimits {
+    fn from(settings: &Northward) -> Self {
+        Self {
+            max_pending: settings.events_max_pending,
+            max_bytes: settings.events_max_bytes,
+            max_event_bytes: settings.event_max_bytes,
+            max_in_flight: settings.events_max_in_flight,
+            max_json_depth: settings.event_max_depth,
+        }
+    }
+}
+
+impl NorthwardEventQuotaLimits {
+    /// Upper bound retained from the original count and encoded-byte budgets.
+    pub const MAX_AGGREGATE: usize = if (u32::MAX as usize) < tokio::sync::Semaphore::MAX_PERMITS {
+        u32::MAX as usize
+    } else {
+        tokio::sync::Semaphore::MAX_PERMITS
+    };
+
+    /// Maximum JSON nesting supported by the original event parser.
+    pub const MAX_JSON_DEPTH: usize = 128;
+
+    /// Apply the same cross-field bounds to startup settings and online policy.
+    pub fn validate(&self) -> NGResult<()> {
+        if !(1..=Self::MAX_JSON_DEPTH).contains(&self.max_json_depth) {
+            return Err(NGError::ConfigurationError(
+                "Northward event JSON depth must be between 1 and 128".into(),
+            ));
+        }
+        if self.max_in_flight == 0
+            || self.max_in_flight > self.max_pending
+            || self.max_event_bytes == 0
+            || self.max_event_bytes > self.max_bytes
+            || self.max_bytes > Self::MAX_AGGREGATE
+            || self.max_pending > Self::MAX_AGGREGATE
+        {
+            return Err(NGError::ConfigurationError("Northward event limits require 0 < in-flight <= pending and 0 < single bytes <= total bytes, within u32 capacity".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tls_pem_policy_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_pem_resource_policy_is_rejected_before_material_io() {
+        let valid = TlsPemLimits::default();
+        assert!(valid.validate().is_ok());
+        for invalid in [
+            TlsPemLimits {
+                max_encoded_bytes: usize::MAX,
+                ..valid
+            },
+            TlsPemLimits {
+                max_der_block_bytes: valid.max_encoded_bytes + 1,
+                ..valid
+            },
+            TlsPemLimits {
+                max_der_total_bytes: valid.max_der_block_bytes - 1,
+                ..valid
+            },
+            TlsPemLimits {
+                max_certificates: 0,
+                ..valid
+            },
+            TlsPemLimits {
+                max_certificates: 65,
+                ..valid
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tls_identity_configuration_tests {
+    use super::*;
+    #[test]
+    fn obsolete_security_fields_fail_instead_of_silently_disabling_tls() {
+        assert!(serde_json::from_value::<Web>(serde_json::json!({})).is_ok());
+        assert!(serde_json::from_value::<General>(serde_json::json!({})).is_ok());
+        assert!(
+            serde_json::from_value::<Web>(serde_json::json!({"ssl":{"enabled":true}})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<General>(serde_json::json!({"ca_cert_path":"old"})).is_err()
+        );
+        assert!(serde_json::from_value::<WebTls>(serde_json::json!({"mode":"auto"})).is_err());
+    }
+    #[test]
+    fn explicit_managed_source_and_second_based_lifecycle_have_checked_bounds() -> NGResult<()> {
+        let good=serde_json::from_value::<WebTls>(serde_json::json!({"mode":"managed","store":"pki/web","dns_names":["localhost"],"leaf_valid_seconds":10,"renew_before_seconds":4,"check_interval_ms":1000}))
+            .map_err(|_|NGError::ConfigurationError("test source".into()))?;
+        good.validate(5678)?;
+        for value in [
+            serde_json::json!({"mode":"managed","store":"pki/web","dns_names":[]}),
+            serde_json::json!({"mode":"provided","certificate":"cert","private_key":"key","port":5678}),
+            serde_json::json!({"mode":"managed","store":"pki/web","dns_names":["localhost"],"leaf_valid_seconds":10,"renew_before_seconds":10}),
+            serde_json::json!({"mode":"managed","store":"pki/web","dns_names":["localhost"],"leaf_valid_seconds":10,"renew_before_seconds":4,"check_interval_ms":5000}),
+        ] {
+            let policy = serde_json::from_value::<WebTls>(value)
+                .map_err(|_| NGError::ConfigurationError("test source".into()))?;
+            assert!(policy.validate(5678).is_err());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod template_import_policy_tests {
+    use super::{RuntimeSettings, TemplateImport, Web};
+    use ng_gateway_sdk::ui_schema::workbook::TemplateReadLimits;
+
+    #[test]
+    fn template_import_defaults_fit_the_original_runtime_and_invalid_policy_fails_closed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let policy = TemplateImport::default();
+        policy.validate()?;
+        // The driver integration test exercises this exact published default profile.
+        let profile: TemplateReadLimits = serde_json::from_str(include_str!(
+            "../../ng-gateway-southward/s7/tests/fixtures/import-profile.json"
+        ))?;
+        assert_eq!(
+            serde_json::to_value(policy.limits)?,
+            serde_json::to_value(profile)?
+        );
+        assert!(
+            policy.capacity_bytes + policy.limits.max_file_bytes
+                <= RuntimeSettings::default().storage_bytes
+        );
+        let mut invalid = policy;
+        invalid.capacity_bytes = invalid.limits.capacity_floor()?.saturating_sub(1);
+        assert!(invalid.validate().is_err());
+        let mut invalid = policy;
+        invalid.limits.max_errors = 0;
+        assert!(invalid.validate().is_err());
+        let mut invalid = policy;
+        invalid.limits.max_entry_bytes = invalid.limits.max_expanded_bytes + 1;
+        assert!(invalid.validate().is_err());
+        assert!(serde_json::from_str::<Web>(
+            r#"{"template_import":{"limits":{"unexpected_limit":1}}}"#
+        )
+        .is_err());
+        Ok(())
     }
 }

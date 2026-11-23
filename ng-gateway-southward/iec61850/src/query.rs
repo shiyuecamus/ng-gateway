@@ -6,8 +6,8 @@ use crate::{
 };
 use ng_gateway_sdk::{
     bin_inspect::BinaryOsType,
+    capability::{Context, Definition, Reply},
     error::{DriverError, DriverResult},
-    southward::capability::{Context, Definition, Reply},
 };
 use ng_proto_iec61850::mms::{
     alternate::{AlternateAccess, Entry, Selection},
@@ -39,11 +39,13 @@ fn response<T: Serialize>(
     generation: ng_gateway_sdk::ingress::IngressGeneration,
     value: &T,
 ) -> DriverResult<Reply> {
-    context.respond(&Observation {
-        config_epoch: generation.config_epoch.to_string(),
-        session_epoch: generation.session_epoch.to_string(),
-        result: value,
-    })
+    context
+        .respond(&Observation {
+            config_epoch: generation.config_epoch.to_string(),
+            session_epoch: generation.session_epoch.to_string(),
+            result: value,
+        })
+        .map_err(Into::into)
 }
 const PLATFORMS: &[BinaryOsType] = &[
     BinaryOsType::Linux,
@@ -69,7 +71,7 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
     Definition {
         id: TLS_IDENTITY,
         permission_scope: "channel:read",
-        resource_permission: Some(ng_gateway_sdk::southward::capability::ResourcePermission {
+        resource_permission: Some(ng_gateway_sdk::capability::ResourcePermission {
             resource: "CHANNEL",
             operation: "READ",
         }),

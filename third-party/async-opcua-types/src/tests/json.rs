@@ -4,7 +4,6 @@ use std::{
 };
 
 use base64::Engine;
-use opcua_macros::{JsonDecodable, JsonEncodable, UaNullable};
 use serde_json::{json, Value};
 use struson::{
     reader::{JsonStreamReader, ReaderSettings},
@@ -12,6 +11,7 @@ use struson::{
 };
 
 use crate::{
+    argument::Argument,
     byte_string::ByteString,
     data_value::DataValue,
     date_time::DateTime,
@@ -25,13 +25,17 @@ use crate::{
     status_code::StatusCode,
     string::UAString,
     variant::Variant,
-    Argument, BinaryEncodable, DataTypeId, EUInformation, ObjectId,
+    BinaryEncodable, DataTypeId, EUInformation, ObjectId,
 };
 
-use crate::{ContextOwned, EncodingResult, ExtensionObject};
+use crate::extension_object::ExtensionObject;
+use crate::{ContextOwned, EncodingResult};
 
 fn ctx() -> ContextOwned {
-    ContextOwned::default()
+    ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    )
 }
 
 fn from_value<T: JsonDecodable>(v: Value) -> EncodingResult<T> {
@@ -249,6 +253,10 @@ fn serialize_status_code() {
 
 #[test]
 fn serialize_extension_object() {
+    let prototype_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let v = ExtensionObject::null();
     let json = to_value(&v).unwrap();
     assert_eq!(json, json!(null));
@@ -262,13 +270,13 @@ fn serialize_extension_object() {
         description: "An argument".into(),
     };
 
-    let v = ExtensionObject::from_message(argument);
+    let v = crate::fixtures::body(&(argument), &prototype_context.context());
     let json = to_value(&v).unwrap();
     assert_eq!(
         json,
         json!({
             "UaTypeId": {
-                "Id": ObjectId::Argument_Encoding_DefaultJson as i32
+                "Id": ObjectId::ArgumentEncodingDefaultJson as i32
             },
             "UaBody": {
                 "Name": "Arg",
@@ -320,9 +328,17 @@ fn test_ser_de_variant(variant: Variant, expected: Value) {
     );
     assert_eq!(value, expected);
     // Parse value back to json and compare to Variant
-    let value = from_value::<Variant>(expected).unwrap();
-    println!("Comparing parsed variant {value:?} to expected variant {variant:?}");
-    assert_eq!(value, variant);
+    let bytes = serde_json::to_vec(&expected).expect("valid JSON fixture");
+    let context = ctx();
+    let scope = crate::admission::DecodeScope::new(context.allocation_budget());
+    let ctx = context.context();
+    let ctx = ctx.with_decode_scope(&scope);
+    let mut bytes = bytes.as_slice();
+    let mut reader = JsonStreamReader::new(&mut bytes as &mut dyn Read);
+    let value = <Variant as JsonDecodable>::decode(&mut reader, &ctx)
+        .expect("valid admitted Variant fixture");
+    let value = scope.finish(value);
+    assert_eq!(value.as_ref(), &variant);
 }
 
 /// Deserializes JSON into a Variant and compare to the expected value.
@@ -604,7 +620,7 @@ fn serialize_variant_guid() {
     // Guid (14)
     let guid = Guid::new();
     test_ser_de_variant(
-        Variant::Guid(Box::new(guid.clone())),
+        Variant::Guid(Box::new(guid)),
         json!({"Type": 14, "Body": guid.to_string()}),
     );
     test_ser_de_variant(
@@ -688,6 +704,10 @@ fn serialize_variant_localized_text() {
 
 #[test]
 fn serialize_variant_extension_object() {
+    let prototype_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     // ExtensionObject (22)
     test_ser_de_variant(
         Variant::ExtensionObject(ExtensionObject::null()),
@@ -707,12 +727,15 @@ fn serialize_variant_extension_object() {
     // Neither of these are easy to do, and will probably require a custom
     // serialize/deserialize macro.
     test_ser_de_variant(
-        Variant::ExtensionObject(ExtensionObject::from_message(argument)),
+        Variant::ExtensionObject(crate::fixtures::body(
+            &(argument),
+            &prototype_context.context(),
+        )),
         json!({
             "Type": 22,
             "Body": {
                 "UaTypeId": {
-                    "Id": ObjectId::Argument_Encoding_DefaultJson as i32
+                    "Id": ObjectId::ArgumentEncodingDefaultJson as i32
                 },
                 "UaBody": {
                     "Name": "Arg",
@@ -759,7 +782,12 @@ fn serialize_variant_variant() {
         let mut stream = crate::json::JsonStreamReader::new(&mut reader as &mut dyn std::io::Read);
         assert!(<Variant as crate::json::JsonDecodable>::decode(
             &mut stream,
-            &crate::ContextOwned::default().context()
+            &crate::ContextOwned::new_default(
+                crate::namespaces::NamespaceMap::try_default()
+                    .expect("test namespace root admission"),
+                crate::DecodingOptions::default()
+            )
+            .context()
         )
         .is_err());
     }
@@ -828,20 +856,27 @@ fn serialize_variant_multi_dimension_array() {
 
 #[test]
 fn extension_object_round_trip() {
+    let prototype_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let v = EUInformation {
         namespace_uri: "some.namespace.uri".into(),
         unit_id: 15,
         display_name: "Degrees C".into(),
         description: "Temperature in degrees Celsius".into(),
     };
-    let obj = ExtensionObject::from_message(v.clone());
+    let obj = crate::fixtures::body(&(v), &prototype_context.context());
     // This is the reason why we want to store the extension object as a dynamic object,
     // note that the rest of the code does not concretely reference EUInformation. We can
     // work with structures from OPC-UA without actually knowing what they are, concretely.
     // This is especially useful for clients that are server agnostic.
 
     // Serialize to binary
-    let ctx_r = ContextOwned::default();
+    let ctx_r = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_r.context();
     let mut buf = Vec::with_capacity(obj.byte_len(&ctx));
     let mut cursor = Cursor::new(&mut buf);
@@ -871,7 +906,7 @@ fn extension_object_round_trip() {
                 }
             },
             "UaTypeId": {
-                "Id": ObjectId::EUInformation_Encoding_DefaultJson as u32
+                "Id": ObjectId::EuInformationEncodingDefaultJson as u32
             }
         })
     );
@@ -886,11 +921,15 @@ fn extension_object_round_trip() {
 
 #[test]
 fn test_custom_struct_with_optional() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, JsonDecodable, JsonEncodable, UaNullable)]
+    #[derive(
+        Debug,
+        PartialEq,
+        Clone,
+        ::opcua_macros::JsonDecodable,
+        ::opcua_macros::JsonEncodable,
+        ::opcua_macros::UaNullable,
+    )]
+    #[opcua(types = crate)]
     struct MyStructWithOptionalFields {
         foo: i32,
         #[opcua(optional)]
@@ -957,11 +996,15 @@ fn test_custom_struct_with_optional() {
 
 #[test]
 fn test_custom_union() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, JsonDecodable, JsonEncodable, UaNullable)]
+    #[derive(
+        Debug,
+        PartialEq,
+        Clone,
+        ::opcua_macros::JsonDecodable,
+        ::opcua_macros::JsonEncodable,
+        ::opcua_macros::UaNullable,
+    )]
+    #[opcua(types = crate)]
     enum MyUnion {
         Var1(i32),
         #[opcua(rename = "EUInfo")]
@@ -1022,11 +1065,15 @@ fn test_custom_union() {
 
 #[test]
 fn test_custom_union_nullable() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, JsonDecodable, JsonEncodable, UaNullable)]
+    #[derive(
+        Debug,
+        PartialEq,
+        Clone,
+        ::opcua_macros::JsonDecodable,
+        ::opcua_macros::JsonEncodable,
+        ::opcua_macros::UaNullable,
+    )]
+    #[opcua(types = crate)]
     enum MyUnion {
         Var1(i32),
         Null,
@@ -1060,7 +1107,7 @@ fn test_custom_union_nullable() {
 fn test_xml_in_json() {
     let json = json!({
         "UaTypeId": {
-            "Id": ObjectId::EUInformation_Encoding_DefaultXml as u32
+            "Id": ObjectId::EuInformationEncodingDefaultXml as u32
         },
         "UaEncoding": 2,
         "UaBody": "
@@ -1071,7 +1118,10 @@ fn test_xml_in_json() {
             <Description><Locale>en</Locale><Text>MyDesc</Text></Description>
         </EUInformation>"
     });
-    let ctx_r = ContextOwned::default();
+    let ctx_r = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_r.context();
     let json = json.to_string();
     let mut cursor = Cursor::new(json.as_bytes());
@@ -1096,7 +1146,7 @@ fn test_xml_in_json() {
             .expect("opaque XML body is retained when the XML decoder is disabled");
         assert_eq!(
             body.encoding_id(),
-            &NodeId::from(ObjectId::EUInformation_Encoding_DefaultXml)
+            &NodeId::from(ObjectId::EuInformationEncodingDefaultXml)
         );
         let expected: serde_json::Value = serde_json::from_str(&json).expect("valid JSON fixture");
         assert_eq!(
@@ -1114,7 +1164,7 @@ fn test_xml_in_json() {
 fn test_binary_in_json() {
     let json = json!({
         "UaTypeId": {
-            "Id": ObjectId::EUInformation_Encoding_DefaultBinary as u32
+            "Id": ObjectId::EuInformationEncodingDefaultBinary as u32
         },
         "UaEncoding": 1,
         "UaBody": "
@@ -1129,7 +1179,10 @@ fn test_binary_in_json() {
         display_name: LocalizedText::new("en", "MyUnit"),
         description: LocalizedText::new("en", "MyDesc"),
     };
-    let ctx_r = ContextOwned::default();
+    let ctx_r = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_r.context();
 
     let mut buf = Vec::with_capacity(rf.byte_len(&ctx));

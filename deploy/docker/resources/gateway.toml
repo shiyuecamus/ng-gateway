@@ -1,0 +1,272 @@
+# Default gateway config for Linux deb/rpm distribution.
+#
+# Key differences vs repo root `gateway.toml`:
+# - UI uses `embedded` because Linux packages are built with `ui-embedded` and ship a single
+#   binary that can serve UI without any filesystem dist directory.
+# - Ports use the product default (8978/8979) to align with Docker and Homebrew distributions.
+#
+# Note:
+# - Many file paths are relative to the process working directory.
+# - In Linux packages, systemd sets `WorkingDirectory=/var/lib/ng-gateway`, so keep `runtime_dir="."`.
+#
+
+# General
+[general]
+shutdown_timeout_ms = 60000
+runtime_dir = "/app"
+
+# Southward communication configuration
+# Offline IEC engineering has separate job/model/output and durable-source budgets.
+[general.capabilities]
+max_pending = 8
+max_pending_bytes = 16777216
+
+[general.engineering]
+asset_dir = "data/engineering"
+validator_path = "/app/libexec/xmllint"
+prlimit_path = "/usr/bin/prlimit"
+max_jobs = 2
+max_cached_models = 8
+model_pool_bytes = 268435456
+max_input_bytes = 16777216
+max_model_bytes = 67108864
+request_timeout_ms = 15000
+validator_timeout_ms = 8000
+max_diagnostic_bytes = 16384
+validator_heap_bytes = 134217728
+validator_address_space_bytes = 268435456
+max_assets = 128
+max_asset_bytes = 268435456
+max_preview_page = 64
+max_browse_bytes = 262144
+# Per owned comparison job; source models and response pages have separate admission.
+max_comparison_items = 1000000
+max_comparison_bytes = 16777216
+max_comparison_work = 4194304
+# GOOSE source preflight: independent construction and retained response admissions.
+max_source_work = 1048576
+max_source_bytes = 16777216
+max_mapping_points = 8192
+max_mapping_bytes = 16777216
+max_publications = 16384
+max_publication_bytes = 268435456
+
+[general.native_libraries]
+# Resident native artifact bytes; this does not bound native heap/RSS.
+max_images = 64
+max_image_bytes = 134217728
+max_total_bytes = 536870912
+max_concurrent_loads = 2
+
+[general.control]
+max_preflight = 32
+max_preflight_bytes = 2097152
+# Startup admission, durable audit and absolute execution limits.
+max_pending = 64
+max_pending_bytes = 16777216
+max_request_bytes = 65536
+max_operations = 100000
+max_retained_bytes = 536870912
+max_event_bytes = 16384
+max_json_depth = 32
+max_json_nodes = 8192
+max_footprints = 64
+max_binding_bytes = 16384
+default_timeout_ms = 10000
+max_timeout_ms = 120000
+persistence_retry_ms = 1000
+persistence_max_attempts = 3
+
+[general.southward]
+# Ingress memory budgets; changes require a process restart.
+ingress_max_sample_bytes = 1048576
+ingress_max_channel_bytes = 33554432
+ingress_max_state_bytes = 268435456
+# Shared retained poll results and concurrent report patch staging; separate from current state.
+ingress_max_pending_bytes = 67108864
+# Exclusive Ethernet capture leases across all driver instances; restart required.
+ethernet_capture_max_interfaces = 16
+ethernet_capture_max_bytes = 67108864
+ingress_retry_interval_ms = 1000
+configuration_max_pending = 64
+configuration_max_pending_bytes = 16777216
+start_timeout_ms = 5000
+
+# Snapshot maintenance removes only obsolete point registrations.
+snapshot_gc_interval_ms = 60000
+snapshot_gc_workers = 2
+max_devices_per_snapshot_tick = 256
+
+# Northward communication configuration
+[general.northward]
+# Startup limits cover queued and executing command/RPC events across queue rebuilds.
+events_max_pending = 1024
+events_max_bytes = 16777216
+event_max_bytes = 1048576
+events_max_in_flight = 64
+event_max_depth = 32
+queue_capacity = 10000
+start_timeout_ms = 5000
+
+# Durable app configuration: bounded concurrent publications and request bytes.
+[general.northward.app_configuration]
+max_pending = 8
+max_request_bytes = 8388608
+
+# Host extension storage: bounded admission, replies and absolute request lifetime.
+[general.northward.extension_store]
+max_pending = 128
+max_bytes = 16777216
+max_request_bytes = 262144
+max_result_bytes = 262144
+max_keys = 256
+max_json_depth = 32
+request_timeout_ms = 5000
+
+# Collector configuration
+[general.collector]
+collection_timeout_ms = 30000
+max_concurrent_collections = 200
+
+[general.collector.retry_policy]
+max_attempts = 3
+initial_interval_ms = 1000
+max_interval_ms = 30000
+randomization_factor = 0.2
+multiplier = 2.0
+max_elapsed_time_ms = 5000
+
+# Logging (top-level)
+[logging.control]
+# Default TTL for override leases in milliseconds (applies to channel/app/... scopes).
+override_default_ttl_ms = 300000
+# Minimum allowed TTL for override leases in milliseconds.
+override_min_ttl_ms = 10000
+# Maximum allowed TTL for override leases in milliseconds.
+override_max_ttl_ms = 1800000
+# Background cleanup interval (ms) for expiring override leases.
+override_cleanup_interval_ms = 5000
+# Unified `cdylib -> host` ingest queue capacity (driver + plugin) (bounded, drop-old-keep-new).
+ingest_queue_capacity = 10000
+
+[logging.output]
+format = "text"               # text | json
+include_span_fields = true
+
+[logging.output.file]
+enabled = true
+dir = "./logs"
+
+[logging.output.file.rotation]
+mode = "both"                 # time | size | both
+time = "daily"                # hourly | daily
+size_mb = 100
+max_files = 200
+
+[logging.output.file.retention]
+max_days = 7
+max_total_size_mb = 2048
+
+[logging.cleanup]
+enabled = true
+interval_ms = 60000
+
+# Web
+[web]
+router_prefix = "/api"
+host = "0.0.0.0"
+port = 5678
+workers = 0
+
+# Web UI (served by the gateway process)
+[web.ui]
+enabled = true
+# Mode: embedded | filesystem; use ENABLED=false for headless operation
+mode = "filesystem"
+filesystem_root = "/app/ui"
+
+[web.tls]
+# Select an explicit identity before enabling HTTPS. Shared limits remain in the model.
+mode = "disabled"
+
+[web.cors]
+mode = "allow_all"
+
+[web.cors.whitelist]
+origins = ["*"]
+methods = ["GET", "POST", "PUT", "DELETE"]
+headers = [
+  "Content-Type",
+  "AccessToken",
+  "X-CSRF-Token",
+  "Authorization",
+  "Token",
+  "X-Token",
+  "X-User-Id",
+]
+expose_headers = [
+  "Content-Length",
+  "Access-Control-Allow-Origin",
+  "Access-Control-Allow-Headers",
+  "Content-Type",
+]
+credentials = true
+
+# JWT
+[web.jwt]
+
+ttl_seconds = 3600
+issuer = "ng-gateway"
+audience = "ng-gateway-console"
+
+# Cache
+# Startup-only authentication and live-stream budgets.
+[web.authentication]
+max_pending = 32
+max_crypto_workers = 2
+request_timeout_ms = 5000
+login_burst = 32
+login_refill_ms = 250
+login_account_burst = 5
+login_account_refill_ms = 30000
+max_login_accounts = 4096
+max_sessions = 4096
+max_sessions_per_user = 8
+max_policy_entries = 16384
+max_policy_bytes = 8388608
+# Same-origin UI is permitted. List exact additional origins for reverse proxies.
+allowed_ws_origins = []
+max_ws_messages_per_second = 32
+max_ws_tickets = 512
+max_ws_tickets_per_session = 8
+ws_ticket_ttl_ms = 30000
+max_ws_connections = 128
+max_ws_connections_per_session = 8
+max_ws_subscriptions = 128
+max_ws_snapshot_entries = 4096
+max_ws_frame_bytes = 65536
+max_ws_batch_bytes = 1048576
+ws_ack_timeout_ms = 5000
+
+[cache]
+type = "moka"
+prefix = "ng-gateway"
+delimiter = ":"
+
+# Database
+[db.sqlite]
+path = "ng-gateway.db"
+timeout = 5000
+idle_timeout = 5000
+max_lifetime = 5000
+max_connections = 100
+auto_create = true
+
+# Startup-only DB data limits. Result storage is shared by all physical pool
+# connections and remains charged while native rows are retained by consumers.
+# This is separate from general.runtime.storage_bytes, decoded application data,
+# SQLite VM/cache memory, and process RSS. Output refusal does not imply rollback.
+max_value_bytes = 16777216
+max_result_rows = 1000000
+max_result_bytes = 67108864
+result_storage_bytes = 268435456

@@ -1,12 +1,18 @@
+pub mod read;
+
 use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{AppSubInfo, AppSubPageParams, PageResult},
-    entities::prelude::{AppSub, AppSubActiveModel, AppSubColumn, AppSubModel},
+    domain::app_sub::AppSubPageParams,
+    entities::app_sub::{
+        ActiveModel as AppSubActiveModel, Column as AppSubColumn, Entity as AppSub,
+        Model as AppSubModel,
+    },
 };
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QueryTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder,
 };
 
 /// Repository for northward sub operations
@@ -58,56 +64,25 @@ impl AppSubRepository {
         Ok(())
     }
 
-    /// Paginate northward subs with optional filters
-    pub async fn page(params: AppSubPageParams) -> StorageResult<PageResult<AppSubInfo>> {
-        let db = get_db_connection().await?;
+    /// Receive complete subscription pages in the caller's original byte domain.
+    pub async fn page(
+        params: AppSubPageParams,
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::AppSubSnapshot, read::ReadError> {
+        read::AppSubSnapshot::page(get_db_connection().await?, params, receiving).await
+    }
 
-        let query = AppSub::find()
-            .apply_if(params.app_id.as_ref(), |q, app_id| {
-                q.filter(AppSubColumn::AppId.eq(*app_id))
-            })
-            .order_by(AppSubColumn::Id, Order::Asc);
-
-        let (page, page_size) = (params.page.page.unwrap(), params.page.page_size.unwrap());
-        let total = query.clone().count(&db).await?;
-        let records = query
-            .into_partial_model::<AppSubInfo>()
-            .paginate(&db, page_size as u64)
-            .fetch_page((page - 1) as u64)
-            .await?;
-
-        Ok(PageResult {
-            records,
-            total,
-            pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-            page,
-            page_size,
-        })
+    /// Receive all subscription projections in their original id order.
+    pub async fn list(
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::AppSubSnapshot, read::ReadError> {
+        read::AppSubSnapshot::list(get_db_connection().await?, receiving).await
     }
 
     /// Find northward sub by ID
     pub async fn find_by_id(id: i32) -> StorageResult<Option<AppSubModel>> {
         let db = get_db_connection().await?;
         Ok(AppSub::find_by_id(id).one(&db).await?)
-    }
-
-    /// Find northward sub info by ID (partial projection)
-    pub async fn find_info_by_id(id: i32) -> StorageResult<Option<AppSubInfo>> {
-        let db = get_db_connection().await?;
-        Ok(AppSub::find_by_id(id)
-            .into_partial_model::<AppSubInfo>()
-            .one(&db)
-            .await?)
-    }
-
-    /// Find all northward subs (as info projection)
-    pub async fn find_all() -> StorageResult<Vec<AppSubInfo>> {
-        let db = get_db_connection().await?;
-        Ok(AppSub::find()
-            .order_by_asc(AppSubColumn::Id)
-            .into_partial_model::<AppSubInfo>()
-            .all(&db)
-            .await?)
     }
 
     /// Check if northward sub exists by ID

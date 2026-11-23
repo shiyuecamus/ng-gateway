@@ -1,7 +1,8 @@
 use super::{
     connection::Connection,
     types::{
-        Iec104Action, Iec104Channel, Iec104Device, Iec104Parameter, Iec104Point, TimeInterpretation,
+        ControlMode, Iec104Action, Iec104Channel, Iec104Device, Iec104Parameter, Iec104Point,
+        TimeInterpretation,
     },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -10,6 +11,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_sdk::sample::time::SourceTimeStatus;
 use ng_gateway_sdk::{
+    collection::output::CollectionOutput,
     control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlSendPhase},
     control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
@@ -841,6 +843,7 @@ impl Iec104Handle {
         ca: u16,
         ioa: Address,
         value: &NGValue,
+        mode: ControlMode,
     ) -> DriverResult<Asdu> {
         if matches!(
             type_id,
@@ -984,6 +987,12 @@ impl Iec104Handle {
         ))
         .map_err(fail)?;
         let request = CommandRequest::try_from(message).map_err(fail)?;
+        let request = if mode == ControlMode::SelectBeforeOperate {
+            CommandRequest::try_from((request, ng_proto_iec104::confirmation::Operation::Select))
+                .map_err(|error| DriverError::ValidationError(error.to_string()))?
+        } else {
+            request
+        };
         Asdu::try_from(request).map_err(|error| DriverError::ValidationError(error.to_string()))
     }
 
@@ -1009,7 +1018,7 @@ impl Iec104Handle {
                 DriverError::ValidationError("IEC104 point has no control command mapping".into())
             })?;
         // Core owns the inverse mapping; this adapter receives an already transformed protocol value.
-        self.prepare_command(type_id, device.ca, point.ioa, value)
+        self.prepare_command(type_id, device.ca, point.ioa, value, point.control_mode)
     }
 
     async fn dispatch_commands(
@@ -1093,7 +1102,13 @@ impl SouthwardHandle for Iec104Handle {
                     let kind = TypeId::try_from(parameter.type_id).map_err(|_| {
                         DriverError::ValidationError("unknown IEC104 command type".into())
                     })?;
-                    commands.push(self.prepare_command(kind, device.ca, parameter.ioa, value)?);
+                    commands.push(self.prepare_command(
+                        kind,
+                        device.ca,
+                        parameter.ioa,
+                        value,
+                        parameter.control_mode,
+                    )?);
                 }
                 commands
             }
@@ -1104,16 +1119,17 @@ impl SouthwardHandle for Iec104Handle {
     #[instrument(level = "debug", skip_all)]
     async fn collect_data(
         &self,
-        _: &[CollectItem],
+        items: &[CollectItem],
         context: ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let data = context
-            .run(async {
-                // TODO: Report-only; collector shouldn't call into this for IEC104
-                Ok(Vec::new())
-            })
-            .await?;
-        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+        CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?
+        .finish(Utc::now())
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -1140,7 +1156,13 @@ impl SouthwardHandle for Iec104Handle {
         for (parameter, value) in &parameters {
             let type_id = TypeId::try_from(parameter.type_id)
                 .map_err(|_| DriverError::ValidationError("unknown IEC104 command type".into()))?;
-            commands.push(self.prepare_command(type_id, device.ca, parameter.ioa, value)?);
+            commands.push(self.prepare_command(
+                type_id,
+                device.ca,
+                parameter.ioa,
+                value,
+                parameter.control_mode,
+            )?);
         }
         self.dispatch_commands(commands, context, ControlSendPhase::Action)
             .await
@@ -1530,6 +1552,28 @@ mod source_reception_tests {
             _: Instant,
         ) -> Result<TimedIngressReceipt, IngressError> {
             Err(IngressError::Unavailable)
+        }
+
+        fn accept_with_work(
+            &self,
+            generation: ng_gateway_sdk::ingress::IngressGeneration,
+            data: &[ng_gateway_sdk::northward::NorthwardData],
+            deadline: Option<std::time::Instant>,
+            _work: &mut ng_gateway_sdk::ingress::IngressWork,
+        ) -> Result<
+            ng_gateway_sdk::ingress::TimedIngressReceipt,
+            ng_gateway_sdk::ingress::IngressError,
+        > {
+            // This observation double has no authoritative Core preparation workspace.
+            match deadline {
+                Some(deadline) => self.accept_before(generation, data, deadline),
+                None => self.accept(generation, data).map(|receipt| {
+                    ng_gateway_sdk::ingress::TimedIngressReceipt {
+                        receipt,
+                        admitted_at: std::time::Instant::now(),
+                    }
+                }),
+            }
         }
 
         fn accept_patches(

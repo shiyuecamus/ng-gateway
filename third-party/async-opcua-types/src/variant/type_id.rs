@@ -4,6 +4,7 @@
 
 //! The [`VariantTypeId`] type, which is used to inspect variant types without looking at the value.
 
+use super::reserved::ReservedTypeId;
 use std::fmt::Display;
 
 use crate::{DataTypeId, NodeId, NodeIdError, StatusCode};
@@ -11,6 +12,10 @@ use crate::{DataTypeId, NodeId, NodeIdError, StatusCode};
 /// The variant type id is the type of the variant but without its payload.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VariantTypeId<'a> {
+    /// A received unassigned scalar ID, distinct from all known DataType NodeIds.
+    ReservedScalar(ReservedTypeId),
+    /// A received unassigned array ID with its optional checked matrix shape.
+    ReservedArray(ReservedTypeId, Option<&'a [u32]>),
     /// The variant is empty.
     Empty,
     /// The variant is a scalar with this inner type.
@@ -312,6 +317,16 @@ impl VariantTypeId<'_> {
     /// Get the encoding mask.
     pub fn encoding_mask(&self) -> u8 {
         match self {
+            VariantTypeId::ReservedScalar(id) => u8::from(*id),
+            VariantTypeId::ReservedArray(id, dimensions) => {
+                u8::from(*id)
+                    | EncodingMask::ARRAY_VALUES_BIT
+                    | if dimensions.is_some() {
+                        EncodingMask::ARRAY_DIMENSIONS_BIT
+                    } else {
+                        0
+                    }
+            }
             // Null / Empty
             VariantTypeId::Empty => 0u8,
             // Scalar types
@@ -332,7 +347,7 @@ impl VariantTypeId<'_> {
         match self {
             Self::Scalar(s) => s.precedence(),
             Self::Array(s, _) => s.precedence(),
-            Self::Empty => 100,
+            Self::ReservedScalar(_) | Self::ReservedArray(_, _) | Self::Empty => 100,
         }
     }
 }

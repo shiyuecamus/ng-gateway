@@ -75,7 +75,7 @@ pub struct ReceivedAsdu {
 #[derive(Debug)]
 struct ControlWrite {
     deadline: Instant,
-    cancel: CancellationToken,
+    cancel: ng_gateway_runtime::cancellation::Cancellation,
     phase: Arc<AtomicU8>,
     reply: oneshot::Sender<Result<TransportWritten, Error>>,
 }
@@ -134,8 +134,10 @@ impl OutboundI {
 
 /// Dropping the caller future closes the same admission gate as explicit cancel.
 struct ControlWaitGuard {
-    cancel: CancellationToken,
+    cancel: ng_gateway_runtime::cancellation::Cancellation,
     phase: Arc<AtomicU8>,
+    /// A terminal writer reply must not revoke an enclosing read exchange.
+    completed: bool,
 }
 
 impl ControlWaitGuard {
@@ -161,6 +163,9 @@ impl ControlWaitGuard {
 
 impl Drop for ControlWaitGuard {
     fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
         let _ = self.phase.compare_exchange(
             CONTROL_QUEUED,
             CONTROL_ABANDONED,
@@ -195,7 +200,8 @@ impl Connection {
         cancel: CancellationToken,
     ) -> Result<TransportWritten, Error> {
         let request = OutboundI::new(asdu, Priority::High)?;
-        self.submit_control(request, deadline, cancel).await
+        self.submit_control(request, deadline, cancel.child_token().into())
+            .await
     }
 
     /// A single writer admission gate covers ordinary and correlated controls.
@@ -203,7 +209,7 @@ impl Connection {
         &self,
         mut request: OutboundI,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: ng_gateway_runtime::cancellation::Cancellation,
     ) -> Result<TransportWritten, Error> {
         if cancel.is_cancelled() {
             return Err(Error::ErrSendRequestCancelled);
@@ -219,9 +225,10 @@ impl Connection {
             .load_full()
             .ok_or(Error::ErrUseClosedConnection)?;
         let phase = Arc::new(AtomicU8::new(CONTROL_QUEUED));
-        let guard = ControlWaitGuard {
-            cancel: cancel.child_token(),
+        let mut guard = ControlWaitGuard {
+            cancel,
             phase: Arc::clone(&phase),
+            completed: false,
         };
         let (reply, receiver) = oneshot::channel();
         request.control = Some(ControlWrite {
@@ -239,7 +246,10 @@ impl Connection {
         }
         tokio::select! {
             biased;
-            result = receiver => result.map_err(|_| Error::ErrUseClosedConnection)?,
+            result = receiver => {
+                guard.completed = true;
+                result.map_err(|_| Error::ErrUseClosedConnection)?
+            },
             _ = guard.cancel.cancelled() => Err(guard.abandon(false)),
             _ = sleep_until(deadline) => Err(guard.abandon(true)),
         }

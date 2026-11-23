@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.19
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NetworkGroupDataType {
-    pub server_uri: opcua::types::string::UAString,
+    pub server_uri: crate::string::UAString,
     pub network_paths: Option<Vec<super::endpoint_url_list_data_type::EndpointUrlListDataType>>,
 }
-impl opcua::types::MessageInfo for NetworkGroupDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::NetworkGroupDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for NetworkGroupDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::NetworkGroupDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::NetworkGroupDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::NetworkGroupDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::NetworkGroupDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::NetworkGroupDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::NetworkGroupDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::NetworkGroupDataType
     }
 }

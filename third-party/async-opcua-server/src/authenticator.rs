@@ -3,10 +3,7 @@
 use async_trait::async_trait;
 
 use opcua_crypto::{SecurityPolicy, Thumbprint};
-use opcua_types::{
-    ByteString, Error, MessageSecurityMode, NodeId, StatusCode, UAString, UserTokenPolicy,
-    UserTokenType,
-};
+use opcua_types::{Error, NodeId, StatusCode, UAString, UserTokenPolicy, UserTokenType};
 use tracing::{debug, error};
 
 use crate::identity_token::{
@@ -16,56 +13,86 @@ use crate::identity_token::{
     POLICY_ID_USER_PASS_RSA_OAEP_SHA256, POLICY_ID_X509,
 };
 
-use super::{
-    address_space::AccessLevel, config::ANONYMOUS_USER_TOKEN_ID, ServerEndpoint, ServerUserToken,
-};
+use super::{config::ANONYMOUS_USER_TOKEN_ID, ServerEndpoint, ServerUserToken};
+use opcua_nodes::AccessLevel;
 use std::{collections::BTreeMap, fmt::Debug};
 
 /// Debug-safe wrapper around a password.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Password(String);
+pub struct Password<'a>(&'a str);
 
-impl Debug for Password {
+impl Debug for Password<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Password").field(&"****").finish()
     }
 }
 
-impl Password {
+impl<'a> Password<'a> {
     /// Create a new debug-safe password.
-    pub fn new(password: String) -> Self {
+    pub fn new(password: &'a str) -> Self {
         Self(password)
     }
 
     /// get the inner value. Note: you should make sure not to log this!
     pub fn get(&self) -> &str {
-        &self.0
+        self.0
     }
 }
 
-/// A unique identifier for a _user_. Distinct from a client/session, a user can
-/// have multiple sessions at the same time, and is typically the value we use to
-/// control access.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserToken(pub String);
-
-/// Key used to identify a user.
-/// Goes beyond just the identity token, since some services require
-/// information about the application URI and security mode as well.
-#[derive(Debug, Clone)]
-pub struct UserSecurityKey {
-    /// Raw user token.
-    pub token: UserToken,
-    /// Connection security mode.
-    pub security_mode: MessageSecurityMode,
-    /// Client application URI.
-    pub application_uri: String,
-}
+/// An immutable authenticated principal retains its admitted text across requests.
+/// Cloning a principal shares the existing allocation and never copies its variable backing.
+#[derive(Clone)]
+pub struct UserToken(opcua_types::admission::shared::SharedDecoded<String>);
 
 impl UserToken {
-    /// `true` if this is an anonymous user token.
+    /// Admit the principal text in its original budget before copying it.
+    pub fn new(
+        value: &str,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
+    ) -> opcua_types::EncodingResult<Self> {
+        opcua_types::admission::shared::SharedDecoded::build(
+            opcua_types::admission::DecodeScope::new(budget),
+            |scope| {
+                scope.reserve_array::<u8>(value.len())?;
+                Ok(value.to_owned())
+            },
+        )
+        .map(Self)
+    }
+
+    /// Original domain required by session activation and retained request/cleanup owners.
+    pub fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+        self.0.allocation_budget()
+    }
+
+    /// Validate the actual principal authority instead of comparing equivalent numeric limits.
+    pub fn is_admitted_by(&self, budget: &ng_gateway_runtime::admission::ByteBudget) -> bool {
+        self.0.is_admitted_by(budget)
+    }
+
+    /// `true` only for the framework's canonical anonymous principal.
     pub fn is_anonymous(&self) -> bool {
-        self.0 == ANONYMOUS_USER_TOKEN_ID
+        self.as_ref() == ANONYMOUS_USER_TOKEN_ID
+    }
+}
+
+impl AsRef<str> for UserToken {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl PartialEq for UserToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for UserToken {}
+
+impl std::fmt::Debug for UserToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("UserToken").finish_non_exhaustive()
     }
 }
 
@@ -109,6 +136,7 @@ pub trait AuthManager: Send + Sync + 'static {
         endpoint: &ServerEndpoint,
         username: &str,
         password: &Password,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
     ) -> Result<UserToken, Error> {
         Err(Error::new(
             StatusCode::BadIdentityTokenRejected,
@@ -122,6 +150,7 @@ pub trait AuthManager: Send + Sync + 'static {
         &self,
         endpoint: &ServerEndpoint,
         signing_thumbprint: &Thumbprint,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
     ) -> Result<UserToken, Error> {
         Err(Error::new(
             StatusCode::BadIdentityTokenRejected,
@@ -134,7 +163,8 @@ pub trait AuthManager: Send + Sync + 'static {
     async fn authenticate_issued_identity_token(
         &self,
         endpoint: &ServerEndpoint,
-        token: &ByteString,
+        token: &[u8],
+        budget: &ng_gateway_runtime::admission::ByteBudget,
     ) -> Result<UserToken, Error> {
         Err(Error::new(
             StatusCode::BadIdentityTokenRejected,
@@ -230,6 +260,7 @@ impl AuthManager for DefaultAuthenticator {
         endpoint: &ServerEndpoint,
         username: &str,
         password: &Password,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
     ) -> Result<UserToken, Error> {
         let token_password = password.get();
         for user_token_id in &endpoint.user_token_ids {
@@ -243,27 +274,21 @@ impl AuthManager for DefaultAuthenticator {
                     };
 
                     if !valid {
-                        error!(
-                            "Cannot authenticate \"{}\", password is invalid",
-                            server_user_token.user
-                        );
+                        error!("Username identity authentication failed");
                         return Err(Error::new(
                             StatusCode::BadIdentityTokenRejected,
-                            format!("Cannot authenticate user \"{username}\""),
+                            "Username identity authentication failed",
                         ));
                     } else {
-                        return Ok(UserToken(user_token_id.clone()));
+                        return UserToken::new(user_token_id, budget);
                     }
                 }
             }
         }
-        error!(
-            "Cannot authenticate \"{}\", user not found for endpoint",
-            username
-        );
+        error!("Username identity authentication failed");
         Err(Error::new(
             StatusCode::BadIdentityTokenRejected,
-            format!("Cannot authenticate \"{username}\""),
+            "Username identity authentication failed",
         ))
     }
 
@@ -271,6 +296,7 @@ impl AuthManager for DefaultAuthenticator {
         &self,
         endpoint: &ServerEndpoint,
         signing_thumbprint: &Thumbprint,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
     ) -> Result<UserToken, Error> {
         // Check the endpoint to see if this token is supported
         for user_token_id in &endpoint.user_token_ids {
@@ -278,7 +304,7 @@ impl AuthManager for DefaultAuthenticator {
                 if let Some(ref user_thumbprint) = server_user_token.thumbprint {
                     // The signing cert matches a user's identity, so it is valid
                     if user_thumbprint == signing_thumbprint {
-                        return Ok(UserToken(user_token_id.clone()));
+                        return UserToken::new(user_token_id, budget);
                     }
                 }
             }
@@ -341,7 +367,7 @@ impl AuthManager for DefaultAuthenticator {
 
     fn core_permissions(&self, token: &UserToken) -> CoreServerPermissions {
         self.users
-            .get(token.0.as_str())
+            .get(token.as_ref())
             .map(|r| CoreServerPermissions {
                 read_diagnostics: r.read_diagnostics,
             })
@@ -386,4 +412,180 @@ pub fn user_pass_security_policy_uri(_endpoint: &ServerEndpoint) -> UAString {
     // TODO we could force the security policy uri for passwords to be something other than the default
     //  here to ensure they're secure even when the endpoint's security policy is None.
     UAString::null()
+}
+
+#[cfg(test)]
+mod principal_owner_contract_tests {
+    use super::*;
+
+    /// Factory refusal precedes retained text, while clones share the actual original allocation.
+    #[test]
+    fn principal_original_domain_refusal_clone_under_full_quota_and_last_owner_privacy(
+    ) -> opcua_types::EncodingResult<()> {
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(4096).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let text = "synthetic-original-principal".repeat(16);
+        let blocker = budget
+            .reserve(budget.limit() - budget.used_bytes())
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Cannot fill principal owner test domain",
+                )
+            })?;
+        assert!(matches!(UserToken::new(&text,&budget),
+            Err(error) if error.status()==StatusCode::BadEncodingLimitsExceeded));
+        assert_eq!(budget.used_bytes(), budget.limit());
+        drop(blocker);
+        let principal = UserToken::new(&text, &budget)?;
+        let credit = budget.used_bytes();
+        assert!(
+            credit > text.len(),
+            "actual immutable principal header was not admitted"
+        );
+        let blocker = budget.reserve(budget.limit() - credit).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadInternalError,
+                "Cannot fill principal clone test domain",
+            )
+        })?;
+        let observer = principal.clone();
+        assert!(
+            std::ptr::eq(principal.as_ref().as_ptr(), observer.as_ref().as_ptr()),
+            "principal clone copied variable backing"
+        );
+        assert_eq!(budget.used_bytes(), budget.limit());
+        assert!(observer.is_admitted_by(&budget));
+        assert_eq!(observer.as_ref(), text);
+        assert!(
+            !format!("{observer:?}").contains(&text),
+            "principal debug exposed identity text"
+        );
+        drop(blocker);
+        drop(principal);
+        assert_eq!(budget.used_bytes(), credit);
+        drop(observer);
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod authentication_factory_contract_tests {
+    use super::*;
+
+    /// Real username/certificate lookup preserves validation and creates only original-domain principals.
+    #[tokio::test]
+    async fn real_default_authentication_principal_factories_respect_quota_and_private_errors(
+    ) -> opcua_types::EncodingResult<()> {
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(8192).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let thumbprint = Thumbprint::new(&[7u8; 20]);
+        let users = BTreeMap::from([
+            (
+                "operator-user".to_owned(),
+                ServerUserToken::user_pass("synthetic-user", "synthetic-password")
+                    .read_diagnostics(true),
+            ),
+            (
+                "operator-certificate".to_owned(),
+                ServerUserToken {
+                    user: "synthetic-certificate-subject".to_owned(),
+                    x509: Some("synthetic-fixture".to_owned()),
+                    thumbprint: Some(thumbprint.clone()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let auth = DefaultAuthenticator::new(users);
+        let endpoint = ServerEndpoint::new(
+            "",
+            opcua_crypto::SecurityPolicy::Basic256Sha256,
+            opcua_types::MessageSecurityMode::Sign,
+            &[
+                "operator-user".to_owned(),
+                "operator-certificate".to_owned(),
+            ],
+        );
+        let blocker = budget
+            .reserve(budget.limit() - budget.used_bytes())
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Cannot fill authentication factory test domain",
+                )
+            })?;
+        let user = auth
+            .authenticate_username_identity_token(
+                &endpoint,
+                "synthetic-user",
+                &Password::new("synthetic-password"),
+                &budget,
+            )
+            .await;
+        assert!(matches!(user,Err(error) if error.status()==StatusCode::BadEncodingLimitsExceeded));
+        let certificate = auth
+            .authenticate_x509_identity_token(&endpoint, &thumbprint, &budget)
+            .await;
+        assert!(
+            matches!(certificate,Err(error) if error.status()==StatusCode::BadEncodingLimitsExceeded)
+        );
+        let rejected = auth
+            .authenticate_username_identity_token(
+                &endpoint,
+                "synthetic-user",
+                &Password::new("invalid-synthetic-password"),
+                &budget,
+            )
+            .await
+            .err()
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Invalid credentials unexpectedly authenticated",
+                )
+            })?;
+        assert_eq!(rejected.status(), StatusCode::BadIdentityTokenRejected);
+        let diagnostic = rejected.to_string();
+        assert!(!diagnostic.contains("synthetic-user"));
+        assert!(!diagnostic.contains("synthetic-password"));
+        assert_eq!(budget.used_bytes(), budget.limit());
+        drop(blocker);
+        let user = auth
+            .authenticate_username_identity_token(
+                &endpoint,
+                "synthetic-user",
+                &Password::new("synthetic-password"),
+                &budget,
+            )
+            .await?;
+        let certificate = auth
+            .authenticate_x509_identity_token(&endpoint, &thumbprint, &budget)
+            .await?;
+        assert_eq!(user.as_ref(), "operator-user");
+        assert_eq!(certificate.as_ref(), "operator-certificate");
+        assert!(user.is_admitted_by(&budget) && certificate.is_admitted_by(&budget));
+        assert!(auth.core_permissions(&user).read_diagnostics);
+        drop((user, certificate));
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
 }

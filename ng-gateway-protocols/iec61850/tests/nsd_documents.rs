@@ -107,7 +107,25 @@ fn official_b6_data_service_and_applicability_originals_keep_their_exact_roles(
         let bytes = fs::read(root.join(format!(
             "IEC_61850-{part}.NSD.2007B6.Light/IEC_61850-{part}_2007B6.nsd"
         )))?;
-        let parsed = Document::parse(&bytes, Role::Data, Limits::default(), &mut || Ok(()))?;
+        let default_limits = Limits::default();
+        let limits = if part == "7-4" {
+            // The complete logical-node original needs the same explicit work
+            // profile exercised by the host's engineering admission test.
+            assert!(matches!(
+                Document::parse(&bytes, Role::Data, default_limits, &mut || Ok(())),
+                Err(Error::Capacity {
+                    resource: "semantic work",
+                    limit,
+                }) if limit == default_limits.max_work
+            ));
+            Limits {
+                max_work: 2 * 1024 * 1024,
+                ..default_limits
+            }
+        } else {
+            default_limits
+        };
+        let parsed = Document::parse(&bytes, Role::Data, limits, &mut || Ok(()))?;
         assert_eq!(parsed.format(), Format::V2017B6);
         assert_eq!(
             parsed

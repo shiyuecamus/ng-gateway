@@ -12,6 +12,8 @@ static volatile sig_atomic_t running = 1;
 static volatile sig_atomic_t release_general = 0;
 static bool failed;
 static bool silent_mode;
+static bool sbo_mode;
+static IMasterConnection selection_connection;
 static int base_address;
 static CS104_Slave server;
 static IMasterConnection active_connection;
@@ -42,6 +44,7 @@ static void connection_event(void* parameter, IMasterConnection connection, CS10
     }
     if (event == CS104_CON_EVENT_CONNECTION_CLOSED && active_connection == connection) {
         active_connection = NULL;
+        if (selection_connection == connection) selection_connection = NULL;
         if (pending_general != NULL) { CS101_ASDU_destroy(pending_general); pending_general = NULL; }
     }
 }
@@ -71,21 +74,51 @@ static bool counter(void* parameter, IMasterConnection connection, CS101_ASDU as
     return true;
 }
 
+/* The independent library decodes SE/value/COT; no product codec supplies its oracle. */
 static bool control(void* parameter, IMasterConnection connection, CS101_ASDU asdu)
 {
     (void)parameter;
     if (CS101_ASDU_getTypeID(asdu) != C_SE_NA_1) return false;
     InformationObject object = CS101_ASDU_getElement(asdu, 0);
-    bool valid = valid_request(asdu) && object != NULL
+    bool select = object != NULL && SetpointCommandNormalized_isSelect((SetpointCommandNormalized)object);
+    CS101_CauseOfTransmission cause = CS101_ASDU_getCOT(asdu);
+    bool facts = object != NULL && CS101_ASDU_getCA(asdu) == 0x1234
+        && CS101_ASDU_getOA(asdu) == 0 && !CS101_ASDU_isTest(asdu) && !CS101_ASDU_isNegative(asdu)
+        && CS101_ASDU_getNumberOfElements(asdu) == 1
         && InformationObject_getObjectAddress(object) == base_address
-        && !SetpointCommandNormalized_isSelect((SetpointCommandNormalized)object)
         && SetpointCommandNormalized_getValue((SetpointCommandNormalized)object) == 0.5f
         && SetpointCommandNormalized_getQL((SetpointCommandNormalized)object) == 0;
     if (object != NULL) InformationObject_destroy(object);
-    printf("CONTROL:48:%s\n", valid ? "OK" : "INVALID");
+    if (!sbo_mode) {
+        bool valid = facts && cause == CS101_COT_ACTIVATION && !select;
+        printf("CONTROL:48:%s\n", valid ? "OK" : "INVALID");
+        fflush(stdout);
+        if (!valid || !IMasterConnection_sendACT_CON(connection, asdu, !valid)
+            || (valid && !IMasterConnection_sendACT_TERM(connection, asdu))) failed = true;
+        return true;
+    }
+    bool cancel = cause == CS101_COT_DEACTIVATION;
+    bool valid = facts && ((cause == CS101_COT_ACTIVATION
+        && (select ? selection_connection == NULL : selection_connection == connection))
+        || (cancel && select && selection_connection == connection));
+    printf("SBO:%s:%s\n", cancel ? "CANCEL" : (select ? "SELECT" : "EXECUTE"), valid ? "OK" : "INVALID");
     fflush(stdout);
-    if (!valid || !IMasterConnection_sendACT_CON(connection, asdu, !valid)
-        || (valid && !IMasterConnection_sendACT_TERM(connection, asdu))) failed = true;
+    if (!valid) { failed = true; return true; }
+    if (cancel) {
+        CS101_ASDU_setCOT(asdu, CS101_COT_DEACTIVATION_CON);
+        CS101_ASDU_setNegative(asdu, false);
+        if (!IMasterConnection_sendASDU(connection, asdu)) failed = true;
+        else selection_connection = NULL;
+    }
+    else if (select) {
+        if (!IMasterConnection_sendACT_CON(connection, asdu, false)) failed = true;
+        else selection_connection = connection;
+    }
+    else {
+        if (!IMasterConnection_sendACT_CON(connection, asdu, false)
+            || !IMasterConnection_sendACT_TERM(connection, asdu)) failed = true;
+        else selection_connection = NULL;
+    }
     return true;
 }
 
@@ -129,8 +162,9 @@ int main(int argc, char** argv)
     if (errno || end == argv[2] || *end || address < 1 || address > 16777199) return 2;
     base_address = (int)address;
     if (argc == 4) {
-        if (strcmp(argv[3], "silent") != 0) return 2;
-        silent_mode = true;
+        if (strcmp(argv[3], "silent") == 0) silent_mode = true;
+        else if (strcmp(argv[3], "sbo") == 0) sbo_mode = true;
+        else return 2;
     }
     signal(SIGTERM, stop);
     signal(SIGINT, stop);

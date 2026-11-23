@@ -5,11 +5,9 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.22.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DataChangeFilter {
@@ -17,17 +15,17 @@ pub struct DataChangeFilter {
     pub deadband_type: u32,
     pub deadband_value: f64,
 }
-impl opcua::types::MessageInfo for DataChangeFilter {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataChangeFilter_Encoding_DefaultBinary
+impl crate::MessageInfo for DataChangeFilter {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataChangeFilterEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataChangeFilter_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataChangeFilterEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataChangeFilter_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataChangeFilterEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DataChangeFilter
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DataChangeFilter
     }
 }

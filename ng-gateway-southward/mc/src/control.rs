@@ -169,6 +169,9 @@ fn invalid(message: &str) -> DriverError {
 
 /// Preserve the wire frame boundary when reporting partial MC service acceptance.
 pub(crate) fn outcome(report: WriteReport) -> DriverResult<ControlOutcome> {
+    if report.frames.is_empty() {
+        return Err(invalid("native write report contains no frames"));
+    }
     let mut accepted = 0usize;
     let mut rejected = 0usize;
     let mut uncertain = 0usize;
@@ -197,7 +200,10 @@ pub(crate) fn outcome(report: WriteReport) -> DriverResult<ControlOutcome> {
             response: Some(evidence),
         })
     } else {
-        Err(DriverError::Timeout(std::time::Duration::ZERO))
+        Ok(ControlOutcome::NotSent {
+            reason: "MC native owner proved no write request was dispatched".into(),
+            evidence,
+        })
     }
 }
 

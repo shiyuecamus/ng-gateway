@@ -29,7 +29,7 @@ pub fn has_any_role(roles: &'static [&str]) -> NGResult<BasePermRule<Box<PermChe
     if roles.is_empty() || roles.iter().any(|role| role.trim().is_empty()) {
         return Err(RBACError::InvalidValue("roles must be nonempty".into()));
     }
-    Ok(required(Permission::AnyRole(
+    Ok(has_permission(Permission::AnyRole(
         roles.iter().map(|role| (*role).to_owned()).collect(),
     )))
 }
@@ -39,7 +39,7 @@ pub fn has_resource_operation(
     resource: EntityType,
     operation: Operation,
 ) -> NGResult<BasePermRule<Box<PermCheckFn>>, RBACError> {
-    Ok(required(Permission::Resource {
+    Ok(has_permission(Permission::Resource {
         resource: resource.to_string(),
         operation: operation.to_string(),
     }))
@@ -50,10 +50,11 @@ pub fn has_scope(scope: &'static str) -> NGResult<BasePermRule<Box<PermCheckFn>>
     if scope.trim().is_empty() {
         return Err(RBACError::InvalidValue("scope must be nonempty".into()));
     }
-    Ok(required(Permission::Scope(scope.into())))
+    Ok(has_permission(Permission::Scope(scope.into())))
 }
 
-fn required(permission: Permission) -> BasePermRule<Box<PermCheckFn>> {
+/// Register an already declared canonical permission without rebuilding its alternatives.
+pub fn has_permission(permission: Permission) -> BasePermRule<Box<PermCheckFn>> {
     let check = move |_: &str, _: &str, context: AuthorizationContext| {
         let permission = permission.clone();
         Box::pin(async move {

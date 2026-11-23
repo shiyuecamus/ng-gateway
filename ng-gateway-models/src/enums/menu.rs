@@ -1,4 +1,3 @@
-use ng_gateway_macros::IntoActiveValue;
 use sea_orm::{DeriveActiveEnum, EnumIter};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
@@ -12,7 +11,6 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
     DeriveActiveEnum,
     Serialize_repr,
     Deserialize_repr,
-    IntoActiveValue,
 )]
 #[sea_orm(rs_type = "i16", db_type = "SmallInteger")]
 #[repr(i16)]

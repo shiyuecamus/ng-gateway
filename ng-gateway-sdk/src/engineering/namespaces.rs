@@ -81,7 +81,7 @@ pub enum NamespaceRules {
 pub enum PresenceRules {
     /// Informative IEC TR 61850-90-10:2017 Annex B Table B.1.
     Tr9010Edition1,
-    /// Only the inspected replacement table after Figure64 in IEC 61850-7-1:2011/AMD1:2020.
+    /// Inspected IEC 61850-7-1:2011/AMD1:2020 conditions and the published Part 7-2 MO rule.
     Iec71Amendment2020,
 }
 

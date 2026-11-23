@@ -19,11 +19,16 @@ use syn::parse_macro_input;
 /// the _identifier_ of the node ID, as well as the namespace URI of the event type.
 ///
 /// It must also have a field `base` with a different event type, which may be
-/// the `BaseEventType`, and a field `own_namespace_index` storing the namespace index of
-/// the event.
+/// the canonical `BaseEventType`. Type restrictions and namespace resolution use the original
+/// TypeTree; no parallel namespace-index field is stored.
 ///
 /// By default, fields will be given `PascalCase` names, you may use `opcua[rename = ...]`
-/// to rename individual fields.
+/// to rename individual fields. Field `namespace = "urn:..."` metadata resolves against the
+/// supplied original NamespaceMap; omitted field namespaces mean standard namespace zero.
+///
+/// Generated code references the actual `opcua_types` and `opcua_nodes` crates directly.
+/// An event derived inside the nodes owner specifies `#[opcua(nodes = crate)]`.
+/// Constructors keep the supplied time and return a typed error for unknown namespaces.
 ///
 /// # Example
 ///
@@ -32,7 +37,6 @@ use syn::parse_macro_input;
 /// #[opcua(identifier = "s=myevent", namespace = "uri:my:namespace")]
 /// struct MyEvent {
 ///     base: BaseEventType,
-///     own_namespace_index: u16,
 ///     
 ///     #[opcua(rename = "my-field")]
 ///     my_field: f32,
@@ -107,6 +111,16 @@ pub fn derive_binary_encodable(item: TokenStream) -> TokenStream {
     match generate_encoding_impl(parse_macro_input!(item), EncodingToImpl::BinaryEncode) {
         Ok(r) => r.into(),
         Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_derive(AdmittedClone, attributes(opcua))]
+/// Derive a contextful clone which reserves backing in the supplied original DecodeScope.
+/// This capability is explicit and does not constrain non-Clone dynamic body payloads.
+pub fn derive_admitted_clone(item: TokenStream) -> TokenStream {
+    match generate_encoding_impl(parse_macro_input!(item), EncodingToImpl::AdmittedClone) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
     }
 }
 
@@ -190,7 +204,16 @@ pub fn derive_ua_nullable(item: TokenStream) -> TokenStream {
 ///
 /// Normal attributes for those still apply. Note that the XML and JSON traits will
 /// be behind `"xml"` and `"json"` feature gates respectively.
-pub fn ua_encodable(_attr: TokenStream, item: TokenStream) -> TokenStream {
+/// Select a self or renamed types owner with `#[opcua(types = crate)]` on the item.
+pub fn ua_encodable(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "ua_encodable uses item metadata #[opcua(types = path)]",
+        )
+        .to_compile_error()
+        .into();
+    }
     match derive_all_inner(parse_macro_input!(item)) {
         Ok(r) => r.into(),
         Err(e) => e.to_compile_error().into(),

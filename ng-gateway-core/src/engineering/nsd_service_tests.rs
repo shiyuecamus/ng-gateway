@@ -1,6 +1,6 @@
 //! Real host NSD admission, namespace provenance, cache/reader ownership and restart evidence.
 
-use super::EngineeringService;
+use super::{EngineeringService, Job};
 use ng_gateway_error::{engineering::EngineeringError, NGError};
 use ng_gateway_models::{
     authentication::AuthenticationAuthority,
@@ -44,6 +44,7 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     for (role, bytes) in [
@@ -56,9 +57,23 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
             .await?;
         let cancel = CancellationToken::new();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let first = service.load_namespace(&info, &cancel, deadline).await?;
+        let first = service
+            .load_namespace(
+                &mut Job::admit(&service.jobs, None)?,
+                &info,
+                &cancel,
+                deadline,
+            )
+            .await?;
         let before = service.models.available_permits();
-        let second = service.load_namespace(&info, &cancel, deadline).await?;
+        let second = service
+            .load_namespace(
+                &mut Job::admit(&service.jobs, None)?,
+                &info,
+                &cancel,
+                deadline,
+            )
+            .await?;
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(service.models.available_permits(), before);
 
@@ -66,7 +81,14 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
         let mut modified = bytes.to_vec();
         *modified.first_mut().ok_or("empty namespace fixture")? = b'[';
         fs::write(&path, modified)?;
-        let rejected = service.load_namespace(&info, &cancel, deadline).await;
+        let rejected = service
+            .load_namespace(
+                &mut Job::admit(&service.jobs, None)?,
+                &info,
+                &cancel,
+                deadline,
+            )
+            .await;
         fs::write(&path, bytes)?;
         assert!(matches!(
             rejected,
@@ -80,7 +102,14 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
             *encoding = ng_gateway_models::domain::engineering::XmlEncoding::Utf16Le;
         }
         assert!(matches!(
-            service.load_namespace(&forged, &cancel, deadline).await,
+            service
+                .load_namespace(
+                    &mut Job::admit(&service.jobs, None)?,
+                    &forged,
+                    &cancel,
+                    deadline
+                )
+                .await,
             Err(NGError::Engineering(EngineeringError::Integrity(_)))
         ));
         let mut forged = info.clone();
@@ -94,21 +123,40 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
         }
         forged.source.validate()?;
         assert!(matches!(
-            service.load_namespace(&forged, &cancel, deadline).await,
+            service
+                .load_namespace(
+                    &mut Job::admit(&service.jobs, None)?,
+                    &forged,
+                    &cancel,
+                    deadline
+                )
+                .await,
             Err(NGError::Engineering(EngineeringError::Integrity(
                 "cached source provenance differs from catalog"
             )))
         ));
         assert!(matches!(
             service
-                .load_namespace(&info, &cancel, Instant::now() - Duration::from_millis(1))
+                .load_namespace(
+                    &mut Job::admit(&service.jobs, None)?,
+                    &info,
+                    &cancel,
+                    Instant::now() - Duration::from_millis(1)
+                )
                 .await,
             Err(NGError::Engineering(EngineeringError::Deadline))
         ));
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(matches!(
-            service.load_namespace(&info, &cancelled, deadline).await,
+            service
+                .load_namespace(
+                    &mut Job::admit(&service.jobs, None)?,
+                    &info,
+                    &cancelled,
+                    deadline
+                )
+                .await,
             Err(NGError::Engineering(EngineeringError::Stopping))
         ));
 
@@ -136,7 +184,14 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
         }
         assert!(Arc::ptr_eq(
             &first,
-            &service.load_namespace(&info, &cancel, deadline).await?
+            &service
+                .load_namespace(
+                    &mut Job::admit(&service.jobs, None)?,
+                    &info,
+                    &cancel,
+                    deadline
+                )
+                .await?
         ));
         assert_eq!(service.models.available_permits(), before);
     }
@@ -166,6 +221,7 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let data=br#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion=" 2017 " nsdRevision=" B " nsdRelease=" 6 " id="  Facet&#x9;NS  " version=" 02007 " revision=" B " release=" 003 " namespaceType=" private "><Enumerations><Enumeration name=" State " titleID=" State&#x9;Title "><Literal name=" on&#x9;off " literalVal="1" deprecated=" true "/><Literal name=" on&#x9;off " literalVal="2" deprecated=" false "/></Enumeration></Enumerations></NS>"#;
@@ -247,6 +303,7 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     for (info, bytes) in admitted {
@@ -275,6 +332,7 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert!(service
@@ -336,7 +394,12 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
         }
         assert!(matches!(
             service
-                .load_namespace(&forged, &context.cancel, context.deadline.into())
+                .load_namespace(
+                    &mut Job::admit(&service.jobs, None)?,
+                    &forged,
+                    &context.cancel,
+                    context.deadline.into()
+                )
                 .await,
             Err(NGError::Engineering(EngineeringError::Integrity(_)))
         ));
@@ -349,6 +412,7 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     for (role, bytes, info) in imported {
@@ -392,6 +456,7 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert!(service.status().nsd_import_available);
@@ -456,7 +521,7 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
     };
     assert!(auth
         .db
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE engineering_asset SET source_json=? WHERE digest=?",
             [
@@ -467,7 +532,12 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
         .await
         .is_err());
     assert!(service
-        .load_namespace(&forged, &context.cancel, context.deadline.into())
+        .load_namespace(
+            &mut Job::admit(&service.jobs, None)?,
+            &forged,
+            &context.cancel,
+            context.deadline.into()
+        )
         .await
         .is_err());
 
@@ -496,6 +566,7 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert!(restored.status().nsd_import_available);
@@ -541,6 +612,7 @@ async fn nsd_schema_rejection_and_write_authority_are_checked_before_publication
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let invalid = std::str::from_utf8(ORIGINAL)?.replace(
@@ -592,6 +664,7 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let original = std::str::from_utf8(ORIGINAL)?.replace(
@@ -640,7 +713,12 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
         }
         assert!(matches!(
             service
-                .load_namespace(&forged, &context.cancel, context.deadline.into())
+                .load_namespace(
+                    &mut Job::admit(&service.jobs, None)?,
+                    &forged,
+                    &context.cancel,
+                    context.deadline.into()
+                )
                 .await,
             Err(NGError::Engineering(EngineeringError::Integrity(_)))
         ));
@@ -653,6 +731,7 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert_eq!(
@@ -692,18 +771,67 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
     let directory = tempfile::tempdir()?;
     let auth = crate::auth::tests::Fixture::new().await?;
     let principal = auth.ready().await?;
-    let settings = EngineeringSettings {
+    let tight_settings = EngineeringSettings {
         validator_path: crate::engineering::tests::Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
+    let tight = EngineeringService::new(
+        tight_settings.clone(),
+        auth.db.clone(),
+        Handle::current(),
+        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
+    )
+    .await?;
+    let before = tight.models.available_permits();
+    let large = fs::read(root.join("IEC_61850-7-4.NSD.2007B6.Light/IEC_61850-7-4_2007B6.nsd"))?;
+    let rejected = tight
+        .import_nsd(NsdRole::Data, large, principal.clone())
+        .await;
+    assert!(
+        matches!(rejected, Err(NGError::Engineering(EngineeringError::InvalidInput(ref message)))
+        if message.contains("NSD semantic work exceeds limit"))
+    );
+    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 0);
+    assert_eq!(tight.models.available_permits(), before);
+    let refused = tight.quota_snapshot()?;
+    assert_eq!(
+        refused.max_source_work.0,
+        tight_settings.max_source_work as u64
+    );
+    assert_eq!(
+        refused.max_source_bytes.0,
+        tight_settings.max_source_bytes as u64
+    );
+    assert_eq!(refused.refused_nsd_source_work.0, 1);
+    assert_eq!(refused.jobs.used.0, 0);
+    // The same policy and host recover after rejection; no partial large model is published.
+    let small = fs::read(root.join("IEC_61850-7-2.NSD.2007B6.Light/IEC_61850-7-2_2007B6.nsd"))?;
+    tight
+        .import_nsd(NsdRole::Data, small, principal.clone())
+        .await?;
+    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 1);
+    tight.shutdown().await?;
+    drop(tight);
+    // Official large namespaces use an explicit validated work profile. The
+    // production default and every parser/model/deadline guard remain unchanged.
+    let settings = EngineeringSettings {
+        max_source_work: 2 * 1024 * 1024,
+        ..tight_settings
+    };
+    settings.validate()?;
     let service = EngineeringService::new(
         settings.clone(),
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
+    let expanded = service.quota_snapshot()?;
+    assert_eq!(expanded.max_source_work.0, settings.max_source_work as u64);
+    assert_eq!(expanded.refused_nsd_source_work.0, 0);
     let mut originals = Vec::new();
     for part in ["7-2", "7-3"] {
         let bytes = fs::read(root.join(format!(

@@ -1,8 +1,14 @@
 //! Coalesced metrics snapshots share the authenticated stream owner and ACK budget.
 use super::common::{self, Batch, Connection, Event};
-use crate::{streams::Endpoint, AppState};
+use crate::{
+    streams::{
+        traffic::{TrafficPeak, TrafficRefusal},
+        Endpoint,
+    },
+    AppState,
+};
 use actix_web::{web, Error as ActixError, HttpRequest, HttpResponse};
-use ng_gateway_core::{northward::NGNorthwardManager, southward::NGSouthwardManager};
+use ng_gateway_core::{northward::manager::NGNorthwardManager, southward::NGSouthwardManager};
 use ng_gateway_error::web::WebError;
 use ng_gateway_models::{
     authentication::Permission,
@@ -139,6 +145,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
     let mut subscriptions: BTreeMap<(Scope, Option<i32>), Subscription> = BTreeMap::new();
     loop {
         match connection.event().await? {
+            Event::Closed => return Ok(()),
             Event::PolicyChanged => {
                 connection.require_endpoint().await?;
                 for (scope, id) in subscriptions.keys() {
@@ -165,6 +172,11 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                             && subscriptions.len()
                                 >= connection.state.streams.limits.max_ws_subscriptions
                         {
+                            connection
+                                .state
+                                .streams
+                                .traffic
+                                .refuse(TrafficRefusal::Subscriptions);
                             return Err(WebError::TooManyRequests);
                         }
                         validate(connection, &southward, &northward, scope, id).await?;
@@ -178,6 +190,11 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                                 due: Instant::now(),
                             },
                         );
+                        connection
+                            .state
+                            .streams
+                            .traffic
+                            .observe(TrafficPeak::Subscriptions, subscriptions.len());
                         (request_id, Some(scope), id)
                     }
                     ClientMessage::Unsubscribe {
@@ -276,21 +293,27 @@ async fn append_snapshot(
             })
         }
         (Scope::Device, Some(channel)) => {
-            // Row allocation is bounded before building the DTOs, independently of serialization.
-            if southward.channel_device_ids(channel).len()
-                > connection.state.streams.limits.max_ws_snapshot_entries
-            {
+            let limit = connection.state.streams.limits.max_ws_snapshot_entries;
+            let Some(rows) = southward.get_channel_device_snapshots(channel, limit) else {
+                connection
+                    .state
+                    .streams
+                    .traffic
+                    .refuse(TrafficRefusal::SnapshotEntries);
                 return Err(WebError::BadRequest(
                     "Metrics snapshot has too many device rows".into(),
                 ));
-            }
+            };
             #[derive(Serialize)]
             struct Rows {
                 rows: Vec<ng_gateway_models::core::metrics::DeviceStatsSnapshot>,
             }
-            let data = Rows {
-                rows: southward.get_channel_device_snapshots(channel),
-            };
+            let data = Rows { rows };
+            connection
+                .state
+                .streams
+                .traffic
+                .observe(TrafficPeak::SnapshotEntries, data.rows.len());
             batch.push(&Snapshot {
                 r#type: "snapshot",
                 request_id,

@@ -1,4 +1,7 @@
 //! One-time upgrades and owned, bounded WebSocket lifetimes across all HTTP workers.
+
+pub(crate) mod traffic;
+
 use actix_web::{http::header, HttpRequest};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ng_gateway_error::{auth::AuthError, web::WebError, NGError, NGResult};
@@ -7,18 +10,26 @@ use ng_gateway_models::{
         AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority, Permission,
     },
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    settings::Authentication,
+    domain::resource_quota::{
+        websocket_admission::{WebSocketAdmissionQuotaSnapshot, WebSocketQuotaSource},
+        websocket_traffic::WebSocketTrafficQuotaSnapshot,
+        QuotaAmount, QuotaUsage,
+    },
+    settings::{Authentication, WebSocketAdmissionQuotaLimits, WebSocketTrafficQuotaLimits},
 };
 use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, Weak,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -54,6 +65,12 @@ struct Ticket {
     session: Arc<AuthenticatedSessionLease>,
 }
 
+impl Ticket {
+    fn is_pending(&self, now: Instant) -> bool {
+        self.expires > now && !self.session.cancellation.is_cancelled()
+    }
+}
+
 /// The response contains no reusable session token; the nonce is consumed before upgrade.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,9 +94,35 @@ impl Drop for StreamAdmission {
     }
 }
 
+#[derive(Default)]
+struct AdmissionMeasurements {
+    ticket_peak: AtomicUsize,
+    connection_peak: AtomicUsize,
+    total_ticket_refusals: AtomicU64,
+    session_ticket_refusals: AtomicU64,
+    total_connection_refusals: AtomicU64,
+    session_connection_refusals: AtomicU64,
+}
+
+fn record_refusal(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(1))
+    });
+}
+
+fn record_peak(counter: &AtomicUsize, value: usize) {
+    if value > counter.load(Ordering::Relaxed) {
+        counter.fetch_max(value, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct Streams {
     pub limits: Authentication,
     pub cancel: CancellationToken,
+    pub(crate) close_timeout: Duration,
+    pub(crate) traffic: Arc<traffic::StreamTraffic>,
+    owner_id: Uuid,
+    measured: AdmissionMeasurements,
     tickets: StdMutex<HashMap<String, Ticket>>,
     sessions: StdMutex<HashMap<Uuid, Weak<Semaphore>>>,
     capacity: Arc<Semaphore>,
@@ -87,7 +130,9 @@ pub(crate) struct Streams {
     fault: StdMutex<Option<String>>,
 }
 impl Streams {
-    pub fn new(limits: Authentication) -> NGResult<Arc<Self>> {
+    pub fn new(limits: Authentication, shutdown_timeout: Duration) -> NGResult<Arc<Self>> {
+        WebSocketAdmissionQuotaLimits::from(&limits).validate()?;
+        WebSocketTrafficQuotaLimits::from(&limits).validate()?;
         if limits.allowed_ws_origins.len() > 128
             || limits.allowed_ws_origins.iter().any(|origin| {
                 origin.len() > 512
@@ -101,8 +146,12 @@ impl Streams {
         }
         Ok(Arc::new(Self {
             capacity: Arc::new(Semaphore::new(limits.max_ws_connections)),
+            close_timeout: Duration::from_millis(limits.ws_ack_timeout_ms).min(shutdown_timeout),
             limits,
             cancel: CancellationToken::new(),
+            owner_id: Uuid::new_v4(),
+            measured: AdmissionMeasurements::default(),
+            traffic: Arc::new(traffic::StreamTraffic::default()),
             tickets: StdMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
             jobs: Mutex::new(JoinSet::new()),
@@ -173,6 +222,12 @@ impl Streams {
         {
             return Err(AuthError::Forbidden);
         }
+        // Retired tickets release their lease before a new session has to reserve a slot.
+        {
+            let mut tickets = self.tickets.lock().map_err(|_| unavailable())?;
+            let now = Instant::now();
+            tickets.retain(|_, ticket| ticket.is_pending(now));
+        }
         let lease = authority.session_lease(principal).await?;
         let session_ms = principal
             .claims
@@ -192,19 +247,28 @@ impl Streams {
             .map_err(|_| AuthError::Unavailable("ticket entropy is unavailable".into()))?;
         let token = URL_SAFE_NO_PAD.encode(bytes);
         let mut tickets = self.tickets.lock().map_err(|_| unavailable())?;
-        tickets.retain(|_, ticket| {
-            ticket.expires > Instant::now() && !ticket.session.cancellation.is_cancelled()
-        });
-        if tickets.len() >= self.limits.max_ws_tickets
-            || tickets
-                .values()
-                .filter(|ticket| ticket.session.principal.claims.jti == principal.claims.jti)
-                .count()
-                >= self.limits.max_ws_tickets_per_session
-        {
+        if self.cancel.is_cancelled() {
+            return Err(AuthError::Unavailable("stream owner is stopping".into()));
+        }
+        if lease.cancellation.is_cancelled() {
+            return Err(AuthError::InvalidSession);
+        }
+        let now = Instant::now();
+        tickets.retain(|_, ticket| ticket.is_pending(now));
+        if tickets.len() >= self.limits.max_ws_tickets {
+            record_refusal(&self.measured.total_ticket_refusals);
             return Err(AuthError::Capacity);
         }
-        let digest = ng_gateway_utils::hash::sha256_bytes(token.as_bytes());
+        if tickets
+            .values()
+            .filter(|ticket| ticket.session.principal.claims.jti == principal.claims.jti)
+            .count()
+            >= self.limits.max_ws_tickets_per_session
+        {
+            record_refusal(&self.measured.session_ticket_refusals);
+            return Err(AuthError::Capacity);
+        }
+        let digest = ng_gateway_utils::hash::sha256_hex(token.as_bytes());
         if tickets.contains_key(&digest) {
             return Err(unavailable());
         }
@@ -217,6 +281,7 @@ impl Streams {
                 session: lease,
             },
         );
+        record_peak(&self.measured.ticket_peak, tickets.len());
         Ok(UpgradeTicket {
             protocol: SUBPROTOCOL.into(),
             ticket_protocol: format!("{TICKET_PREFIX}{token}"),
@@ -256,7 +321,7 @@ impl Streams {
             .find_map(|part| part.strip_prefix(TICKET_PREFIX))
             .filter(|token| token.len() == 43)
             .ok_or(WebError::Unauthorized)?;
-        let digest = ng_gateway_utils::hash::sha256_bytes(token.as_bytes());
+        let digest = ng_gateway_utils::hash::sha256_hex(token.as_bytes());
         // Consumption is atomic and irreversible, including failed endpoints/origins or quota.
         let ticket = self
             .tickets
@@ -266,8 +331,7 @@ impl Streams {
             .ok_or(WebError::Unauthorized)?;
         if ticket.endpoint != endpoint
             || ticket.origin != origin
-            || ticket.expires <= Instant::now()
-            || ticket.session.cancellation.is_cancelled()
+            || !ticket.is_pending(Instant::now())
         {
             return Err(WebError::Unauthorized);
         }
@@ -286,7 +350,18 @@ impl Streams {
         }
         let connection = Arc::clone(&self.capacity)
             .try_acquire_owned()
+            .inspect_err(|error| {
+                if matches!(error, TryAcquireError::NoPermits) {
+                    record_refusal(&self.measured.total_connection_refusals);
+                }
+            })
             .map_err(|_| WebError::TooManyRequests)?;
+        record_peak(
+            &self.measured.connection_peak,
+            self.limits
+                .max_ws_connections
+                .saturating_sub(self.capacity.available_permits()),
+        );
         let id = Uuid::parse_str(&principal.claims.jti).map_err(|_| WebError::Unauthorized)?;
         let mut sessions = self
             .sessions
@@ -304,6 +379,11 @@ impl Streams {
         };
         let session_permit = semaphore
             .try_acquire_owned()
+            .inspect_err(|error| {
+                if matches!(error, TryAcquireError::NoPermits) {
+                    record_refusal(&self.measured.session_connection_refusals);
+                }
+            })
             .map_err(|_| WebError::TooManyRequests)?;
         Ok(StreamAdmission {
             session: ticket.session,
@@ -355,6 +435,62 @@ impl Streams {
             return Err(NGError::ShutdownError(error.clone()));
         }
         Ok(())
+    }
+}
+
+impl WebSocketQuotaSource for Streams {
+    fn sample_websocket(&self) -> WebSocketAdmissionQuotaSnapshot {
+        let usage = |used: usize, limit: usize, peak: &AtomicUsize| QuotaUsage {
+            limit: limit.into(),
+            used: used.into(),
+            peak: peak.load(Ordering::Relaxed).max(used).into(),
+            available: limit.saturating_sub(used).into(),
+        };
+        let connections = self.limits.max_ws_connections;
+        let tickets = self.limits.max_ws_tickets;
+        WebSocketAdmissionQuotaSnapshot {
+            owner_id: self.owner_id,
+            policy_revision: QuotaAmount(1),
+            sampled_at: chrono::Utc::now(),
+            accepting: !self.cancel.is_cancelled() && !self.capacity.is_closed(),
+            tickets: self
+                .tickets
+                .try_lock()
+                .ok()
+                .map(|registry| usage(registry.len(), tickets, &self.measured.ticket_peak)),
+            connections: usage(
+                connections.saturating_sub(self.capacity.available_permits()),
+                connections,
+                &self.measured.connection_peak,
+            ),
+            max_tickets: tickets.into(),
+            max_tickets_per_session: self.limits.max_ws_tickets_per_session.into(),
+            ticket_ttl_ms: QuotaAmount(self.limits.ws_ticket_ttl_ms),
+            max_connections_per_session: self.limits.max_ws_connections_per_session.into(),
+            refused_total_tickets: QuotaAmount(
+                self.measured.total_ticket_refusals.load(Ordering::Relaxed),
+            ),
+            refused_session_tickets: QuotaAmount(
+                self.measured
+                    .session_ticket_refusals
+                    .load(Ordering::Relaxed),
+            ),
+            refused_total_connections: QuotaAmount(
+                self.measured
+                    .total_connection_refusals
+                    .load(Ordering::Relaxed),
+            ),
+            refused_session_connections: QuotaAmount(
+                self.measured
+                    .session_connection_refusals
+                    .load(Ordering::Relaxed),
+            ),
+        }
+    }
+
+    fn sample_websocket_traffic(&self) -> WebSocketTrafficQuotaSnapshot {
+        self.traffic
+            .sample(self.owner_id, !self.cancel.is_cancelled(), &self.limits)
     }
 }
 fn unavailable() -> AuthError {

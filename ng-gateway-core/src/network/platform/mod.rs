@@ -4,34 +4,86 @@
 //! The correct implementation is selected at compile time via `cfg` attributes,
 //! with runtime capability detection for feature availability.
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod autoconnect;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(super) mod bus;
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(super) mod command_batch;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod hostapd;
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+mod interface_commands;
+#[cfg(any(test, target_os = "linux"))]
+mod ipv4_input;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub mod linux;
 #[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "linux")]
+pub mod macos;
+#[cfg(any(test, target_os = "linux"))]
 pub mod nm_dbus;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod restore_input;
+pub(super) mod settings_data;
+#[cfg(any(test, target_os = "linux"))]
+mod settings_reply;
+#[cfg(any(test, target_os = "windows"))]
+mod wifi_profile;
 #[cfg(target_os = "windows")]
-mod windows;
-
-#[cfg(target_os = "linux")]
-pub use linux::LinuxNetworkManager;
-#[cfg(target_os = "macos")]
-pub use macos::MacosNetworkManager;
-#[cfg(target_os = "windows")]
-pub use windows::WindowsNetworkManager;
+pub mod windows;
 
 use async_trait::async_trait;
-#[cfg(target_os = "linux")]
-use ng_gateway_error::NGError;
 use ng_gateway_error::NGResult;
-use ng_gateway_models::domain::prelude::{
-    ApStatus, ConfigureApRequest, ConfigureInterfaceRequest, ForgetWifiRequest,
-    NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary, SavedWifiConnection,
-    WifiAccessPoint, WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest,
-    WifiStaStatus,
+use ng_gateway_error::{web::WebError, NGError};
+use ng_gateway_models::domain::network::{
+    ApStatus, ConfigureApRequest, ForgetWifiRequest, IpConfig, NetworkCapabilities,
+    NetworkInterfaceDetail, NetworkInterfaceSummary, SavedWifiConnection, WifiAccessPoint,
+    WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest, WifiStaStatus,
 };
-#[cfg(target_os = "linux")]
-use ng_gateway_models::domain::prelude::{WifiBand, WifiSecurity};
+use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_runtime::admission::{blocking::BlockingWork, ByteBudget};
+use ng_gateway_runtime::allocation::Shared;
+use std::io;
+
+/// Native networking keeps its original typed input until the real host join.
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(super) async fn native_input<T, U, F>(
+    request: Shared<RequestInput<T>>,
+    make: F,
+) -> NGResult<RequestInput<U>>
+where
+    T: Send + Sync + 'static,
+    U: Send + 'static,
+    F: FnOnce(&RequestInput<T>) -> NGResult<U> + Send + 'static,
+{
+    let output = request.origin().output_owner().map_err(input_failure)?;
+    let original = request.origin().allocation_budget().clone();
+    let (work, result) = BlockingWork::new(&original, move || {
+        move || {
+            let result = make(&request);
+            Ok(request.context().map(|()| result))
+        }
+    })
+    .map_err(input_failure)?;
+    output
+        .spawn_blocking(work)
+        .map_err(input_failure)?
+        .await
+        .map_err(input_failure)?;
+    match result.await.map_err(input_failure)?.transpose() {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.into_parts().value),
+    }
+}
+
+/// Keep admission outcomes distinct from the existing platform diagnostics.
+pub(super) fn input_failure(error: io::Error) -> NGError {
+    NGError::WebError(match error.kind() {
+        io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock => WebError::TooManyRequests,
+        io::ErrorKind::TimedOut => WebError::RequestTimeout,
+        _ => WebError::ServiceUnavailable,
+    })
+}
 
 /// Platform-abstracted network management interface.
 ///
@@ -54,16 +106,31 @@ use ng_gateway_models::domain::prelude::{WifiBand, WifiSecurity};
 /// - Unsupported operations return `NetworkError::PlatformNotSupported`.
 #[async_trait]
 pub trait PlatformNetworkManager: Send + Sync {
+    /// Retire native transport resources after accepted request/native work has joined.
+    async fn retire(&self, _deadline: std::time::Instant) -> NGResult<()> {
+        Ok(())
+    }
+
     // ─── Discovery ───
 
     /// List all network interfaces with summary info.
-    async fn list_interfaces(&self) -> NGResult<Vec<NetworkInterfaceSummary>>;
+    async fn list_interfaces(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<NetworkInterfaceSummary>>>;
 
     /// Get detailed info for a specific interface by its system name.
-    async fn get_interface(&self, name: &str) -> NGResult<NetworkInterfaceDetail>;
+    async fn get_interface(
+        &self,
+        name: &str,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkInterfaceDetail>>;
 
     /// Detect platform capabilities (supported features, STA+AP, etc.).
-    async fn detect_capabilities(&self) -> NGResult<NetworkCapabilities>;
+    async fn detect_capabilities(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkCapabilities>>;
 
     // ─── Interface Configuration ───
 
@@ -71,7 +138,8 @@ pub trait PlatformNetworkManager: Send + Sync {
     async fn configure_interface(
         &self,
         name: &str,
-        config: &ConfigureInterfaceRequest,
+        ip_config: &IpConfig,
+        context: &RequestInput<()>,
     ) -> NGResult<()>;
 
     // ─── Wi-Fi ───
@@ -85,80 +153,105 @@ pub trait PlatformNetworkManager: Send + Sync {
     /// frontend can display an appropriate confirmation dialog before proceeding.
     async fn wifi_connect_preflight(
         &self,
-        request: &WifiConnectRequest,
-    ) -> NGResult<WifiConnectPreflight>;
+        request: &RequestInput<WifiConnectRequest>,
+    ) -> NGResult<RequestInput<WifiConnectPreflight>>;
 
     /// Connect to a Wi-Fi network as STA.
+    /// The admitted request travels intact through native association and its actual join.
     ///
     /// When AP is running in exclusive mode, this will orchestrate: stop AP →
     /// switch to managed mode → connect STA. If the driver actually supports
     /// concurrent STA+AP (detected via probe), AP will be restored on a
     /// virtual interface after STA is connected.
-    async fn connect_wifi(&self, request: &WifiConnectRequest) -> NGResult<WifiStaStatus>;
+    async fn connect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiConnectRequest>>,
+    ) -> NGResult<RequestInput<WifiStaStatus>>;
 
     /// Disconnect Wi-Fi STA on the given (or default) interface.
     ///
     /// When `disable_autoconnect` is set, updates the NM connection profile to
     /// prevent automatic reconnection. After disconnection, evaluates whether the
     /// AP hotspot should be restored as a fallback management channel.
-    async fn disconnect_wifi(&self, request: &WifiDisconnectRequest) -> NGResult<()>;
+    async fn disconnect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiDisconnectRequest>>,
+    ) -> NGResult<()>;
 
     /// Get current Wi-Fi STA connection status.
-    async fn wifi_sta_status(&self, interface_name: Option<&str>) -> NGResult<WifiStaStatus>;
+    async fn wifi_sta_status(
+        &self,
+        interface_name: Option<&str>,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<WifiStaStatus>>;
 
     /// List all saved Wi-Fi connection profiles known to NetworkManager.
     ///
     /// Returns connection metadata including UUID, SSID, autoconnect flag,
     /// security type, IP configuration, and last-connected timestamp.
-    async fn list_saved_wifi_connections(&self) -> NGResult<Vec<SavedWifiConnection>>;
+    async fn list_saved_wifi_connections(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<SavedWifiConnection>>>;
 
     /// Delete (forget) a saved Wi-Fi connection profile by UUID.
     ///
     /// If the connection is currently active, deactivates it first, then deletes
     /// the profile from NetworkManager. After deletion, evaluates AP restore.
-    async fn forget_wifi(&self, request: &ForgetWifiRequest) -> NGResult<()>;
+    async fn forget_wifi(&self, request: Shared<RequestInput<ForgetWifiRequest>>) -> NGResult<()>;
 
     // ─── AP Hotspot ───
 
     /// Get current AP hotspot status.
-    async fn ap_status(&self) -> NGResult<ApStatus>;
+    async fn ap_status(&self, context: &RequestInput<()>) -> NGResult<ApStatus>;
 
     /// Start the AP hotspot service stack.
     ///
     /// In `Exclusive` mode this will disconnect the current STA connection first.
     /// In `Concurrent` / `DedicatedCard` mode this starts AP alongside STA.
-    async fn start_ap(&self) -> NGResult<ApStatus>;
+    async fn start_ap(&self, context: RequestInput<()>) -> NGResult<ApStatus>;
 
     /// Stop the AP hotspot service stack.
     ///
     /// On Linux in `Exclusive` mode, if STA was disconnected when AP started, this will
     /// attempt to restore the previous Wi-Fi connection via NetworkManager's `ActivateConnection`.
-    async fn stop_ap(&self) -> NGResult<ApStatus>;
+    async fn stop_ap(&self, context: RequestInput<()>) -> NGResult<ApStatus>;
 
     /// Update AP hotspot configuration.
     ///
     /// If the AP is running, restarts hostapd to apply changes.
     /// If the AP is stopped, only writes configuration files.
-    async fn configure_ap(&self, config: &ConfigureApRequest) -> NGResult<ApStatus>;
+    async fn configure_ap(&self, config: RequestInput<ConfigureApRequest>) -> NGResult<ApStatus>;
 }
 
 /// Create the platform-appropriate [`PlatformNetworkManager`] instance.
 ///
 /// This is the single entry point for obtaining a network manager, selected at compile time.
-pub async fn create_platform_manager() -> NGResult<Box<dyn PlatformNetworkManager>> {
+pub async fn create_platform_manager(
+    original: ByteBudget,
+    startup: &ng_gateway_models::lifecycle::StartupContext,
+    probe: &ng_gateway_models::settings::NetworkProbeSettings,
+    status: ng_gateway_models::settings::NetworkStatusSettings,
+    services: &ng_gateway_models::settings::NetworkServiceSettings,
+    bus: ng_gateway_models::settings::NetworkBusSettings,
+) -> NGResult<Box<dyn PlatformNetworkManager>> {
+    #[cfg(not(target_os = "linux"))]
+    drop((original, startup, probe, status, services, bus));
     #[cfg(target_os = "linux")]
     {
-        let manager = LinuxNetworkManager::new().await?;
+        let manager =
+            linux::LinuxNetworkManager::new(original, startup, probe, status, services, bus)
+                .await?;
         Ok(Box::new(manager))
     }
     #[cfg(target_os = "macos")]
     {
-        let manager = MacosNetworkManager::new();
+        let manager = macos::MacosNetworkManager::new();
         Ok(Box::new(manager))
     }
     #[cfg(target_os = "windows")]
     {
-        let manager = WindowsNetworkManager::new();
+        let manager = windows::WindowsNetworkManager::new();
         Ok(Box::new(manager))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -169,109 +262,381 @@ pub async fn create_platform_manager() -> NGResult<Box<dyn PlatformNetworkManage
     }
 }
 
-/// Cross-platform Wi-Fi scan fallback using the `wifi_scan` crate.
-///
-/// On macOS and Windows, the platform managers now use their own native scan
-/// implementations (CoreWLAN / Native Wifi API). This function is retained as
-/// a fallback for Linux (nl80211) when the NM D-Bus scan path is unavailable.
-///
-/// Runs a blocking scan in a `spawn_blocking` task to avoid blocking the async runtime.
-#[cfg(target_os = "linux")]
-pub async fn scan_wifi_native() -> NGResult<Vec<WifiAccessPoint>> {
-    let result = tokio::task::spawn_blocking(wifi_scan::scan)
-        .await
-        .map_err(|e| NGError::Error(format!("Wi-Fi scan task failed: {e}")))?;
-
-    match result {
-        Ok(networks) => {
-            tracing::debug!("Wi-Fi scan result: {:?}", networks);
-            let mut aps: Vec<WifiAccessPoint> = networks
-                .into_iter()
-                .filter(|w| !w.is_hidden())
-                .map(|w| {
-                    let frequency = w.get_frequency();
-                    let band = match frequency {
-                        2400..=2500 => WifiBand::Band2_4Ghz,
-                        5150..=5900 => WifiBand::Band5Ghz,
-                        5925..=7125 => WifiBand::Band6Ghz,
-                        _ => WifiBand::Unknown,
-                    };
-                    let security = if w.is_wpa3() {
-                        WifiSecurity::Wpa3Sae
-                    } else if w.is_wpa2() && w.is_enterprise() {
-                        WifiSecurity::Wpa2Enterprise
-                    } else if w.is_wpa2() {
-                        WifiSecurity::Wpa2Psk
-                    } else if w.is_enterprise() {
-                        WifiSecurity::WpaEnterprise
-                    } else if w.is_open() {
-                        WifiSecurity::Open
-                    } else {
-                        WifiSecurity::Unknown
-                    };
-
-                    let signal_quality = rssi_to_quality(w.signal_level);
-                    let channel = w.channel;
-                    let bssid = w.mac;
-                    let ssid = w.ssid;
-                    let redacted_identifiers = ssid.is_empty() && bssid.is_empty();
-                    let ssid = if redacted_identifiers {
-                        format!("<redacted> ch{channel}")
-                    } else {
-                        ssid
-                    };
-
-                    WifiAccessPoint {
-                        ssid,
-                        bssid,
-                        security,
-                        band,
-                        channel,
-                        frequency,
-                        signal_dbm: w.signal_level,
-                        signal_quality,
-                        max_bitrate_kbps: None,
-                        is_connected: false,
-                    }
-                })
-                .collect();
-
-            // Remove truly empty SSIDs, sort by signal descending, then deduplicate.
-            aps.retain(|ap| !ap.ssid.is_empty());
-            aps.sort_unstable_by(|a, b| {
-                a.ssid
-                    .cmp(&b.ssid)
-                    .then(a.bssid.cmp(&b.bssid))
-                    .then(a.channel.cmp(&b.channel))
-                    .then(b.signal_quality.cmp(&a.signal_quality))
-            });
-            aps.dedup_by(|a, b| a.ssid == b.ssid && a.bssid == b.bssid && a.channel == b.channel);
-            aps.sort_unstable_by_key(|ap| std::cmp::Reverse(ap.signal_quality));
-
-            Ok(aps)
-        }
-        Err(e) => {
-            tracing::warn!("Wi-Fi scan failed: {e}");
-            Err(NGError::Error(format!("Wi-Fi scan failed: {e}")))
-        }
-    }
-}
-
 /// Convert RSSI (dBm) to quality percentage [0-100].
 ///
 /// Handles cross-platform differences: some drivers/platforms report signal
 /// as a percentage (0-100) rather than dBm. Values in [0, 100] are treated
 /// as already-converted quality; negative values are treated as dBm.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn rssi_to_quality(rssi: i32) -> u8 {
     if rssi >= 0 {
         // Already a percentage (e.g., macOS CoreWLAN or some Windows drivers).
-        (rssi as u8).min(100)
+        rssi.min(100) as u8
     } else {
         match rssi {
             r if r >= -30 => 100,
             r if r <= -90 => 0,
-            r => ((r + 90) as u8 * 100 / 60).min(100),
+            // Keep the bounded intermediate in i32 until after scaling.
+            r => ((r + 90) * 100 / 60) as u8,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod rssi_tests {
+    use super::rssi_to_quality;
+
+    /// Preserve dBm endpoints, integer truncation and percentage saturation.
+    #[test]
+    fn signal_quality_preserves_boundaries_and_intermediate_values() {
+        for (rssi, expected) in [
+            (i32::MIN, 0),
+            (-91, 0),
+            (-90, 0),
+            (-89, 1),
+            (-88, 3),
+            (-87, 5),
+            (-80, 16),
+            (-75, 25),
+            (-70, 33),
+            (-60, 50),
+            (-50, 66),
+            (-45, 75),
+            (-31, 98),
+            (-30, 100),
+            (-1, 100),
+            (0, 0),
+            (1, 1),
+            (50, 50),
+            (99, 99),
+            (100, 100),
+            (101, 100),
+            (255, 100),
+            (256, 100),
+            (i32::MAX, 100),
+        ] {
+            assert_eq!(rssi_to_quality(rssi), expected, "RSSI {rssi}");
+        }
+    }
+
+    /// Stronger signals cannot reduce quality within either input domain.
+    #[test]
+    fn signal_quality_is_bounded_and_monotonic_within_each_domain() {
+        for range in [-91..=-1, 0..=256] {
+            let mut previous = 0;
+            for rssi in range {
+                let quality = rssi_to_quality(rssi);
+                assert!(quality <= 100, "RSSI {rssi}: {quality}");
+                assert!(quality >= previous, "RSSI {rssi}: {previous} -> {quality}");
+                previous = quality;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_input_tests {
+    use super::*;
+    use futures::FutureExt;
+    use ng_gateway_runtime::admission::ByteBudget;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    /// Selecting the best wired row preserves every nested field and admits the real copy first.
+    #[test]
+    fn selected_interface_copy_refuses_pressure_and_preserves_nested_network_fields(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let root = original.used_bytes();
+        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let source: NetworkInterfaceSummary = serde_json::from_value(serde_json::json!({
+            "name":"en-fixture", "displayName":"本地 Ethernet", "kind":"ethernet", "linkState":"up",
+            "macAddress":"02:00:00:00:00:20", "connectedSsid":"原样", "apSsid":"AP",
+            "signalDbm":-60, "signalQuality":50, "speedMbps":1000, "rxBytes":17, "txBytes":19,
+            "ipv4":{"addresses":[{"address":"192.0.2.20","prefixLength":24}],
+                "gateway":"192.0.2.1","dns":["192.0.2.53"],"searchDomains":["example.test","本地"],"method":"static"},
+            "ipv6":{"addresses":[{"address":"2001:db8::20","prefixLength":64}],
+                "gateway":"2001:db8::1","dns":["2001:db8::53"],"method":"dhcp"}
+        }))?;
+        let before = original.used_bytes();
+        let pressure = original
+            .reserve(original.limit() - before)
+            .ok_or("interface pressure")?;
+        assert_eq!(
+            NetworkInterfaceSummary::receive(&receiving, &source)
+                .err()
+                .ok_or("unbounded copy")?
+                .kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        drop(pressure);
+        assert_eq!(original.used_bytes(), before);
+        let copied = NetworkInterfaceSummary::receive(&receiving, &source)?;
+        assert_eq!(
+            serde_json::to_value(&*copied)?,
+            serde_json::to_value(&source)?
+        );
+        assert!(original.used_bytes() > before);
+        drop(receiving);
+        assert_eq!(
+            copied.ipv4.as_ref().ok_or("IPv4 absent")?.search_domains,
+            ["example.test", "本地"]
+        );
+        drop(copied);
+        assert_eq!(original.used_bytes(), root);
+        Ok(())
+    }
+
+    fn request(original: &ByteBudget) -> io::Result<RequestInput<WifiConnectRequest>> {
+        crate::request_input_fixture::input(original, || WifiConnectRequest {
+            ssid: "ssid".into(),
+            password: None,
+            bssid: None,
+            hidden: None,
+            interface_name: None,
+            ip_config: None,
+        })
+    }
+
+    #[test]
+    fn preflight_preserves_native_wire_fields_and_retains_its_actual_receiver(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let root = original.used_bytes();
+        let request = request(&original)?;
+        let before = original.used_bytes();
+        let received =
+            WifiConnectPreflight::receive(&request, true, true, false, &["first", "第二"])?;
+        let bytes = received.ssid.capacity()
+            + received.warnings.capacity() * std::mem::size_of::<String>()
+            + received
+                .warnings
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
+        assert_eq!(original.used_bytes(), before + bytes);
+        assert_eq!(
+            serde_json::to_value(&received)?,
+            serde_json::json!({
+                "ssid": "ssid", "apWillStop": true,
+                "connectionWillBeLost": true, "apCanRestore": false,
+                "warnings": ["first", "第二"]
+            }),
+        );
+        drop(request);
+        assert!(original.used_bytes() >= root + bytes);
+        assert_eq!(received.ssid, "ssid");
+        drop(received);
+        assert_eq!(original.used_bytes(), root);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_refuses_zero_quota_and_recovers_without_replacing_the_domain(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let root = original.used_bytes();
+        let request = request(&original)?;
+        let before = original.used_bytes();
+        let pressure = original
+            .reserve(original.limit() - before)
+            .ok_or("quota fixture")?;
+        let error = WifiConnectPreflight::receive(&request, false, false, false, &[])
+            .err()
+            .ok_or("preflight copied its SSID through exhausted quota")?;
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(original.used_bytes(), original.limit());
+        drop(pressure);
+        assert_eq!(original.used_bytes(), before);
+        let received = WifiConnectPreflight::receive(&request, false, false, false, &[])?;
+        assert!(received
+            .origin()
+            .allocation_budget()
+            .is_same_domain(&original));
+        assert!(received.warnings.is_empty());
+        drop(received);
+        drop(request);
+        assert_eq!(original.used_bytes(), root);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_partial_warning_refusal_returns_all_unpublished_backing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let root = original.used_bytes();
+        let request = request(&original)?;
+        let before = original.used_bytes();
+        for spare in [
+            request.ssid.len(),
+            request.ssid.len() + std::mem::size_of::<String>(),
+        ] {
+            let pressure = original
+                .reserve(original.limit() - before - spare)
+                .ok_or("partial quota fixture")?;
+            let pressured = original.used_bytes();
+            let error = WifiConnectPreflight::receive(&request, true, true, false, &["warning"])
+                .err()
+                .ok_or("partial warning backing bypassed original quota")?;
+            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(original.used_bytes(), pressured);
+            drop(pressure);
+            assert_eq!(original.used_bytes(), before);
+        }
+        let received = WifiConnectPreflight::receive(&request, true, true, false, &["warning"])?;
+        assert_eq!(received.warnings, ["warning"]);
+        drop(received);
+        drop(request);
+        assert_eq!(original.used_bytes(), root);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_original_output_refuses_before_any_native_callback(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let baseline = original.used_bytes();
+        let request = crate::request_input_fixture::input(&original, || WifiConnectRequest {
+            ssid: String::new(),
+            password: None,
+            bssid: None,
+            hidden: None,
+            interface_name: None,
+            ip_config: None,
+        })?;
+        let request = Shared::try_new(&original, move || request)?;
+        let invoked = Arc::new(AtomicBool::new(false));
+        let native = Arc::clone(&invoked);
+        let result = native_input(request, move |_| {
+            native.store(true, Ordering::Release);
+            Ok(String::new())
+        })
+        .now_or_never()
+        .ok_or("unowned native callback was queued instead of refusing")?;
+        assert!(matches!(
+            result,
+            Err(NGError::WebError(WebError::ServiceUnavailable))
+        ));
+        assert!(!invoked.load(Ordering::Acquire));
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_input_without_original_output_cannot_start_a_native_callback(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let baseline = original.used_bytes();
+        let request = crate::request_input_fixture::input(&original, || WifiDisconnectRequest {
+            interface_name: Some("en0".into()),
+            disable_autoconnect: true,
+        })?;
+        let request = Shared::try_new(&original, move || request)?;
+        let invoked = Arc::new(AtomicBool::new(false));
+        let native = Arc::clone(&invoked);
+        let result = native_input(request, move |_| {
+            native.store(true, Ordering::Release);
+            Ok(())
+        })
+        .now_or_never()
+        .ok_or("disconnect work started without its original native owner")?;
+        assert!(matches!(
+            result,
+            Err(NGError::WebError(WebError::ServiceUnavailable))
+        ));
+        assert!(!invoked.load(Ordering::Acquire));
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn native_returned_name_refuses_before_owned_copy_and_retains_actual_receiver(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct NativeName<'a> {
+            value: &'a str,
+            calls: &'a std::sync::atomic::AtomicUsize,
+        }
+        impl std::fmt::Display for NativeName<'_> {
+            fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                output.write_str(self.value)
+            }
+        }
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let root = original.used_bytes();
+        let input = request(&original)?;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let native = NativeName {
+            value: "interface 字<&>",
+            calls: &calls,
+        };
+        let pressure = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or("name pressure fixture")?;
+        let used = original.used_bytes();
+        let refused = input.derive(|| {
+            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                input.origin().allocation_budget().clone(),
+            );
+            let value = super::settings_data::formatted(&mut credit, format_args!("{native}"))?;
+            Ok((value, credit))
+        });
+        assert!(refused.is_err());
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "only native length observation precedes refusal"
+        );
+        assert_eq!(original.used_bytes(), used);
+        drop(pressure);
+        let received = input.derive(|| {
+            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                input.origin().allocation_budget().clone(),
+            );
+            let value = super::settings_data::formatted(&mut credit, format_args!("{native}"))?;
+            Ok((value, credit))
+        })?;
+        assert_eq!(&*received, native.value);
+        assert_eq!(calls.load(Ordering::Acquire), 3);
+        drop(input);
+        assert!(original.used_bytes() > root);
+        drop(received);
+        assert_eq!(original.used_bytes(), root);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_set_record_receiving_preserves_official_iteration_and_same_domain_recovery(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use objc2_foundation::{ns_string, NSSet};
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let before = original.used_bytes();
+        let source =
+            NSSet::from_slice(&[ns_string!("one"), ns_string!("two"), ns_string!("three")]);
+        let expected = source.to_vec();
+        let pressure = original
+            .reserve(original.limit() - before)
+            .ok_or("set pressure fixture")?;
+        assert!(ng_gateway_runtime::allocation::Buffer::<
+            objc2::rc::Retained<objc2_foundation::NSString>,
+        >::try_with_capacity(&original, source.len())
+        .is_err());
+        assert_eq!(source.len(), expected.len());
+        drop(pressure);
+        let mut received =
+            ng_gateway_runtime::allocation::Buffer::try_with_capacity(&original, source.len())?;
+        for value in source.iter() {
+            received.try_push_with(|| value)?;
+        }
+        assert_eq!(received.len(), expected.len());
+        for (left, right) in received.iter().zip(&expected) {
+            assert!(std::ptr::eq(&**left, &**right));
+        }
+        drop(received);
+        assert_eq!(original.used_bytes(), before);
+        Ok(())
     }
 }

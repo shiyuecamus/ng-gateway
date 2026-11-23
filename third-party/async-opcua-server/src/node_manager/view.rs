@@ -1,13 +1,21 @@
-use std::collections::{HashMap, VecDeque};
-
-use crate::{
-    address_space::ReferenceDirection,
-    session::{
-        continuation_points::{ContinuationPoint, EmptyContinuationPoint},
-        instance::Session,
+use super::metadata::{ExternalReferenceRequest, NodeMetadata};
+use super::reference_queue::ReferenceQueue;
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::{
+    admission::{
+        buffer::StagedVec, cloning::AdmittedClone, shared::SharedDecoded, DecodeScope, Decoded,
     },
+    EncodingResult, Error,
+};
+use std::hash::BuildHasher;
+use std::sync::Arc;
+
+use crate::session::{
+    continuation_points::{ContinuationPoint, EmptyContinuationPoint},
+    instance::Session,
 };
 use opcua_crypto::random;
+use opcua_nodes::ReferenceDirection;
 use opcua_nodes::TypeTree;
 use opcua_types::{
     BrowseDescription, BrowseDescriptionResultMask, BrowseDirection, BrowsePath, BrowseResult,
@@ -18,82 +26,6 @@ use tracing::warn;
 
 use super::{NodeManager, RequestContext};
 
-#[derive(Debug, Clone)]
-/// Object describing a node with sufficient context to construct
-/// a `ReferenceDescription`.
-pub struct NodeMetadata {
-    /// Node ID of the node.
-    pub node_id: ExpandedNodeId,
-    /// Type definition of the node.
-    pub type_definition: ExpandedNodeId,
-    /// Browse name of the node.
-    pub browse_name: QualifiedName,
-    /// Display name of the node.
-    pub display_name: LocalizedText,
-    /// Node class of the node.
-    pub node_class: NodeClass,
-}
-
-impl NodeMetadata {
-    /// Convert this metadata into a ReferenceDescription with given
-    /// direction and reference type ID.
-    pub fn into_ref_desc(
-        self,
-        is_forward: bool,
-        reference_type_id: impl Into<NodeId>,
-    ) -> ReferenceDescription {
-        ReferenceDescription {
-            reference_type_id: reference_type_id.into(),
-            is_forward,
-            node_id: self.node_id,
-            browse_name: self.browse_name,
-            display_name: self.display_name,
-            node_class: self.node_class,
-            type_definition: self.type_definition,
-        }
-    }
-}
-
-#[derive(Debug)]
-/// Container for a request for the metadata of a single node.
-pub struct ExternalReferenceRequest {
-    node_id: NodeId,
-    result_mask: BrowseDescriptionResultMask,
-    item: Option<NodeMetadata>,
-}
-
-impl ExternalReferenceRequest {
-    /// Create a new external reference request from the node ID of the node being requested
-    /// and a result mask.
-    pub fn new(reference: &NodeId, result_mask: BrowseDescriptionResultMask) -> Self {
-        Self {
-            node_id: reference.clone(),
-            result_mask,
-            item: None,
-        }
-    }
-
-    /// Node ID of the node being requested.
-    pub fn node_id(&self) -> &NodeId {
-        &self.node_id
-    }
-
-    /// Set the result to a `NodeMetadata` object.
-    pub fn set(&mut self, reference: NodeMetadata) {
-        self.item = Some(reference);
-    }
-
-    /// Get the mask for fields that should be included in the returned `NodeMetadata`.
-    pub fn result_mask(&self) -> BrowseDescriptionResultMask {
-        self.result_mask
-    }
-
-    /// Consume this request and return the result.
-    pub fn into_inner(self) -> Option<NodeMetadata> {
-        self.item
-    }
-}
-
 #[derive(Debug)]
 /// A reference pointing to some node in a different node manager.
 pub struct ExternalReference {
@@ -103,234 +35,297 @@ pub struct ExternalReference {
 }
 
 impl ExternalReference {
-    /// Create a new external reference.
+    /// Merge actual admitted target/type owners without copying their published backing.
     pub fn new(
-        target_id: ExpandedNodeId,
-        reference_type_id: NodeId,
+        target_id: Decoded<ExpandedNodeId>,
+        reference_type_id: Decoded<NodeId>,
         direction: ReferenceDirection,
-    ) -> Self {
-        Self {
-            target_id,
-            reference_type_id,
+    ) -> EncodingResult<Decoded<Self>> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            target_id.allocation_budget(),
+            reference_type_id.allocation_budget(),
+        ) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
+        let scope = DecodeScope::new(target_id.allocation_budget());
+        let value = Self {
+            target_id: scope.adopt(target_id)?,
+            reference_type_id: scope.adopt(reference_type_id)?,
             direction,
-        }
+        };
+        Ok(scope.finish(value))
     }
-
-    /// Create a reference description from this and a `NodeMetadata` object.
-    pub fn into_reference(self, meta: NodeMetadata) -> ReferenceDescription {
-        ReferenceDescription {
-            reference_type_id: self.reference_type_id,
-            is_forward: matches!(self.direction, ReferenceDirection::Forward),
-            node_id: self.target_id,
-            browse_name: meta.browse_name,
-            display_name: meta.display_name,
-            node_class: meta.node_class,
-            type_definition: meta.type_definition,
-        }
-    }
-}
-
-#[derive(Debug)]
-/// Result of adding a reference to a browse node.
-#[allow(clippy::large_enum_variant)]
-pub enum AddReferenceResult {
-    /// The reference was added
-    Added,
-    /// The reference does not match the filters and was rejected
-    Rejected,
-    /// The reference does match the filters, but the node is full.
-    Full(ReferenceDescription),
 }
 
 /// Container for a node being browsed and the result of the browse operation.
 pub struct BrowseNode {
-    node_id: NodeId,
-    browse_direction: BrowseDirection,
-    reference_type_id: NodeId,
-    include_subtypes: bool,
-    node_class_mask: NodeClassMask,
-    result_mask: BrowseDescriptionResultMask,
-    references: Vec<ReferenceDescription>,
+    description: SharedDecoded<BrowseDescription>,
+    references: StagedVec<Decoded<ReferenceDescription>>,
     status_code: StatusCode,
-    // It is feasible to only keep one continuation point, by using the
-    // fact that node managers are sequential. If the first node manager is done reading,
-    // we move on to the next.
-    // All we need to do is keep track of which node manager made the last continuation point.
     input_continuation_point: Option<ContinuationPoint>,
     next_continuation_point: Option<ContinuationPoint>,
+    external_continuation: Option<ReferenceQueue>,
     max_references_per_node: usize,
     input_index: usize,
     pub(crate) start_node_manager: usize,
-
-    /// List of references to nodes not owned by the node manager that generated the
-    /// reference. These are resolved after the initial browse, and any excess is stored
-    /// in a continuation point.
-    external_references: Vec<ExternalReference>,
+    external_references: StagedVec<Decoded<ExternalReference>>,
 }
 
 pub(crate) struct BrowseContinuationPoint {
     pub node_manager_index: usize,
-    pub continuation_point: ContinuationPoint,
-    pub id: ByteString,
-
-    node_id: NodeId,
-    browse_direction: BrowseDirection,
-    reference_type_id: NodeId,
-    include_subtypes: bool,
-    node_class_mask: NodeClassMask,
-    result_mask: BrowseDescriptionResultMask,
+    pub state: BrowseContinuationState,
+    description: SharedDecoded<BrowseDescription>,
     pub(crate) max_references_per_node: usize,
+    external_references: StagedVec<Decoded<ExternalReference>>,
+}
 
-    external_references: Vec<ExternalReference>,
+pub(crate) enum BrowseContinuationState {
+    Provider(ContinuationPoint),
+    External(ReferenceQueue),
+}
+
+pub(crate) struct PreparedBrowseResult {
+    pub result: Decoded<BrowseResult>,
+    pub point: Option<BrowseContinuationPoint>,
+    pub input_index: usize,
+    pub retired_input: Option<ContinuationPoint>,
+}
+
+impl PreparedBrowseResult {
+    pub(crate) fn register(
+        self,
+        session: &Arc<parking_lot::RwLock<Session>>,
+        rollback: &mut crate::session::continuation_rollback::ContinuationRollback,
+    ) -> EncodingResult<(Decoded<BrowseResult>, usize)> {
+        let Self {
+            mut result,
+            point,
+            input_index,
+            retired_input,
+        } = self;
+        if let Some(point) = point {
+            let inserted = {
+                session
+                    .write()
+                    .browse_continuation_points
+                    .insert(&result.continuation_point, point)
+            };
+            match inserted {
+                Ok(()) => rollback.remember(
+                    crate::session::continuation_rollback::ContinuationKind::Browse,
+                    &result.continuation_point,
+                )?,
+                Err(rejected) => {
+                    let status = rejected.status;
+                    drop(rejected.value);
+                    if status == StatusCode::BadInvalidArgument {
+                        return Err(Error::new(
+                            status,
+                            "Prepared Browse continuation changed allocation domain",
+                        ));
+                    }
+                    result = result.map(|mut result| {
+                        result.status_code = StatusCode::BadNoContinuationPoints;
+                        result.continuation_point = ByteString::null();
+                        result
+                    });
+                }
+            }
+        }
+        drop(retired_input);
+        Ok((result, input_index))
+    }
+}
+
+impl crate::session::continuation_points::ContinuationValue for BrowseContinuationPoint {
+    fn is_admitted_by(&self, budget: &ByteBudget) -> bool {
+        self.description.is_admitted_by(budget)
+            && match &self.state {
+                BrowseContinuationState::Provider(point) => {
+                    ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                        point.allocation_budget(),
+                        budget,
+                    )
+                }
+                BrowseContinuationState::External(queue) => {
+                    ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                        queue.allocation_budget(),
+                        budget,
+                    )
+                }
+            }
+            && ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                self.external_references.allocation_budget(),
+                budget,
+            )
+    }
 }
 
 impl BrowseNode {
-    /// Create a new empty browse node
     pub(crate) fn new(
-        description: BrowseDescription,
+        description: Decoded<BrowseDescription>,
         max_references_per_node: usize,
         input_index: usize,
-    ) -> Self {
-        Self {
-            node_id: description.node_id,
-            browse_direction: description.browse_direction,
-            reference_type_id: description.reference_type_id,
-            include_subtypes: description.include_subtypes,
-            node_class_mask: NodeClassMask::from_bits_truncate(description.node_class_mask),
-            result_mask: BrowseDescriptionResultMask::from_bits_truncate(description.result_mask),
+    ) -> EncodingResult<Self> {
+        let budget = description.allocation_budget().clone();
+        let description = SharedDecoded::from(description);
+        Ok(Self {
+            description,
+            references: StagedVec::new(&DecodeScope::new(&budget), max_references_per_node)?,
+            status_code: StatusCode::BadNodeIdUnknown,
             input_continuation_point: None,
             next_continuation_point: None,
+            external_continuation: None,
             max_references_per_node,
-            references: Vec::new(),
-            status_code: StatusCode::BadNodeIdUnknown,
             input_index,
             start_node_manager: 0,
-            external_references: Vec::new(),
-        }
+            external_references: StagedVec::new(&DecodeScope::new(&budget), usize::MAX)?,
+        })
     }
 
     pub(crate) fn from_continuation_point(
         point: BrowseContinuationPoint,
         input_index: usize,
-    ) -> Self {
-        Self {
-            node_id: point.node_id,
-            browse_direction: point.browse_direction,
-            reference_type_id: point.reference_type_id,
-            include_subtypes: point.include_subtypes,
-            node_class_mask: point.node_class_mask,
-            result_mask: point.result_mask,
-            references: Vec::new(),
+    ) -> EncodingResult<Self> {
+        let references = StagedVec::new(
+            &DecodeScope::new(point.description.allocation_budget()),
+            point.max_references_per_node,
+        )?;
+        let (input_continuation_point, external_continuation) = match point.state {
+            BrowseContinuationState::Provider(point) => (Some(point), None),
+            BrowseContinuationState::External(queue) => (None, Some(queue)),
+        };
+        Ok(Self {
+            description: point.description,
+            references,
             status_code: StatusCode::BadNodeIdUnknown,
-            input_continuation_point: Some(point.continuation_point),
+            input_continuation_point,
             next_continuation_point: None,
+            external_continuation,
             max_references_per_node: point.max_references_per_node,
             input_index,
             start_node_manager: point.node_manager_index,
             external_references: point.external_references,
+        })
+    }
+
+    /// Borrow the original domain for actual provider factories and retained output fields.
+    pub fn allocation_budget(&self) -> &ByteBudget {
+        self.description.allocation_budget()
+    }
+
+    /// Set the response status for this requested node.
+    pub fn set_status(&mut self, status_code: StatusCode) {
+        self.status_code = status_code;
+    }
+
+    /// Borrow the typed current provider state while its original owner remains live.
+    pub fn continuation_point<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.input_continuation_point
+            .as_ref()
+            .and_then(ContinuationPoint::get)
+    }
+
+    /// Transfer the actual typed provider state without detaching its backing credit.
+    pub fn take_continuation_point<T: Send + Sync + 'static>(&mut self) -> Option<Decoded<T>> {
+        self.input_continuation_point.as_ref()?.get::<T>()?;
+        match self.input_continuation_point.take()?.take::<T>() {
+            Ok(value) => Some(value),
+            Err(point) => {
+                self.input_continuation_point = Some(point);
+                None
+            }
         }
     }
 
-    /// Set the response status, you should make sure to set this
-    /// if you own the node being browsed. It defaults to BadNodeIdUnknown.
-    pub fn set_status(&mut self, status: StatusCode) {
-        self.status_code = status;
-    }
-
-    /// Get the continuation point created during the last request.
-    pub fn continuation_point<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.input_continuation_point.as_ref().and_then(|c| c.get())
-    }
-
-    /// Get the continuation point created during the last request.
-    pub fn continuation_point_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
-        self.input_continuation_point
-            .as_mut()
-            .and_then(|c| c.get_mut())
-    }
-
-    /// Consume the continuation point created during the last request.
-    pub fn take_continuation_point<T: Send + Sync + 'static>(&mut self) -> Option<Box<T>> {
-        self.input_continuation_point.take().and_then(|c| c.take())
-    }
-
-    /// Set the continuation point that will be returned to the client.
+    /// Admit the concrete provider box before retaining state for a later request.
     pub fn set_next_continuation_point<T: Send + Sync + 'static>(
         &mut self,
-        continuation_point: Box<T>,
-    ) {
-        self.next_continuation_point = Some(ContinuationPoint::new(continuation_point));
-    }
-
-    /// Get the current number of added references.
-    pub fn result_len(&self) -> usize {
-        self.references.len()
-    }
-
-    /// Get the number of references that can be added to this result before
-    /// stopping and returning a continuation point.
-    pub fn remaining(&self) -> usize {
-        if self.result_len() >= self.max_references_per_node {
-            0
-        } else {
-            self.max_references_per_node - self.result_len()
+        point: Decoded<T>,
+    ) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            point.allocation_budget(),
+            self.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Browse continuation belongs to another original domain",
+            ));
         }
+        self.next_continuation_point = Some(ContinuationPoint::try_from(point)?);
+        Ok(())
     }
 
-    /// Add a reference to the results list, without verifying that it is valid.
-    /// If you do this, you are responsible for validating filters,
-    /// and requested fields on each reference.
-    pub fn add_unchecked(&mut self, reference: ReferenceDescription) {
-        self.references.push(reference);
+    /// Number of accepted references retained by this response.
+    pub fn result_len(&self) -> usize {
+        self.references.as_slice().len()
     }
 
-    /// Return `true` if nodes with the given reference type ID should be returned.
+    /// Remaining references in this requested page.
+    pub fn remaining(&self) -> usize {
+        self.max_references_per_node
+            .saturating_sub(self.result_len())
+    }
+
+    /// Retain an already filtered reference in its original domain.
+    pub fn add_unchecked(
+        &mut self,
+        reference: Decoded<ReferenceDescription>,
+    ) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            reference.allocation_budget(),
+            self.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Browse response reference belongs to another original domain",
+            ));
+        }
+        self.references.push_with(|| Ok(reference))
+    }
+
+    /// Whether the requested reference type includes this concrete source type.
     pub fn allows_reference_type(&self, ty: &NodeId, type_tree: &dyn TypeTree) -> bool {
-        if self.reference_type_id.is_null() {
+        let reference_type = &self.description.reference_type_id;
+        if reference_type.is_null() {
             return true;
         }
-
         if !matches!(
-            type_tree.get(&self.reference_type_id),
+            type_tree.get(reference_type),
             Some(NodeClass::ReferenceType)
         ) {
             return false;
         }
-        if self.include_subtypes {
-            if !type_tree.is_subtype_of(ty, &self.reference_type_id) {
-                return false;
-            }
-        } else if ty != &self.reference_type_id {
-            return false;
+        if self.description.include_subtypes {
+            type_tree.is_subtype_of(ty, reference_type)
+        } else {
+            ty == reference_type
         }
-        true
     }
 
-    /// Return `true` if nodes with the given node class should be returned.
+    /// Whether this requested class mask includes the source class.
     pub fn allows_node_class(&self, node_class: NodeClass) -> bool {
-        self.node_class_mask.is_empty()
-            || self
-                .node_class_mask
-                .contains(NodeClassMask::from_bits_truncate(node_class as u32))
+        let mask = NodeClassMask::from_bits_truncate(self.description.node_class_mask);
+        mask.is_empty() || mask.contains(NodeClassMask::from_bits_truncate(node_class as u32))
     }
 
-    /// Return `true` if references with forward direction should be returned.
+    /// Whether forward references are requested.
     pub fn allows_forward(&self) -> bool {
         matches!(
-            self.browse_direction,
-            BrowseDirection::Both | BrowseDirection::Forward
+            self.description.browse_direction,
+            BrowseDirection::Forward | BrowseDirection::Both
         )
     }
 
-    /// Return `true` if references with inverse direction should be returned.
+    /// Whether inverse references are requested.
     pub fn allows_inverse(&self) -> bool {
         matches!(
-            self.browse_direction,
-            BrowseDirection::Both | BrowseDirection::Inverse
+            self.description.browse_direction,
+            BrowseDirection::Inverse | BrowseDirection::Both
         )
     }
 
-    /// Return `true` if the given reference should be returned.
+    /// Validate reference direction, type and class before retaining a response row.
     pub fn matches_filter(
         &self,
         type_tree: &dyn TypeTree,
@@ -347,7 +342,6 @@ impl BrowseNode {
             );
             return false;
         }
-        // Validate the reference and reference type
         if !reference.reference_type_id.is_null()
             && !matches!(
                 type_tree.get(&reference.reference_type_id),
@@ -355,364 +349,391 @@ impl BrowseNode {
             )
         {
             warn!(
-                "Skipping reference {} with reference type that does not exist or is not a ReferenceType",
+                "Skipping reference {} with invalid reference type",
                 reference.node_id
             );
             return false;
         }
-
-        if !self.allows_node_class(reference.node_class) {
-            return false;
-        }
-
-        // Check the reference type filter.
-        self.allows_reference_type(&reference.reference_type_id, type_tree)
+        self.allows_node_class(reference.node_class)
+            && self.allows_reference_type(&reference.reference_type_id, type_tree)
     }
 
-    /// Add a reference, validating that it matches the filters, and returning `Added` if it was added.
-    /// If the browse node is full, this will return `Full` containing the given reference if
-    /// `max_references_per_node` would be exceeded. In this case you are responsible for
-    /// setting a `ContinuationPoint` to ensure all references are included.
-    /// This will clear any fields not required by ResultMask.
+    /// Admit a newly constructed source description before copying it into the response or backlog.
     pub fn add(
         &mut self,
         type_tree: &dyn TypeTree,
-        mut reference: ReferenceDescription,
-    ) -> AddReferenceResult {
-        // First, validate that the reference is valid at all.
+        reference: Decoded<ReferenceDescription>,
+    ) -> EncodingResult<Option<Decoded<ReferenceDescription>>> {
         if !self.matches_filter(type_tree, &reference) {
-            return AddReferenceResult::Rejected;
+            return Ok(None);
         }
-
-        if !self
-            .result_mask
-            .contains(BrowseDescriptionResultMask::RESULT_MASK_BROWSE_NAME)
-        {
-            reference.browse_name = QualifiedName::null();
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            reference.allocation_budget(),
+            self.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Browse source reference changed allocation domain",
+            ));
         }
-
-        if !self
-            .result_mask
-            .contains(BrowseDescriptionResultMask::RESULT_MASK_DISPLAY_NAME)
-        {
-            reference.display_name = LocalizedText::null();
-        }
-
-        if !self
-            .result_mask
-            .contains(BrowseDescriptionResultMask::RESULT_MASK_NODE_CLASS)
-        {
-            reference.node_class = NodeClass::Unspecified;
-        }
-
-        if !self
-            .result_mask
-            .contains(BrowseDescriptionResultMask::RESULT_MASK_REFERENCE_TYPE)
-        {
-            reference.reference_type_id = NodeId::null();
-        }
-
-        if !self
-            .result_mask
-            .contains(BrowseDescriptionResultMask::RESULT_MASK_TYPE_DEFINITION)
-        {
-            reference.type_definition = ExpandedNodeId::null();
-        }
-
+        let mask = self.result_mask();
+        let value = reference.map(|mut value| {
+            if !mask.contains(BrowseDescriptionResultMask::RESULT_MASK_BROWSE_NAME) {
+                value.browse_name = QualifiedName::null();
+            }
+            if !mask.contains(BrowseDescriptionResultMask::RESULT_MASK_DISPLAY_NAME) {
+                value.display_name = LocalizedText::null();
+            }
+            if !mask.contains(BrowseDescriptionResultMask::RESULT_MASK_NODE_CLASS) {
+                value.node_class = NodeClass::Unspecified;
+            }
+            if !mask.contains(BrowseDescriptionResultMask::RESULT_MASK_REFERENCE_TYPE) {
+                value.reference_type_id = NodeId::null();
+            }
+            if !mask.contains(BrowseDescriptionResultMask::RESULT_MASK_TYPE_DEFINITION) {
+                value.type_definition = ExpandedNodeId::null();
+            }
+            value
+        });
         if self.remaining() > 0 {
-            self.references.push(reference);
-            AddReferenceResult::Added
+            self.add_unchecked(value)?;
+            Ok(None)
         } else {
-            AddReferenceResult::Full(reference)
+            Ok(Some(value))
         }
     }
 
-    /// Whether to include subtypes of the `reference_type_id`.
+    /// Whether subtypes of the requested reference type are included.
     pub fn include_subtypes(&self) -> bool {
-        self.include_subtypes
+        self.description.include_subtypes
     }
-
-    /// Node ID to browse.
+    /// Observe the real immutable input owner without copying its variable fields.
+    pub fn description(&self) -> &SharedDecoded<BrowseDescription> {
+        &self.description
+    }
+    /// Requested node identity retained by its original immutable description.
     pub fn node_id(&self) -> &NodeId {
-        &self.node_id
+        &self.description.node_id
     }
-
-    /// Direction to browse.
+    /// Requested reference direction.
     pub fn browse_direction(&self) -> BrowseDirection {
-        self.browse_direction
+        self.description.browse_direction
     }
-
-    /// Mask for node classes to return. If this is empty, all node classes should be returned.
-    pub fn node_class_mask(&self) -> &NodeClassMask {
-        &self.node_class_mask
+    /// Requested class mask.
+    pub fn node_class_mask(&self) -> NodeClassMask {
+        NodeClassMask::from_bits_truncate(self.description.node_class_mask)
     }
-
-    /// Mask for attributes to return.
+    /// Requested reference-description result fields.
     pub fn result_mask(&self) -> BrowseDescriptionResultMask {
-        self.result_mask
+        BrowseDescriptionResultMask::from_bits_truncate(self.description.result_mask)
     }
-
-    /// Reference type ID of references to return. Subject to `include_subtypes`.
+    /// Requested reference type, borrowed from its actual immutable owner.
     pub fn reference_type_id(&self) -> &NodeId {
-        &self.reference_type_id
+        &self.description.reference_type_id
     }
 
-    pub(crate) fn into_result(
+    /// Prepare every retained field and output allocation before acquiring the Session registry lock.
+    pub(crate) fn prepare_result(
         self,
         node_manager_index: usize,
         node_manager_count: usize,
-        session: &mut Session,
-    ) -> (BrowseResult, usize) {
-        // There may be a continuation point defined for the current node manager,
-        // in that case return that. There is also a corner case here where
-        // remaining == 0 and there is no continuation point.
-        // In this case we need to pass an empty continuation point
-        // to the next node manager.
-        let inner = self
-            .next_continuation_point
-            .map(|c| (c, node_manager_index))
-            .or_else(|| {
-                if node_manager_index < node_manager_count - 1 {
-                    Some((
-                        ContinuationPoint::new(Box::new(EmptyContinuationPoint)),
-                        node_manager_index + 1,
-                    ))
-                } else {
-                    None
-                }
-            });
-
-        let continuation_point = inner.map(|(p, node_manager_index)| BrowseContinuationPoint {
-            node_manager_index,
-            continuation_point: p,
-            id: random::byte_string(6),
-            node_id: self.node_id,
-            browse_direction: self.browse_direction,
-            reference_type_id: self.reference_type_id,
-            include_subtypes: self.include_subtypes,
-            node_class_mask: self.node_class_mask,
-            result_mask: self.result_mask,
-            max_references_per_node: self.max_references_per_node,
-            external_references: self.external_references,
-        });
-
-        let mut result = BrowseResult {
-            status_code: self.status_code,
-            continuation_point: continuation_point
-                .as_ref()
-                .map(|c| c.id.clone())
-                .unwrap_or_default(),
-            references: Some(self.references),
-        };
-
-        // If we're out of continuation points, the correct response is to not store it, and
-        // set the status code to BadNoContinuationPoints.
-        if let Some(c) = continuation_point {
-            if session.add_browse_continuation_point(c).is_err() {
-                result.status_code = StatusCode::BadNoContinuationPoints;
-                result.continuation_point = ByteString::null();
-            }
+    ) -> EncodingResult<PreparedBrowseResult> {
+        let budget = self.allocation_budget().clone();
+        let scope = DecodeScope::new(&budget);
+        let mut references =
+            scope.vector::<ReferenceDescription>(self.references.as_slice().len())?;
+        for value in self.references {
+            references.push(scope.adopt(value)?);
         }
-
-        (result, self.input_index)
+        let next = match self.next_continuation_point {
+            Some(point) => Some((BrowseContinuationState::Provider(point), node_manager_index)),
+            None if self
+                .external_continuation
+                .as_ref()
+                .is_some_and(|queue| !queue.is_empty()) =>
+            {
+                self.external_continuation
+                    .map(|queue| (BrowseContinuationState::External(queue), usize::MAX))
+            }
+            None if node_manager_index + 1 < node_manager_count => {
+                let marker = DecodeScope::new(&budget).finish(EmptyContinuationPoint);
+                Some((
+                    BrowseContinuationState::Provider(ContinuationPoint::try_from(marker)?),
+                    node_manager_index + 1,
+                ))
+            }
+            None => None,
+        };
+        let mut id = ByteString::null();
+        let point = match next {
+            Some((point, index)) => {
+                let mut bytes = scope.vector::<u8>(6)?;
+                bytes.resize(6, 0);
+                random::bytes(&mut bytes);
+                id = ByteString::from(bytes);
+                Some(BrowseContinuationPoint {
+                    node_manager_index: index,
+                    state: point,
+                    description: self.description,
+                    max_references_per_node: self.max_references_per_node,
+                    external_references: self.external_references,
+                })
+            }
+            None => None,
+        };
+        Ok(PreparedBrowseResult {
+            result: scope.finish(BrowseResult {
+                status_code: self.status_code,
+                continuation_point: id,
+                references: Some(references),
+            }),
+            point,
+            input_index: self.input_index,
+            retired_input: self.input_continuation_point,
+        })
     }
 
-    /// Returns whether this node is completed in this invocation of the Browse or
-    /// BrowseNext service. If this returns true, no new nodes should be added.
+    /// Whether this manager completed the requested page.
     pub fn is_completed(&self) -> bool {
-        self.remaining() == 0 || self.next_continuation_point.is_some()
+        self.remaining() == 0
+            || self.next_continuation_point.is_some()
+            || self.external_continuation.is_some()
     }
 
-    /// Add an external reference to the result. This will be resolved by
-    /// calling into a different node manager.
-    pub fn push_external_reference(&mut self, reference: ExternalReference) {
-        self.external_references.push(reference);
+    pub(crate) fn drain_external_continuation(&mut self) -> EncodingResult<()> {
+        let Some(mut queue) = self.external_continuation.take() else {
+            return Ok(());
+        };
+        while self.remaining() > 0 {
+            let Some(value) = queue.pop_front() else {
+                break;
+            };
+            self.add_unchecked(value)?;
+        }
+        if !queue.is_empty() {
+            self.external_continuation = Some(queue);
+        }
+        Ok(())
     }
 
-    /// Get an iterator over the external references.
+    /// Admit the real slot before calling a provider factory, then retain only original-domain output.
+    pub fn push_external_reference(
+        &mut self,
+        build: impl FnOnce(DecodeScope) -> EncodingResult<Decoded<ExternalReference>>,
+    ) -> EncodingResult<()> {
+        let budget = self.allocation_budget().clone();
+        self.external_references.push_with(|| {
+            let value = build(DecodeScope::new(&budget))?;
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                value.allocation_budget(),
+                &budget,
+            ) {
+                return Err(StatusCode::BadInvalidArgument.into());
+            }
+            Ok(value)
+        })
+    }
+
+    /// Referenced target identities without detaching external-reference owners.
     pub fn get_external_refs(&self) -> impl Iterator<Item = &NodeId> {
         self.external_references
+            .as_slice()
             .iter()
-            .map(|n| &n.target_id.node_id)
+            .map(|value| &value.target_id.node_id)
     }
 
-    /// Return `true` if there are any external references to evaluate.
+    /// Whether any external references remain unresolved.
     pub fn any_external_refs(&self) -> bool {
-        !self.external_references.is_empty()
+        !self.external_references.as_slice().is_empty()
     }
 
-    pub(crate) fn resolve_external_references(
+    pub(crate) fn resolve_external_references<'a>(
         &mut self,
         type_tree: &dyn TypeTree,
-        resolved_nodes: &HashMap<&NodeId, &NodeMetadata>,
-    ) {
-        let mut cont_point = ExternalReferencesContPoint {
-            items: VecDeque::new(),
-        };
-
-        let refs = std::mem::take(&mut self.external_references);
-        for rf in refs {
-            if let Some(meta) = resolved_nodes.get(&rf.target_id.node_id) {
-                let rf = rf.into_reference((*meta).clone());
-                if !self.matches_filter(type_tree, &rf) {
-                    continue;
-                }
-                if self.remaining() > 0 {
-                    self.add_unchecked(rf);
-                } else {
-                    cont_point.items.push_back(rf);
+        resolve: impl Fn(&NodeId) -> Option<&'a NodeMetadata>,
+    ) -> EncodingResult<()> {
+        let budget = self.allocation_budget().clone();
+        let mut queue = ReferenceQueue::new(&budget)?;
+        let empty = StagedVec::new(&DecodeScope::new(&budget), usize::MAX)?;
+        for reference in std::mem::replace(&mut self.external_references, empty) {
+            if let Some(meta) = resolve(&reference.target_id.node_id) {
+                let scope = DecodeScope::new(&budget);
+                let candidate = ReferenceDescription {
+                    reference_type_id: reference.reference_type_id.try_clone(&scope)?,
+                    is_forward: matches!(reference.direction, ReferenceDirection::Forward),
+                    node_id: reference.target_id.try_clone(&scope)?,
+                    browse_name: meta.browse_name.try_clone(&scope)?,
+                    display_name: meta.display_name.try_clone(&scope)?,
+                    node_class: meta.node_class,
+                    type_definition: meta.type_definition.try_clone(&scope)?,
+                };
+                let candidate = scope.finish(candidate);
+                if let Some(value) = self.add(type_tree, candidate)? {
+                    queue.push(value)?;
                 }
             }
         }
-
-        if !cont_point.items.is_empty() {
-            self.set_next_continuation_point(Box::new(cont_point));
+        if !queue.is_empty() {
+            self.external_continuation = Some(queue);
         }
+        Ok(())
     }
 }
 
-pub(crate) struct ExternalReferencesContPoint {
-    pub items: VecDeque<ReferenceDescription>,
-}
-
-// The node manager model works somewhat poorly with translate browse paths.
-// In theory a node manager should only need to know about references relating to its own nodes,
-// but if a browse path crosses a boundary between node managers it isn't obvious
-// how to handle that.
-// If it becomes necessary there may be ways to handle this, but it may be we just leave it up
-// to the user.
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BrowsePathResultElement {
-    pub(crate) node: NodeId,
+    pub(crate) node: Decoded<NodeId>,
     pub(crate) depth: usize,
-    pub(crate) unmatched_browse_name: Option<QualifiedName>,
+    pub(crate) unmatched_browse_name: Option<Decoded<QualifiedName>>,
 }
 
-/// Container for a node being discovered in a browse path operation.
-#[derive(Debug, Clone)]
+/// Active paths borrow the original request and own every newly constructed runtime field.
+#[derive(Debug)]
 pub struct BrowsePathItem<'a> {
-    pub(crate) node: NodeId,
+    pub(crate) node: Decoded<NodeId>,
     input_index: usize,
     depth: usize,
     node_manager_index: usize,
     iteration_number: usize,
     path: &'a [RelativePathElement],
-    results: Vec<BrowsePathResultElement>,
+    results: StagedVec<BrowsePathResultElement>,
     status: StatusCode,
-    unmatched_browse_name: Option<QualifiedName>,
+    unmatched_browse_name: Option<Decoded<QualifiedName>>,
+    work_limit: usize,
 }
 
 impl<'a> BrowsePathItem<'a> {
     pub(crate) fn new(
-        elem: BrowsePathResultElement,
+        element: BrowsePathResultElement,
         input_index: usize,
-        root: &BrowsePathItem<'a>,
+        path: &'a BrowsePath,
         node_manager_index: usize,
         iteration_number: usize,
-    ) -> Self {
-        Self {
-            node: elem.node,
+        work_limit: usize,
+    ) -> EncodingResult<Self> {
+        let elements = path.relative_path.elements.as_deref().unwrap_or_default();
+        if element.depth > elements.len() {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "Browse producer exceeded input depth",
+            ));
+        }
+        let results = StagedVec::new(
+            &DecodeScope::new(element.node.allocation_budget()),
+            work_limit,
+        )?;
+        Ok(Self {
+            node: element.node,
             input_index,
-            depth: elem.depth,
+            depth: element.depth,
             node_manager_index,
-            path: if elem.depth <= root.path.len() {
-                &root.path[elem.depth..]
-            } else {
-                &[]
-            },
-            results: Vec::new(),
+            path: &elements[element.depth..],
+            results,
             status: StatusCode::Good,
             iteration_number,
-            unmatched_browse_name: elem.unmatched_browse_name,
-        }
+            unmatched_browse_name: element.unmatched_browse_name,
+            work_limit,
+        })
     }
-
-    pub(crate) fn new_root(path: &'a BrowsePath, input_index: usize) -> Self {
-        let mut status = StatusCode::Good;
-        let elements = path.relative_path.elements.as_ref();
-        match elements {
-            None => status = StatusCode::BadNothingToDo,
-            Some(e) if e.is_empty() => status = StatusCode::BadNothingToDo,
-            Some(e) if e.iter().any(|el| el.target_name.is_null()) => {
-                status = StatusCode::BadBrowseNameInvalid
-            }
-            _ => (),
-        }
-
-        Self {
-            node: path.starting_node.clone(),
+    pub(crate) fn new_root(
+        path: &'a BrowsePath,
+        input_index: usize,
+        budget: &ByteBudget,
+        work_limit: usize,
+    ) -> EncodingResult<Self> {
+        let elements = path.relative_path.elements.as_deref().unwrap_or_default();
+        let status = if elements.is_empty() {
+            StatusCode::BadNothingToDo
+        } else if elements.iter().any(|element| element.target_name.is_null()) {
+            StatusCode::BadBrowseNameInvalid
+        } else {
+            StatusCode::Good
+        };
+        let node = Decoded::cloned(&path.starting_node, DecodeScope::new(budget))?;
+        Ok(Self {
+            node,
             input_index,
             depth: 0,
             node_manager_index: usize::MAX,
-            path: path.relative_path.elements.as_deref().unwrap_or(&[]),
-            results: Vec::new(),
+            path: elements,
+            results: StagedVec::new(&DecodeScope::new(budget), work_limit)?,
             status,
             iteration_number: 0,
             unmatched_browse_name: None,
-        }
+            work_limit,
+        })
     }
-
-    /// Full browse path for this item.
+    /// Remaining relative path borrowed from the original request.
     pub fn path(&self) -> &'a [RelativePathElement] {
         self.path
     }
-
-    /// Root node ID to evaluate the path from.
+    /// Current node retained by the original allocation domain.
     pub fn node_id(&self) -> &NodeId {
-        &self.node
+        self.node.as_ref()
     }
-
-    /// Add a path result element.
+    /// Admit result slots and actual new node/name backing before invoking copy factories.
     pub fn add_element(
         &mut self,
-        node: NodeId,
+        node: &NodeId,
         relative_depth: usize,
-        unmatched_browse_name: Option<QualifiedName>,
-    ) {
-        self.results.push(BrowsePathResultElement {
-            node,
-            depth: self.depth + relative_depth,
-            unmatched_browse_name,
+        name: Option<&QualifiedName>,
+    ) -> EncodingResult<()> {
+        if relative_depth > self.path.len() {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "Browse result exceeds remaining path",
+            ));
+        }
+        let depth = self.depth.checked_add(relative_depth).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "Browse depth overflow",
+            )
+        })?;
+        let budget = self.node.allocation_budget().clone();
+        self.results.push_with(|| {
+            Ok(BrowsePathResultElement {
+                node: Decoded::cloned(node, DecodeScope::new(&budget))?,
+                depth,
+                unmatched_browse_name: name
+                    .map(|name| Decoded::cloned(name, DecodeScope::new(&budget)))
+                    .transpose()?,
+            })
         })
     }
-
-    /// Set the status code for this operation.
+    /// Set the result status for this path branch.
     pub fn set_status(&mut self, status: StatusCode) {
         self.status = status;
     }
-
-    pub(crate) fn results_mut(&mut self) -> &mut Vec<BrowsePathResultElement> {
-        &mut self.results
+    pub(crate) fn take_results(&mut self) -> EncodingResult<StagedVec<BrowsePathResultElement>> {
+        let empty = StagedVec::new(
+            &DecodeScope::new(self.node.allocation_budget()),
+            self.work_limit,
+        )?;
+        Ok(std::mem::replace(&mut self.results, empty))
     }
-
     pub(crate) fn input_index(&self) -> usize {
         self.input_index
     }
-
     pub(crate) fn node_manager_index(&self) -> usize {
         self.node_manager_index
     }
-
-    /// Get the current result status code.
+    /// Result status for this path branch.
     pub fn status(&self) -> StatusCode {
         self.status
     }
-
-    /// Get the current interation number.
+    /// Number of cross-manager iterations completed by this branch.
     pub fn iteration_number(&self) -> usize {
         self.iteration_number
     }
-
-    /// Get the last unmatched browse name, if present.
+    /// Name still requiring validation by the manager owning the current node.
     pub fn unmatched_browse_name(&self) -> Option<&QualifiedName> {
-        self.unmatched_browse_name.as_ref()
+        self.unmatched_browse_name.as_deref()
     }
-
-    /// Set the browse name as matched by the node manager given by `node_manager_index`.
-    pub fn set_browse_name_matched(&mut self, node_manager_index: usize) {
+    /// Mark the current node name as matched by its owning manager.
+    pub fn set_browse_name_matched(&mut self, index: usize) {
         self.unmatched_browse_name = None;
-        self.node_manager_index = node_manager_index;
+        self.node_manager_index = index;
     }
 }
 
@@ -761,127 +782,220 @@ pub async fn impl_translate_browse_paths_using_browse(
     context: &RequestContext,
     nodes: &mut [&mut BrowsePathItem<'_>],
 ) -> Result<(), StatusCode> {
-    // For unmatched browse names we first need to check if the node exists.
-    let mut to_get_metadata: Vec<_> = nodes
-        .iter_mut()
-        .filter(|n| n.unmatched_browse_name().is_some())
-        .map(|r| {
-            let id = r.node_id().clone();
-            (
-                r,
-                ExternalReferenceRequest::new(
-                    &id,
-                    BrowseDescriptionResultMask::RESULT_MASK_BROWSE_NAME,
-                ),
-            )
-        })
-        .collect();
-    let mut items_ref: Vec<_> = to_get_metadata.iter_mut().map(|r| &mut r.1).collect();
-    mgr.resolve_external_references(context, &mut items_ref)
-        .await;
-    for (node, ext) in to_get_metadata {
-        let Some(i) = ext.item else {
-            continue;
-        };
-        if &i.browse_name == node.unmatched_browse_name().unwrap() {
-            node.set_browse_name_matched(context.current_node_manager_index);
+    if context
+        .operation_deadline
+        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    {
+        return Err(StatusCode::BadTimeout);
+    }
+    let budget = context.namespaces.allocation_budget().clone();
+    let count = nodes
+        .iter()
+        .filter(|node| node.unmatched_browse_name().is_some())
+        .count();
+    let mut metadata_requests = StagedVec::new(&DecodeScope::new(&budget), count)?;
+    metadata_requests.reserve(count)?;
+    for (index, node) in nodes.iter().enumerate() {
+        if node.unmatched_browse_name().is_some() {
+            metadata_requests.push_with(|| {
+                Ok((
+                    index,
+                    ExternalReferenceRequest::new(
+                        Decoded::cloned(node.node_id(), DecodeScope::new(&budget))?,
+                        BrowseDescriptionResultMask::RESULT_MASK_BROWSE_NAME,
+                    ),
+                ))
+            })?;
+        }
+    }
+    if count != 0 {
+        let mut inputs = metadata_requests
+            .as_mut()
+            .iter_mut()
+            .map(|entry| &mut entry.1);
+        mgr.resolve_external_references(context, &mut inputs)?
+            .await?;
+    }
+    for (index, request) in metadata_requests {
+        if let Some(metadata) = request.into_inner() {
+            let node = &mut nodes[index];
+            if node
+                .unmatched_browse_name()
+                .is_some_and(|name| metadata.browse_name == *name)
+            {
+                node.set_browse_name_matched(context.current_node_manager_index);
+            }
         }
     }
 
-    // Start with a map from the node ID to browse, to the index in the original nodes array.
-    let mut current_targets = HashMap::new();
-    for (idx, item) in nodes.iter_mut().enumerate() {
-        // If the node is still unmatched, don't use it.
+    let hashes = std::collections::hash_map::RandomState::new();
+    let mut current_targets =
+        opcua_nodes::allocation::table::AdmittedTable::<(u64, Decoded<NodeId>, usize)>::new(
+            &budget,
+        );
+    let mut next_targets =
+        opcua_nodes::allocation::table::AdmittedTable::<(u64, Decoded<NodeId>, usize)>::new(
+            &budget,
+        );
+    let mut work_limit = 0usize;
+    for (index, item) in nodes.iter().enumerate() {
+        work_limit = work_limit
+            .checked_add(item.work_limit)
+            .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
         if item.unmatched_browse_name.is_some() {
             continue;
         }
-        current_targets.insert(item.node_id().clone(), idx);
-    }
-    let mut next_targets = HashMap::new();
-    let mut depth = 0;
-    loop {
-        // If we are out of targets, we've reached the end.
-        if current_targets.is_empty() {
-            break;
-        }
-
-        // For each target, make a browse node.
-        let mut targets = Vec::with_capacity(current_targets.len());
-        let mut target_idx_map = HashMap::new();
-        for (id, target) in current_targets.iter() {
-            let node = &mut nodes[*target];
-            let elem = &node.path()[depth];
-            target_idx_map.insert(targets.len(), *target);
-            targets.push(BrowseNode::new(
-                BrowseDescription {
-                    node_id: id.clone(),
-                    browse_direction: if elem.is_inverse {
-                        BrowseDirection::Inverse
-                    } else {
-                        BrowseDirection::Forward
-                    },
-                    reference_type_id: elem.reference_type_id.clone(),
-                    include_subtypes: elem.include_subtypes,
-                    node_class_mask: NodeClassMask::all().bits(),
-                    result_mask: BrowseResultMask::BrowseName as u32,
+        let hash = hashes.hash_one((item.node_id(), index));
+        current_targets
+            .insert_with(
+                hash,
+                |row| row.0,
+                || {
+                    Ok((
+                        hash,
+                        Decoded::cloned(item.node_id(), DecodeScope::new(&budget))?,
+                        index,
+                    ))
                 },
-                context
-                    .info
-                    .config
-                    .limits
-                    .operational
-                    .max_references_per_browse_node,
-                *target,
-            ));
+            )
+            .map_err(StatusCode::from)?;
+    }
+    let mut work = 0usize;
+    let mut depth = 0usize;
+    while !current_targets.is_empty() {
+        if context
+            .operation_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(StatusCode::BadTimeout);
         }
-        mgr.browse(context, &mut targets).await?;
-
-        // Call browse until the results are exhausted.
-        let mut next = targets;
-        loop {
-            let mut next_t = Vec::with_capacity(next.len());
-            for (idx, mut target) in next.into_iter().enumerate() {
-                // For each node we just browsed, drain the references and external references
-                // and produce path target elements from them.
-                let orig_idx = target_idx_map[&idx];
-                let path_target = &mut nodes[orig_idx];
-                let path_elem = &path_target.path[depth];
-                for it in target.references.drain(..) {
-                    // If we found a reference, add it as a target.
-                    if it.browse_name == path_elem.target_name {
-                        // If the path is empty, we shouldn't browse any further.
+        let scope = DecodeScope::new(&budget);
+        let mut targets =
+            StagedVec::new(&scope, current_targets.len()).map_err(StatusCode::from)?;
+        targets.reserve(current_targets.len())?;
+        for row in current_targets.iter() {
+            let node = &nodes[row.2];
+            let Some(element) = node.path().get(depth) else {
+                continue;
+            };
+            targets
+                .push_with(|| {
+                    let scope = DecodeScope::new(&budget);
+                    let description = BrowseDescription {
+                        node_id: row.1.as_ref().try_clone(&scope)?,
+                        browse_direction: if element.is_inverse {
+                            BrowseDirection::Inverse
+                        } else {
+                            BrowseDirection::Forward
+                        },
+                        reference_type_id: element.reference_type_id.try_clone(&scope)?,
+                        include_subtypes: element.include_subtypes,
+                        node_class_mask: NodeClassMask::all().bits(),
+                        result_mask: BrowseResultMask::BrowseName as u32,
+                    };
+                    BrowseNode::new(
+                        scope.finish(description),
+                        context
+                            .info
+                            .config
+                            .limits
+                            .operational
+                            .max_references_per_browse_node,
+                        row.2,
+                    )
+                })
+                .map_err(StatusCode::from)?;
+        }
+        mgr.browse(context, targets.as_mut()).await?;
+        while !targets.as_slice().is_empty() {
+            if context
+                .operation_deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                return Err(StatusCode::BadTimeout);
+            }
+            let target_count = targets.as_slice().len();
+            let mut next = StagedVec::new(&DecodeScope::new(&budget), target_count)
+                .map_err(StatusCode::from)?;
+            next.reserve(target_count)?;
+            for mut target in targets {
+                work = work
+                    .checked_add(1)
+                    .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+                if work > work_limit {
+                    return Err(StatusCode::BadEncodingLimitsExceeded);
+                }
+                let original_index = target.input_index;
+                let path_target = &mut nodes[original_index];
+                let element = path_target
+                    .path()
+                    .get(depth)
+                    .ok_or(StatusCode::BadInternalError)?;
+                let empty =
+                    StagedVec::new(&DecodeScope::new(&budget), target.max_references_per_node)
+                        .map_err(StatusCode::from)?;
+                for reference in std::mem::replace(&mut target.references, empty) {
+                    work = work
+                        .checked_add(1)
+                        .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+                    if work > work_limit {
+                        return Err(StatusCode::BadEncodingLimitsExceeded);
+                    }
+                    if reference.browse_name == element.target_name {
                         if path_target.path.len() > depth + 1 {
-                            next_targets.insert(it.node_id.node_id.clone(), orig_idx);
+                            let id = &reference.node_id.node_id;
+                            let hash = hashes.hash_one((id, original_index));
+                            if next_targets
+                                .find(hash, |row| row.2 == original_index && row.1.as_ref() == id)
+                                .is_none()
+                            {
+                                next_targets
+                                    .insert_with(
+                                        hash,
+                                        |row| row.0,
+                                        || {
+                                            Ok((
+                                                hash,
+                                                Decoded::cloned(id, DecodeScope::new(&budget))?,
+                                                original_index,
+                                            ))
+                                        },
+                                    )
+                                    .map_err(StatusCode::from)?;
+                            }
                         }
-                        path_target.add_element(it.node_id.node_id, depth + 1, None);
+                        path_target
+                            .add_element(&reference.node_id.node_id, depth + 1, None)
+                            .map_err(StatusCode::from)?;
                     }
                 }
-                // External references are added as unmatched nodes.
-                for ext in target.external_references.drain(..) {
-                    path_target.add_element(
-                        ext.target_id.node_id,
-                        depth + 1,
-                        Some(path_elem.target_name.clone()),
-                    );
+                let empty = StagedVec::new(&DecodeScope::new(&budget), usize::MAX)
+                    .map_err(StatusCode::from)?;
+                for reference in std::mem::replace(&mut target.external_references, empty) {
+                    path_target
+                        .add_element(
+                            &reference.target_id.node_id,
+                            depth + 1,
+                            Some(&element.target_name),
+                        )
+                        .map_err(StatusCode::from)?;
                 }
-
                 if target.next_continuation_point.is_some() {
-                    target.input_continuation_point = target.next_continuation_point;
-                    target.next_continuation_point = None;
-                    next_t.push(target);
+                    target.input_continuation_point = target.next_continuation_point.take();
+                    next.push_with(|| Ok(target)).map_err(StatusCode::from)?;
                 }
             }
-            if next_t.is_empty() {
+            if next.as_slice().is_empty() {
                 break;
             }
-            mgr.browse(context, &mut next_t).await?;
-            next = next_t;
+            mgr.browse(context, next.as_mut()).await?;
+            targets = next;
         }
-        std::mem::swap(&mut current_targets, &mut next_targets);
-        next_targets.clear();
-
-        depth += 1;
+        current_targets = next_targets;
+        next_targets = opcua_nodes::allocation::table::AdmittedTable::new(&budget);
+        depth = depth
+            .checked_add(1)
+            .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
     }
-
     Ok(())
 }

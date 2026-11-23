@@ -1,7 +1,11 @@
 //! Real supervisor and dual-stack endpoints expose accidental mixed-controller pools.
 use super::*;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+};
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 use ng_gateway_sdk::{
-    ingress::PendingIngressBudget,
     retry::RetryPolicy,
     southward::{
         model::ConnectionPolicy,
@@ -71,10 +75,11 @@ async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
         prepared: crate::test_support::fixture::prepared(channel.as_ref())?,
         channel: Arc::clone(&channel),
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
-        handle: Arc::new(EthernetIpHandle::new(
-            channel,
-            Arc::new(PendingIngressBudget::new(8 * 1024 * 1024)),
-        )),
+        handle: Arc::new(EthernetIpHandle::new(channel, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(8 * 1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        })),
     };
     let (supervisor, _) = SupervisorLoop::new_noop_with_span(
         connector,
@@ -201,6 +206,26 @@ impl ng_gateway_sdk::ingress::SampleIngress for EpochSource {
     {
         Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: ng_gateway_sdk::ingress::IngressGeneration,
@@ -232,7 +257,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         EthernetIpAction, EthernetIpDevice, EthernetIpParameter, EthernetIpPoint, TagAddressKind,
     };
     use ng_gateway_sdk::{
-        collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+        collection::{CollectionContext, CollectionIdentity},
         control::{
             ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlTarget,
         },
@@ -263,11 +288,16 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         prepared: crate::test_support::fixture::prepared(channel.as_ref())?,
         channel: Arc::clone(&channel),
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
-        handle: Arc::new(EthernetIpHandle::new(
-            channel,
-            Arc::new(PendingIngressBudget::new(8 * 1024 * 1024)),
-        )),
+        handle: Arc::new(EthernetIpHandle::new(channel, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(8 * 1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        })),
     };
+    // Retain the existing fixture handle's original admission domain.
+    let receiving = Shared::try_new(&connector.handle.staging, || {
+        DataLease::from(ByteLease::new(connector.handle.staging.clone()))
+    })?;
     let source = Arc::new(EpochSource::default());
     let (supervisor, _) = SupervisorLoop::new(
         connector,
@@ -296,7 +326,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         min_value: None,
         max_value: None,
         transform: Transform::default(),
-        target: crate::types::ScalarTarget::try_from((
+        target: crate::types::TagTarget::try_from((
             serde_json::json!({"tagName":"Counter","addressKind":TagAddressKind::Scalar}),
             DataType::Int32,
         ))?,
@@ -312,10 +342,13 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                 },
                 attempt: epoch,
             },
-            CollectionPoint::from_items(&items)?,
+            CollectionPlan::from_items(&items, {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(8 * 1024 * 1024).expect("test quota total"))
+                    .expect("test budget admission")
+            })?,
             Instant::now() + Duration::from_secs(3),
             CancellationToken::new(),
-            Arc::new(PendingIngressBudget::new(8 * 1024 * 1024)),
         )
     };
     let (started, observed) = tokio::sync::oneshot::channel();
@@ -328,7 +361,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         frames.fetch_add(1, Ordering::AcqRel);
         wire::write_reply(&mut first, &initial_write, &[0xCD, 0, 0, 0]).await?;
         let request = wire::data_request(&mut first).await?;
-        assert_eq!(request[50], 0x0A);
+        assert_eq!(wire::cip(&request)?, b"\x4c\x05\x91\x07Counter\x00\x01\x00");
         frames.fetch_add(1, Ordering::AcqRel);
         started
             .send(())
@@ -341,7 +374,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         let (mut next, _) = listener.accept().await?;
         wire::handshake(&mut next).await?;
         let mut value = 41i32;
-        for service in [0x0A, 0x4D, 0x0A, 0x4D, 0x0A] {
+        for service in [0x4C, 0x4D, 0x4C, 0x4D, 0x4C] {
             let request = wire::data_request(&mut next).await?;
             assert_eq!(request[50], service);
             frames.fetch_add(1, Ordering::AcqRel);
@@ -350,7 +383,8 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                 value = i32::from_le_bytes(request[data_end - 4..data_end].try_into()?);
                 wire::write_reply(&mut next, &request, &[0xCD, 0, 0, 0]).await?;
             } else {
-                let mut reply = vec![0x8A, 0, 0, 0, 1, 0, 4, 0, 0xCC, 0, 0, 0, 0xC4, 0];
+                assert_eq!(wire::cip(&request)?, b"\x4c\x05\x91\x07Counter\x00\x01\x00");
+                let mut reply = vec![0xCC, 0, 0, 0, 0xC4, 0];
                 reply.extend_from_slice(&value.to_le_bytes());
                 wire::reply(&mut next, &request, Some(&reply)).await?;
             }
@@ -379,14 +413,16 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                 Arc::clone(&device),
                 Arc::clone(&point),
                 &initial,
-                control_context::context(
-                    device.as_ref(),
-                    initial_binding,
-                    Duration::from_secs(2),
-                    Some(Arc::new(control_context::JournalProbe::new(Some(
-                        16 * 1024,
-                    )))),
-                ),
+                control_context::Input::new()
+                    .expect("standalone original control input")
+                    .context(
+                        device.as_ref(),
+                        initial_binding,
+                        Duration::from_secs(2),
+                        Some(Arc::new(control_context::JournalProbe::new(Some(
+                            16 * 1024,
+                        )))),
+                    ),
             )
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
@@ -428,6 +464,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                     Instant::now() + Duration::from_secs(2),
                     CancellationToken::new(),
                     Arc::new(control_context::JournalProbe::new(Some(16 * 1024))),
+                    receiving.clone(),
                 );
                 let outcome = if expected == 73 {
                     driver
@@ -443,7 +480,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                         min_value: None,
                         max_value: None,
                         transform: Transform::default(),
-                        target: crate::types::ScalarTarget::try_from((
+                        target: crate::types::TagTarget::try_from((
                             serde_json::json!({"tagName":"Counter","addressKind":TagAddressKind::Scalar}),
                             DataType::Int32,
                         ))?,
@@ -532,10 +569,11 @@ async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_reta
         prepared: crate::test_support::fixture::prepared(channel.as_ref())?,
         channel: Arc::clone(&channel),
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
-        handle: Arc::new(EthernetIpHandle::new(
-            channel,
-            Arc::new(PendingIngressBudget::new(8 * 1024 * 1024)),
-        )),
+        handle: Arc::new(EthernetIpHandle::new(channel, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(8 * 1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        })),
     };
     let (supervisor, _) = SupervisorLoop::new_noop_with_span(
         connector,
@@ -553,11 +591,9 @@ async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_reta
         let mut clients = Vec::new();
         for serial in [0x76543210u32, 0x76543211] {
             let (mut stream, _) = listener.accept().await?;
-            let registration = crate::test_support::wire::packet(&mut stream).await?;
-            assert_eq!(&registration[..2], &[0x65, 0]);
-            crate::test_support::wire::reply(&mut stream, &registration, None).await?;
-            let query = crate::test_support::wire::packet(&mut stream).await?;
-            assert_eq!(&query[50..56], &[1, 2, 0x20, 1, 0x24, 1]);
+            wire::register_and_negotiate(&mut stream).await?;
+            let query = wire::packet(&mut stream).await?;
+            assert_eq!(wire::cip(&query)?, &[1, 2, 0x20, 1, 0x24, 1]);
             let mut identity = vec![0x81, 0, 0, 0, 1, 0, 14, 0, 0x34, 0x12, 32, 2, 0, 0];
             identity.extend_from_slice(&serial.to_le_bytes());
             identity.extend_from_slice(&[3, b'L', b'A', b'B']);

@@ -858,7 +858,9 @@ fn independent_rcb_vector(name: &str) -> Result<Vec<u8>, Box<dyn StdError>> {
         .ok_or("independent RCB vector missing")?;
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect()
 }

@@ -8,6 +8,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Runtime failures never enter the pure protocol kernel.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The original aggregate byte domain rejected a native cancellation owner.
+    #[error(transparent)]
+    Admission(#[from] ng_gateway_runtime::cancellation::CancellationError),
     /// Exact underlying transport failure.
     #[error("S7 transport: {0}")]
     Io(#[from] io::Error),
@@ -17,9 +20,18 @@ pub enum Error {
     /// The native owner proved no transport send was attempted.
     #[error("S7 request not dispatched: {0}")]
     NotDispatched(ng_proto_s7::error::Error),
-    /// Original request deadline or cancellation elapsed.
+    /// The original request deadline elapsed.
     #[error("S7 request deadline elapsed")]
     ErrRequestTimeout,
+    /// The caller cancelled the original request before its deadline.
+    #[error("S7 request cancelled")]
+    ErrRequestCancelled,
+    /// The native owner proved cancellation before attempting transport I/O.
+    #[error("S7 request not dispatched: cancelled")]
+    ErrRequestCancelledBeforeDispatch,
+    /// The exact association or queue closed before committing this request.
+    #[error("S7 request not dispatched: association unavailable")]
+    ErrAssociationUnavailableBeforeDispatch,
     /// Exact association is no longer available.
     #[error("S7 association closed")]
     ErrUseClosedConnection,

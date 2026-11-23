@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part17/7.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AliasNameDataType {
-    pub alias_name: opcua::types::qualified_name::QualifiedName,
-    pub referenced_nodes: Option<Vec<opcua::types::expanded_node_id::ExpandedNodeId>>,
+    pub alias_name: crate::qualified_name::QualifiedName,
+    pub referenced_nodes: Option<Vec<crate::expanded_node_id::ExpandedNodeId>>,
 }
-impl opcua::types::MessageInfo for AliasNameDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::AliasNameDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for AliasNameDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AliasNameDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::AliasNameDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AliasNameDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::AliasNameDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AliasNameDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::AliasNameDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::AliasNameDataType
     }
 }

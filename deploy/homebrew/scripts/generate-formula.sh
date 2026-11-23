@@ -31,15 +31,35 @@ if [[ ! -f "$tmpl" ]]; then
   exit 1
 fi
 
-tmp_out="${out}.tmp"
-sed \
-  -e "s|{{VERSION}}|${VERSION}|g" \
-  -e "s|{{URL_ARM64}}|${URL_ARM64}|g" \
-  -e "s|{{SHA256_ARM64}}|${SHA256_ARM64}|g" \
-  -e "s|{{URL_AMD64}}|${URL_AMD64}|g" \
-  -e "s|{{SHA256_AMD64}}|${SHA256_AMD64}|g" \
-  "$tmpl" > "$tmp_out"
+export VERSION URL_ARM64 SHA256_ARM64 URL_AMD64 SHA256_AMD64
+ruby - "$tmpl" "$out" <<'RUBY'
+# encoding: UTF-8
+require "tempfile"
 
-mv "$tmp_out" "$out"
+template_path, output = ARGV
+%w[SHA256_ARM64 SHA256_AMD64].each do |key|
+  unless /\A[0-9a-f]{64}\z/i.match?(ENV.fetch(key))
+    abort "错误: #{key} 需要 64 位十六进制 SHA256"
+  end
+end
+
+source = File.read(template_path, encoding: "UTF-8")
+fields = %w[VERSION URL_ARM64 SHA256_ARM64 URL_AMD64 SHA256_AMD64].to_h do |key|
+  [%("{{#{key}}}"), ENV.fetch(key).dump]
+end
+pattern = Regexp.union(fields.keys)
+unless source.scan(pattern).sort == fields.keys.sort
+  abort "错误: Formula 模板缺少或重复了发布字段"
+end
+rendered = source.gsub(pattern, fields)
+
+Tempfile.create([".ng-gateway-formula-", ".rb"], File.dirname(output)) do |file|
+  file.binmode
+  file.write(rendered)
+  file.flush
+  file.chmod(0o666 & ~File.umask)
+  File.rename(file.path, output)
+end
+RUBY
 echo "[ok] generated: ${out}"
 

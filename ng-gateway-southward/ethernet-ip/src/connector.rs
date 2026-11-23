@@ -24,7 +24,7 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase},
     },
 };
-use rust_ethernet_ip::{request::RequestOptions, EipClient, RoutePath};
+use rust_ethernet_ip::EipClient;
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -64,34 +64,30 @@ impl EthernetIpConnector {
             io.inner_ref()
                 .set_nodelay(true)
                 .map_err(|error| DriverError::SessionError(error.to_string()))?;
-            let route = cfg
-                .backplane_slot
-                .map(|slot| RoutePath::new().add_slot(slot));
-            let options = RequestOptions::new(
-                deadline,
-                ctx.cancel.clone(),
-                ctx.cancel.clone(),
-                cfg.message_mode.into(),
-                cfg.max_response_bytes,
-                cfg.scalar_profile()?,
-                cfg.into(),
-            )
-            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-            EipClient::connect_with_stream(
+            let mut client = EipClient::connect_with_stream_policy(
                 io,
-                route,
-                rust_ethernet_ip::controller::ControllerContract::try_from(cfg)?,
-                options,
+                cfg.native_policy()?,
+                crate::operation::Input {
+                    deadline,
+                    response_bytes: cfg.max_response_bytes,
+                    request: ctx.cancel.clone().into(),
+                    session: ctx.cancel.clone(),
+                }
+                .try_into()?,
             )
             .await
-            .map_err(|error| match error {
-                rust_ethernet_ip::error::EtherNetIpError::ControllerContract { .. }
-                | rust_ethernet_ip::error::EtherNetIpError::ControllerIdentityMismatch { .. }
-                | rust_ethernet_ip::error::EtherNetIpError::ServiceRejected {
-                    service: 0x81, ..
-                } => DriverError::ConfigurationError(error.to_string()),
-                _ => DriverError::SessionError(error.to_string()),
-            })
+            .map_err(|error| DriverError::SessionError(error.to_string()))?;
+            client
+                .admit_controller(rust_ethernet_ip::client::controller::ControllerPolicy {
+                    model: cfg.controller_profile.into(),
+                    identity: cfg.controller_identity.into(),
+                })
+                .await
+                .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+            client
+                .finish_operation()
+                .map_err(|error| DriverError::SessionError(error.to_string()))?;
+            Ok(client)
         };
         tokio::select! {
             biased;
@@ -205,7 +201,7 @@ impl Connector for EthernetIpConnector {
         CatalogCapacity::check(&prepared, channel.as_ref())?;
         let handle = Arc::new(EthernetIpHandle::new(
             Arc::clone(&channel),
-            Arc::clone(&ctx.pending_ingress),
+            ctx.pending_ingress.clone(),
         ));
         Ok(Self {
             channel,

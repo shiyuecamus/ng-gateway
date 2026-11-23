@@ -1,6 +1,6 @@
 use super::pk_auto;
 use crate::{
-    domain::prelude::NewDriver,
+    domain::driver::NewDriver,
     enums::common::{OsType, SourceType},
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,

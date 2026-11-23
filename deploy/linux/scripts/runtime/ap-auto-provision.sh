@@ -79,7 +79,8 @@ wait_for_wifi_connection() {
 
 # ─── Gate: only run in exclusive mode ───
 
-if [ "${AP_EXCLUSIVE:-}" != "true" ]; then
+resolve_ap_mode
+if [ "${AP_MODE}" != "exclusive" ]; then
   log "Not in exclusive mode — skipping (concurrent mode uses ap-setup.service)"
   exit 0
 fi
@@ -98,26 +99,12 @@ if [ -z "$wifi_iface" ]; then
 fi
 log "Using station interface: ${wifi_iface}"
 
-if [[ "${AP_IFACE:-}" != "${wifi_iface}" ]]; then
-  log "Aligning AP interface with runtime station interface in exclusive mode: ${AP_IFACE:-unset} -> ${wifi_iface}"
-  AP_IFACE="${wifi_iface}"
-fi
+[[ "${AP_IFACE}" == "${wifi_iface}" ]] || die "AP environment does not match the runtime station interface"
 
-# ─── Safety: ensure interface is in managed mode ───
-#
-# If a previous AP start failed and left the interface in __ap mode,
-# NM cannot manage it and WiFi autoconnect will never happen.
-# Restore to managed mode before checking WiFi state.
-
+# Only a previous accepted owner may restore an AP interface before NM autoconnect.
 iface_type=$(wifi_iface_type "$wifi_iface")
-if [ "$iface_type" = "__ap" ] || [ "$iface_type" = "AP" ]; then
-  log "Interface ${wifi_iface} stuck in ${iface_type} mode — restoring to managed"
-  ip link set "$wifi_iface" down 2>/dev/null || true
-  iw dev "$wifi_iface" set type managed 2>/dev/null || true
-  ip link set "$wifi_iface" up 2>/dev/null || true
-  if command -v nmcli >/dev/null 2>&1; then
-    nmcli device set "$wifi_iface" managed yes 2>/dev/null || true
-  fi
+if [[ "${iface_type}" == __ap || "${iface_type}" == AP ]]; then
+  "${SCRIPT_DIR}/ap-teardown.sh" || die "Previous AP ownership requires recovery"
 fi
 
 # ─── Check: WiFi already connected via NM? ───
@@ -131,26 +118,15 @@ fi
 
 log "No active WiFi management channel on ${wifi_iface} — starting AP hotspot"
 
-setup_ap_interface_exclusive "${AP_IFACE}" "${AP_IP}" "${AP_PREFIX}"
-setup_nat_rules "${AP_IFACE}" "${UPLINK_IFACE:-}"
-
-# Start hostapd and dnsmasq. If hostapd fails, the interface is already
-# released from NM in __ap mode — we must restore it or WiFi is unusable.
-if ! systemctl start ng-gateway-hostapd.service 2>/dev/null; then
-  warn "hostapd failed to start — rolling back interface to managed mode"
-  warn "Check: journalctl -u ng-gateway-hostapd -n 20"
-  remove_nat_rules "${AP_IFACE}" "${UPLINK_IFACE:-}"
-  ip link set "${AP_IFACE}" down 2>/dev/null || true
-  iw dev "${AP_IFACE}" set type managed 2>/dev/null || true
-  ip link set "${AP_IFACE}" up 2>/dev/null || true
-  if command -v nmcli >/dev/null 2>&1; then
-    nmcli device set "${AP_IFACE}" managed yes 2>/dev/null || true
-  fi
-  exit 1
+# The setup service owns interface preparation and its recovery receipt in every entry path.
+systemctl start ng-gateway-ap-setup.service || die "AP interface setup failed"
+if ! systemctl start ng-gateway-hostapd.service; then
+  systemctl stop ng-gateway-ap-setup.service || warn "AP interface restoration requires recovery"
+  die "hostapd failed to start"
 fi
-
-systemctl start ng-gateway-dnsmasq.service 2>/dev/null || {
-  warn "dnsmasq failed to start. Check: journalctl -u ng-gateway-dnsmasq -n 20"
-}
-
+if ! systemctl start ng-gateway-dnsmasq.service; then
+  systemctl stop ng-gateway-hostapd.service || warn "hostapd stop failed"
+  systemctl stop ng-gateway-ap-setup.service || warn "AP interface restoration requires recovery"
+  die "dnsmasq failed to start"
+fi
 log "AP hotspot started on ${AP_IFACE} at ${AP_IP}/${AP_PREFIX}"

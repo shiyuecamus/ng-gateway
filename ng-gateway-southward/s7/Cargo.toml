@@ -9,20 +9,20 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ng-gateway-runtime = { workspace = true }
 ng-gateway-sdk = "=0.0.0-boot"
 ng-proto-s7 = { path = "../../ng-gateway-protocols/s7" }
-tokio = { version = "1.47", features = ["full", "tracing"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_repr = { version = "0.1" }
-serde_json = { version = "1.0" }
-async-trait = { version = "0.1" }
-chrono = { version = "0.4" }
-arc-swap = { version = "1.7" }
-backoff = { version = "0.4" }
-futures = { version = "0.3" }
-tokio-util = { version = "0.7", features = ["rt", "io", "codec"] }
-tracing = { version = "0.1" }
-bytes = { version = "1.7" }
-thiserror = { version = "2.0" }
-futures-util = { version = "0.3" }
-tracing-subscriber = { version = "0.3" }
+tokio = { version = "1.53.3", features = ["full", "tracing"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_repr = { version = "0.1.21" }
+serde_json = { version = "1.0.154" }
+async-trait = { version = "0.1.92" }
+chrono = { version = "0.4.45" }
+arc-swap = { version = "1.9.2" }
+futures = { version = "0.3.34" }
+tokio-util = { version = "0.7.20", features = ["rt", "io", "codec"] }
+tracing = { version = "0.1.44" }
+bytes = { version = "=1.12.1" }
+thiserror = { version = "2.0.21" }
+futures-util = { version = "0.3.34" }
+tracing-subscriber = { version = "0.3.23" }

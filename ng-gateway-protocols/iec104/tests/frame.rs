@@ -1,5 +1,45 @@
 use ng_proto_iec104::frame::{Error, Frame, Function, Header, Kind, Sequence, MAX_FRAME_BYTES};
 
+/// Only the six assigned U functions and the single S layout are accepted.
+#[test]
+fn every_first_control_octet_keeps_the_exact_apci_class() -> Result<(), Error> {
+    for raw in 0..=u8::MAX {
+        if raw.is_multiple_of(2) {
+            let wire = [0x68, 10, raw, 0xab, 0xfe, 0xff];
+            let header = Header::try_from(wire)?;
+            assert_eq!(header.octets(), &wire);
+            assert_eq!(
+                header.kind(),
+                Kind::Information {
+                    send: Sequence::try_from((0xab00 + u16::from(raw)) / 2)?,
+                    receive: Sequence::try_from(32767)?,
+                }
+            );
+            continue;
+        }
+        let wire = [0x68, 4, raw, 0, 0, 0];
+        let expected = match raw {
+            1 => Kind::Supervisory {
+                receive: Sequence::try_from(0)?,
+            },
+            7 => Kind::Unnumbered(Function::StartActivation),
+            11 => Kind::Unnumbered(Function::StartConfirmation),
+            19 => Kind::Unnumbered(Function::StopActivation),
+            35 => Kind::Unnumbered(Function::StopConfirmation),
+            67 => Kind::Unnumbered(Function::TestActivation),
+            131 => Kind::Unnumbered(Function::TestConfirmation),
+            _ => {
+                assert_eq!(Header::try_from(wire), Err(Error::Control));
+                continue;
+            }
+        };
+        let header = Header::try_from(wire)?;
+        assert_eq!(header.kind(), expected);
+        assert_eq!(header.octets(), &wire);
+    }
+    Ok(())
+}
+
 /// Outgoing semantic inputs cannot truncate an oversized body or manufacture reserved bits.
 #[test]
 fn outgoing_headers_preserve_exact_sequences_and_body_bounds() -> Result<(), Error> {

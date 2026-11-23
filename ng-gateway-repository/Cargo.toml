@@ -14,10 +14,14 @@ workspace = true
 workspace = true
 [dependencies.ng-gateway-common]
 workspace = true
-[dependencies.ng-gateway-utils]
-workspace = true
 [dependencies.ng-gateway-sdk]
 version = "=0.0.0-boot"
+
+[dependencies.ng-gateway-runtime]
+workspace = true
+
+[dependencies.futures-util]
+workspace = true
 
 # ORM
 [dependencies.sea-orm]

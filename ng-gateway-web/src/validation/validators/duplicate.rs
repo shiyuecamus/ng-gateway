@@ -3,17 +3,16 @@ use async_trait::async_trait;
 use ng_gateway_error::{web::WebError, WebResult};
 use ng_gateway_models::{
     entities::{
-        prelude::{
-            ActionActiveModel, DeviceActiveModel, DriverActiveModel, PluginActiveModel,
-            PointActiveModel, RoleActiveModel, UserActiveModel,
-        },
-        NGEntity,
+        action::ActiveModel as ActionActiveModel, device::ActiveModel as DeviceActiveModel,
+        driver::ActiveModel as DriverActiveModel, plugin::ActiveModel as PluginActiveModel,
+        point::ActiveModel as PointActiveModel, role::ActiveModel as RoleActiveModel,
+        user::ActiveModel as UserActiveModel, NGEntity,
     },
     enums::common::{EntityType, Operation},
 };
 use ng_gateway_repository::{
-    role::RoleRepository, user::UserRepository, ActionRepository, DeviceRepository,
-    DriverRepository, PluginRepository, PointRepository,
+    action::ActionRepository, device::DeviceRepository, driver::DriverRepository,
+    plugin::PluginRepository, point::PointRepository, role::RoleRepository, user::UserRepository,
 };
 use tracing::instrument;
 

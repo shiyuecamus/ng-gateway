@@ -26,14 +26,22 @@ pub struct Model {
     /// Status
     pub status: Status,
     /// Connection policy
-    pub connection_policy: ConnectionPolicy,
+    pub connection_policy: serde_json::Value,
     /// Driver configuration
     pub driver_config: serde_json::Value,
 }
 
-impl From<Model> for ChannelModel {
-    fn from(value: Model) -> Self {
-        Self {
+impl TryFrom<Model> for ChannelModel {
+    type Error = DbErr;
+
+    fn try_from(value: Model) -> Result<Self, Self::Error> {
+        let connection_policy: ConnectionPolicy =
+            serde_json::from_value(value.connection_policy)
+                .map_err(|error| DbErr::Json(error.to_string()))?;
+        connection_policy
+            .validate()
+            .map_err(|error| DbErr::Type(error.to_string()))?;
+        Ok(Self {
             id: value.id,
             driver_id: value.driver_id,
             name: value.name,
@@ -41,9 +49,9 @@ impl From<Model> for ChannelModel {
             period: value.period,
             report_type: value.report_type.into(),
             status: value.status.into(),
-            connection_policy: value.connection_policy,
+            connection_policy,
             driver_config: value.driver_config,
-        }
+        })
     }
 }
 

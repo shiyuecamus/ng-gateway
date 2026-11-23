@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.7.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ContentFilterElementResult {
-    pub status_code: opcua::types::status_code::StatusCode,
-    pub operand_status_codes: Option<Vec<opcua::types::status_code::StatusCode>>,
-    pub operand_diagnostic_infos: Option<Vec<opcua::types::diagnostic_info::DiagnosticInfo>>,
+    pub status_code: crate::status_code::StatusCode,
+    pub operand_status_codes: Option<Vec<crate::status_code::StatusCode>>,
+    pub operand_diagnostic_infos: Option<Vec<crate::diagnostic_info::DiagnosticInfo>>,
 }
-impl opcua::types::MessageInfo for ContentFilterElementResult {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ContentFilterElementResult_Encoding_DefaultBinary
+impl crate::MessageInfo for ContentFilterElementResult {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ContentFilterElementResultEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ContentFilterElementResult_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ContentFilterElementResultEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ContentFilterElementResult_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ContentFilterElementResultEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ContentFilterElementResult
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ContentFilterElementResult
     }
 }

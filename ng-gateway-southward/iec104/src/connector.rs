@@ -13,21 +13,25 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::SouthwardInitContext,
-        transport::{connect_tcp_metered_with_timeout, SouthwardTransportMeter},
+        transport::tcp::{Connector as TcpConnector, Endpoint},
     },
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// IEC104 supervised connector (constructed from init context, no I/O).
 #[derive(Clone)]
 pub struct Iec104Connector {
     handle: Arc<Iec104Handle>,
     channel: Arc<Iec104Channel>,
-    transport_meter: Arc<dyn SouthwardTransportMeter>,
+    tcp: Arc<TcpConnector>,
+    endpoint: Endpoint,
     targets: Arc<[crate::query::Target]>,
 }
 
@@ -56,42 +60,20 @@ impl Iec104Connector {
                 "IEC104 read timeout must be positive and fit the monotonic clock range".into(),
             ));
         }
+        let endpoint = Endpoint::try_from((channel.config.host.as_str(), channel.config.port))
+            .map_err(DriverError::from)?;
+        let tcp = Arc::new(TcpConnector::new(
+            ctx.allocation_budget.clone(),
+            ctx.transport_meter,
+        ));
         let targets = handle.interrogation_targets()?.into();
         Ok(Self {
             handle,
             channel,
-            transport_meter: ctx.transport_meter,
+            tcp,
+            endpoint,
             targets,
         })
-    }
-
-    #[inline]
-    fn socket_addr(&self) -> DriverResult<SocketAddr> {
-        let socket_addr = format!("{}:{}", self.channel.config.host, self.channel.config.port)
-            .parse::<SocketAddr>()
-            .map_err(|e| DriverError::ConfigurationError(format!("Invalid socket address: {e}")))?;
-        Ok(socket_addr)
-    }
-
-    #[inline]
-    fn build_session_config(&self) -> ConnectionConfig {
-        ConnectionConfig {
-            t0_ms: self.channel.config.t0_ms as u64,
-            t1_ms: self.channel.config.t1_ms as u64,
-            t2_ms: self.channel.config.t2_ms as u64,
-            t3_ms: self.channel.config.t3_ms as u64,
-            k_window: self.channel.config.k_window,
-            w_threshold: self.channel.config.w_threshold,
-            send_queue_capacity: self.channel.config.send_queue_capacity,
-            tcp_nodelay: self.channel.config.tcp_nodelay,
-            max_pending_asdu_bytes: self.channel.config.max_pending_asdu_bytes,
-            discard_low_priority_when_window_full: self
-                .channel
-                .config
-                .discard_low_priority_when_window_full,
-            merge_low_priority: self.channel.config.merge_low_priority,
-            low_prio_flush_max_age_ms: self.channel.config.low_prio_flush_max_age_ms,
-        }
     }
 }
 
@@ -101,7 +83,7 @@ impl Connector for Iec104Connector {
     type Handle = Iec104Handle;
     type Session = Iec104Session;
 
-    fn driver_capabilities() -> &'static [ng_gateway_sdk::southward::capability::Definition] {
+    fn driver_capabilities() -> &'static [ng_gateway_sdk::capability::Definition] {
         crate::query::DEFINITIONS
     }
 
@@ -109,12 +91,11 @@ impl Connector for Iec104Connector {
         &self,
         id: &str,
         payload: bytes::Bytes,
-        context: ng_gateway_sdk::southward::capability::Context,
-    ) -> DriverResult<ng_gateway_sdk::southward::capability::Reply> {
+        context: ng_gateway_sdk::capability::Context,
+    ) -> DriverResult<ng_gateway_sdk::capability::Reply> {
         self.handle.query(id, payload, context).await
     }
 
-    #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,
@@ -126,25 +107,26 @@ impl Connector for Iec104Connector {
         &self,
         ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
-        let socket_addr = self.socket_addr()?;
-        let config = self.build_session_config();
-
-        let connect_fut = connect_tcp_metered_with_timeout(
-            socket_addr,
-            Arc::clone(&self.transport_meter),
+        let config = ConnectionConfig::from(&self.channel.config);
+        let timeout = Duration::from_millis(
             config
                 .t0_ms
                 .min(self.channel.connection_policy.connect_timeout_ms),
         );
-
-        let stream = tokio::select! {
-            _ = ctx.cancel.cancelled() => {
-                return Err(DriverError::ServiceUnavailable);
-            }
-            res = connect_fut => res.map_err(|e| DriverError::ExecutionError(e.to_string()))?,
-        };
-
-        let _ = stream.inner_ref().set_nodelay(config.tcp_nodelay);
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            DriverError::ConfigurationError(
+                "IEC104 endpoint deadline overflows monotonic time".into(),
+            )
+        })?;
+        let stream = self
+            .tcp
+            .connect(self.endpoint, deadline, &ctx.cancel)
+            .await
+            .map_err(DriverError::from)?;
+        stream
+            .inner_ref()
+            .set_nodelay(config.tcp_nodelay)
+            .map_err(|error| DriverError::ExecutionError(format!("IEC104 TCP_NODELAY: {error}")))?;
         let (proto_session, event_loop) = Connection::with_stream(config.clone(), stream);
 
         Ok(Iec104Session {
@@ -158,6 +140,10 @@ impl Connector for Iec104Connector {
             targets: Arc::clone(&self.targets),
             generation: None,
         })
+    }
+
+    async fn shutdown(&self) -> DriverResult<()> {
+        self.tcp.shutdown().await.map_err(DriverError::from)
     }
 
     fn classify_error(

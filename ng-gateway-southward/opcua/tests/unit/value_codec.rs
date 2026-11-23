@@ -1,6 +1,6 @@
 //! Exact scalar, source-quality and freshness regressions.
 
-use super::{NativeValue, OpcUaCodec};
+use super::{NativeValue, OpcUaCodec, ScalarProjection};
 use chrono::Utc;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -9,7 +9,7 @@ use ng_gateway_sdk::{
     transform::Transform,
     value::NGValue,
 };
-use opcua::types::{DataValue, DateTime, StatusCode, UAString, Variant};
+use opcua_types::{DataValue, DateTime, StatusCode, UAString, Variant};
 use std::sync::Arc;
 
 /// The UA null-date sentinel means absent time even when an encoding mask includes it.
@@ -102,7 +102,14 @@ fn integer_wire_values_preserve_all_bits_before_logical_projection() -> DriverRe
         ),
     ] {
         assert_eq!(
-            NativeValue::try_from(&wire)?.project(kind, kind, &Transform::default())?,
+            NGValue::try_from(ScalarProjection {
+                value: &NGValue::from(
+                    NativeValue::try_from(&wire)?.prepare(std::iter::once(kind))?
+                ),
+                wire: kind,
+                logical: kind,
+                transform: &Transform::default(),
+            })?,
             expected
         );
     }
@@ -113,19 +120,18 @@ fn integer_wire_values_preserve_all_bits_before_logical_projection() -> DriverRe
 fn int128_uses_string_without_a_floating_conversion() -> DriverResult<()> {
     let input = Variant::String(UAString::from(i128::MAX.to_string()));
     assert_eq!(
-        NativeValue::try_from(&input)?.project(
-            DataType::Int128,
-            DataType::Int128,
-            &Transform::default()
-        )?,
+        NGValue::try_from(ScalarProjection {
+            value: &NGValue::from(
+                NativeValue::try_from(&input)?.prepare(std::iter::once(DataType::Int128))?
+            ),
+            wire: DataType::Int128,
+            logical: DataType::Int128,
+            transform: &Transform::default(),
+        })?,
         NGValue::Int128(i128::MAX)
     );
     assert!(matches!(
-        NativeValue::try_from(&Variant::Double(1.0))?.project(
-            DataType::Int128,
-            DataType::Int128,
-            &Transform::default()
-        ),
+        NativeValue::try_from(&Variant::Double(1.0))?.prepare(std::iter::once(DataType::Int128)),
         Err(DriverError::ValidationError(_))
     ));
     Ok(())
@@ -134,11 +140,9 @@ fn int128_uses_string_without_a_floating_conversion() -> DriverResult<()> {
 #[test]
 fn wrong_wire_type_is_stale_instead_of_a_fabricated_observation() -> DriverResult<()> {
     let value = Variant::Double(1.0);
-    let failure = NativeValue::try_from(&value)?.project(
-        DataType::Int32,
-        DataType::Int32,
-        &Transform::default(),
-    );
+    let failure = NativeValue::try_from(&value)?
+        .prepare(std::iter::once(DataType::Int32))
+        .map(NGValue::from);
     assert!(matches!(failure, Err(DriverError::ValidationError(_))));
     let sample = OpcUaCodec::point_sample(
         1,
@@ -158,18 +162,84 @@ fn wrong_wire_type_is_stale_instead_of_a_fabricated_observation() -> DriverResul
 #[test]
 fn text_aliases_share_one_owner_after_wire_validation() -> DriverResult<()> {
     let input = Variant::String("value".into());
-    let native = NativeValue::try_from(&input)?;
     assert!(matches!(
-        native.project(DataType::Int64, DataType::Int64, &Transform::default()),
+        NativeValue::try_from(&input)?.prepare(std::iter::once(DataType::Int64)),
         Err(DriverError::ValidationError(_))
     ));
-    let first = native.project(DataType::String, DataType::String, &Transform::default())?;
-    let second = native.project(DataType::String, DataType::String, &Transform::default())?;
+    let material = NGValue::from(
+        NativeValue::try_from(&input)?.prepare([DataType::Int64, DataType::String].into_iter())?,
+    );
+    let first = NGValue::try_from(ScalarProjection {
+        value: &material,
+        wire: DataType::String,
+        logical: DataType::String,
+        transform: &Transform::default(),
+    })?;
+    let second = NGValue::try_from(ScalarProjection {
+        value: &material,
+        wire: DataType::String,
+        logical: DataType::String,
+        transform: &Transform::default(),
+    })?;
     let (NGValue::String(first), NGValue::String(second)) = (first, second) else {
         return Err(DriverError::ValidationError(
             "text projection changed wire type".into(),
         ));
     };
     assert!(Arc::ptr_eq(&first, &second));
+    Ok(())
+}
+
+/// Bad source status forbids consuming even a present native value.
+#[test]
+fn bad_status_does_not_publish_an_unusable_value() {
+    let data = DataValue {
+        status: Some(StatusCode::BadNoCommunication),
+        value: Some(Variant::Int32(123)),
+        ..Default::default()
+    };
+    let sample = OpcUaCodec::point_sample(
+        1,
+        Arc::from("value"),
+        Ok(Some(NGValue::Int32(123))),
+        &data,
+        Utc::now(),
+    );
+    assert_eq!(sample.source_quality.validity, QualityValidity::Invalid);
+    assert_eq!(sample.value, None);
+    assert_eq!(sample.update_kind, SampleUpdateKind::Observation);
+}
+
+/// Mixed aliases must retain String backing while the explicit Int128 profile
+/// parses an exact decimal view from that same admitted material.
+#[test]
+fn mixed_string_and_int128_aliases_select_the_real_wire_before_allocation() -> DriverResult<()> {
+    let decimal = i128::MIN.to_string();
+    let input = Variant::String(decimal.as_str().into());
+    for wires in [
+        [DataType::Int128, DataType::String],
+        [DataType::String, DataType::Int128],
+    ] {
+        let material = NGValue::from(NativeValue::try_from(&input)?.prepare(wires.into_iter())?);
+        assert!(matches!(&material, NGValue::String(value) if value.as_ref() == decimal));
+        assert_eq!(
+            NGValue::try_from(ScalarProjection {
+                value: &material,
+                wire: DataType::Int128,
+                logical: DataType::Int128,
+                transform: &Transform::default(),
+            })?,
+            NGValue::Int128(i128::MIN)
+        );
+        assert!(matches!(
+            NGValue::try_from(ScalarProjection {
+                value: &material,
+                wire: DataType::Int64,
+                logical: DataType::Int64,
+                transform: &Transform::default(),
+            }),
+            Err(DriverError::ValidationError(_))
+        ));
+    }
     Ok(())
 }

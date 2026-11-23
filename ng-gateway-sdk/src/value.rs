@@ -1,10 +1,20 @@
+pub mod binary;
+pub mod text;
+
+use self::binary::BinaryValue;
 use crate::southward::types::DataType;
 use base64::Engine as _;
 use bytes::Bytes;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::BackingOwner,
+};
 use serde::{Serialize, Serializer};
 use std::{
+    alloc::Layout,
     borrow::Cow,
     fmt::{self, Display},
+    io,
     str::FromStr,
     sync::Arc,
 };
@@ -88,7 +98,7 @@ pub struct NGValueJsonOptions {
 /// # Performance goals
 /// - No `serde_json::Value` on hot paths
 /// - Shared string storage (`Arc<str>`) to reduce cloning cost
-/// - Zero-copy binary payloads (`Bytes`)
+/// - Complete owned binary backing with cheap immutable aliases
 ///
 /// # Timestamp semantics
 /// `NGValue::Timestamp(i64)` represents **Unix time in milliseconds** by default.
@@ -110,7 +120,7 @@ pub enum NGValue {
     Float32(f32),
     Float64(f64),
     String(Arc<str>),
-    Binary(Bytes),
+    Binary(BinaryValue),
     Timestamp(i64),
 }
 
@@ -171,11 +181,9 @@ struct HexOctets<'a>(&'a [u8]);
 
 impl Display for HexOctets<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut words = self.0.chunks_exact(8);
-        for bytes in &mut words {
-            let word = u64::from_be_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
+        let (words, remainder) = self.0.as_chunks::<8>();
+        for bytes in words {
+            let word = u64::from_be_bytes(*bytes);
             let zeroes = "0000000000000000";
             if word == 0 {
                 f.write_str(zeroes)?;
@@ -189,7 +197,7 @@ impl Display for HexOctets<'_> {
                 write!(f, "{word:x}")?;
             }
         }
-        for byte in words.remainder() {
+        for byte in remainder {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
@@ -197,6 +205,90 @@ impl Display for HexOctets<'_> {
 }
 
 impl NGValue {
+    /// Receive the original scalar conversion's actual variable payload before it is allocated.
+    /// Private Arc/Bytes controls are count-bound infrastructure, not payload byte charges.
+    pub fn receive_json_scalar(
+        expected: DataType,
+        source: &serde_json::Value,
+        original: &ByteBudget,
+    ) -> io::Result<Option<BackingOwner<Self, ByteLease>>> {
+        let mut output = ByteLease::new(original.clone());
+        let value = Self::receive_json_scalar_into(expected, source, original, &mut output)?;
+        Ok(value.map(|value| BackingOwner::new(value, output)))
+    }
+
+    /// Move newly decoded scalar backing into the caller's actual same-domain result sink.
+    pub fn receive_json_scalar_into(
+        expected: DataType,
+        source: &serde_json::Value,
+        original: &ByteBudget,
+        output: &mut ByteLease,
+    ) -> io::Result<Option<Self>> {
+        if !output.is_admitted_by(original) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let capacity = match (expected, source.as_str()) {
+            (DataType::String, Some(text)) => text.len(),
+            (DataType::Binary, Some(text)) => {
+                let text = text.trim();
+                if text.starts_with("0x") || text.starts_with("0X") {
+                    text.len().saturating_sub(2) / 2
+                } else {
+                    text.len()
+                        .checked_add(3)
+                        .and_then(|n| (n / 4).checked_mul(3))
+                        .ok_or(io::ErrorKind::OutOfMemory)?
+                }
+            }
+            _ => 0,
+        };
+        // Binary's decoded Vec may shrink into its complete Box while the old Vec is live.
+        let peak = if expected == DataType::Binary {
+            capacity.checked_mul(2).ok_or(io::ErrorKind::OutOfMemory)?
+        } else {
+            capacity
+        };
+        let mut backing = original.reserve(peak).ok_or(io::ErrorKind::OutOfMemory)?;
+        let Some(value) = Self::try_from_json_scalar(expected, source) else {
+            return Ok(None);
+        };
+        let bytes = match &value {
+            Self::String(text) => text.len(),
+            Self::Binary(value) => value.len(),
+            _ => 0,
+        };
+        if !backing.shrink_to(bytes) || !output.merge(&mut backing) {
+            drop(value);
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        Ok(Some(value))
+    }
+
+    /// Test payload ownership, not value equality; inline values introduce no variable backing.
+    pub fn shares_backing(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::String(left), Self::String(right)) => Arc::ptr_eq(left, right),
+            (Self::Binary(left), Self::Binary(right)) => left.shares_backing(right),
+            (Self::String(_) | Self::Binary(_), _) | (_, Self::String(_) | Self::Binary(_)) => {
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Compact host-result backing layout on the supported Rust/bytes versions.
+    /// Binary data must be normalized before long-lived retention.
+    pub(crate) fn pending_heap_bytes(&self) -> Option<usize> {
+        match self {
+            Self::String(value) => Layout::new::<[usize; 2]>()
+                .extend(Layout::array::<u8>(value.len()).ok()?)
+                .ok()
+                .map(|(layout, _)| layout.pad_to_align().size()),
+            Self::Binary(value) => value.retained_heap_bytes(),
+            _ => Some(0),
+        }
+    }
+
     /// Return the corresponding SDK `DataType` for this value.
     #[inline]
     pub fn data_type(&self) -> DataType {
@@ -339,7 +431,7 @@ impl NGValue {
                     // Fallback: base64
                     base64::engine::general_purpose::STANDARD.decode(st).ok()?
                 };
-                Some(NGValue::Binary(Bytes::from(bytes)))
+                Some(NGValue::Binary(BinaryValue::from(bytes)))
             }
             DataType::Timestamp => {
                 if let Some(i) = v.as_i64() {
@@ -391,7 +483,7 @@ fn binary_len_err(target: &'static str, expected: &'static str, len: usize) -> N
 }
 
 #[inline]
-fn binary_to_u8(b: &Bytes, target: &'static str) -> Result<u8, NGValueCastError> {
+fn binary_to_u8(b: &[u8], target: &'static str) -> Result<u8, NGValueCastError> {
     if !b.is_empty() {
         Ok(b[0])
     } else {
@@ -400,7 +492,7 @@ fn binary_to_u8(b: &Bytes, target: &'static str) -> Result<u8, NGValueCastError>
 }
 
 #[inline]
-fn binary_to_i8(b: &Bytes, target: &'static str) -> Result<i8, NGValueCastError> {
+fn binary_to_i8(b: &[u8], target: &'static str) -> Result<i8, NGValueCastError> {
     if !b.is_empty() {
         Ok(i8::from_be_bytes([b[0]]))
     } else {
@@ -409,7 +501,7 @@ fn binary_to_i8(b: &Bytes, target: &'static str) -> Result<i8, NGValueCastError>
 }
 
 #[inline]
-fn binary_to_i16_be(b: &Bytes, target: &'static str) -> Result<i16, NGValueCastError> {
+fn binary_to_i16_be(b: &[u8], target: &'static str) -> Result<i16, NGValueCastError> {
     if b.len() >= 2 {
         Ok(i16::from_be_bytes([b[0], b[1]]))
     } else {
@@ -418,7 +510,7 @@ fn binary_to_i16_be(b: &Bytes, target: &'static str) -> Result<i16, NGValueCastE
 }
 
 #[inline]
-fn binary_to_i32_be(b: &Bytes, target: &'static str) -> Result<i32, NGValueCastError> {
+fn binary_to_i32_be(b: &[u8], target: &'static str) -> Result<i32, NGValueCastError> {
     if b.len() >= 4 {
         Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     } else {
@@ -427,7 +519,7 @@ fn binary_to_i32_be(b: &Bytes, target: &'static str) -> Result<i32, NGValueCastE
 }
 
 #[inline]
-fn binary_to_i64_be(b: &Bytes, target: &'static str) -> Result<i64, NGValueCastError> {
+fn binary_to_i64_be(b: &[u8], target: &'static str) -> Result<i64, NGValueCastError> {
     if b.len() >= 8 {
         Ok(i64::from_be_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
@@ -438,7 +530,7 @@ fn binary_to_i64_be(b: &Bytes, target: &'static str) -> Result<i64, NGValueCastE
 }
 
 #[inline]
-fn binary_to_u16_be(b: &Bytes, target: &'static str) -> Result<u16, NGValueCastError> {
+fn binary_to_u16_be(b: &[u8], target: &'static str) -> Result<u16, NGValueCastError> {
     if b.len() >= 2 {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     } else {
@@ -447,7 +539,7 @@ fn binary_to_u16_be(b: &Bytes, target: &'static str) -> Result<u16, NGValueCastE
 }
 
 #[inline]
-fn binary_to_u32_be(b: &Bytes, target: &'static str) -> Result<u32, NGValueCastError> {
+fn binary_to_u32_be(b: &[u8], target: &'static str) -> Result<u32, NGValueCastError> {
     if b.len() >= 4 {
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     } else {
@@ -456,7 +548,7 @@ fn binary_to_u32_be(b: &Bytes, target: &'static str) -> Result<u32, NGValueCastE
 }
 
 #[inline]
-fn binary_to_u64_be(b: &Bytes, target: &'static str) -> Result<u64, NGValueCastError> {
+fn binary_to_u64_be(b: &[u8], target: &'static str) -> Result<u64, NGValueCastError> {
     if b.len() >= 8 {
         Ok(u64::from_be_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
@@ -1268,7 +1360,7 @@ impl TryFrom<&NGValue> for Bytes {
     #[inline]
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         Ok(match v {
-            NGValue::Binary(b) => b.clone(),
+            NGValue::Binary(b) => Bytes::from(b),
             NGValue::String(s) => Bytes::copy_from_slice(s.as_ref().as_bytes()),
             NGValue::Boolean(b) => Bytes::from(vec![if *b { 1 } else { 0 }]),
             NGValue::Int8(n) => Bytes::from(vec![*n as u8]),
@@ -1322,7 +1414,7 @@ impl TryFrom<NGValue> for Bytes {
     #[inline]
     fn try_from(v: NGValue) -> Result<Self, Self::Error> {
         Ok(match v {
-            NGValue::Binary(b) => b,
+            NGValue::Binary(b) => Bytes::from(b),
             NGValue::String(s) => Bytes::copy_from_slice(s.as_ref().as_bytes()),
             NGValue::Boolean(b) => Bytes::from(vec![if b { 1 } else { 0 }]),
             NGValue::Int8(n) => Bytes::from(vec![n as u8]),
@@ -1348,7 +1440,7 @@ impl TryFrom<NGValue> for Vec<u8> {
     #[inline]
     fn try_from(v: NGValue) -> Result<Self, Self::Error> {
         Ok(match v {
-            NGValue::Binary(b) => b.as_ref().to_vec(),
+            NGValue::Binary(b) => Vec::from(b),
             NGValue::String(s) => s.as_ref().as_bytes().to_vec(),
             NGValue::Boolean(b) => vec![if b { 1 } else { 0 }],
             NGValue::Int8(n) => vec![n as u8],
@@ -1691,3 +1783,7 @@ mod scalar_json_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "value/receiving_tests.rs"]
+mod receiving_tests;

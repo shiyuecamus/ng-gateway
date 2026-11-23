@@ -9,26 +9,33 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ng-gateway-runtime = { workspace = true }
 ng-gateway-sdk = "=0.0.0-boot"
-anyhow = { version = "1.0" }
-dashmap = { version = "6.1" }
-arc-swap = { version = "1.7" }
-tokio = { version = "1.47", features = ["full", "tracing"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_repr = { version = "0.1" }
-serde_json = { version = "1.0" }
-async-trait = { version = "0.1" }
-futures = { version = "0.3" }
-tokio-util = { version = "0.7", features = ["rt", "io", "codec"] }
-tracing = { version = "0.1" }
-bytes = { version = "1.7" }
-thiserror = { version = "2.0" }
-futures-util = { version = "0.3" }
-tracing-subscriber = { version = "0.3" }
-chrono = { version = "0.4" }
-tokio-serial = { version = "5.4" }
-dnp3 = { version = "1.7.0-RC1" }
-backoff = { version = "0.4" }
+anyhow = { version = "1.0.104" }
+arc-swap = { version = "1.9.2" }
+tokio = { version = "1.53.3", features = ["full", "tracing"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_repr = { version = "0.1.21" }
+serde_json = { version = "1.0.154" }
+async-trait = { version = "0.1.92" }
+tokio-util = { version = "0.7.20", features = ["rt", "io", "codec"] }
+tracing = { version = "0.1.44" }
+bytes = { version = "=1.12.1" }
+thiserror = { version = "2.0.21" }
+tracing-subscriber = { version = "0.3.23" }
+chrono = { version = "0.4.45" }
+tokio-serial = { version = "5.5.0" }
+dnp3 = { version = "=1.7.0", default-features = false, features = ["unstable", "serial", "tls-aws-lc"] }
+rustls-pki-types.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["fs", "user"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+exacl = { version = "0.13.0", default-features = false }
 
 [dev-dependencies]
 uuid = { workspace = true }

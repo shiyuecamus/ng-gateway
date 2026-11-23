@@ -1,7 +1,9 @@
 //! Real request preparation uses protocol units and the configured operator-value mapping.
 use crate::{
     handle::Iec104Handle,
-    types::{Iec104Channel, Iec104ChannelConfig, Iec104Device, Iec104Parameter, Iec104Point},
+    types::{
+        ControlMode, Iec104Channel, Iec104ChannelConfig, Iec104Device, Iec104Parameter, Iec104Point,
+    },
 };
 use dashmap::DashMap;
 use ng_gateway_sdk::{
@@ -24,6 +26,49 @@ use ng_proto_iec104::{
     command::{Message, Value},
 };
 use std::{error::Error, sync::Arc, time::Instant};
+
+/// Configuration never infers SBO from a numeric value or silently accepts an unknown mode.
+#[test]
+fn explicit_sbo_mode_uses_select_and_rejects_a_bitstring_without_se() -> Result<(), Box<dyn Error>>
+{
+    let handle = Iec104Handle::command_fixture(serde_json::from_value(
+        serde_json::json!({"host":"127.0.0.1"}),
+    )?);
+    assert_eq!(
+        ControlMode::try_from(&serde_json::json!("direct"))?,
+        ControlMode::Direct
+    );
+    assert_eq!(
+        ControlMode::try_from(&serde_json::json!("selectBeforeOperate"))?,
+        ControlMode::SelectBeforeOperate
+    );
+    for invalid in [
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!("SBO"),
+        serde_json::json!({}),
+    ] {
+        assert!(ControlMode::try_from(&invalid).is_err());
+    }
+    let selected = handle.prepare_command(
+        TypeId::C_DC_NA_1,
+        4,
+        Address::from([7, 0, 1]),
+        &NGValue::UInt8(2),
+        ControlMode::SelectBeforeOperate,
+    )?;
+    assert_eq!(selected.raw.as_ref(), &[7, 0, 1, 0x82]);
+    assert!(handle
+        .prepare_command(
+            TypeId::C_BO_NA_1,
+            4,
+            Address::from([7, 0, 1]),
+            &NGValue::UInt32(42),
+            ControlMode::SelectBeforeOperate
+        )
+        .is_err());
+    Ok(())
+}
 
 #[derive(Debug)]
 struct InactiveIngress;
@@ -49,6 +94,26 @@ impl SampleIngress for InactiveIngress {
     ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::Inactive)
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -112,6 +177,7 @@ fn point_commands_inverse_transform_normalized_units_without_clamping() -> Resul
         },
         ioa: Address::from([7, 0, 1]),
         type_id: 9,
+        control_mode: Default::default(),
     };
     let wire_value = ValueCodec::logical_to_wire_value(
         &NGValue::Float64(11.0),
@@ -182,6 +248,7 @@ fn categorical_commands_deny_rounding_and_preserve_every_bitstring_bit(
         transform: Transform::default(),
         ioa: Address::from([7, 0, 1]),
         type_id: 3,
+        control_mode: Default::default(),
     };
     for type_id in [3, 5] {
         point.type_id = type_id;
@@ -245,6 +312,7 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
         },
         ioa: Address::from([7, 0, 1]),
         type_id: 3,
+        control_mode: Default::default(),
     };
     for type_id in [1, 3, 5, 7, 11] {
         point.type_id = type_id;
@@ -312,6 +380,7 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
         transform: point.transform,
         ioa: point.ioa,
         type_id: 46,
+        control_mode: Default::default(),
     };
     let wire = ValueCodec::logical_to_wire_value(
         &NGValue::Float64(12.6),
@@ -320,7 +389,13 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
         &parameter.transform,
     )?;
     assert!(handle
-        .prepare_command(TypeId::C_DC_NA_1, device.ca, parameter.ioa, &wire)
+        .prepare_command(
+            TypeId::C_DC_NA_1,
+            device.ca,
+            parameter.ioa,
+            &wire,
+            parameter.control_mode
+        )
         .is_err());
     Ok(())
 }
@@ -348,7 +423,13 @@ fn non_numeric_carriers_cannot_become_process_control_values() -> Result<(), Box
         ] {
             assert!(
                 matches!(
-                    handle.prepare_command(kind, 4, Address::from([7, 0, 1]), &value),
+                    handle.prepare_command(
+                        kind,
+                        4,
+                        Address::from([7, 0, 1]),
+                        &value,
+                        Default::default()
+                    ),
                     Err(ng_gateway_sdk::error::DriverError::ValidationError(_))
                 ),
                 "Non-numeric {value:?} cannot become {kind:?}"
@@ -360,6 +441,7 @@ fn non_numeric_carriers_cannot_become_process_control_values() -> Result<(), Box
         4,
         Address::from([7, 0, 1]),
         &NGValue::Boolean(true),
+        Default::default(),
     )?;
     assert_eq!(single.raw.as_ref(), &[7, 0, 1, 1]);
     Ok(())

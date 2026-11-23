@@ -2,7 +2,7 @@ use std::{
     marker::PhantomData,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -17,7 +17,10 @@ use futures::{
 
 use crate::{
     connection::Connection,
+    connection_manager::BrokerRoute,
     consumer::{
+        association::{BuildRetirementSender, ConsumerAssociation, ConsumerOwner},
+        builder::TopicResolution,
         config::ConsumerConfig,
         data::{DeadLetterPolicy, EngineMessage, MessageData, MessageIdDataReceiver},
         engine::ConsumerEngine,
@@ -27,13 +30,12 @@ use crate::{
     message::proto::{MessageIdData, Schema},
     proto::CommandConsumerStatsResponse,
     retry_op::retry_subscribe_consumer,
-    BrokerAddress, DeserializeMessage, Error, Executor, Payload, Pulsar,
+    DeserializeMessage, Error, Executor, Payload, Pulsar,
 };
 
 // this is entirely public for use in reader.rs
 pub struct TopicConsumer<T: DeserializeMessage, Exe: Executor> {
     pub(crate) consumer_id: u64,
-    pub(crate) config: ConsumerConfig,
     topic: String,
     messages: Pin<Box<MessageIdDataReceiver>>,
     engine_tx: mpsc::UnboundedSender<EngineMessage<Exe>>,
@@ -41,6 +43,10 @@ pub struct TopicConsumer<T: DeserializeMessage, Exe: Executor> {
     pub(crate) dead_letter_policy: Option<DeadLetterPolicy>,
     pub(super) last_message_received: Option<DateTime<Utc>>,
     pub(super) messages_received: u64,
+    /// Config owner retires after this consumer's actual fields.
+    pub(crate) config: ConsumerConfig,
+    owner: Option<Arc<ConsumerOwner<Exe>>>,
+    publish: Option<oneshot::Sender<()>>,
 }
 
 impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
@@ -48,8 +54,10 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
     pub(super) async fn new(
         client: Pulsar<Exe>,
         topic: String,
-        addr: BrokerAddress,
+        addr: Arc<BrokerRoute>,
         config: ConsumerConfig,
+        resolution: TopicResolution,
+        retirement: Option<BuildRetirementSender>,
     ) -> Result<TopicConsumer<T, Exe>, Error> {
         static CONSUMER_ID_GENERATOR: AtomicU64 = AtomicU64::new(0);
 
@@ -68,9 +76,31 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
         let batch_size = batch_size.unwrap_or(1000);
         let mut connection = client.manager.get_connection(&addr).await?;
 
-        let messages = retry_subscribe_consumer(
+        let owner = matches!(resolution, TopicResolution::Exact).then(|| {
+            Arc::new(ConsumerOwner {
+                association: futures::lock::Mutex::new(ConsumerAssociation {
+                    connection: Arc::clone(&connection),
+                    proof: Arc::new(AtomicBool::new(true)),
+                }),
+                stopping: AtomicBool::new(false),
+                _data_owner: options.data_owner.clone(),
+            })
+        });
+        let mut publish = owner
+            .as_ref()
+            .map(|owner| owner.protect_build(client.executor.as_ref(), consumer_id, retirement))
+            .transpose()?;
+        let mut association = match &owner {
+            Some(owner) => Some(owner.association.lock().await),
+            None => None,
+        };
+        let (subscribe_connection, proof) = match association.as_deref_mut() {
+            Some(association) => (&mut association.connection, Some(&association.proof)),
+            None => (&mut connection, None),
+        };
+        let subscribed = retry_subscribe_consumer(
             &client,
-            &mut connection,
+            subscribe_connection,
             addr,
             &topic,
             &subscription,
@@ -79,8 +109,23 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
             &consumer_name,
             &options,
             batch_size,
+            proof,
         )
-        .await?;
+        .await;
+        if let Some(association) = association.as_deref() {
+            connection = Arc::clone(&association.connection);
+        }
+        drop(association);
+        let messages = match subscribed {
+            Ok(messages) => messages,
+            Err(error) => {
+                if let Some(owner) = &owner {
+                    owner.close(consumer_id).await?;
+                    Self::publish(&mut publish);
+                }
+                return Err(error);
+            }
+        };
 
         let (engine_tx, engine_rx) = mpsc::unbounded();
 
@@ -100,6 +145,10 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
                 }
             }));
             if res.is_err() {
+                if let Some(owner) = &owner {
+                    owner.close(consumer_id).await?;
+                    Self::publish(&mut publish);
+                }
                 return Err(Error::Executor);
             }
         }
@@ -120,6 +169,7 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
             unacked_message_redelivery_delay,
             dead_letter_policy.clone(),
             options.clone(),
+            owner.clone(),
         );
         let engine_task = client.executor.spawn(Box::pin(async move {
             c.engine()
@@ -129,6 +179,10 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
                 .await;
         }));
         if engine_task.is_err() {
+            if let Some(owner) = &owner {
+                owner.close(consumer_id).await?;
+                Self::publish(&mut publish);
+            }
             return Err(Error::Executor);
         }
 
@@ -142,7 +196,19 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
             dead_letter_policy,
             last_message_received: None,
             messages_received: 0,
+            owner,
+            publish,
         })
+    }
+
+    fn publish(signal: &mut Option<oneshot::Sender<()>>) {
+        if let Some(signal) = signal.take() {
+            let _ = signal.send(());
+        }
+    }
+
+    pub(super) fn finish_build(&mut self) {
+        Self::publish(&mut self.publish);
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -261,13 +327,30 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    /// Close while draining unread data so receiver backpressure cannot block control progress.
+    /// Drained messages are not acknowledged and remain subject to broker redelivery policy.
     pub async fn close(&mut self) -> Result<(), Error> {
+        if let Some(owner) = &self.owner {
+            owner.close(self.consumer_id).await?;
+            self.finish_build();
+            return Ok(());
+        }
         let consumer_id = self.consumer_id;
-        self.connection()
-            .await?
-            .sender()
-            .close_consumer(consumer_id)
-            .await?;
+        let (resolver, response) = oneshot::channel();
+        self.engine_tx
+            .send(EngineMessage::GetConnection(resolver))
+            .await
+            .map_err(|_| ConsumerError::Connection(ConnectionError::Disconnected))?;
+        futures::pin_mut!(response);
+        let connection = loop {
+            match futures::future::select(response.as_mut(), self.messages.next()).await {
+                futures::future::Either::Left((result, _)) => break result,
+                futures::future::Either::Right((None, remaining)) => break remaining.await,
+                futures::future::Either::Right((Some(_), _)) => {}
+            }
+        }
+        .map_err(|_| ConsumerError::Connection(ConnectionError::Disconnected))?;
+        connection.sender().close_consumer(consumer_id).await?;
         Ok(())
     }
 
@@ -294,17 +377,23 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
         &self.config
     }
 
+    pub(super) fn resolution(&self) -> TopicResolution {
+        if self.owner.is_some() {
+            TopicResolution::Exact
+        } else {
+            TopicResolution::Partitioned
+        }
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn create_message(&self, message_id: MessageIdData, payload: Payload) -> Message<T> {
-        Message {
-            topic: self.topic.clone(),
-            message_id: MessageData {
-                id: message_id,
-                batch_size: payload.metadata.num_messages_in_batch,
-            },
-            payload,
-            _phantom: PhantomData,
-        }
+        let message_id = MessageData {
+            id: message_id,
+            batch_size: payload.metadata.num_messages_in_batch,
+        };
+        let mut message = Message::new(&self.topic, message_id, payload);
+        message.data_owner = self.config.options.data_owner.clone();
+        message
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]

@@ -5,35 +5,33 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.7/#6.2.7.5.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PubSubConnectionDataType {
-    pub name: opcua::types::string::UAString,
+    pub name: crate::string::UAString,
     pub enabled: bool,
-    pub publisher_id: opcua::types::variant::Variant,
-    pub transport_profile_uri: opcua::types::string::UAString,
-    pub address: opcua::types::extension_object::ExtensionObject,
+    pub publisher_id: crate::variant::Variant,
+    pub transport_profile_uri: crate::string::UAString,
+    pub address: crate::extension_object::ExtensionObject,
     pub connection_properties: Option<Vec<super::key_value_pair::KeyValuePair>>,
-    pub transport_settings: opcua::types::extension_object::ExtensionObject,
+    pub transport_settings: crate::extension_object::ExtensionObject,
     pub writer_groups: Option<Vec<super::writer_group_data_type::WriterGroupDataType>>,
     pub reader_groups: Option<Vec<super::reader_group_data_type::ReaderGroupDataType>>,
 }
-impl opcua::types::MessageInfo for PubSubConnectionDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PubSubConnectionDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for PubSubConnectionDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PubSubConnectionDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PubSubConnectionDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PubSubConnectionDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PubSubConnectionDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PubSubConnectionDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::PubSubConnectionDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::PubSubConnectionDataType
     }
 }

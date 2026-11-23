@@ -5,10 +5,6 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
 bitflags::bitflags! {
     #[derive(Debug, Copy, Clone, PartialEq)] #[doc =
     "https://reference.opcfoundation.org/v105/Core/docs/Part3/8.58"] pub struct
@@ -18,29 +14,37 @@ bitflags::bitflags! {
     const NonatomicWrite = 512i32; const WriteFullArrayOnly = 1024i32; const
     NoSubDataTypes = 2048i32; const NonVolatile = 4096i32; const Constant = 8192i32; }
 }
-impl opcua::types::UaNullable for AccessLevelExType {
+impl crate::admission::cloning::AdmittedClone for AccessLevelExType {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for AccessLevelExType {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     AccessLevelExType,
     |v| Ok(AccessLevelExType::from_bits_truncate(v)),
-    |v: &AccessLevelExType| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &AccessLevelExType| v.bits().byte_len()
+    |v: &AccessLevelExType| Ok::<_, crate::Error>(v.bits()),
+    |v: &AccessLevelExType| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for AccessLevelExType {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for AccessLevelExType {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for AccessLevelExType {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for AccessLevelExType {
+impl crate::xml::encoding::XmlType for AccessLevelExType {
     const TAG: &'static str = "AccessLevelExType";
 }
 bitflags::bitflags! {
@@ -50,29 +54,37 @@ bitflags::bitflags! {
     HistoryRead = 4u8; const HistoryWrite = 8u8; const SemanticChange = 16u8; const
     StatusWrite = 32u8; const TimestampWrite = 64u8; }
 }
-impl opcua::types::UaNullable for AccessLevelType {
+impl crate::admission::cloning::AdmittedClone for AccessLevelType {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for AccessLevelType {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     AccessLevelType,
     |v| Ok(AccessLevelType::from_bits_truncate(v)),
-    |v: &AccessLevelType| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &AccessLevelType| v.bits().byte_len()
+    |v: &AccessLevelType| Ok::<_, crate::Error>(v.bits()),
+    |v: &AccessLevelType| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for AccessLevelType {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for AccessLevelType {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for AccessLevelType {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for AccessLevelType {
+impl crate::xml::encoding::XmlType for AccessLevelType {
     const TAG: &'static str = "AccessLevelType";
 }
 bitflags::bitflags! {
@@ -82,32 +94,42 @@ bitflags::bitflags! {
     EncryptionRequired = 2i16; const SessionRequired = 4i16; const
     ApplyRestrictionsToBrowse = 8i16; }
 }
-impl opcua::types::UaNullable for AccessRestrictionType {
+impl crate::admission::cloning::AdmittedClone for AccessRestrictionType {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for AccessRestrictionType {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     AccessRestrictionType,
     |v| Ok(AccessRestrictionType::from_bits_truncate(v)),
-    |v: &AccessRestrictionType| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &AccessRestrictionType| v.bits().byte_len()
+    |v: &AccessRestrictionType| Ok::<_, crate::Error>(v.bits()),
+    |v: &AccessRestrictionType| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for AccessRestrictionType {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for AccessRestrictionType {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for AccessRestrictionType {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for AccessRestrictionType {
+impl crate::xml::encoding::XmlType for AccessRestrictionType {
     const TAG: &'static str = "AccessRestrictionType";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.11/#6.2.11.2.1
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -122,32 +144,42 @@ bitflags::bitflags! {
     "https://reference.opcfoundation.org/v105/Core/docs/Part9/8.3"] pub struct AlarmMask
     : i16 { const Active = 1i16; const Unacknowledged = 2i16; const Unconfirmed = 4i16; }
 }
-impl opcua::types::UaNullable for AlarmMask {
+impl crate::admission::cloning::AdmittedClone for AlarmMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for AlarmMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     AlarmMask,
     |v| Ok(AlarmMask::from_bits_truncate(v)),
-    |v: &AlarmMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &AlarmMask| v.bits().byte_len()
+    |v: &AlarmMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &AlarmMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for AlarmMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for AlarmMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for AlarmMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for AlarmMask {
+impl crate::xml::encoding::XmlType for AlarmMask {
     const TAG: &'static str = "AlarmMask";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.4
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -173,32 +205,42 @@ bitflags::bitflags! {
     8388608i32; const AccessRestrictions = 16777216i32; const AccessLevelEx =
     33554432i32; }
 }
-impl opcua::types::UaNullable for AttributeWriteMask {
+impl crate::admission::cloning::AdmittedClone for AttributeWriteMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for AttributeWriteMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     AttributeWriteMask,
     |v| Ok(AttributeWriteMask::from_bits_truncate(v)),
-    |v: &AttributeWriteMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &AttributeWriteMask| v.bits().byte_len()
+    |v: &AttributeWriteMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &AttributeWriteMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for AttributeWriteMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for AttributeWriteMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for AttributeWriteMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for AttributeWriteMask {
+impl crate::xml::encoding::XmlType for AttributeWriteMask {
     const TAG: &'static str = "AttributeWriteMask";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part8/5.6.7
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -208,7 +250,9 @@ pub enum AxisScaleEnumeration {
     Log = 1i32,
     Ln = 2i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.4.2/#6.4.2.1
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -220,7 +264,9 @@ pub enum BrokerTransportQualityOfService {
     AtMostOnce = 3i32,
     ExactlyOnce = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.5
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -231,7 +277,9 @@ pub enum BrowseDirection {
     Both = 2i32,
     Invalid = 3i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
 pub enum BrowseResultMask {
@@ -247,7 +295,9 @@ pub enum BrowseResultMask {
     ReferenceTypeInfo = 3i32,
     TargetInfo = 60i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.9
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -267,7 +317,9 @@ pub enum ChassisIdSubtype {
     ///Represents a chassis identifier based on a locally defined value.
     Local = 7i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part8/6.6.3
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -277,7 +329,9 @@ pub enum ConversionLimitEnum {
     Limited = 1i32,
     Unlimited = 2i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.10
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -294,29 +348,37 @@ bitflags::bitflags! {
     = 2i32; const ServerTimestamp = 4i32; const SourcePicoSeconds = 8i32; const
     ServerPicoSeconds = 16i32; const RawData = 32i32; }
 }
-impl opcua::types::UaNullable for DataSetFieldContentMask {
+impl crate::admission::cloning::AdmittedClone for DataSetFieldContentMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for DataSetFieldContentMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     DataSetFieldContentMask,
     |v| Ok(DataSetFieldContentMask::from_bits_truncate(v)),
-    |v: &DataSetFieldContentMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &DataSetFieldContentMask| v.bits().byte_len()
+    |v: &DataSetFieldContentMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &DataSetFieldContentMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for DataSetFieldContentMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for DataSetFieldContentMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for DataSetFieldContentMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for DataSetFieldContentMask {
+impl crate::xml::encoding::XmlType for DataSetFieldContentMask {
     const TAG: &'static str = "DataSetFieldContentMask";
 }
 bitflags::bitflags! {
@@ -324,32 +386,42 @@ bitflags::bitflags! {
     "https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.3/#6.2.3.2.5"] pub
     struct DataSetFieldFlags : i16 { const PromotedField = 1i16; }
 }
-impl opcua::types::UaNullable for DataSetFieldFlags {
+impl crate::admission::cloning::AdmittedClone for DataSetFieldFlags {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for DataSetFieldFlags {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     DataSetFieldFlags,
     |v| Ok(DataSetFieldFlags::from_bits_truncate(v)),
-    |v: &DataSetFieldFlags| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &DataSetFieldFlags| v.bits().byte_len()
+    |v: &DataSetFieldFlags| Ok::<_, crate::Error>(v.bits()),
+    |v: &DataSetFieldFlags| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for DataSetFieldFlags {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for DataSetFieldFlags {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for DataSetFieldFlags {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for DataSetFieldFlags {
+impl crate::xml::encoding::XmlType for DataSetFieldFlags {
     const TAG: &'static str = "DataSetFieldFlags";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.3.1/#6.3.1.1.3
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -359,7 +431,9 @@ pub enum DataSetOrderingType {
     AscendingWriterId = 1i32,
     AscendingWriterIdSingle = 2i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
 pub enum DeadbandType {
@@ -368,7 +442,9 @@ pub enum DeadbandType {
     Absolute = 1i32,
     Percent = 2i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/9.1.11/#9.1.11.4
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -380,7 +456,9 @@ pub enum DiagnosticsLevel {
     Log = 3i32,
     Debug = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.1
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -399,32 +477,42 @@ bitflags::bitflags! {
     EventNotifierType : u8 { const SubscribeToEvents = 1u8; const HistoryRead = 4u8;
     const HistoryWrite = 8u8; }
 }
-impl opcua::types::UaNullable for EventNotifierType {
+impl crate::admission::cloning::AdmittedClone for EventNotifierType {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for EventNotifierType {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     EventNotifierType,
     |v| Ok(EventNotifierType::from_bits_truncate(v)),
-    |v: &EventNotifierType| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &EventNotifierType| v.bits().byte_len()
+    |v: &EventNotifierType| Ok::<_, crate::Error>(v.bits()),
+    |v: &EventNotifierType| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for EventNotifierType {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for EventNotifierType {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for EventNotifierType {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for EventNotifierType {
+impl crate::xml::encoding::XmlType for EventNotifierType {
     const TAG: &'static str = "EventNotifierType";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/5.2.2
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -436,7 +524,9 @@ pub enum ExceptionDeviationFormat {
     PercentOfEURange = 3i32,
     Unknown = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.7.3
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -461,7 +551,9 @@ pub enum FilterOperator {
     BitwiseAnd = 16i32,
     BitwiseOr = 17i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.7
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -475,7 +567,9 @@ pub enum HistoryUpdateType {
     ///Data was deleted.
     Delete = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part18/4.4.4
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -499,7 +593,9 @@ pub enum IdentityCriteriaType {
     ///The rule specifies any trusted application that has been authenticated with a trusted ApplicationInstance Certificate.
     TrustedApplication = 9i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.2.5/#12.2.5.1
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -510,7 +606,9 @@ pub enum IdType {
     Guid = 2i32,
     Opaque = 3i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.2
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -523,7 +621,9 @@ pub enum InterfaceAdminStatus {
     ///In some test mode.
     Testing = 2i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.3
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -553,29 +653,37 @@ bitflags::bitflags! {
     FieldEncoding1 = 128i32; const PublisherId = 256i32; const WriterGroupName = 512i32;
     const MinorVersion = 1024i32; const FieldEncoding2 = 2048i32; }
 }
-impl opcua::types::UaNullable for JsonDataSetMessageContentMask {
+impl crate::admission::cloning::AdmittedClone for JsonDataSetMessageContentMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for JsonDataSetMessageContentMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     JsonDataSetMessageContentMask,
     |v| Ok(JsonDataSetMessageContentMask::from_bits_truncate(v)),
-    |v: &JsonDataSetMessageContentMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &JsonDataSetMessageContentMask| v.bits().byte_len()
+    |v: &JsonDataSetMessageContentMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &JsonDataSetMessageContentMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for JsonDataSetMessageContentMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for JsonDataSetMessageContentMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for JsonDataSetMessageContentMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for JsonDataSetMessageContentMask {
+impl crate::xml::encoding::XmlType for JsonDataSetMessageContentMask {
     const TAG: &'static str = "JsonDataSetMessageContentMask";
 }
 bitflags::bitflags! {
@@ -586,29 +694,37 @@ bitflags::bitflags! {
     8i32; const DataSetClassId = 16i32; const ReplyTo = 32i32; const WriterGroupName =
     64i32; }
 }
-impl opcua::types::UaNullable for JsonNetworkMessageContentMask {
+impl crate::admission::cloning::AdmittedClone for JsonNetworkMessageContentMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for JsonNetworkMessageContentMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     JsonNetworkMessageContentMask,
     |v| Ok(JsonNetworkMessageContentMask::from_bits_truncate(v)),
-    |v: &JsonNetworkMessageContentMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &JsonNetworkMessageContentMask| v.bits().byte_len()
+    |v: &JsonNetworkMessageContentMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &JsonNetworkMessageContentMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for JsonNetworkMessageContentMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for JsonNetworkMessageContentMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for JsonNetworkMessageContentMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for JsonNetworkMessageContentMask {
+impl crate::xml::encoding::XmlType for JsonNetworkMessageContentMask {
     const TAG: &'static str = "JsonNetworkMessageContentMask";
 }
 bitflags::bitflags! {
@@ -628,32 +744,42 @@ bitflags::bitflags! {
     #[doc = "System has Two-port MAC Relay (TPMR) functionality."] const TwoPortMacRelay
     = 1024i32; }
 }
-impl opcua::types::UaNullable for LldpSystemCapabilitiesMap {
+impl crate::admission::cloning::AdmittedClone for LldpSystemCapabilitiesMap {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for LldpSystemCapabilitiesMap {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     LldpSystemCapabilitiesMap,
     |v| Ok(LldpSystemCapabilitiesMap::from_bits_truncate(v)),
-    |v: &LldpSystemCapabilitiesMap| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &LldpSystemCapabilitiesMap| v.bits().byte_len()
+    |v: &LldpSystemCapabilitiesMap| Ok::<_, crate::Error>(v.bits()),
+    |v: &LldpSystemCapabilitiesMap| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for LldpSystemCapabilitiesMap {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for LldpSystemCapabilitiesMap {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for LldpSystemCapabilitiesMap {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for LldpSystemCapabilitiesMap {
+impl crate::xml::encoding::XmlType for LldpSystemCapabilitiesMap {
     const TAG: &'static str = "LldpSystemCapabilitiesMap";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.11
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -668,7 +794,9 @@ pub enum ManAddrIfSubtype {
     ///Interface based on the system port number.
     SystemPortNumber = 3i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.3.10
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -679,7 +807,9 @@ pub enum MessageSecurityMode {
     Sign = 2i32,
     SignAndEncrypt = 3i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ModelChangeStructureVerbMask {
@@ -689,7 +819,9 @@ pub enum ModelChangeStructureVerbMask {
     ReferenceDeleted = 8i32,
     DataTypeChanged = 16i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.23
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -699,7 +831,9 @@ pub enum MonitoringMode {
     Sampling = 1i32,
     Reporting = 2i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
 pub enum NamingRuleType {
@@ -710,7 +844,9 @@ pub enum NamingRuleType {
     ///The modelling rule defines a constraint and the BrowseName is not used in an instance of the type.
     Constraint = 3i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.4
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -727,7 +863,9 @@ pub enum NegotiationStatus {
     ///No auto-negotiation is executed. The auto-negotiation function is either not supported on this interface or has not been enabled.
     NoNegotiation = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
 pub enum NodeAttributesMask {
@@ -768,7 +906,9 @@ pub enum NodeAttributesMask {
     ReferenceType = 26537060i32,
     View = 26501356i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.2.5/#12.2.5.2
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -793,7 +933,9 @@ pub enum NodeClass {
     ///The Node is a View.
     View = 128i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
 pub enum OpenFileMode {
@@ -802,7 +944,9 @@ pub enum OpenFileMode {
     EraseExisting = 4i32,
     Append = 8i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.10/#6.2.10.2.4
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -835,32 +979,42 @@ bitflags::bitflags! {
     "Indicates if a special character is required in a password."] const
     RequiresSpecialCharacters = 256i32; }
 }
-impl opcua::types::UaNullable for PasswordOptionsMask {
+impl crate::admission::cloning::AdmittedClone for PasswordOptionsMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for PasswordOptionsMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     PasswordOptionsMask,
     |v| Ok(PasswordOptionsMask::from_bits_truncate(v)),
-    |v: &PasswordOptionsMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &PasswordOptionsMask| v.bits().byte_len()
+    |v: &PasswordOptionsMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &PasswordOptionsMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for PasswordOptionsMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for PasswordOptionsMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for PasswordOptionsMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for PasswordOptionsMask {
+impl crate::xml::encoding::XmlType for PasswordOptionsMask {
     const TAG: &'static str = "PasswordOptionsMask";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.8
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -885,32 +1039,42 @@ bitflags::bitflags! {
     const RemoveReference = 16384i32; const DeleteNode = 32768i32; const AddNode =
     65536i32; }
 }
-impl opcua::types::UaNullable for PermissionType {
+impl crate::admission::cloning::AdmittedClone for PermissionType {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for PermissionType {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     PermissionType,
     |v| Ok(PermissionType::from_bits_truncate(v)),
-    |v: &PermissionType| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &PermissionType| v.bits().byte_len()
+    |v: &PermissionType| Ok::<_, crate::Error>(v.bits()),
+    |v: &PermissionType| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for PermissionType {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for PermissionType {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for PermissionType {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for PermissionType {
+impl crate::xml::encoding::XmlType for PermissionType {
     const TAG: &'static str = "PermissionType";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.10
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -940,32 +1104,42 @@ bitflags::bitflags! {
     ReferencePubDataset = 512i32; const ReferenceSubDataset = 1024i32; const
     ReferenceSecurityGroup = 2048i32; const ReferencePushTarget = 4096i32; }
 }
-impl opcua::types::UaNullable for PubSubConfigurationRefMask {
+impl crate::admission::cloning::AdmittedClone for PubSubConfigurationRefMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for PubSubConfigurationRefMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     PubSubConfigurationRefMask,
     |v| Ok(PubSubConfigurationRefMask::from_bits_truncate(v)),
-    |v: &PubSubConfigurationRefMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &PubSubConfigurationRefMask| v.bits().byte_len()
+    |v: &PubSubConfigurationRefMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &PubSubConfigurationRefMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for PubSubConfigurationRefMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for PubSubConfigurationRefMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for PubSubConfigurationRefMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for PubSubConfigurationRefMask {
+impl crate::xml::encoding::XmlType for PubSubConfigurationRefMask {
     const TAG: &'static str = "PubSubConfigurationRefMask";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/9.1.11/#9.1.11.6
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -974,7 +1148,9 @@ pub enum PubSubDiagnosticsCounterClassification {
     Information = 0i32,
     Error = 1i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.1
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -986,7 +1162,9 @@ pub enum PubSubState {
     Error = 3i32,
     PreOperational = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.5
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -999,7 +1177,9 @@ pub enum RedundancySupport {
     Transparent = 4i32,
     HotAndMirrored = 5i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.44
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1010,7 +1190,9 @@ pub enum RedundantServerMode {
     BackupReady = 2i32,
     BackupNotReady = 3i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.3.12
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1019,7 +1201,9 @@ pub enum SecurityTokenRequestType {
     Issue = 0i32,
     Renew = 1i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.6
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1034,7 +1218,9 @@ pub enum ServerState {
     CommunicationFault = 6i32,
     Unknown = 7i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.5.8
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1043,7 +1229,9 @@ pub enum SortOrderType {
     Ascending = 0i32,
     Descending = 1i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.2.5/#12.2.5.3
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1055,7 +1243,9 @@ pub enum StructureType {
     StructureWithSubtypedValues = 3i32,
     UnionWithSubtypedValues = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.40
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1067,7 +1257,9 @@ pub enum TimestampsToReturn {
     Neither = 3i32,
     Invalid = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part12/7.8.2/#7.8.2.7
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1104,32 +1296,42 @@ bitflags::bitflags! {
     #[doc = "Check the revocation status offline."] const CheckRevocationStatusOffline =
     64i32; }
 }
-impl opcua::types::UaNullable for TrustListValidationOptions {
+impl crate::admission::cloning::AdmittedClone for TrustListValidationOptions {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for TrustListValidationOptions {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     TrustListValidationOptions,
     |v| Ok(TrustListValidationOptions::from_bits_truncate(v)),
-    |v: &TrustListValidationOptions| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &TrustListValidationOptions| v.bits().byte_len()
+    |v: &TrustListValidationOptions| Ok::<_, crate::Error>(v.bits()),
+    |v: &TrustListValidationOptions| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for TrustListValidationOptions {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for TrustListValidationOptions {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for TrustListValidationOptions {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for TrustListValidationOptions {
+impl crate::xml::encoding::XmlType for TrustListValidationOptions {
     const TAG: &'static str = "TrustListValidationOptions";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.5
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1188,7 +1390,9 @@ pub enum TsnFailureCode {
     ///Enhanced feature cannot be supported without a CNC
     FeatureNotSupported = 25i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.8
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1203,7 +1407,9 @@ pub enum TsnListenerStatus {
     ///Listener failed.
     Failed = 3i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.6
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1220,7 +1426,9 @@ pub enum TsnStreamState {
     ///The related TSN Stream object is in an error state.
     Error = 4i32,
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.1/#5.3.1.7
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]
@@ -1240,29 +1448,37 @@ bitflags::bitflags! {
     PicoSeconds = 2i32; const Status = 4i32; const MajorVersion = 8i32; const
     MinorVersion = 16i32; const SequenceNumber = 32i32; }
 }
-impl opcua::types::UaNullable for UadpDataSetMessageContentMask {
+impl crate::admission::cloning::AdmittedClone for UadpDataSetMessageContentMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for UadpDataSetMessageContentMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     UadpDataSetMessageContentMask,
     |v| Ok(UadpDataSetMessageContentMask::from_bits_truncate(v)),
-    |v: &UadpDataSetMessageContentMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &UadpDataSetMessageContentMask| v.bits().byte_len()
+    |v: &UadpDataSetMessageContentMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &UadpDataSetMessageContentMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for UadpDataSetMessageContentMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for UadpDataSetMessageContentMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for UadpDataSetMessageContentMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for UadpDataSetMessageContentMask {
+impl crate::xml::encoding::XmlType for UadpDataSetMessageContentMask {
     const TAG: &'static str = "UadpDataSetMessageContentMask";
 }
 bitflags::bitflags! {
@@ -1274,29 +1490,37 @@ bitflags::bitflags! {
     64i32; const Timestamp = 128i32; const PicoSeconds = 256i32; const DataSetClassId =
     512i32; const PromotedFields = 1024i32; }
 }
-impl opcua::types::UaNullable for UadpNetworkMessageContentMask {
+impl crate::admission::cloning::AdmittedClone for UadpNetworkMessageContentMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for UadpNetworkMessageContentMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     UadpNetworkMessageContentMask,
     |v| Ok(UadpNetworkMessageContentMask::from_bits_truncate(v)),
-    |v: &UadpNetworkMessageContentMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &UadpNetworkMessageContentMask| v.bits().byte_len()
+    |v: &UadpNetworkMessageContentMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &UadpNetworkMessageContentMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for UadpNetworkMessageContentMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for UadpNetworkMessageContentMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for UadpNetworkMessageContentMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for UadpNetworkMessageContentMask {
+impl crate::xml::encoding::XmlType for UadpNetworkMessageContentMask {
     const TAG: &'static str = "UadpNetworkMessageContentMask";
 }
 bitflags::bitflags! {
@@ -1308,32 +1532,42 @@ bitflags::bitflags! {
     "The user must change the password to get the assigned roles. If the password is not changed, the user has only the Role Anonymous."]
     const MustChangePassword = 8i32; }
 }
-impl opcua::types::UaNullable for UserConfigurationMask {
+impl crate::admission::cloning::AdmittedClone for UserConfigurationMask {
+    fn try_clone(
+        &self,
+        _scope: &crate::admission::DecodeScope,
+    ) -> crate::encoding::EncodingResult<Self> {
+        Ok(*self)
+    }
+}
+impl crate::UaNullable for UserConfigurationMask {
     fn is_ua_null(&self) -> bool {
         self.is_empty()
     }
 }
-opcua::types::impl_encoded_as!(
+crate::impl_encoded_as!(
     UserConfigurationMask,
     |v| Ok(UserConfigurationMask::from_bits_truncate(v)),
-    |v: &UserConfigurationMask| Ok::<_, opcua::types::Error>(v.bits()),
-    |v: &UserConfigurationMask| v.bits().byte_len()
+    |v: &UserConfigurationMask| Ok::<_, crate::Error>(v.bits()),
+    |v: &UserConfigurationMask| crate::SimpleBinaryEncodable::byte_len(&v.bits())
 );
 impl Default for UserConfigurationMask {
     fn default() -> Self {
         Self::empty()
     }
 }
-impl opcua::types::IntoVariant for UserConfigurationMask {
-    fn into_variant(self) -> opcua::types::Variant {
-        self.bits().into_variant()
+impl crate::IntoVariant for UserConfigurationMask {
+    fn into_variant(self) -> crate::Variant {
+        crate::IntoVariant::into_variant(self.bits())
     }
 }
 #[cfg(feature = "xml")]
-impl opcua::types::xml::XmlType for UserConfigurationMask {
+impl crate::xml::encoding::XmlType for UserConfigurationMask {
     const TAG: &'static str = "UserConfigurationMask";
 }
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.43
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(i32)]

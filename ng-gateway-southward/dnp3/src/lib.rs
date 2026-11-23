@@ -6,6 +6,7 @@ mod handler;
 mod metadata;
 mod points;
 mod session;
+mod tls;
 pub mod types;
 mod value_codec;
 

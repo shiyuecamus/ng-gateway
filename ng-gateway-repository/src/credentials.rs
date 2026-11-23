@@ -1,7 +1,10 @@
 use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    entities::prelude::{Credentials, CredentialsActiveModel, CredentialsColumn, CredentialsModel},
+    entities::credentials::{
+        ActiveModel as CredentialsActiveModel, Column as CredentialsColumn, Entity as Credentials,
+        Model as CredentialsModel,
+    },
     enums::credentials::CredentialsType,
 };
 use sea_orm::{

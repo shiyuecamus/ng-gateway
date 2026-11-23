@@ -15,9 +15,9 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
 use ng_gateway_sdk::{
+    collection::output::CollectionOutput,
     control::{ControlContext, ControlOutcome, ControlSendPhase},
     error::{DriverError, DriverResult},
-    northward::{buffer::DeviceBuffers, NorthwardData},
     sample::PointSample,
     southward::{
         codec::ValueCodec, concurrency::CollectorConcurrencyProfile, supervised::SouthwardHandle,
@@ -26,7 +26,7 @@ use ng_gateway_sdk::{
     },
     value::NGValue,
 };
-use std::{collections::HashMap, sync::Arc, time::Duration as StdDuration};
+use std::{sync::Arc, time::Duration as StdDuration};
 use tokio_modbus::{
     client::Client,
     slave::{Slave, SlaveContext as _},
@@ -269,9 +269,16 @@ impl ModbusHandle {
         slave_id: u8,
         items: &[CollectItem],
         collection: &ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<Vec<NorthwardData>> {
+    ) -> DriverResult<CollectionOutput> {
+        let mut output = CollectionOutput::new(
+            collection,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok(output);
         }
 
         if items.len() > self.inner.config.max_planning_inputs {
@@ -279,7 +286,6 @@ impl ModbusHandle {
                 resource: "Modbus collection device groups".into(),
             });
         }
-        let mut buffers = HashMap::with_capacity(items.len());
         let mut modbus_points = Vec::new();
 
         for (dev, points_any) in items.iter() {
@@ -294,10 +300,6 @@ impl ModbusHandle {
                     md.slave_id, md.id, md.device_name
                 )));
             }
-
-            buffers
-                .entry(md.id)
-                .or_insert_with(|| DeviceBuffers::new(md.device_name.clone()));
 
             for p in points_any.iter() {
                 let mp = p.downcast_ref::<ModbusPoint>().ok_or_else(|| {
@@ -322,7 +324,7 @@ impl ModbusHandle {
         }
 
         if modbus_points.is_empty() {
-            return Ok(Vec::new());
+            return Ok(output);
         }
 
         let limits = Limits {
@@ -422,53 +424,47 @@ impl ModbusHandle {
             let timestamp = received[index].ok_or_else(|| {
                 DriverError::CodecError("Modbus plan did not cover an original field".into())
             })?;
-            let value = match &values[index] {
-                NorthwardReadResult::Coils(bits) => {
-                    if bits.len() != 1 {
-                        return Err(DriverError::ConfigurationError(
-                            "Modbus scalar coil point requires quantity=1".into(),
-                        ));
+            let heap_bytes = match &values[index] {
+                NorthwardReadResult::Coils(_) => 0,
+                NorthwardReadResult::Registers(words) => {
+                    value_codec::projection_heap_bytes(point.wire_data_type(), words.len())?
+                }
+            };
+            output.project(point.id, heap_bytes, |expected| {
+                let value = match &values[index] {
+                    NorthwardReadResult::Coils(bits) => {
+                        if bits.len() != 1 {
+                            return Err(DriverError::ConfigurationError(
+                                "Modbus scalar coil point requires quantity=1".into(),
+                            ));
+                        }
+                        ValueCodec::wire_to_logical_value(
+                            &NGValue::Boolean(bits[0]),
+                            point.wire_data_type(),
+                            point.logical_data_type(),
+                            &point.transform,
+                        )?
                     }
-                    ValueCodec::wire_to_logical_value(
-                        &NGValue::Boolean(bits[0]),
+                    NorthwardReadResult::Registers(words) => value_codec::decode(
+                        words,
                         point.wire_data_type(),
                         point.logical_data_type(),
+                        Layout {
+                            byte_order: self.inner.config.byte_order.into(),
+                            word_order: self.inner.config.word_order.into(),
+                        },
                         &point.transform,
-                    )?
-                }
-                NorthwardReadResult::Registers(words) => value_codec::decode(
-                    words,
-                    point.wire_data_type(),
-                    point.logical_data_type(),
-                    Layout {
-                        byte_order: self.inner.config.byte_order.into(),
-                        word_order: self.inner.config.word_order.into(),
-                    },
-                    &point.transform,
-                )?,
-            };
-            let buffer = buffers.get_mut(&point.device_id).ok_or_else(|| {
-                DriverError::ConfigurationError(
-                    "Modbus point belongs to an unconfigured device".into(),
-                )
+                    )?,
+                };
+                Ok(Some(PointSample::observed(
+                    point.id,
+                    Arc::clone(&expected.point_key),
+                    value,
+                    timestamp,
+                )))
             })?;
-            buffer.push(
-                point.r#type(),
-                PointSample::observed(point.id, Arc::from(point.key.as_str()), value, timestamp),
-            );
         }
-        let ts = Utc::now();
-
-        let mut device_ids: Vec<i32> = buffers.keys().copied().collect();
-        device_ids.sort_unstable();
-        let mut out: Vec<NorthwardData> = Vec::with_capacity(device_ids.len() * 2);
-        for device_id in device_ids {
-            let Some(buf) = buffers.remove(&device_id) else {
-                continue;
-            };
-            out.extend(buf.into_northward(device_id, ts));
-        }
-        Ok(out)
+        Ok(output)
     }
 }
 
@@ -515,7 +511,7 @@ impl SouthwardHandle for ModbusHandle {
         items: &[CollectItem],
         context: ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let data = context
+        let output = context
             .run(async {
                 let (device, _) = items.first().ok_or(DriverError::ValidationError(
                     "collect_data called with empty items".to_string(),
@@ -529,7 +525,7 @@ impl SouthwardHandle for ModbusHandle {
                     .await
             })
             .await?;
-        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+        output.finish(Utc::now())
     }
 
     async fn execute_action(

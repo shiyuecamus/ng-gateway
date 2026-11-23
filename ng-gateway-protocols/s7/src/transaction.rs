@@ -49,7 +49,7 @@ impl Request {
             return Err(Error::Value("request item layout"));
         }
         let mut reads = Vec::with_capacity(count);
-        for specification in parameters[2..].chunks_exact(12) {
+        for specification in parameters[2..].as_chunks::<12>().0.iter() {
             if specification[..3] != [0x12, 10, 0x10] {
                 return Err(Error::Value("S7ANY syntax"));
             }

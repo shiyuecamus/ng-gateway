@@ -339,7 +339,7 @@ pub(super) async fn run_connection_with_stream(
                                         match session.asdu_tx.try_send(received) {
                                             Ok(()) => {},
                                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                                if session.asdu_drops.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value|value.checked_add(1)).is_err() {
+                                                if session.asdu_drops.try_update(Ordering::AcqRel, Ordering::Acquire, |value|value.checked_add(1)).is_err() {
                                                     tracing::error!("IEC104 inbound loss counter exhausted");break;
                                                 }
                                             },
@@ -399,7 +399,11 @@ pub(super) async fn run_connection_with_stream(
                             }
                         }
                     }
-                    _ => { break; }
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "IEC104 frame receive failed");
+                        break;
+                    }
+                    None => { break; }
                 }
             }
         }

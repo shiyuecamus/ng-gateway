@@ -1,7 +1,7 @@
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Statement};
 
 pub(super) async fn create(db: &DatabaseTransaction) -> Result<(), DbErr> {
-    db.execute(Statement::from_string(DatabaseBackend::Sqlite, SCHEMA))
+    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, SCHEMA))
         .await?;
     Ok(())
 }

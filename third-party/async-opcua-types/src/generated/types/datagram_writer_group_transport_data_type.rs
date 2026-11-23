@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.4.1/#6.4.1.3.3
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DatagramWriterGroupTransportDataType {
     pub message_repeat_count: u8,
-    pub message_repeat_delay: opcua::types::data_types::Duration,
+    pub message_repeat_delay: crate::data_types::Duration,
 }
-impl opcua::types::MessageInfo for DatagramWriterGroupTransportDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DatagramWriterGroupTransportDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for DatagramWriterGroupTransportDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DatagramWriterGroupTransportDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DatagramWriterGroupTransportDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DatagramWriterGroupTransportDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DatagramWriterGroupTransportDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DatagramWriterGroupTransportDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DatagramWriterGroupTransportDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DatagramWriterGroupTransportDataType
     }
 }

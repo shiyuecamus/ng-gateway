@@ -1,46 +1,69 @@
+use opcua_types::admission::{
+    buffer::{AdmittedRing, StagedVec},
+    cloning::AdmittedClone,
+    shared::SharedDecoded,
+    DecodeScope, Decoded,
+};
 use std::{
-    collections::VecDeque,
+    cmp::Reverse,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use super::{
     monitored_item::MonitoredItem,
-    subscription::{MonitoredItemHandle, Subscription, TickReason, TickResult},
+    notify::{Delivery, NotificationOutcome, Payload},
+    subscription::{
+        MonitoredItemHandle, Subscription, SubscriptionSpecification, TickReason, TickResult,
+    },
     CreateMonitoredItem, NonAckedPublish, PendingPublish, PersistentSessionKey,
 };
 use hashbrown::{HashMap, HashSet};
-use opcua_nodes::{Event, TypeTree};
+use opcua_nodes::TypeTree;
 
 use crate::{
     info::ServerInfo,
     node_manager::{MonitoredItemRef, MonitoredItemUpdateRef, TypeTreeForUserStatic},
-    session::instance::Session,
+    session::{instance::Session, response::Response},
     SubscriptionLimits,
 };
 use opcua_core::sync::RwLock;
+use opcua_types::extension_object::ExtensionObject;
 use opcua_types::{
-    AttributeId, CreateSubscriptionRequest, CreateSubscriptionResponse, DataValue, DateTime,
-    DateTimeUtc, ExtensionObject, ModifySubscriptionRequest, ModifySubscriptionResponse,
+    AttributeId, CreateSubscriptionRequest, CreateSubscriptionResponse, DateTime, DateTimeUtc,
+    EncodingResult, Error, ModifySubscriptionRequest, ModifySubscriptionResponse,
     MonitoredItemCreateResult, MonitoredItemModifyRequest, MonitoredItemModifyResult,
     MonitoringMode, NodeId, NotificationMessage, PublishRequest, PublishResponse, RepublishRequest,
-    RepublishResponse, ResponseHeader, ServiceFault, SetPublishingModeRequest,
-    SetPublishingModeResponse, StatusCode, TimestampsToReturn,
+    RepublishResponse, ResponseHeader, SetPublishingModeRequest, SetPublishingModeResponse,
+    StatusCode, TimestampsToReturn,
 };
+
+struct PublicationRoute {
+    subscription_id: u32,
+    priority: u8,
+    refused: bool,
+}
+
+struct PreparedPublish {
+    response: Decoded<Response>,
+    retransmission: Option<NonAckedPublish>,
+}
 
 /// Subscriptions belonging to a single session. Note that they are technically _owned_ by
 /// a user token, which means that they can be transfered to a different session.
 pub struct SessionSubscriptions {
     /// Identity token of the user that created the subscription, used for transfer subscriptions.
-    user_token: PersistentSessionKey,
+    key: SharedDecoded<PersistentSessionKey>,
     /// Subscriptions associated with the session.
     subscriptions: HashMap<u32, Subscription>,
     /// Publish request queue (requests by the client on the session)
-    publish_request_queue: VecDeque<PendingPublish>,
+    publish_request_queue: AdmittedRing<PendingPublish>,
     /// Notifications that have been sent but have yet to be acknowledged (retransmission queue).
-    retransmission_queue: VecDeque<NonAckedPublish>,
+    retransmission_queue: AdmittedRing<NonAckedPublish>,
     /// Configured limits on subscriptions.
     limits: SubscriptionLimits,
+    budget: ng_gateway_runtime::admission::ByteBudget,
+    last_publication: Option<u32>,
 
     /// Static reference to the session owning this, required to cleanly handle deletion.
     session: Arc<RwLock<Session>>,
@@ -51,25 +74,48 @@ pub struct SessionSubscriptions {
 impl SessionSubscriptions {
     pub(super) fn new(
         limits: SubscriptionLimits,
-        user_token: PersistentSessionKey,
+        key: SharedDecoded<PersistentSessionKey>,
         session: Arc<RwLock<Session>>,
         type_tree_for_user: Arc<dyn TypeTreeForUserStatic>,
-    ) -> Self {
-        Self {
-            user_token,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
+    ) -> EncodingResult<Self> {
+        if !key.is_admitted_by(budget) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Persistent subscription identity belongs to another allocation domain",
+            ));
+        }
+        let pending = limits.max_pending_publish_requests.max(1);
+        let retransmission = pending.checked_mul(2).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "Retransmission count bound overflow",
+            )
+        })?;
+        let scope = DecodeScope::new(budget);
+        let publish_request_queue = AdmittedRing::new(&scope, pending, pending)?;
+        let retransmission_queue = AdmittedRing::new(&scope, retransmission, retransmission)?;
+        Ok(Self {
+            key,
             subscriptions: HashMap::new(),
-            publish_request_queue: VecDeque::new(),
-            retransmission_queue: VecDeque::new(),
+            publish_request_queue,
+            retransmission_queue,
             limits,
+            budget: budget.clone(),
+            last_publication: None,
             session,
             type_tree_for_user,
-        }
+        })
     }
 
     fn max_publish_requests(&self) -> usize {
         self.limits
             .max_pending_publish_requests
-            .min(self.subscriptions.len() * self.limits.max_publish_requests_per_subscription)
+            .min(
+                self.subscriptions
+                    .len()
+                    .saturating_mul(self.limits.max_publish_requests_per_subscription),
+            )
             .max(1)
     }
 
@@ -77,20 +123,110 @@ impl SessionSubscriptions {
         self.subscriptions.is_empty() && self.publish_request_queue.is_empty()
     }
 
-    #[allow(clippy::result_large_err)]
-    pub(super) fn insert(
+    /// Prepare both destination storage and exact post-eviction reply before moving authority.
+    pub(super) fn transfer_subscription_to(
         &mut self,
-        subscription: Subscription,
-        notifs: Vec<NonAckedPublish>,
-    ) -> Result<(), (StatusCode, Subscription, Vec<NonAckedPublish>)> {
-        if self.subscriptions.len() >= self.limits.max_subscriptions_per_session {
-            return Err((StatusCode::BadTooManySubscriptions, subscription, notifs));
+        target: &mut Self,
+        subscription_id: u32,
+        initial_values: bool,
+        response_scope: &DecodeScope,
+    ) -> Result<opcua_types::TransferResult, StatusCode> {
+        if !self.subscriptions.contains_key(&subscription_id) {
+            return Err(StatusCode::BadSubscriptionIdInvalid);
         }
-        self.subscriptions.insert(subscription.id(), subscription);
-        for notif in notifs {
-            self.retransmission_queue.push_back(notif);
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(&self.budget, &target.budget)
+        {
+            return Err(StatusCode::BadInvalidArgument);
         }
-        Ok(())
+        if target.subscriptions.contains_key(&subscription_id) {
+            return Err(StatusCode::BadInvalidState);
+        }
+        if target.subscriptions.len() >= target.limits.max_subscriptions_per_session {
+            return Err(StatusCode::BadTooManySubscriptions);
+        }
+        let source_count = self
+            .retransmission_queue
+            .iter()
+            .filter(|value| value.subscription_id == subscription_id)
+            .count();
+        let count = target
+            .retransmission_queue
+            .len()
+            .checked_add(source_count)
+            .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+        let temporary = DecodeScope::new(&self.budget);
+        let mut staged = StagedVec::new(&temporary, count).map_err(StatusCode::from)?;
+        for (order, value) in target
+            .retransmission_queue
+            .iter()
+            .chain(
+                self.retransmission_queue
+                    .iter()
+                    .filter(|value| value.subscription_id == subscription_id),
+            )
+            .enumerate()
+        {
+            staged
+                .push_with(|| {
+                    Ok((
+                        order,
+                        NonAckedPublish {
+                            subscription_id: value.subscription_id,
+                            message: value.message.clone(),
+                            sent_at: value.sent_at,
+                        },
+                    ))
+                })
+                .map_err(StatusCode::from)?;
+        }
+        staged
+            .as_mut()
+            .sort_unstable_by(|a, b| a.1.sent_at.cmp(&b.1.sent_at).then_with(|| a.0.cmp(&b.0)));
+        let capacity = target.retransmission_queue.capacity();
+        let mut replacement =
+            AdmittedRing::new(&temporary, capacity, capacity).map_err(StatusCode::from)?;
+        for (_, message) in staged.into_iter().skip(count.saturating_sub(capacity)) {
+            replacement
+                .push_back(message)
+                .map_err(|_| StatusCode::BadInternalError)?;
+        }
+        let sequence_count = replacement
+            .iter()
+            .filter(|value| value.subscription_id == subscription_id)
+            .count();
+        let available_sequence_numbers = if sequence_count == 0 {
+            None
+        } else {
+            let mut numbers = response_scope
+                .vector::<u32>(sequence_count)
+                .map_err(StatusCode::from)?;
+            numbers.extend(
+                replacement
+                    .iter()
+                    .filter(|value| value.subscription_id == subscription_id)
+                    .map(|value| value.message.sequence_number),
+            );
+            Some(numbers)
+        };
+        target
+            .subscriptions
+            .try_reserve(1)
+            .map_err(|_| StatusCode::BadOutOfMemory)?;
+        let Some(mut subscription) = self.subscriptions.remove(&subscription_id) else {
+            return Err(StatusCode::BadSubscriptionIdInvalid);
+        };
+        subscription.reset_lifetime_counter();
+        if initial_values {
+            subscription.set_resend_data();
+        }
+        self.retransmission_queue
+            .retain(|message| message.subscription_id != subscription_id);
+        target.retransmission_queue = replacement;
+        target.subscriptions.insert(subscription_id, subscription);
+        Ok(opcua_types::TransferResult {
+            status_code: StatusCode::Good,
+            available_sequence_numbers,
+        })
     }
 
     /// Return `true` if the session has a subscription with ID given by
@@ -102,23 +238,6 @@ impl SessionSubscriptions {
     /// Return a vector of all the subscription IDs in this session.
     pub fn subscription_ids(&self) -> Vec<u32> {
         self.subscriptions.keys().copied().collect()
-    }
-
-    pub(super) fn remove(
-        &mut self,
-        subscription_id: u32,
-    ) -> (Option<Subscription>, Vec<NonAckedPublish>) {
-        let mut notifs = Vec::new();
-        let mut idx = 0;
-        while idx < self.retransmission_queue.len() {
-            if self.retransmission_queue[idx].subscription_id == subscription_id {
-                notifs.push(self.retransmission_queue.remove(idx).unwrap());
-            } else {
-                idx += 1;
-            }
-        }
-
-        (self.subscriptions.remove(&subscription_id), notifs)
     }
 
     /// Get a mutable reference to a subscription by ID.
@@ -149,16 +268,26 @@ impl SessionSubscriptions {
                 request.requested_lifetime_count,
             );
 
+        if !request.requested_publishing_interval.is_finite() {
+            return Err(StatusCode::BadOutOfRange);
+        }
+        let publishing_interval = Duration::try_from_secs_f64(revised_publishing_interval / 1000.0)
+            .map_err(|_| StatusCode::BadOutOfRange)?;
         let subscription = Subscription::new(
-            subscription_id,
-            request.publishing_enabled,
-            Duration::from_millis(revised_publishing_interval as u64),
-            revised_lifetime_count,
-            revised_max_keep_alive_count,
-            request.priority,
-            self.limits.max_queued_notifications,
-            self.revise_max_notifications_per_publish(request.max_notifications_per_publish),
-        );
+            SubscriptionSpecification {
+                id: subscription_id,
+                publishing_enabled: request.publishing_enabled,
+                publishing_interval,
+                lifetime_counter: revised_lifetime_count,
+                keep_alive_counter: revised_max_keep_alive_count,
+                priority: request.priority,
+                max_queued_notifications: self.limits.max_queued_notifications,
+                max_notifications_per_publish: self
+                    .revise_max_notifications_per_publish(request.max_notifications_per_publish),
+            },
+            &self.budget,
+        )
+        .map_err(StatusCode::from)?;
         self.subscriptions.insert(subscription.id(), subscription);
         Ok(CreateSubscriptionResponse {
             response_header: ResponseHeader::new_good(&request.request_header),
@@ -238,54 +367,81 @@ impl SessionSubscriptions {
     pub(super) fn republish(
         &self,
         request: &RepublishRequest,
-    ) -> Result<RepublishResponse, StatusCode> {
+    ) -> Result<Decoded<RepublishResponse>, StatusCode> {
         let msg = self.find_notification_message(
             request.subscription_id,
             request.retransmit_sequence_number,
         )?;
-        Ok(RepublishResponse {
+        let scope = DecodeScope::new(&self.budget);
+        let notification_message = msg.as_ref().try_clone(&scope).map_err(StatusCode::from)?;
+        Ok(scope.finish(RepublishResponse {
             response_header: ResponseHeader::new_good(&request.request_header),
-            notification_message: msg,
-        })
+            notification_message,
+        }))
     }
 
     pub(super) fn create_monitored_items(
         &mut self,
         subscription_id: u32,
         requests: &[CreateMonitoredItem],
-    ) -> Result<Vec<MonitoredItemCreateResult>, StatusCode> {
+    ) -> Result<Decoded<Vec<MonitoredItemCreateResult>>, StatusCode> {
         let Some(sub) = self.subscriptions.get_mut(&subscription_id) else {
             return Err(StatusCode::BadSubscriptionIdInvalid);
         };
-
-        let mut results = Vec::with_capacity(requests.len());
+        let scope = DecodeScope::new(&self.budget);
+        let mut results = scope
+            .vector::<MonitoredItemCreateResult>(requests.len())
+            .map_err(StatusCode::from)?;
+        let staging = DecodeScope::new(&self.budget);
+        let mut ready = staging
+            .vector::<MonitoredItem>(requests.len())
+            .map_err(StatusCode::from)?;
         for item in requests {
-            let filter_result = item
-                .filter_res()
-                .map(|r| ExtensionObject::from_message(r.clone()))
-                .unwrap_or_else(ExtensionObject::null);
-            if item.status_code().is_good() {
-                let new_item = MonitoredItem::new(item);
-                results.push(MonitoredItemCreateResult {
-                    status_code: StatusCode::Good,
-                    monitored_item_id: new_item.id(),
-                    revised_sampling_interval: new_item.sampling_interval(),
-                    revised_queue_size: new_item.queue_size() as u32,
-                    filter_result,
-                });
-                sub.insert(new_item.id(), new_item);
+            let filter_result = match item.filter_res() {
+                Some(report) => ExtensionObject::build(DecodeScope::new(&self.budget), |scope| {
+                    report.try_clone(scope)
+                })
+                .map_err(StatusCode::from)?,
+                None => ExtensionObject::null(),
+            };
+            let created = if item.status_code().is_good() {
+                Some(MonitoredItem::new(item))
             } else {
-                results.push(MonitoredItemCreateResult {
-                    status_code: item.status_code(),
+                None
+            };
+            let result = match created {
+                Some(Ok(new_item)) => {
+                    let result = MonitoredItemCreateResult {
+                        status_code: StatusCode::Good,
+                        monitored_item_id: new_item.id(),
+                        revised_sampling_interval: new_item.sampling_interval(),
+                        revised_queue_size: u32::try_from(new_item.queue_size())
+                            .map_err(|_| StatusCode::BadOutOfRange)?,
+                        filter_result,
+                    };
+                    ready.push(new_item);
+                    result
+                }
+                result => MonitoredItemCreateResult {
+                    status_code: match result {
+                        Some(Err(error)) => error.status(),
+                        _ => item.status_code(),
+                    },
                     monitored_item_id: 0,
                     revised_sampling_interval: item.sampling_interval(),
-                    revised_queue_size: item.queue_size() as u32,
+                    revised_queue_size: u32::try_from(item.queue_size())
+                        .map_err(|_| StatusCode::BadOutOfRange)?,
                     filter_result,
-                });
-            }
+                },
+            };
+            results.push(result);
         }
-
-        Ok(results)
+        sub.reserve_monitored(ready.len())?;
+        for item in ready {
+            sub.insert(item.id(), item);
+        }
+        drop(staging);
+        Ok(scope.finish(results))
     }
 
     pub(super) fn modify_monitored_items(
@@ -299,14 +455,28 @@ impl SessionSubscriptions {
         let Some(sub) = self.subscriptions.get_mut(&subscription_id) else {
             return Err(StatusCode::BadSubscriptionIdInvalid);
         };
+        let publishing_interval = sub.publishing_interval();
         let mut results = Vec::with_capacity(requests.len());
         for request in requests {
             if let Some(item) = sub.get_mut(&request.monitored_item_id) {
-                let (filter_result, status) =
-                    item.modify(info, timestamps_to_return, &request, type_tree);
-                let filter_result = filter_result
-                    .map(ExtensionObject::from_message)
-                    .unwrap_or_else(ExtensionObject::null);
+                let (filter_result, status) = item
+                    .modify(
+                        info,
+                        timestamps_to_return,
+                        &request,
+                        type_tree,
+                        publishing_interval,
+                    )
+                    .map_err(StatusCode::from)?;
+                let filter_result = match filter_result {
+                    Some(report) => {
+                        ExtensionObject::build(DecodeScope::new(&self.budget), |scope| {
+                            report.as_ref().try_clone(scope)
+                        })
+                        .map_err(StatusCode::from)?
+                    }
+                    None => ExtensionObject::null(),
+                };
 
                 results.push(MonitoredItemUpdateRef::new(
                     MonitoredItemHandle {
@@ -321,6 +491,7 @@ impl SessionSubscriptions {
                         revised_queue_size: item.queue_size() as u32,
                         filter_result,
                     },
+                    item.sampling_period(),
                 ));
             } else {
                 results.push(MonitoredItemUpdateRef::new(
@@ -336,6 +507,7 @@ impl SessionSubscriptions {
                         revised_queue_size: 0,
                         filter_result: ExtensionObject::null(),
                     },
+                    Duration::ZERO,
                 ));
             }
         }
@@ -538,6 +710,22 @@ impl SessionSubscriptions {
         now_instant: Instant,
         mut request: PendingPublish,
     ) {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            request.encoding.allocation_budget(),
+            &self.budget,
+        ) || !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            request.request.allocation_budget(),
+            &self.budget,
+        ) {
+            let response = Response::fault(
+                request.request.request_header.request_handle,
+                StatusCode::BadInvalidArgument,
+                request.request_id,
+                &request.encoding,
+            );
+            let _ = request.response.send(response);
+            return;
+        }
         if self.publish_request_queue.len() >= self.max_publish_requests() {
             // Tick to trigger publish, maybe remove a request to make space for new one
             let _ = self.tick(now, now_instant, TickReason::ReceivePublishRequest);
@@ -545,20 +733,41 @@ impl SessionSubscriptions {
 
         if self.publish_request_queue.len() >= self.max_publish_requests() {
             // Pop the oldest publish request from the queue and return it with an error
-            let req = self.publish_request_queue.pop_front().unwrap();
-            // Ignore the result of this, if it fails it just means that the
-            // channel is disconnected.
-            let _ = req.response.send(
-                ServiceFault::new(
-                    &req.request.request_header,
+            if let Some(req) = self.publish_request_queue.pop_front() {
+                // A disconnected receiver already retired its association; no response is retained.
+                let response = Response::fault(
+                    req.request.request_header.request_handle,
                     StatusCode::BadTooManyPublishRequests,
-                )
-                .into(),
-            );
+                    req.request_id,
+                    &req.encoding,
+                );
+                let _ = req.response.send(response);
+            }
         }
 
-        request.ack_results = self.process_subscription_acks(&request.request);
-        self.publish_request_queue.push_back(request);
+        request.ack_results = match self.process_subscription_acks(&request.request) {
+            Ok(results) => results,
+            Err(error) => {
+                let response = Response::fault(
+                    request.request.request_header.request_handle,
+                    error.status(),
+                    request.request_id,
+                    &request.encoding,
+                );
+                let _ = request.response.send(response);
+                return;
+            }
+        };
+        if let Err(request) = self.publish_request_queue.push_back(request) {
+            let response = Response::fault(
+                request.request.request_header.request_handle,
+                StatusCode::BadTooManyPublishRequests,
+                request.request_id,
+                &request.encoding,
+            );
+            let _ = request.response.send(response);
+            return;
+        }
         self.tick(now, now_instant, TickReason::ReceivePublishRequest);
     }
 
@@ -570,120 +779,267 @@ impl SessionSubscriptions {
     ) -> Vec<MonitoredItemRef> {
         let mut to_delete = Vec::new();
         if self.subscriptions.is_empty() {
-            for pb in self.publish_request_queue.drain(..) {
-                let _ = pb.response.send(
-                    ServiceFault::new(&pb.request.request_header, StatusCode::BadNoSubscription)
-                        .into(),
+            while let Some(pb) = self.publish_request_queue.pop_front() {
+                let response = Response::fault(
+                    pb.request.request_header.request_handle,
+                    StatusCode::BadNoSubscription,
+                    pb.request_id,
+                    &pb.encoding,
                 );
+                let _ = pb.response.send(response);
             }
             return to_delete;
         }
 
         self.remove_expired_publish_requests(now_instant);
 
-        let subscription_ids = {
-            // Sort subscriptions by priority
-            let mut subscription_priority: Vec<(u32, u8)> = self
-                .subscriptions
-                .values()
-                .map(|v| (v.id(), v.priority()))
-                .collect();
-            subscription_priority.sort_by_key(|s1| s1.1);
-            subscription_priority.into_iter().map(|s| s.0)
+        let routing = DecodeScope::new(&self.budget);
+        let mut routes = match routing.vector::<PublicationRoute>(self.subscriptions.len()) {
+            Ok(values) => values,
+            Err(error) => {
+                tracing::warn!(status = %error.status(), "Publish routing admission refused; original queues retained");
+                return to_delete;
+            }
         };
-
-        let mut responses = Vec::new();
-        let mut more_notifications = false;
-
-        for sub_id in subscription_ids {
-            let subscription = self.subscriptions.get_mut(&sub_id).unwrap();
-            let res = subscription.tick(
+        routes.extend(self.subscriptions.values().map(|value| PublicationRoute {
+            subscription_id: value.id(),
+            priority: value.priority(),
+            refused: false,
+        }));
+        routes.sort_unstable_by_key(|route| (Reverse(route.priority), route.subscription_id));
+        for route in &routes {
+            let subscription_id = route.subscription_id;
+            let Some(subscription) = self.subscriptions.get_mut(&subscription_id) else {
+                continue;
+            };
+            let outcome = subscription.tick(
                 now,
                 now_instant,
                 tick_reason,
                 !self.publish_request_queue.is_empty(),
             );
-            // Get notifications and publish request pairs while there are any of either left.
-            while !self.publish_request_queue.is_empty() {
-                if let Some(notification_message) = subscription.take_notification() {
-                    tracing::trace!("Sending notification message {:?}", notification_message);
-                    let publish_request = self.publish_request_queue.pop_front().unwrap();
-                    responses.push((publish_request, notification_message, sub_id));
-                } else {
+            if let TickResult::AdmissionFailed(status) = outcome {
+                tracing::warn!(%status, subscription_id, "Subscription retained source owners after admission refusal");
+            }
+            if matches!(outcome, TickResult::Expired) {
+                to_delete.extend(subscription.drain().map(|(_, item)| {
+                    MonitoredItemRef::new(
+                        MonitoredItemHandle {
+                            subscription_id,
+                            monitored_item_id: item.id(),
+                        },
+                        item.item_to_monitor().node_id.clone(),
+                        item.item_to_monitor().attribute_id,
+                    )
+                }));
+            }
+        }
+        loop {
+            self.remove_expired_publish_requests(Instant::now());
+            if self
+                .publish_request_queue
+                .front()
+                .is_some_and(|request| request.response.is_closed())
+            {
+                self.publish_request_queue.pop_front();
+                continue;
+            }
+            if self.publish_request_queue.is_empty() {
+                break;
+            }
+            let selected = routes
+                .iter()
+                .enumerate()
+                .filter(|(_, route)| {
+                    !route.refused
+                        && self
+                            .subscriptions
+                            .get(&route.subscription_id)
+                            .is_some_and(|subscription| subscription.next_notification().is_some())
+                })
+                .min_by_key(|(_, route)| {
+                    (
+                        Reverse(route.priority),
+                        self.last_publication
+                            .is_some_and(|cursor| route.subscription_id <= cursor),
+                        route.subscription_id,
+                    )
+                })
+                .map(|(index, _)| index);
+            let Some(index) = selected else {
+                break;
+            };
+            let subscription_id = routes[index].subscription_id;
+            let Some(subscription) = self.subscriptions.get(&subscription_id) else {
+                break;
+            };
+            let prepared = match self.prepare_publish(subscription, now, now_instant) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => {
+                    routes[index].refused = true;
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(status = %error.status(), subscription_id, "Publish wire preparation refused; request and notification retained");
+                    routes[index].refused = true;
+                    continue;
+                }
+            };
+            let Some(request) = self.publish_request_queue.pop_front() else {
+                break;
+            };
+            let notification = self
+                .subscriptions
+                .get_mut(&subscription_id)
+                .and_then(Subscription::take_notification);
+            let Some(notification) = notification else {
+                if self.publish_request_queue.push_front(request).is_err() {
+                    tracing::error!(
+                        subscription_id,
+                        "Cannot restore an uncommitted Publish request"
+                    );
+                }
+                break;
+            };
+            if let Some(retransmission) = prepared.retransmission {
+                if self
+                    .retransmission_queue
+                    .push_back_evict_oldest(retransmission)
+                    .is_err()
+                {
+                    if let Some(subscription) = self.subscriptions.get_mut(&subscription_id) {
+                        if let Err(error) = subscription.restore_notification(notification) {
+                            tracing::error!(status = %error.status(), subscription_id, "Cannot restore an uncommitted notification");
+                        }
+                    }
+                    if self.publish_request_queue.push_front(request).is_err() {
+                        tracing::error!(
+                            subscription_id,
+                            "Cannot restore an uncommitted Publish request"
+                        );
+                    }
                     break;
                 }
             }
-            // Make sure to note if there are more notifications in any subscription.
-            more_notifications |= subscription.more_notifications();
-
-            // If the subscription expired, make sure to collect any deleted monitored items.
-
-            if matches!(res, TickResult::Expired) {
-                to_delete.extend(subscription.drain().map(|item| {
-                    MonitoredItemRef::new(
-                        MonitoredItemHandle {
-                            subscription_id: sub_id,
-                            monitored_item_id: item.1.id(),
-                        },
-                        item.1.item_to_monitor().node_id.clone(),
-                        item.1.item_to_monitor().attribute_id,
-                    )
-                }))
-            }
-
-            if subscription.ready_to_remove() {
-                self.subscriptions.remove(&sub_id);
-                self.retransmission_queue
-                    .retain(|f| f.subscription_id != sub_id);
+            self.last_publication = Some(subscription_id);
+            let _ = request.response.send(prepared.response);
+            if !self.publish_request_queue.is_empty() {
+                if let Some(subscription) = self.subscriptions.get_mut(&subscription_id) {
+                    subscription.tick(now, now_instant, TickReason::ReceivePublishRequest, true);
+                }
             }
         }
-
-        let num_responses = responses.len();
-        for (idx, (publish_request, notification, subscription_id)) in
-            responses.into_iter().enumerate()
-        {
-            let is_last = idx == num_responses - 1;
-
-            if self.retransmission_queue.len() >= self.max_publish_requests() * 2 {
-                self.retransmission_queue.pop_front();
+        for route in routes {
+            let subscription_id = route.subscription_id;
+            if self
+                .subscriptions
+                .get(&subscription_id)
+                .is_some_and(Subscription::ready_to_remove)
+            {
+                self.subscriptions.remove(&subscription_id);
+                self.retransmission_queue
+                    .retain(|message| message.subscription_id != subscription_id);
             }
-            self.retransmission_queue.push_back(NonAckedPublish {
-                message: notification.clone(),
-                subscription_id,
-            });
-
-            // Take note of the available sequence numbers after we have added the NonAckedPublish
-            // to the list. This makes sure that the available sequence numbers list is not empty and contains
-            // the NonAckedPublish we just added.
-            let available_sequence_numbers = self.available_sequence_numbers(subscription_id);
-
-            let _ = publish_request.response.send(
-                PublishResponse {
-                    response_header: ResponseHeader::new_timestamped_service_result(
-                        DateTime::from(*now),
-                        &publish_request.request.request_header,
-                        StatusCode::Good,
-                    ),
-                    subscription_id,
-                    available_sequence_numbers,
-                    // Only set more_notifications on the last publish response.
-                    more_notifications: is_last && more_notifications,
-                    notification_message: notification,
-                    results: publish_request.ack_results,
-                    diagnostic_infos: None,
-                }
-                .into(),
-            );
         }
 
         to_delete
+    }
+
+    fn prepare_publish(
+        &self,
+        subscription: &Subscription,
+        now: &DateTimeUtc,
+        monotonic: Instant,
+    ) -> EncodingResult<Option<PreparedPublish>> {
+        let Some(request) = self.publish_request_queue.front() else {
+            return Ok(None);
+        };
+        let Some(notification) = subscription.next_notification() else {
+            return Ok(None);
+        };
+        let is_data = notification
+            .notification_data
+            .as_ref()
+            .is_some_and(|values| !values.is_empty());
+        let capacity = self.retransmission_queue.capacity();
+        if is_data && capacity == 0 {
+            return Err(Error::new(
+                StatusCode::BadInvalidState,
+                "Retransmission storage is unavailable",
+            ));
+        }
+        let evict = usize::from(is_data && self.retransmission_queue.len() == capacity);
+        let count = self
+            .retransmission_queue
+            .iter()
+            .skip(evict)
+            .filter(|value| value.subscription_id == subscription.id())
+            .count()
+            .checked_add(usize::from(is_data))
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "Sequence array count overflow",
+                )
+            })?;
+        let scope = DecodeScope::new(&self.budget);
+        let available_sequence_numbers = if count == 0 {
+            None
+        } else {
+            let mut values = scope.vector::<u32>(count)?;
+            values.extend(
+                self.retransmission_queue
+                    .iter()
+                    .skip(evict)
+                    .filter(|value| value.subscription_id == subscription.id())
+                    .map(|value| value.message.sequence_number),
+            );
+            if is_data {
+                values.push(notification.sequence_number);
+            }
+            Some(values)
+        };
+        let message = notification.as_ref().try_clone(&scope)?;
+        let results = request
+            .ack_results
+            .as_ref()
+            .map(|values| values.as_ref().try_clone(&scope))
+            .transpose()?;
+        let value = scope.finish(PublishResponse {
+            response_header: ResponseHeader::new_timestamped_service_result(
+                DateTime::from(*now),
+                &request.request.request_header,
+                StatusCode::Good,
+            ),
+            subscription_id: subscription.id(),
+            available_sequence_numbers,
+            more_notifications: subscription.notifications_after_front(),
+            notification_message: message,
+            results,
+            diagnostic_infos: None,
+        });
+        let response = Response::encode(value.as_ref(), request.request_id, &request.encoding);
+        if let Some(status) = response.encoding_error() {
+            return Err(Error::new(
+                status,
+                "Cannot admit the complete Publish wire body",
+            ));
+        }
+        Ok(Some(PreparedPublish {
+            response,
+            retransmission: is_data.then(|| NonAckedPublish {
+                message: notification.clone(),
+                subscription_id: subscription.id(),
+                sent_at: monotonic,
+            }),
+        }))
     }
 
     fn find_notification_message(
         &self,
         subscription_id: u32,
         sequence_number: u32,
-    ) -> Result<NotificationMessage, StatusCode> {
+    ) -> Result<SharedDecoded<NotificationMessage>, StatusCode> {
         if !self.subscriptions.contains_key(&subscription_id) {
             return Err(StatusCode::BadSubscriptionIdInvalid);
         }
@@ -698,100 +1054,919 @@ impl SessionSubscriptions {
     fn remove_expired_publish_requests(&mut self, now: Instant) {
         let mut idx = 0;
         while idx < self.publish_request_queue.len() {
-            if self.publish_request_queue[idx].deadline < now {
-                let req = self.publish_request_queue.remove(idx).unwrap();
-                let _ = req.response.send(
-                    ServiceFault::new(&req.request.request_header, StatusCode::BadTimeout).into(),
-                );
+            if self
+                .publish_request_queue
+                .get(idx)
+                .is_some_and(|request| request.deadline <= now)
+            {
+                if let Some(req) = self.publish_request_queue.remove(idx) {
+                    let response = Response::fault(
+                        req.request.request_header.request_handle,
+                        StatusCode::BadTimeout,
+                        req.request_id,
+                        &req.encoding,
+                    );
+                    let _ = req.response.send(response);
+                }
             } else {
                 idx += 1;
             }
         }
     }
 
-    fn process_subscription_acks(&mut self, request: &PublishRequest) -> Option<Vec<StatusCode>> {
-        let acks = request.subscription_acknowledgements.as_ref()?;
-        if acks.is_empty() {
-            return None;
-        }
-
-        Some(
-            acks.iter()
-                .map(|ack| {
-                    if !self.subscriptions.contains_key(&ack.subscription_id) {
-                        StatusCode::BadSubscriptionIdInvalid
-                    } else if let Some((idx, _)) =
-                        self.retransmission_queue.iter().enumerate().find(|(_, p)| {
-                            p.subscription_id == ack.subscription_id
-                                && p.message.sequence_number == ack.sequence_number
-                        })
-                    {
-                        // This is potentially innefficient, but this is probably fine due to two factors:
-                        //  - we need unordered removal, _and_ ordered removal, which means we need to deal
-                        //    with this anyway.
-                        //  - The queue is likely to be short, and the element to be removed is likely to be the
-                        //    first.
-                        self.retransmission_queue.remove(idx);
+    fn process_subscription_acks(
+        &mut self,
+        request: &PublishRequest,
+    ) -> opcua_types::EncodingResult<Option<Decoded<Vec<StatusCode>>>> {
+        let Some(acks) = request
+            .subscription_acknowledgements
+            .as_deref()
+            .filter(|acks| !acks.is_empty())
+        else {
+            return Ok(None);
+        };
+        let scope = DecodeScope::new(&self.budget);
+        let mut statuses = scope.vector::<StatusCode>(acks.len())?;
+        for ack in acks {
+            let status = if !self.subscriptions.contains_key(&ack.subscription_id) {
+                StatusCode::BadSubscriptionIdInvalid
+            } else {
+                let position = self.retransmission_queue.iter().position(|message| {
+                    message.subscription_id == ack.subscription_id
+                        && message.message.sequence_number == ack.sequence_number
+                });
+                match position {
+                    Some(index) => {
+                        self.retransmission_queue.remove(index);
                         StatusCode::Good
-                    } else {
-                        StatusCode::BadSequenceNumberUnknown
                     }
-                })
-                .collect(),
-        )
+                    None => StatusCode::BadSequenceNumberUnknown,
+                }
+            };
+            statuses.push(status);
+        }
+        Ok(Some(scope.finish(statuses)))
     }
 
-    /// Returns the array of available sequence numbers in the retransmission queue for the specified subscription
-    pub(super) fn available_sequence_numbers(&self, subscription_id: u32) -> Option<Vec<u32>> {
-        if self.retransmission_queue.is_empty() {
-            return None;
-        }
-        // Find the notifications matching this subscription id in the retransmission queue
-        let sequence_numbers: Vec<u32> = self
+    /// Construct the actual sequence array in the caller's retained response scope.
+    pub(super) fn available_sequence_numbers(
+        &self,
+        subscription_id: u32,
+        scope: &DecodeScope,
+    ) -> opcua_types::EncodingResult<Option<Vec<u32>>> {
+        let count = self
             .retransmission_queue
             .iter()
-            .filter(|&k| k.subscription_id == subscription_id)
-            .map(|k| k.message.sequence_number)
-            .collect();
-        if sequence_numbers.is_empty() {
-            None
-        } else {
-            Some(sequence_numbers)
+            .filter(|value| value.subscription_id == subscription_id)
+            .count();
+        if count == 0 {
+            return Ok(None);
         }
+        let mut sequences = scope.vector::<u32>(count)?;
+        sequences.extend(
+            self.retransmission_queue
+                .iter()
+                .filter(|value| value.subscription_id == subscription_id)
+                .map(|value| value.message.sequence_number),
+        );
+        Ok(Some(sequences))
     }
 
-    pub(super) fn notify_data_changes(&mut self, values: Vec<(MonitoredItemHandle, DataValue)>) {
-        let now = DateTime::now();
-        for (handle, value) in values {
-            let Some(sub) = self.subscriptions.get_mut(&handle.subscription_id) else {
+    /// Process every prepared recipient; failures are retained in a complete fixed-size outcome.
+    pub(super) fn notify_batch(&mut self, entries: &[Delivery<'_>]) -> NotificationOutcome {
+        let now = Instant::now();
+        let mut tree = None;
+        let mut outcome = NotificationOutcome::default();
+        for entry in entries {
+            let Some(subscription) = self.subscriptions.get_mut(&entry.handle.subscription_id)
+            else {
+                outcome.missing += 1;
                 continue;
             };
-            sub.notify_data_value(&handle.monitored_item_id, value, &now);
-        }
-    }
-
-    pub(super) fn notify_events(&mut self, events: Vec<(MonitoredItemHandle, &dyn Event)>) {
-        // Only get the inner type tree if we need to, for performance.
-        let mut lck = None;
-        for (handle, event) in events {
-            let Some(sub) = self.subscriptions.get_mut(&handle.subscription_id) else {
-                continue;
+            outcome.processed += 1;
+            let result = match &entry.payload {
+                Payload::Data(value) => subscription.notify_data_value(
+                    &entry.handle.monitored_item_id,
+                    value.clone(),
+                    now,
+                ),
+                Payload::Event(event) => {
+                    let tree = tree.get_or_insert_with(|| self.type_tree_for_user.get_type_tree());
+                    subscription.notify_event(&entry.handle.monitored_item_id, *event, tree.get())
+                }
             };
-            let type_tree = lck.get_or_insert_with(|| self.type_tree_for_user.get_type_tree());
-            sub.notify_event(&handle.monitored_item_id, event, type_tree.get());
+            match result {
+                Ok(true) => outcome.queued_or_deferred += 1,
+                Ok(false) => (),
+                Err(error) => {
+                    outcome.failed += 1;
+                    if outcome.first_error.is_none() {
+                        outcome.first_error = Some(error.status());
+                    }
+                }
+            }
         }
+        outcome
     }
 
-    pub(super) fn user_token(&self) -> &PersistentSessionKey {
-        &self.user_token
-    }
-
-    pub(super) fn get_monitored_item_count(&self, subscription_id: u32) -> Option<usize> {
-        self.subscriptions.get(&subscription_id).map(|s| s.len())
+    /// Borrow the complete persistent identity without detaching its shared allocation owner.
+    pub(super) fn persistent_key(&self) -> &PersistentSessionKey {
+        &self.key
     }
 
     /// Get a reference to the session this subscription collection is owned by.
     pub fn session(&self) -> &Arc<RwLock<Session>> {
         &self.session
+    }
+}
+
+#[cfg(test)]
+mod publication_transaction_tests {
+    use super::*;
+    use crate::{
+        authenticator::UserToken,
+        identity_token::IdentityToken,
+        subscriptions::monitored_item::{
+            tests::MonitoredItemFixture, FilterType, SamplingInterval,
+        },
+        Server, ServerBuilder,
+    };
+    use opcua_types::{
+        AttributeId, ByteString, DataChangeNotification, DataValue, MessageSecurityMode,
+        ReadValueId, RepublishRequest, RequestHeader, SubscriptionAcknowledgement, Variant,
+    };
+    use std::{
+        alloc::Layout,
+        error::Error as StdError,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    use tokio::sync::oneshot;
+
+    struct PublicationFixture {
+        /// Actual server authority for request parameter resolution.
+        info: Arc<crate::info::ServerInfo>,
+        cache: SessionSubscriptions,
+        encoding: SharedDecoded<opcua_types::ContextOwned>,
+        server: Server,
+        directory: PathBuf,
+    }
+
+    struct PendingFixture {
+        request: PendingPublish,
+        receiver: oneshot::Receiver<Decoded<Response>>,
+    }
+
+    impl PublicationFixture {
+        fn new() -> Result<Self, Box<dyn StdError>> {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let directory = std::env::temp_dir().join(format!(
+                "ng-native-publication-{}-{stamp}",
+                std::process::id()
+            ));
+            let (server, handle) = ServerBuilder::new_anonymous(
+                "publication transaction",
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                        .expect("test root layout")
+                        .checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                        .expect("test quota total"),
+                )
+                .expect("server fixture root admission"),
+            )
+            .application_uri("urn:publication-transaction")
+            .pki_dir(&directory)
+            .create_sample_keypair(false)
+            .build()
+            .map_err(std::io::Error::other)?;
+            let info = Arc::clone(handle.info());
+            let encoding = info.initial_encoding_context().snapshot()?;
+            let session = Arc::new(RwLock::new(
+                Session::create(
+                    &info,
+                    opcua_types::session::SessionAuthenticationToken::new(
+                        &NodeId::new(0, 127),
+                        &info.allocation_budget,
+                    )
+                    .expect("fixture credential uses the original domain"),
+                    7,
+                    60000,
+                    65536,
+                    65536,
+                    &info.base_endpoint().into(),
+                    opcua_crypto::SecurityPolicy::None,
+                    IdentityToken::ImplicitAnonymous,
+                    None,
+                    &ByteString::null(),
+                    &"publication transaction".into(),
+                    &Default::default(),
+                    MessageSecurityMode::None,
+                )
+                .expect("fixture original domain admits retained Session description"),
+            ));
+            let tree = Arc::clone(&info.type_tree);
+            let cache = SessionSubscriptions::new(
+                SubscriptionLimits {
+                    max_pending_publish_requests: 2,
+                    max_publish_requests_per_subscription: 2,
+                    ..Default::default()
+                },
+                PersistentSessionKey::new(
+                    &UserToken::new("anonymous", &info.allocation_budget)?,
+                    MessageSecurityMode::None,
+                    info.application_uri.as_ref(),
+                    &info.allocation_budget,
+                )?,
+                session,
+                tree,
+                &info.allocation_budget,
+            )?;
+            Ok(Self {
+                info,
+                cache,
+                encoding,
+                server,
+                directory,
+            })
+        }
+
+        fn stage_subscription(
+            &mut self,
+            id: u32,
+            value: DataValue,
+            start: Instant,
+        ) -> EncodingResult<()> {
+            let budget = self.encoding.allocation_budget();
+            let mut subscription = Subscription::new(
+                SubscriptionSpecification {
+                    id,
+                    publishing_enabled: true,
+                    publishing_interval: Duration::from_millis(100),
+                    lifetime_counter: 100,
+                    keep_alive_counter: 2,
+                    priority: 1,
+                    max_queued_notifications: 1,
+                    max_notifications_per_publish: 1,
+                },
+                budget,
+            )?;
+            subscription.insert(
+                1,
+                MonitoredItemFixture {
+                    id: 1,
+                    item_to_monitor: ReadValueId {
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    filter: FilterType::None,
+                    sampling_interval: SamplingInterval::Zero,
+                    discard_oldest: true,
+                    initial_value: Some(value),
+                }
+                .build(budget, start)?,
+            );
+            subscription.tick(
+                &chrono::Utc::now(),
+                start,
+                TickReason::ReceivePublishRequest,
+                true,
+            );
+            self.cache.subscriptions.insert(id, subscription);
+            Ok(())
+        }
+
+        fn pending(
+            &self,
+            id: u32,
+            acks: &[SubscriptionAcknowledgement],
+        ) -> EncodingResult<PendingFixture> {
+            let scope = DecodeScope::new(self.encoding.allocation_budget());
+            let acknowledgements = if acks.is_empty() {
+                None
+            } else {
+                let mut values = scope.vector::<SubscriptionAcknowledgement>(acks.len())?;
+                values.extend(acks.iter().map(|ack| SubscriptionAcknowledgement {
+                    subscription_id: ack.subscription_id,
+                    sequence_number: ack.sequence_number,
+                }));
+                Some(values)
+            };
+            scope.reserve_layout(Layout::new::<PublishRequest>())?;
+            let request = scope.finish(Box::new(PublishRequest {
+                request_header: RequestHeader {
+                    request_handle: id,
+                    timeout_hint: 60000,
+                    ..Default::default()
+                },
+                subscription_acknowledgements: acknowledgements,
+            }));
+            let (response, receiver) = oneshot::channel();
+            Ok(PendingFixture {
+                request: PendingPublish {
+                    response,
+                    request_id: id,
+                    encoding: self.encoding.clone(),
+                    request,
+                    ack_results: None,
+                    deadline: Instant::now() + Duration::from_secs(60),
+                },
+                receiver,
+            })
+        }
+
+        fn dispose(self) -> Result<(), Box<dyn StdError>> {
+            let Self {
+                info,
+                cache,
+                encoding,
+                server,
+                directory,
+            } = self;
+            drop(cache);
+            drop(encoding);
+            drop(server);
+            drop(info);
+            if directory.exists() {
+                std::fs::remove_dir_all(directory)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_wire_refusal_retains_both_owners_then_recovers(
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut fixture = PublicationFixture::new()?;
+        let budget = fixture.encoding.allocation_budget().clone();
+        let start = Instant::now() + Duration::from_secs(1);
+        let wall = chrono::Utc::now();
+        fixture.stage_subscription(
+            1,
+            DataValue::value_only(Variant::ByteString(ByteString::from(vec![0x5a; 32768]))),
+            start,
+        )?;
+        let PendingFixture {
+            request,
+            mut receiver,
+        } = fixture.pending(1, &[])?;
+        fixture.cache.enqueue_publish_request(&wall, start, request);
+        let clock = start + Duration::from_millis(100);
+        let time = wall + chrono::Duration::milliseconds(100);
+        assert_eq!(
+            fixture
+                .cache
+                .subscriptions
+                .get_mut(&1)
+                .expect("subscription")
+                .tick(&time, clock, TickReason::TickTimerFired, true,),
+            TickResult::Enqueued
+        );
+        let original = fixture
+            .cache
+            .subscriptions
+            .get(&1)
+            .expect("subscription")
+            .next_notification()
+            .expect("actual prepared message")
+            .clone();
+        let occupied = budget
+            .reserve(budget.limit() - budget.used_bytes() - 4096)
+            .expect("wire-only quota pressure");
+        let error = fixture
+            .cache
+            .prepare_publish(
+                fixture.cache.subscriptions.get(&1).expect("subscription"),
+                &time,
+                clock,
+            )
+            .err()
+            .expect("actual wire admission must refuse");
+        assert_eq!(error.status(), StatusCode::BadEncodingLimitsExceeded);
+        assert!(error
+            .to_string()
+            .contains("Cannot admit the complete Publish wire body"));
+        assert_eq!(fixture.cache.publish_request_queue.len(), 1);
+        assert!(fixture.cache.retransmission_queue.is_empty());
+        assert!(SharedDecoded::ptr_eq(
+            &original,
+            fixture
+                .cache
+                .subscriptions
+                .get(&1)
+                .expect("subscription")
+                .next_notification()
+                .expect("retained original message")
+        ));
+        drop(occupied);
+        fixture
+            .cache
+            .tick(&time, clock, TickReason::ReceivePublishRequest);
+        let response = receiver.try_recv()?;
+        assert_eq!(response.encoding_error(), None);
+        assert_eq!(response.status(), StatusCode::Good);
+        assert!(fixture.cache.publish_request_queue.is_empty());
+        assert!(fixture
+            .cache
+            .subscriptions
+            .get(&1)
+            .expect("subscription")
+            .next_notification()
+            .is_none());
+        assert!(SharedDecoded::ptr_eq(
+            &original,
+            &fixture
+                .cache
+                .retransmission_queue
+                .front()
+                .expect("retransmission owner")
+                .message
+        ));
+        let republished = fixture.cache.republish(&RepublishRequest {
+            subscription_id: 1,
+            retransmit_sequence_number: 1,
+            ..Default::default()
+        })?;
+        let body = republished
+            .notification_message
+            .notification_data
+            .as_ref()
+            .expect("notification body")[0]
+            .inner_as::<DataChangeNotification>()
+            .expect("typed data-change body");
+        let Variant::ByteString(bytes) = body.monitored_items.as_ref().expect("monitored data")[0]
+            .value
+            .value
+            .as_ref()
+            .expect("sample")
+        else {
+            panic!("Expected the original byte string");
+        };
+        assert_eq!(bytes.as_ref(), &[0x5a; 32768]);
+        drop(republished);
+        drop(response);
+        drop(original);
+        fixture.dispose()?;
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_receipt_eviction_and_keepalive_keep_ordered_owners(
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut fixture = PublicationFixture::new()?;
+        let budget = fixture.encoding.allocation_budget().clone();
+        let start = Instant::now() + Duration::from_secs(1);
+        let wall = chrono::Utc::now();
+        fixture.stage_subscription(1, DataValue::value_only(Variant::Int32(1)), start)?;
+        for number in 1..=5 {
+            let clock = start + Duration::from_millis(u64::from(number) * 100);
+            let time = wall + chrono::Duration::milliseconds(i64::from(number) * 100);
+            if number > 1 {
+                fixture
+                    .cache
+                    .subscriptions
+                    .get_mut(&1)
+                    .expect("subscription")
+                    .notify_data_value(
+                        &1,
+                        SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                            Ok(DataValue::value_only(Variant::Int32(number as i32)))
+                        })?,
+                        clock - Duration::from_millis(50),
+                    )?;
+            }
+            let PendingFixture {
+                request,
+                mut receiver,
+            } = fixture.pending(number, &[])?;
+            fixture.cache.enqueue_publish_request(&time, clock, request);
+            fixture.cache.tick(&time, clock, TickReason::TickTimerFired);
+            assert_eq!(receiver.try_recv()?.status(), StatusCode::Good);
+        }
+        {
+            let scope = DecodeScope::new(&budget);
+            assert_eq!(
+                fixture
+                    .cache
+                    .available_sequence_numbers(1, &scope)?
+                    .as_deref(),
+                Some([2, 3, 4, 5].as_slice())
+            );
+        }
+        let acks = [
+            SubscriptionAcknowledgement {
+                subscription_id: 1,
+                sequence_number: 2,
+            },
+            SubscriptionAcknowledgement {
+                subscription_id: 1,
+                sequence_number: 2,
+            },
+            SubscriptionAcknowledgement {
+                subscription_id: 1,
+                sequence_number: 99,
+            },
+            SubscriptionAcknowledgement {
+                subscription_id: 999,
+                sequence_number: 1,
+            },
+        ];
+        let PendingFixture {
+            request,
+            mut receiver,
+        } = fixture.pending(6, &acks)?;
+        fixture
+            .cache
+            .enqueue_publish_request(&wall, start + Duration::from_millis(550), request);
+        assert_eq!(
+            fixture
+                .cache
+                .publish_request_queue
+                .front()
+                .expect("pending ACK results")
+                .ack_results
+                .as_ref()
+                .expect("guarded ACK results")
+                .as_slice(),
+            [
+                StatusCode::Good,
+                StatusCode::BadSequenceNumberUnknown,
+                StatusCode::BadSequenceNumberUnknown,
+                StatusCode::BadSubscriptionIdInvalid
+            ]
+        );
+        {
+            let scope = DecodeScope::new(&budget);
+            assert_eq!(
+                fixture
+                    .cache
+                    .available_sequence_numbers(1, &scope)?
+                    .as_deref(),
+                Some([3, 4, 5].as_slice())
+            );
+        }
+        for millis in [600, 700] {
+            fixture.cache.tick(
+                &(wall + chrono::Duration::milliseconds(millis)),
+                start + Duration::from_millis(millis as u64),
+                TickReason::TickTimerFired,
+            );
+        }
+        let clock = start + Duration::from_millis(800);
+        let time = wall + chrono::Duration::milliseconds(800);
+        fixture
+            .cache
+            .subscriptions
+            .get_mut(&1)
+            .expect("subscription")
+            .tick(&time, clock, TickReason::TickTimerFired, true);
+        let control = fixture
+            .cache
+            .subscriptions
+            .get(&1)
+            .expect("subscription")
+            .next_notification()
+            .expect("keepalive");
+        assert_eq!(control.sequence_number, 6);
+        assert!(control.notification_data.as_ref().is_none_or(Vec::is_empty));
+        fixture
+            .cache
+            .tick(&time, clock, TickReason::ReceivePublishRequest);
+        let response = receiver.try_recv()?;
+        assert_eq!(response.encoding_error(), None);
+        assert_eq!(fixture.cache.retransmission_queue.len(), 3);
+        assert!(matches!(
+            fixture.cache.find_notification_message(1, 6),
+            Err(StatusCode::BadMessageNotAvailable)
+        ));
+        drop(response);
+        fixture.dispose()?;
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+    impl PublicationFixture {
+        /// Exercise the actual constructor and cache response after a backend accepts the item.
+        fn stage_requested_sampling(
+            &mut self,
+            interval: f64,
+            backend_minimum: Option<f64>,
+        ) -> Result<Decoded<Vec<opcua_types::MonitoredItemCreateResult>>, Box<dyn StdError>>
+        {
+            let publishing_interval = self
+                .cache
+                .get(11)
+                .ok_or("subscription missing")?
+                .publishing_interval();
+            let tree = self.info.type_tree.read();
+            let mut item = CreateMonitoredItem::new(
+                opcua_types::MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId {
+                        node_id: opcua_types::VariableId::ServerServiceLevel.into(),
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: opcua_types::MonitoringParameters {
+                        sampling_interval: interval,
+                        queue_size: 4,
+                        discard_oldest: true,
+                        ..Default::default()
+                    },
+                },
+                MonitoredItemHandle {
+                    subscription_id: 11,
+                    monitored_item_id: 2,
+                },
+                &self.info,
+                crate::subscriptions::MonitoredItemTiming {
+                    timestamps_to_return: TimestampsToReturn::Both,
+                    publishing_interval,
+                },
+                &*tree,
+                None,
+                self.encoding.clone(),
+            )?;
+            if let Some(minimum) = backend_minimum {
+                item.revise_sampling_interval(minimum)?;
+            }
+            item.set_status(StatusCode::Good);
+            Ok(self.cache.create_monitored_items(11, &[item])?)
+        }
+
+        /// Change the real subscription through its protocol request handler.
+        fn change_publishing(&mut self, millis: f64) -> Result<(), Box<dyn StdError>> {
+            let response = self.cache.modify_subscription(
+                &opcua_types::ModifySubscriptionRequest {
+                    subscription_id: 11,
+                    requested_publishing_interval: millis,
+                    requested_lifetime_count: 100,
+                    requested_max_keep_alive_count: 2,
+                    ..Default::default()
+                },
+                &self.info,
+            )?;
+            assert_eq!(response.revised_publishing_interval, millis);
+            Ok(())
+        }
+    }
+
+    /// A negative request captures the creation publishing period and keeps sampling after its change.
+    #[tokio::test]
+    async fn negative_sampling_reply_and_source_cadence_freeze_creation_period(
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut fixture = PublicationFixture::new()?;
+        let budget = fixture.encoding.allocation_budget().clone();
+        let start = Instant::now();
+        fixture.stage_subscription(11, DataValue::value_only(Variant::Int32(10)), start)?;
+        let response = fixture.stage_requested_sampling(-1.0, None)?;
+        assert_eq!(response[0].status_code, StatusCode::Good);
+        assert_eq!(
+            response[0].revised_sampling_interval, 100.0,
+            "negative sampling must report the actual captured publishing period"
+        );
+        drop(response);
+        fixture.change_publishing(1000.0)?;
+        let start = Instant::now() + Duration::from_secs(10);
+        let subscription = fixture.cache.get_mut(11).ok_or("subscription missing")?;
+        assert_eq!(
+            subscription
+                .get(&2)
+                .ok_or("item missing")?
+                .sampling_interval(),
+            100.0
+        );
+        for (millis, value) in [(0, 0), (50, 1), (150, 2)] {
+            subscription.notify_data_value(
+                &2,
+                SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                    Ok(DataValue::value_only(Variant::Int32(value)))
+                })?,
+                start + Duration::from_millis(millis),
+            )?;
+        }
+        assert_eq!(
+            subscription
+                .get(&2)
+                .ok_or("item missing")?
+                .notification_count(),
+            3,
+            "captured100ms sampling cannot wait for the new1000ms publishing timer"
+        );
+        fixture.dispose()?;
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    /// Explicit item modification may adopt a new publishing period exactly once.
+    #[tokio::test]
+    async fn negative_sampling_modify_captures_new_period_without_later_following(
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut fixture = PublicationFixture::new()?;
+        let budget = fixture.encoding.allocation_budget().clone();
+        fixture.stage_subscription(
+            11,
+            DataValue::value_only(Variant::Int32(10)),
+            Instant::now(),
+        )?;
+        drop(fixture.stage_requested_sampling(200.0, None)?);
+        fixture.change_publishing(1000.0)?;
+        let tree = fixture.info.type_tree.read();
+        let updates = fixture.cache.modify_monitored_items(
+            11,
+            &fixture.info,
+            TimestampsToReturn::Both,
+            vec![opcua_types::MonitoredItemModifyRequest {
+                monitored_item_id: 2,
+                requested_parameters: opcua_types::MonitoringParameters {
+                    sampling_interval: -1.0,
+                    queue_size: 4,
+                    discard_oldest: true,
+                    ..Default::default()
+                },
+            }],
+            &*tree,
+        )?;
+        assert_eq!(updates[0].status_code(), StatusCode::Good);
+        assert_eq!(
+            updates[0].update().revised_sampling_interval,
+            1000.0,
+            "negative modify must resolve to the current publishing period"
+        );
+        drop(updates);
+        drop(tree);
+        fixture.change_publishing(2000.0)?;
+        assert_eq!(
+            fixture
+                .cache
+                .get(11)
+                .ok_or("subscription missing")?
+                .get(&2)
+                .ok_or("item missing")?
+                .sampling_interval(),
+            1000.0
+        );
+        fixture.dispose()?;
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    /// Backend revision must raise the real interval, retaining fractional milliseconds.
+    #[tokio::test]
+    async fn backend_sampling_revision_raises_wire_and_registered_period(
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut fixture = PublicationFixture::new()?;
+        let budget = fixture.encoding.allocation_budget().clone();
+        fixture.stage_subscription(
+            11,
+            DataValue::value_only(Variant::Int32(10)),
+            Instant::now(),
+        )?;
+        let response = fixture.stage_requested_sampling(100.0, Some(250.25))?;
+        assert_eq!(response[0].status_code, StatusCode::Good);
+        assert!(
+            (response[0].revised_sampling_interval - 250.25).abs() < 1e-9,
+            "backend minimum must raise the returned interval"
+        );
+        drop(response);
+        assert!(
+            (fixture
+                .cache
+                .get(11)
+                .ok_or("subscription missing")?
+                .get(&2)
+                .ok_or("item missing")?
+                .sampling_interval()
+                - 250.25)
+                .abs()
+                < 1e-9
+        );
+        let tree = fixture.info.type_tree.read();
+        let updates = fixture.cache.modify_monitored_items(
+            11,
+            &fixture.info,
+            TimestampsToReturn::Both,
+            vec![opcua_types::MonitoredItemModifyRequest {
+                monitored_item_id: 2,
+                requested_parameters: opcua_types::MonitoringParameters {
+                    sampling_interval: 1.0,
+                    queue_size: 4,
+                    discard_oldest: true,
+                    ..Default::default()
+                },
+            }],
+            &*tree,
+        )?;
+        assert_eq!(updates[0].status_code(), StatusCode::Good);
+        assert!(
+            (updates[0].update().revised_sampling_interval - 250.25).abs() < 1e-9,
+            "modification cannot bypass the registered backend floor"
+        );
+        drop(updates);
+        drop(tree);
+        fixture.dispose()?;
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    /// Sampling deadlines must run even when no publishing interval expires on that timer tick.
+    #[tokio::test]
+    async fn pending_sampling_deadline_precedes_independent_publishing_period(
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut fixture = PublicationFixture::new()?;
+        let budget = fixture.encoding.allocation_budget().clone();
+        let start = Instant::now();
+        fixture.stage_subscription(11, DataValue::value_only(Variant::Int32(10)), start)?;
+        drop(fixture.stage_requested_sampling(100.0, None)?);
+        fixture.change_publishing(1000.0)?;
+        let start = Instant::now() + Duration::from_secs(10);
+        let subscription = fixture.cache.get_mut(11).ok_or("subscription missing")?;
+        subscription.tick(
+            &chrono::Utc::now(),
+            start,
+            TickReason::TickTimerFired,
+            false,
+        );
+        for (millis, value) in [(0, 0), (50, 1)] {
+            subscription.notify_data_value(
+                &2,
+                SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                    Ok(DataValue::value_only(Variant::Int32(value)))
+                })?,
+                start + Duration::from_millis(millis),
+            )?;
+        }
+        assert_eq!(
+            subscription
+                .get(&2)
+                .ok_or("item missing")?
+                .notification_count(),
+            2
+        );
+        subscription.tick(
+            &chrono::Utc::now(),
+            start + Duration::from_millis(100),
+            TickReason::TickTimerFired,
+            false,
+        );
+        assert_eq!(
+            subscription
+                .get(&2)
+                .ok_or("item missing")?
+                .notification_count(),
+            3,
+            "a due deferred source cannot wait for an unrelated publishing deadline"
+        );
+        fixture.dispose()?;
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    /// A backend status update cannot turn rejected timing into a successful zero-period item.
+    #[tokio::test]
+    async fn invalid_sampling_parameters_cannot_be_erased_by_backend_acceptance(
+    ) -> Result<(), Box<dyn StdError>> {
+        for interval in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut fixture = PublicationFixture::new()?;
+            let budget = fixture.encoding.allocation_budget().clone();
+            fixture.stage_subscription(
+                11,
+                DataValue::value_only(Variant::Int32(10)),
+                Instant::now(),
+            )?;
+            let response = fixture.stage_requested_sampling(interval, None)?;
+            assert_eq!(response[0].status_code, StatusCode::BadOutOfRange);
+            assert!(fixture
+                .cache
+                .get(11)
+                .ok_or("subscription missing")?
+                .get(&2)
+                .is_none());
+            drop(response);
+            fixture.dispose()?;
+            assert_eq!(
+                budget.used_bytes(),
+                ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+            );
+        }
+        Ok(())
     }
 }

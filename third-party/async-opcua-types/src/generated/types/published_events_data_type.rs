@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.3/#6.2.3.8.4
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PublishedEventsDataType {
-    pub event_notifier: opcua::types::node_id::NodeId,
+    pub event_notifier: crate::node_id::NodeId,
     pub selected_fields: Option<Vec<super::simple_attribute_operand::SimpleAttributeOperand>>,
     pub filter: super::content_filter::ContentFilter,
 }
-impl opcua::types::MessageInfo for PublishedEventsDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedEventsDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for PublishedEventsDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedEventsDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedEventsDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedEventsDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedEventsDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedEventsDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::PublishedEventsDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::PublishedEventsDataType
     }
 }

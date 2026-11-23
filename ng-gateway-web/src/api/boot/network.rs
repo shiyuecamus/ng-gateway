@@ -5,16 +5,26 @@
 //! Phase 3: Wi-Fi scanning and connection.
 //! Phase 4: AP hotspot management.
 
+use crate::extractors::ValidatedJson;
+use crate::ingress::{input_error, RequestArrival, RequestJson};
 use crate::{middleware::RequestContext, rbac::has_any_role};
 use actix_web::{http::Method, web};
-use actix_web_validator::Json;
 use ng_gateway_common::permission::NGPermChecker;
-use ng_gateway_core::NetworkService;
+use ng_gateway_core::network::service::NetworkService;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE, domain::prelude::*, rbac::PermRule, web::WebResponse,
+    constants::SYSTEM_ADMIN_ROLE_CODE,
+    domain::network::{
+        ApStatus, ConfigureApRequest, ConfigureInterfaceRequest, ForgetWifiRequest,
+        InterfaceNamePath, NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary,
+        SavedWifiConnection, WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest,
+        WifiInterfaceQuery, WifiScanResult, WifiStaStatus, WifiUuidPath, WiredStatus,
+    },
+    rbac::PermRule,
+    web::{input::RequestInput, WebResponse},
     PermChecker,
 };
+use ng_gateway_runtime::allocation::Shared;
 use std::sync::Arc;
 use tracing::{info, instrument};
 
@@ -63,12 +73,12 @@ pub(crate) async fn init_rbac_rules(
         ),
         (
             Method::GET,
-            format!("{router_prefix}{ROUTER_PREFIX}/interfaces/*"),
+            format!("{router_prefix}{ROUTER_PREFIX}/interfaces/{{name}}"),
             Box::new(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?),
         ),
         (
             Method::PUT,
-            format!("{router_prefix}{ROUTER_PREFIX}/interfaces/*"),
+            format!("{router_prefix}{ROUTER_PREFIX}/interfaces/{{name}}"),
             Box::new(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?),
         ),
         (
@@ -113,7 +123,7 @@ pub(crate) async fn init_rbac_rules(
         ),
         (
             Method::DELETE,
-            format!("{router_prefix}{ROUTER_PREFIX}/wifi/saved/*"),
+            format!("{router_prefix}{ROUTER_PREFIX}/wifi/saved/{{uuid}}"),
             Box::new(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?),
         ),
         (
@@ -152,75 +162,127 @@ pub(crate) async fn init_rbac_rules(
 #[instrument(name = "network-list-interfaces", skip_all)]
 async fn list_interfaces(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-) -> WebResult<WebResponse<Vec<NetworkInterfaceSummary>>> {
-    let interfaces = network
-        .list_interfaces()
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to list interfaces: {e}")))?;
-    Ok(WebResponse::ok(interfaces))
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<NetworkInterfaceSummary>>>>> {
+    let input = arrival.fixed(())?;
+    Ok(arrival
+        .run_input(input, move |(), receiving| async move {
+            let interfaces =
+                network
+                    .list_interfaces(receiving)
+                    .await
+                    .map_err(|error| match error {
+                        ng_gateway_error::NGError::WebError(error) => error,
+                        error => {
+                            WebError::InternalError(format!("Failed to list interfaces: {error}"))
+                        }
+                    })?;
+            // The actual receiving credit is shared with this accepted operation's outer response.
+            Ok(WebResponse::ok(interfaces.into_parts().value))
+        })
+        .await)
 }
 
 /// `GET /network/interfaces/{name}` — Get detailed interface info.
-#[instrument(name = "network-get-interface", skip(_ctx, network), fields(name = %path.name))]
+#[instrument(name = "network-get-interface", skip(_ctx, arrival, network), fields(name = %path.name))]
 async fn get_interface(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
     path: web::Path<InterfaceNamePath>,
-) -> WebResult<WebResponse<NetworkInterfaceDetail>> {
-    let detail = network
-        .get_interface(&path.name)
-        .await
-        .map_err(|e| WebError::NotFound(format!("Interface '{}': {e}", path.name)))?;
-    Ok(WebResponse::ok(detail))
+) -> WebResult<RequestInput<WebResult<WebResponse<NetworkInterfaceDetail>>>> {
+    let input = arrival.copy_input(&path.name)?;
+    Ok(arrival
+        .run_input(input, move |name, receiving| async move {
+            let detail =
+                network
+                    .get_interface(&name, receiving)
+                    .await
+                    .map_err(|error| match error {
+                        ng_gateway_error::NGError::WebError(error) => error,
+                        error => WebError::NotFound(format!("Interface '{name}': {error}")),
+                    })?;
+            Ok(WebResponse::ok(detail.into_parts().value))
+        })
+        .await)
 }
 
 /// `GET /network/capabilities` — Detect platform capabilities.
 #[instrument(name = "network-capabilities", skip_all)]
 async fn get_capabilities(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-) -> WebResult<WebResponse<NetworkCapabilities>> {
-    let caps = network
-        .capabilities()
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to detect capabilities: {e}")))?;
-    Ok(WebResponse::ok(caps))
+) -> WebResult<RequestInput<WebResult<WebResponse<NetworkCapabilities>>>> {
+    let input = arrival.fixed(())?;
+    Ok(arrival
+        .run_input(input, move |(), context| async move {
+            let caps = network
+                .capabilities(context)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => {
+                        WebError::InternalError(format!("Failed to detect capabilities: {error}"))
+                    }
+                })?;
+            Ok(WebResponse::ok(caps.into_parts().value))
+        })
+        .await)
 }
 
 /// `GET /network/wired/status` — Best wired interface with enriched status.
 #[instrument(name = "network-wired-status", skip_all)]
 async fn wired_status(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-) -> WebResult<WebResponse<WiredStatus>> {
-    let status = network
-        .wired_status()
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to get wired status: {e}")))?;
-    Ok(WebResponse::ok(status))
+) -> WebResult<RequestInput<WebResult<WebResponse<WiredStatus>>>> {
+    let input = arrival.fixed(())?;
+    Ok(arrival
+        .run_input(input, move |(), receiving| async move {
+            let status = network
+                .wired_status(receiving)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => {
+                        WebError::InternalError(format!("Failed to get wired status: {error}"))
+                    }
+                })?;
+            Ok(WebResponse::ok(status.into_parts().value))
+        })
+        .await)
 }
 
 // ─── Phase 2: Interface Configuration ───
 
 /// `PUT /network/interfaces/{name}` — Configure interface IP settings.
-#[instrument(name = "network-configure-interface", skip(_ctx, network, payload), fields(name = %path.name))]
+#[instrument(name = "network-configure-interface", skip(_ctx, arrival, network, payload), fields(name = %path.name))]
 async fn configure_interface(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
     path: web::Path<InterfaceNamePath>,
-    payload: Json<ConfigureInterfaceRequest>,
-) -> WebResult<WebResponse<bool>> {
-    network
-        .configure_interface(&path.name, &payload.into_inner())
+    payload: ValidatedJson<ConfigureInterfaceRequest>,
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    arrival
+        .run_input(payload.into_inner(), move |config, context| async move {
+            let config = context.map(|()| config);
+            network
+                .configure_interface(&path.name, &config)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => WebError::InternalError(format!(
+                        "Failed to configure interface '{}': {error}",
+                        path.name
+                    )),
+                })?;
+            Ok(WebResponse::ok(true))
+        })
         .await
-        .map_err(|e| {
-            WebError::InternalError(format!(
-                "Failed to configure interface '{}': {e}",
-                path.name
-            ))
-        })?;
-    Ok(WebResponse::ok(true))
 }
 
 // ─── Phase 3: Wi-Fi ───
@@ -240,94 +302,166 @@ async fn scan_wifi(
 ///
 /// Returns side-effect information (AP stop, connection loss) so the frontend
 /// can display an appropriate confirmation dialog before calling `/wifi/connect`.
-#[instrument(name = "network-wifi-preflight", skip(_ctx, network, payload))]
+#[instrument(name = "network-wifi-preflight", skip(_ctx, arrival, network, payload))]
 async fn wifi_connect_preflight(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-    payload: Json<WifiConnectRequest>,
-) -> WebResult<WebResponse<WifiConnectPreflight>> {
-    let result = network
-        .wifi_connect_preflight(&payload.into_inner())
+    payload: ValidatedJson<WifiConnectRequest>,
+) -> RequestInput<WebResult<WebResponse<RequestInput<WifiConnectPreflight>>>> {
+    arrival
+        .run_input(payload.into_inner(), move |request, context| async move {
+            let request = context.map(|()| request);
+            let result =
+                network
+                    .wifi_connect_preflight(&request)
+                    .await
+                    .map_err(|error| match error {
+                        ng_gateway_error::NGError::WebError(error) => error,
+                        error => {
+                            WebError::InternalError(format!("Wi-Fi preflight failed: {error}"))
+                        }
+                    })?;
+            Ok(WebResponse::ok(result))
+        })
         .await
-        .map_err(|e| WebError::InternalError(format!("Wi-Fi preflight failed: {e}")))?;
-    Ok(WebResponse::ok(result))
 }
 
 /// `POST /network/wifi/connect` — Connect to a Wi-Fi network.
 ///
 /// When AP is running in exclusive mode, this orchestrates: stop AP → connect STA →
 /// optionally restore AP on a virtual interface if concurrent mode is supported.
-#[instrument(name = "network-wifi-connect", skip(_ctx, network, payload))]
+#[instrument(name = "network-wifi-connect", skip(_ctx, arrival, network, payload))]
 async fn connect_wifi(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-    payload: Json<WifiConnectRequest>,
-) -> WebResult<WebResponse<WifiStaStatus>> {
-    let status = network
-        .connect_wifi(&payload.into_inner())
+    payload: ValidatedJson<WifiConnectRequest>,
+) -> RequestInput<WebResult<WebResponse<WifiStaStatus>>> {
+    arrival
+        .run_input(payload.into_inner(), move |request, context| async move {
+            let original = context.origin().allocation_budget().clone();
+            let request = Shared::try_new(&original, move || context.map(|()| request))
+                .map_err(input_error)?;
+            let status = network
+                .connect_wifi(request)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    ng_gateway_error::NGError::DataAdmission => WebError::TooManyRequests,
+                    error => WebError::BadRequest(format!("Wi-Fi connect failed: {error}")),
+                })?;
+            Ok(WebResponse::ok(status.into_parts().value))
+        })
         .await
-        .map_err(|e| WebError::BadRequest(format!("Wi-Fi connect failed: {e}")))?;
-    Ok(WebResponse::ok(status))
 }
 
 /// `POST /network/wifi/disconnect` — Disconnect Wi-Fi STA.
 ///
 /// Accepts a JSON body with optional `interfaceName` and `disableAutoconnect`.
 /// After disconnection, evaluates AP restore as a fallback management channel.
-#[instrument(name = "network-wifi-disconnect", skip(_ctx, network, payload))]
+#[instrument(
+    name = "network-wifi-disconnect",
+    skip(_ctx, arrival, network, payload)
+)]
 async fn disconnect_wifi(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-    payload: web::Json<WifiDisconnectRequest>,
-) -> WebResult<WebResponse<bool>> {
-    network
-        .disconnect_wifi(&payload.into_inner())
+    payload: RequestJson<WifiDisconnectRequest>,
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    arrival
+        .run_input(payload.into_inner(), move |request, context| async move {
+            let original = context.origin().allocation_budget().clone();
+            let request = Shared::try_new(&original, move || context.map(|()| request))
+                .map_err(input_error)?;
+            network
+                .disconnect_wifi(request)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => WebError::InternalError(format!("Wi-Fi disconnect failed: {error}")),
+                })?;
+            Ok(WebResponse::ok(true))
+        })
         .await
-        .map_err(|e| WebError::InternalError(format!("Wi-Fi disconnect failed: {e}")))?;
-    Ok(WebResponse::ok(true))
 }
 
 /// `GET /network/wifi/status` — Get Wi-Fi STA connection status.
-#[instrument(name = "network-wifi-status", skip(_ctx, network))]
+#[instrument(name = "network-wifi-status", skip(_ctx, arrival, network))]
 async fn wifi_status(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
     query: web::Query<WifiInterfaceQuery>,
-) -> WebResult<WebResponse<WifiStaStatus>> {
-    let status = network
-        .wifi_sta_status(query.interface.as_deref())
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to get Wi-Fi status: {e}")))?;
-    Ok(WebResponse::ok(status))
+) -> WebResult<RequestInput<WebResult<WebResponse<WifiStaStatus>>>> {
+    let input = arrival.copy_input(&query.interface)?;
+    Ok(arrival
+        .run_input(input, move |interface, receiving| async move {
+            let status = network
+                .wifi_sta_status(interface.as_deref(), receiving)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => {
+                        WebError::InternalError(format!("Failed to get Wi-Fi status: {error}"))
+                    }
+                })?;
+            Ok(WebResponse::ok(status.into_parts().value))
+        })
+        .await)
 }
 
 /// `GET /network/wifi/saved` — List saved Wi-Fi connection profiles.
 #[instrument(name = "network-wifi-saved", skip_all)]
 async fn list_saved_wifi(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-) -> WebResult<WebResponse<Vec<SavedWifiConnection>>> {
-    let saved = network
-        .list_saved_wifi_connections()
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to list saved Wi-Fi: {e}")))?;
-    Ok(WebResponse::ok(saved))
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<SavedWifiConnection>>>>> {
+    let input = arrival.fixed(())?;
+    Ok(arrival
+        .run_input(input, move |(), receiving| async move {
+            let saved = network
+                .list_saved_wifi_connections(receiving)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => {
+                        WebError::InternalError(format!("Failed to list saved Wi-Fi: {error}"))
+                    }
+                })?;
+            Ok(WebResponse::ok(saved.into_parts().value))
+        })
+        .await)
 }
 
 /// `DELETE /network/wifi/saved/{uuid}` — Forget a saved Wi-Fi connection.
-#[instrument(name = "network-wifi-forget", skip(_ctx, network), fields(uuid = %path.uuid))]
+#[instrument(name = "network-wifi-forget", skip(_ctx, arrival, network), fields(uuid = %path.uuid))]
 async fn forget_wifi(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
     path: web::Path<WifiUuidPath>,
-) -> WebResult<WebResponse<bool>> {
-    network
-        .forget_wifi(&ForgetWifiRequest {
-            uuid: path.uuid.clone(),
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let input = arrival
+        .copy_input(&path.uuid)?
+        .map(|uuid| ForgetWifiRequest { uuid });
+    Ok(arrival
+        .run_input(input, move |request, context| async move {
+            let original = context.origin().allocation_budget().clone();
+            let request = Shared::try_new(&original, move || context.map(|()| request))
+                .map_err(input_error)?;
+            network
+                .forget_wifi(request)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => WebError::InternalError(format!("Failed to forget Wi-Fi: {error}")),
+                })?;
+            Ok(WebResponse::ok(true))
         })
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to forget Wi-Fi: {e}")))?;
-    Ok(WebResponse::ok(true))
+        .await)
 }
 
 // ─── Phase 4: AP Hotspot ───
@@ -336,27 +470,45 @@ async fn forget_wifi(
 #[instrument(name = "network-ap-status", skip_all)]
 async fn get_ap_status(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-) -> WebResult<WebResponse<ApStatus>> {
-    let status = network
-        .ap_status()
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to get AP status: {e}")))?;
-    Ok(WebResponse::ok(status))
+) -> WebResult<RequestInput<WebResult<WebResponse<ApStatus>>>> {
+    let input = arrival.fixed(())?;
+    Ok(arrival
+        .run_input(input, move |(), context| async move {
+            let status = network
+                .ap_status(&context)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => WebError::InternalError(format!("Failed to get AP status: {error}")),
+                })?;
+            Ok(WebResponse::ok(status))
+        })
+        .await)
 }
 
 /// `PUT /network/ap` — Configure AP hotspot.
-#[instrument(name = "network-configure-ap", skip(_ctx, network, payload))]
+#[instrument(name = "network-configure-ap", skip(_ctx, arrival, network, payload))]
 async fn configure_ap(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-    payload: Json<ConfigureApRequest>,
-) -> WebResult<WebResponse<ApStatus>> {
-    let status = network
-        .configure_ap(&payload.into_inner())
+    payload: ValidatedJson<ConfigureApRequest>,
+) -> RequestInput<WebResult<WebResponse<ApStatus>>> {
+    arrival
+        .run_input(payload.into_inner(), move |config, context| async move {
+            let config = context.map(|()| config);
+            let status = network
+                .configure_ap(config)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => WebError::InternalError(format!("Failed to configure AP: {error}")),
+                })?;
+            Ok(WebResponse::ok(status))
+        })
         .await
-        .map_err(|e| WebError::InternalError(format!("Failed to configure AP: {e}")))?;
-    Ok(WebResponse::ok(status))
 }
 
 /// `POST /network/ap/start` — Start the AP hotspot.
@@ -366,26 +518,44 @@ async fn configure_ap(
 #[instrument(name = "network-start-ap", skip_all)]
 async fn start_ap(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-) -> WebResult<WebResponse<ApStatus>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<ApStatus>>>> {
     info!("AP start requested");
-    let status = network
-        .start_ap()
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to start AP: {e}")))?;
-    Ok(WebResponse::ok(status))
+    let input = arrival.fixed(())?;
+    Ok(arrival
+        .run_input(input, move |(), context| async move {
+            let status = network
+                .start_ap(context)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => WebError::InternalError(format!("Failed to start AP: {error}")),
+                })?;
+            Ok(WebResponse::ok(status))
+        })
+        .await)
 }
 
 /// `POST /network/ap/stop` — Stop the AP hotspot.
 #[instrument(name = "network-stop-ap", skip_all)]
 async fn stop_ap(
     _ctx: RequestContext,
+    arrival: RequestArrival,
     network: web::Data<Arc<NetworkService>>,
-) -> WebResult<WebResponse<ApStatus>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<ApStatus>>>> {
     info!("AP stop requested");
-    let status = network
-        .stop_ap()
-        .await
-        .map_err(|e| WebError::InternalError(format!("Failed to stop AP: {e}")))?;
-    Ok(WebResponse::ok(status))
+    let input = arrival.fixed(())?;
+    Ok(arrival
+        .run_input(input, move |(), context| async move {
+            let status = network
+                .stop_ap(context)
+                .await
+                .map_err(|error| match error {
+                    ng_gateway_error::NGError::WebError(error) => error,
+                    error => WebError::InternalError(format!("Failed to stop AP: {error}")),
+                })?;
+            Ok(WebResponse::ok(status))
+        })
+        .await)
 }

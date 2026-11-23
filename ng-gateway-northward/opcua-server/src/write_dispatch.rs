@@ -1,18 +1,23 @@
 use crate::{config::OpcuaServerPluginConfig, node_cache::NodeCache};
 use chrono::{DateTime as ChronoDateTime, Utc};
+use ng_gateway_runtime::{
+    admission::DataLease,
+    allocation::{BackingOwner, Shared},
+};
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{
-        model::{PointMeta, WritePoint, WritePointErrorKind, WritePointResponse, WritePointResult},
+        model::{PointMeta, WritePoint, WritePointErrorKind, WritePointResult},
         runtime_api::NorthwardRuntimeApi,
-        NorthwardEvent,
+        NorthwardData, NorthwardEvent, NorthwardIngress,
     },
     southward::types::DataType,
     value::NGValue,
 };
-use opcua::types::{NodeId, StatusCode, Variant};
+use opcua_types::{NodeId, StatusCode, Variant};
 use std::{
     collections::HashMap,
+    fmt, io,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -24,12 +29,161 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 use uuid::Uuid;
 
+/// A native reply-derived diagnostic keeps its original receipt through final status mapping.
+/// Local failures before a host reply retain their existing independent admission boundary.
+pub(crate) struct WriteDispatchFailure {
+    /// The original error class and message retire before their receiving responsibility.
+    cause: NorthwardError,
+    /// Protocol status derived from the original error category.
+    status: StatusCode,
+    /// Retain the original host receipt through the final service response.
+    _receiving: Option<Shared<DataLease>>,
+}
+impl From<NorthwardError> for WriteDispatchFailure {
+    fn from(cause: NorthwardError) -> Self {
+        let status = match &cause {
+            NorthwardError::NotFound { .. } => StatusCode::BadNodeIdUnknown,
+            NorthwardError::NotConnected => StatusCode::BadNotConnected,
+            NorthwardError::Timeout { .. } => StatusCode::BadTimeout,
+            NorthwardError::ResourceExhausted { .. } => StatusCode::BadResourceUnavailable,
+            NorthwardError::MemoryAdmission { kind } if *kind == io::ErrorKind::OutOfMemory => {
+                StatusCode::BadResourceUnavailable
+            }
+            NorthwardError::ValidationFailed { .. } => StatusCode::BadInvalidArgument,
+            _ => StatusCode::BadInternalError,
+        };
+        Self {
+            cause,
+            status,
+            _receiving: None,
+        }
+    }
+}
+impl AsRef<NorthwardError> for WriteDispatchFailure {
+    fn as_ref(&self) -> &NorthwardError {
+        &self.cause
+    }
+}
+impl fmt::Debug for WriteDispatchFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.cause, formatter)
+    }
+}
+impl fmt::Display for WriteDispatchFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.cause, formatter)
+    }
+}
+impl std::error::Error for WriteDispatchFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+impl WriteDispatchFailure {
+    /// Preserve the status category while receiving the diagnostic in its original domain.
+    fn formatted(
+        receiving: &Shared<DataLease>,
+        status: StatusCode,
+        arguments: fmt::Arguments<'_>,
+        make: impl FnOnce(String) -> NorthwardError,
+    ) -> Self {
+        let (cause, status) = match receiving.format(arguments) {
+            Ok(text) => (make(text), status),
+            Err(error) => (
+                NorthwardError::MemoryAdmission { kind: error.kind() },
+                StatusCode::BadResourceUnavailable,
+            ),
+        };
+        Self {
+            cause,
+            status,
+            _receiving: Some(receiving.clone()),
+        }
+    }
+
+    /// Map each typed host rejection once, independently of its diagnostic message.
+    fn rejected(
+        receiving: &Shared<DataLease>,
+        kind: WritePointErrorKind,
+        message: &str,
+        point_id: i32,
+        device_id: i32,
+    ) -> Self {
+        match kind {
+            WritePointErrorKind::NotFound => Self::formatted(
+                receiving,
+                StatusCode::BadNodeIdUnknown,
+                format_args!("point:{point_id}"),
+                |entity| NorthwardError::NotFound { entity },
+            ),
+            WritePointErrorKind::NotWritable
+            | WritePointErrorKind::AccessDenied
+            | WritePointErrorKind::TypeMismatch
+            | WritePointErrorKind::OutOfRange
+            | WritePointErrorKind::InvalidState
+            | WritePointErrorKind::InvalidRequest => {
+                let status = match kind {
+                    WritePointErrorKind::NotWritable => StatusCode::BadNotWritable,
+                    WritePointErrorKind::AccessDenied => StatusCode::BadUserAccessDenied,
+                    WritePointErrorKind::TypeMismatch => StatusCode::BadTypeMismatch,
+                    WritePointErrorKind::OutOfRange => StatusCode::BadOutOfRange,
+                    WritePointErrorKind::InvalidState => StatusCode::BadInvalidState,
+                    _ => StatusCode::BadInvalidArgument,
+                };
+                Self::formatted(receiving, status, format_args!("{message}"), |reason| {
+                    NorthwardError::ValidationFailed { reason }
+                })
+            }
+            WritePointErrorKind::NotConnected => Self {
+                cause: NorthwardError::NotConnected,
+                status: StatusCode::BadNotConnected,
+                _receiving: Some(receiving.clone()),
+            },
+            WritePointErrorKind::ResourceExhausted => Self::formatted(
+                receiving,
+                StatusCode::BadResourceUnavailable,
+                format_args!("{message}"),
+                |resource| NorthwardError::ResourceExhausted { resource },
+            ),
+            WritePointErrorKind::QueueTimeout => Self::formatted(
+                receiving,
+                StatusCode::BadTimeout,
+                format_args!("{message}"),
+                |operation| NorthwardError::Timeout {
+                    timeout_ms: 0,
+                    operation,
+                },
+            ),
+            WritePointErrorKind::DriverError => Self::formatted(
+                receiving,
+                StatusCode::BadInternalError,
+                format_args!("driver error (device {device_id}): {message}"),
+                |reason| NorthwardError::GatewayError { reason },
+            ),
+        }
+    }
+
+    /// Return a previously classified status without rendering or allocating.
+    pub(crate) fn status_code(&self) -> StatusCode {
+        self.status
+    }
+}
+
+/// One native batch's immutable original authority, carried into the SDK host intent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteTiming {
+    /// Actual native receipt, never a replacement bridge/queue-entry timestamp.
+    pub received_at: Instant,
+    /// Original absolute native deadline before any host clamp.
+    pub deadline: Instant,
+}
+
 /// A retained host request owns both its reply and its value-byte reservation.
 struct PendingWrite {
     point_id: i32,
     device_id: i32,
     value_bytes: usize,
-    reply: oneshot::Sender<WritePointResponse>,
+    reply: oneshot::Sender<Arc<NorthwardData>>,
 }
 
 #[derive(Default)]
@@ -72,7 +226,7 @@ pub struct WriteDispatcher {
     config: Arc<OpcuaServerPluginConfig>,
     runtime: Arc<dyn NorthwardRuntimeApi>,
     node_cache: Arc<NodeCache>,
-    events_tx: mpsc::Sender<NorthwardEvent>,
+    events_tx: mpsc::Sender<NorthwardIngress>,
     pending: Arc<Mutex<PendingWrites>>,
 }
 
@@ -81,9 +235,9 @@ impl WriteDispatcher {
         config: Arc<OpcuaServerPluginConfig>,
         runtime: Arc<dyn NorthwardRuntimeApi>,
         node_cache: Arc<NodeCache>,
-        events_tx: mpsc::Sender<NorthwardEvent>,
+        events_tx: mpsc::Sender<NorthwardIngress>,
     ) -> NorthwardResult<Self> {
-        config.validate_write_limits()?;
+        config.validate_resource_limits()?;
         Ok(Self {
             config,
             runtime,
@@ -94,32 +248,58 @@ impl WriteDispatcher {
     }
 
     /// A batch supplies one original entry time; neither queueing nor later nodes renew it.
-    pub async fn dispatch_write(
+    pub(crate) async fn dispatch_write(
         &self,
+        incarnation: Uuid,
         node_id: &NodeId,
         value: &Variant,
-        received_at: Instant,
+        timing: WriteTiming,
         cancel: &CancellationToken,
-    ) -> NorthwardResult<StatusCode> {
-        let deadline = received_at
+    ) -> Result<StatusCode, WriteDispatchFailure> {
+        let received_at = timing.received_at;
+        let host_deadline = received_at
             .checked_add(Duration::from_millis(self.config.write_timeout_ms))
             .ok_or_else(|| NorthwardError::ConfigurationError {
                 message: "Write deadline overflow".into(),
             })?;
+        let deadline = timing.deadline.min(host_deadline);
         self.check_admission_time(deadline, cancel)?;
-        let point_id =
-            self.node_cache
-                .get_point_id(node_id)
-                .ok_or_else(|| NorthwardError::NotFound {
-                    entity: format!("node_id:{node_id}"),
-                })?;
+        let authority = deadline
+            .checked_duration_since(received_at)
+            .ok_or_else(|| self.timeout_error())?;
+        let timeout_ms = u64::try_from(authority.as_millis()).map_err(|_| {
+            NorthwardError::ConfigurationError {
+                message: "Native write authority exceeds host timeout domain".into(),
+            }
+        })?;
+        if received_at > Instant::now()
+            || timeout_ms == 0
+            || Duration::from_millis(timeout_ms) != authority
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message:"Native write receipt/deadline cannot be represented exactly by host control authority".into(),
+            }.into());
+        }
+        let binding = self
+            .node_cache
+            .binding_for_node(incarnation, node_id)
+            .ok_or_else(|| NorthwardError::NotFound {
+                entity: format!("node_id:{node_id}"),
+            })?;
+        let point_id = binding.point_id;
         let meta =
             self.runtime
                 .get_point_meta(point_id)
                 .ok_or_else(|| NorthwardError::NotFound {
                     entity: format!("point:{point_id}"),
                 })?;
-        ensure_writeable(meta.as_ref())?;
+        if !meta.writable() {
+            return Ok(StatusCode::BadNotWritable);
+        }
+        if &binding.meta != meta.as_ref() {
+            // The old model remains readable, but cannot authorize a new-definition write.
+            return Ok(StatusCode::BadInvalidState);
+        }
         let value_bytes = match value {
             Variant::String(value) => value.as_ref().len(),
             Variant::ByteString(value) => value.as_ref().len(),
@@ -128,7 +308,8 @@ impl WriteDispatcher {
         if value_bytes > self.config.write_max_value_bytes {
             return Err(NorthwardError::ResourceExhausted {
                 resource: "OPC UA write value bytes".into(),
-            });
+            }
+            .into());
         }
         let request_id = Uuid::new_v4().to_string();
         let (reply, wait) = oneshot::channel();
@@ -141,12 +322,14 @@ impl WriteDispatcher {
             if pending.requests.len() >= self.config.write_max_pending || next.is_none() {
                 return Err(NorthwardError::ResourceExhausted {
                     resource: "OPC UA outstanding host write count or value bytes".into(),
-                });
+                }
+                .into());
             }
             if pending.requests.contains_key(&request_id) {
                 return Err(NorthwardError::GatewayError {
                     reason: "Duplicate generated write identity".into(),
-                });
+                }
+                .into());
             }
             pending.requests.insert(
                 request_id.clone(),
@@ -174,26 +357,37 @@ impl WriteDispatcher {
             point_id,
             value,
             timestamp: Utc::now(),
-            timeout_ms: Some(self.config.write_timeout_ms),
+            timeout_ms: Some(timeout_ms),
         };
         let deadline = TokioInstant::from_std(deadline);
         let permit = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(NorthwardError::NotConnected),
-            _ = sleep_until(deadline) => return Err(self.timeout_error()),
+            _ = cancel.cancelled() => return Err(NorthwardError::NotConnected.into()),
+            _ = sleep_until(deadline) => return Err(self.timeout_error().into()),
             result = self.events_tx.reserve() => result.map_err(|_| NorthwardError::NotConnected)?,
         };
         self.check_admission_time(deadline.into_std(), cancel)?;
         // There is no suspension point between transferring the request and its reservation.
         registration.submitted = true;
-        permit.send(NorthwardEvent::WritePoint(request));
+        permit.send(NorthwardEvent::WritePoint(request).into());
         let response = tokio::select! {
             biased;
             response = wait => response.map_err(|_| NorthwardError::GatewayError { reason: "Host write response owner closed".into() })?,
-            _ = cancel.cancelled() => return Err(NorthwardError::NotConnected),
-            _ = sleep_until(deadline) => return Err(self.timeout_error()),
+            _ = cancel.cancelled() => return Err(NorthwardError::NotConnected.into()),
+            _ = sleep_until(deadline) => return Err(self.timeout_error().into()),
         };
-        match response.result {
+        let NorthwardData::WritePointResponse(response) = response.as_ref() else {
+            return Err(NorthwardError::MemoryAdmission {
+                kind: io::ErrorKind::InvalidInput,
+            }
+            .into());
+        };
+        let receiving = response
+            .receiving()
+            .ok_or(NorthwardError::MemoryAdmission {
+                kind: io::ErrorKind::InvalidInput,
+            })?;
+        match &response.result {
             WritePointResult::Operation { receipt } => match receipt.state {
                 ng_gateway_sdk::control_operation::ControlOperationState::ServiceAccepted => {
                     Ok(StatusCode::GoodCompletesAsynchronously)
@@ -201,15 +395,27 @@ impl WriteDispatcher {
                 ng_gateway_sdk::control_operation::ControlOperationState::ProtocolSucceeded => {
                     Ok(StatusCode::Good)
                 }
-                _ => Err(NorthwardError::GatewayError {
-                    reason: format!(
+                state => Err(WriteDispatchFailure::formatted(
+                    receiving,
+                    match state {
+                        ng_gateway_sdk::control_operation::ControlOperationState::Expired => {
+                            StatusCode::BadTimeout
+                        }
+                        ng_gateway_sdk::control_operation::ControlOperationState::Indeterminate => {
+                            StatusCode::BadCommunicationError
+                        }
+                        _ => StatusCode::BadInternalError,
+                    },
+                    format_args!(
                         "Control operation {} is {:?}: {}",
                         receipt.operation_id, receipt.state, receipt.reason
                     ),
-                }),
+                    |reason| NorthwardError::GatewayError { reason },
+                )),
             },
-            WritePointResult::Rejected { error } => Err(map_write_point_error(
-                &error.kind,
+            WritePointResult::Rejected { error } => Err(WriteDispatchFailure::rejected(
+                receiving,
+                error.kind,
                 &error.message,
                 response.point_id,
                 response.device_id,
@@ -239,24 +445,43 @@ impl WriteDispatcher {
     }
 
     /// Late responses release the exact retained request, including after client cancellation.
-    pub fn on_write_point_response(&self, response: WritePointResponse) -> NorthwardResult<()> {
+    pub fn on_write_point_response(&self, data: Arc<NorthwardData>) -> NorthwardResult<()> {
+        let NorthwardData::WritePointResponse(response) = data.as_ref() else {
+            return Err(NorthwardError::MemoryAdmission {
+                kind: io::ErrorKind::InvalidInput,
+            });
+        };
+        let receiving = response
+            .receiving()
+            .ok_or(NorthwardError::MemoryAdmission {
+                kind: io::ErrorKind::InvalidInput,
+            })?;
+        let received_error = |message: &str| match receiving.format(format_args!("{message}")) {
+            Ok(message) => {
+                NorthwardError::ReceivedGatewayError(BackingOwner::new(message, receiving.clone()))
+            }
+            Err(error) => NorthwardError::MemoryAdmission { kind: error.kind() },
+        };
         let pending = {
-            let mut pending = self.pending.lock().map_err(owner_error)?;
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| received_error("OPC UA pending write owner is poisoned"))?;
             if let Some(request) = pending.requests.get(&response.request_id) {
                 let unresolved_rejection = response.device_id == 0
                     && matches!(response.result, WritePointResult::Rejected { .. });
                 if request.point_id != response.point_id
                     || (request.device_id != response.device_id && !unresolved_rejection)
                 {
-                    return Err(NorthwardError::GatewayError {
-                        reason: "Write response target differs from the admitted request".into(),
-                    });
+                    return Err(received_error(
+                        "Write response target differs from the admitted request",
+                    ));
                 }
             }
             pending.remove(&response.request_id)
         };
         if let Some(pending) = pending {
-            if pending.reply.send(response).is_err() {
+            if pending.reply.send(data).is_err() {
                 debug!("Host write evidence retained after OPC UA caller stopped waiting");
             }
         }
@@ -270,22 +495,23 @@ fn owner_error<T>(_: std::sync::PoisonError<T>) -> NorthwardError {
     }
 }
 
-fn ensure_writeable(meta: &PointMeta) -> Result<(), NorthwardError> {
-    if meta.writable() {
-        Ok(())
-    } else {
-        Err(NorthwardError::ValidationFailed {
-            reason: "point is not writable".to_string(),
-        })
-    }
-}
-
-fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, NorthwardError> {
-    let type_mismatch = || NorthwardError::ValidationFailed {
-        reason: format!("type mismatch: expected {:?}", meta.data_type),
+fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, WriteDispatchFailure> {
+    let type_mismatch = || WriteDispatchFailure {
+        cause: NorthwardError::ValidationFailed {
+            reason: format!("type mismatch: expected {:?}", meta.logical_data_type()),
+        },
+        status: StatusCode::BadTypeMismatch,
+        _receiving: None,
+    };
+    let out_of_range = || WriteDispatchFailure {
+        cause: NorthwardError::ValidationFailed {
+            reason: "non-finite OPC UA write value".into(),
+        },
+        status: StatusCode::BadOutOfRange,
+        _receiving: None,
     };
 
-    Ok(match meta.data_type {
+    Ok(match meta.logical_data_type() {
         DataType::Boolean => match v {
             Variant::Boolean(b) => NGValue::Boolean(*b),
             _ => return Err(type_mismatch()),
@@ -332,10 +558,12 @@ fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, NorthwardE
         },
         DataType::Float32 => match v {
             Variant::Float(x) if x.is_finite() => NGValue::Float32(*x),
+            Variant::Float(_) => return Err(out_of_range()),
             _ => return Err(type_mismatch()),
         },
         DataType::Float64 => match v {
             Variant::Double(x) if x.is_finite() => NGValue::Float64(*x),
+            Variant::Double(_) => return Err(out_of_range()),
             _ => return Err(type_mismatch()),
         },
         DataType::String => match v {
@@ -343,7 +571,9 @@ fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, NorthwardE
             _ => return Err(type_mismatch()),
         },
         DataType::Binary => match v {
-            Variant::ByteString(bs) => NGValue::Binary(bytes::Bytes::copy_from_slice(bs.as_ref())),
+            Variant::ByteString(bs) => NGValue::Binary(
+                ng_gateway_sdk::value::binary::BinaryValue::from(bs.as_ref()),
+            ),
             _ => return Err(type_mismatch()),
         },
         DataType::Timestamp => match v {
@@ -357,48 +587,17 @@ fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, NorthwardE
     })
 }
 
-fn map_write_point_error(
-    kind: &WritePointErrorKind,
-    message: &str,
-    point_id: i32,
-    device_id: i32,
-) -> NorthwardError {
-    match kind {
-        WritePointErrorKind::NotFound => NorthwardError::NotFound {
-            entity: format!("point:{point_id}"),
-        },
-        WritePointErrorKind::NotWriteable => NorthwardError::ValidationFailed {
-            reason: "point is not writeable".to_string(),
-        },
-        WritePointErrorKind::TypeMismatch => NorthwardError::ValidationFailed {
-            reason: format!("type mismatch: {message}"),
-        },
-        WritePointErrorKind::OutOfRange => NorthwardError::ValidationFailed {
-            reason: format!("out of range: {message}"),
-        },
-        WritePointErrorKind::NotConnected => NorthwardError::NotConnected,
-        WritePointErrorKind::ResourceExhausted => NorthwardError::ResourceExhausted {
-            resource: message.to_string(),
-        },
-        WritePointErrorKind::InvalidRequest => NorthwardError::ValidationFailed {
-            reason: message.to_string(),
-        },
-        WritePointErrorKind::QueueTimeout => NorthwardError::Timeout {
-            timeout_ms: 0,
-            operation: "write queue timeout".to_string(),
-        },
-        WritePointErrorKind::DriverError => NorthwardError::GatewayError {
-            reason: format!("driver error (device {device_id}): {message}"),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod reply_receiving_tests;
     use ng_gateway_sdk::{
         control_operation::{ControlOperationState, ControlReceipt},
-        northward::{model::WritePointError, runtime_api::ScopeChange},
+        northward::{
+            model::{WritePointError, WritePointResponse, WritePointResponseTarget},
+            runtime_api::ScopeChange,
+        },
         southward::{
             types::{AccessMode, DataPointType},
             RuntimeDelta,
@@ -436,7 +635,13 @@ mod tests {
         kind: DataType,
         count: usize,
         bytes: usize,
-    ) -> NorthwardResult<(WriteDispatcher, mpsc::Receiver<NorthwardEvent>, NodeId)> {
+        transform: Transform,
+    ) -> NorthwardResult<(
+        WriteDispatcher,
+        mpsc::Receiver<NorthwardIngress>,
+        NodeId,
+        Uuid,
+    )> {
         let config = Arc::new(OpcuaServerPluginConfig {
             write_max_pending: count,
             write_max_value_bytes: bytes,
@@ -457,15 +662,82 @@ mod tests {
             unit: None,
             min_value: None,
             max_value: None,
-            transform: Transform::default(),
+            transform,
             description: None,
         });
-        let cache = Arc::new(NodeCache::new());
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1024 * 1024).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let cache = Arc::new(NodeCache::new(&budget));
+        let incarnation = Uuid::new_v4();
+        cache.begin_attempt(incarnation);
         let node = NodeId::new(2, "value");
-        cache.upsert(7, node.clone());
+        let admitted = opcua_types::admission::Decoded::cloned(
+            &node,
+            opcua_types::admission::DecodeScope::new(&budget),
+        )
+        .map_err(|error| NorthwardError::ValidationFailed {
+            reason: error.to_string(),
+        })?;
+        cache
+            .materialize(incarnation, meta.as_ref(), admitted, |_, _| Ok(()))
+            .map_err(|error| NorthwardError::ValidationFailed {
+                reason: error.to_string(),
+            })?;
         let (sender, receiver) = mpsc::channel(1);
         let dispatcher = WriteDispatcher::new(config, Arc::new(Runtime(meta)), cache, sender)?;
-        Ok((dispatcher, receiver, node))
+        Ok((dispatcher, receiver, node, incarnation))
+    }
+
+    #[tokio::test]
+    async fn logical_variant_enters_host_control_without_applying_inverse_transform(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) = fixture(
+            DataType::Float32,
+            1,
+            32,
+            Transform {
+                transform_data_type: Some(DataType::Float64),
+                transform_scale: Some(2.0),
+                ..Default::default()
+            },
+        )?;
+        let cancel = CancellationToken::new();
+        let value = Variant::Double(12.5);
+        let mut first = Box::pin(dispatcher.dispatch_write(
+            incarnation,
+            &node,
+            &value,
+            {
+                let received_at = Instant::now();
+                WriteTiming {
+                    received_at,
+                    deadline: received_at
+                        .checked_add(Duration::from_secs(30))
+                        .ok_or_else(|| NorthwardError::ConfigurationError {
+                            message: "Test service deadline overflow".into(),
+                        })?,
+                }
+            },
+            &cancel,
+        ));
+        assert_waiting(first.as_mut()).await;
+        let intent = request(&mut receiver)?;
+        assert_eq!(intent.value, NGValue::Float64(12.5));
+        dispatcher.on_write_point_response(Arc::new(NorthwardData::WritePointResponse(
+            response(
+                dispatcher.node_cache.allocation_budget(),
+                intent,
+                ControlOperationState::ProtocolSucceeded,
+            ),
+        )))?;
+        assert_eq!(first.await?, StatusCode::Good);
+        Ok(())
     }
 
     async fn assert_waiting<F: Future>(mut future: Pin<&mut F>) {
@@ -476,28 +748,117 @@ mod tests {
         .await;
     }
 
-    fn response(request: WritePoint, state: ControlOperationState) -> WritePointResponse {
-        WritePointResponse {
-            request_id: request.request_id,
-            point_id: request.point_id,
-            device_id: 3,
-            device_name: "device".into(),
-            point_key: "value".into(),
-            completed_at: Utc::now(),
-            result: WritePointResult::Operation {
-                receipt: ControlReceipt {
-                    operation_id: Uuid::new_v4(),
-                    state,
-                    phase: None,
-                    reason: "test host evidence".into(),
-                    evidence: None,
-                },
-            },
-        }
+    #[tokio::test]
+    async fn uncommitted_runtime_definition_cannot_enqueue_a_host_write(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::Boolean, 1, 16, Transform::default())?;
+        let original = dispatcher.runtime.get_point_meta(7).expect("fixture point");
+        let mut replacement = original.as_ref().clone();
+        replacement.point_name = "not committed to the native model".into();
+        dispatcher.runtime = Arc::new(Runtime(Arc::new(replacement)));
+        assert_eq!(
+            dispatcher
+                .dispatch_write(
+                    incarnation,
+                    &node,
+                    &Variant::Boolean(true),
+                    {
+                        let received_at = Instant::now();
+                        WriteTiming {
+                            received_at,
+                            deadline: received_at
+                                .checked_add(Duration::from_secs(30))
+                                .ok_or_else(|| NorthwardError::ConfigurationError {
+                                    message: "Test service deadline overflow".into(),
+                                })?,
+                        }
+                    },
+                    &CancellationToken::new()
+                )
+                .await?,
+            StatusCode::BadInvalidState
+        );
+        assert!(receiver.try_recv().is_err());
+        assert!(dispatcher
+            .pending
+            .lock()
+            .map_err(owner_error)?
+            .requests
+            .is_empty());
+        Ok(())
     }
 
-    fn request(receiver: &mut mpsc::Receiver<NorthwardEvent>) -> NorthwardResult<WritePoint> {
-        match receiver.try_recv() {
+    /// Construct an actually admitted native host reply in this fixture's existing domain.
+    fn response(
+        original: &ng_gateway_runtime::admission::ByteBudget,
+        request: WritePoint,
+        state: ControlOperationState,
+    ) -> WritePointResponse {
+        let receiving = response_credit(original, &request.request_id, ["device", "value"]);
+        let reason = receiving
+            .format(format_args!("test host evidence"))
+            .expect("fixture diagnostic admission");
+        WritePointResponse::operation(
+            WritePointResponseTarget {
+                request_id: request.request_id,
+                point_id: request.point_id,
+                device_id: 3,
+                device_name: "device".into(),
+                point_key: "value".into(),
+            },
+            ControlReceipt {
+                operation_id: Uuid::new_v4(),
+                state,
+                phase: None,
+                reason,
+                evidence: None,
+            },
+            Utc::now(),
+            receiving,
+        )
+    }
+
+    /// Receive existing correlation text and admit both label Arcs plus the final data Arc.
+    fn response_credit(
+        original: &ng_gateway_runtime::admission::ByteBudget,
+        request_id: &String,
+        labels: [&str; 2],
+    ) -> Shared<DataLease> {
+        let receiving = Shared::try_new(original, || {
+            DataLease::from(ng_gateway_runtime::admission::ByteLease::new(
+                original.clone(),
+            ))
+        })
+        .expect("fixture response receipt admission");
+        let mut bytes = request_id.capacity();
+        for label in labels {
+            let layout = std::alloc::Layout::new::<[usize; 2]>()
+                .extend(std::alloc::Layout::array::<u8>(label.len()).expect("fixture label layout"))
+                .expect("fixture Arc layout")
+                .0
+                .pad_to_align();
+            bytes = bytes
+                .checked_add(layout.size())
+                .expect("fixture label bytes");
+        }
+        let layout = std::alloc::Layout::new::<[usize; 2]>()
+            .extend(std::alloc::Layout::new::<NorthwardData>())
+            .expect("fixture data Arc layout")
+            .0
+            .pad_to_align();
+        receiving
+            .grow(
+                bytes
+                    .checked_add(layout.size())
+                    .expect("fixture response bytes"),
+            )
+            .expect("fixture response data admission");
+        receiving
+    }
+
+    fn request(receiver: &mut mpsc::Receiver<NorthwardIngress>) -> NorthwardResult<WritePoint> {
+        match receiver.try_recv().map(|ingress| ingress.into_parts().0) {
             Ok(NorthwardEvent::WritePoint(request)) => Ok(request),
             other => Err(NorthwardError::GatewayError {
                 reason: format!("expected admitted write, got {other:?}"),
@@ -506,14 +867,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_before_queue_admission_releases_count_and_bytes() -> NorthwardResult<()> {
-        let (dispatcher, mut receiver, node) = fixture(DataType::Boolean, 2, 32)?;
+    async fn cancelling_before_queue_admission_releases_count_and_bytes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::Boolean, 2, 32, Transform::default())?;
         let cancel = CancellationToken::new();
         let value = Variant::Boolean(true);
-        let mut first = Box::pin(dispatcher.dispatch_write(&node, &value, Instant::now(), &cancel));
+        let mut first = Box::pin(dispatcher.dispatch_write(
+            incarnation,
+            &node,
+            &value,
+            {
+                let received_at = Instant::now();
+                WriteTiming {
+                    received_at,
+                    deadline: received_at
+                        .checked_add(Duration::from_secs(30))
+                        .ok_or_else(|| NorthwardError::ConfigurationError {
+                            message: "Test service deadline overflow".into(),
+                        })?,
+                }
+            },
+            &cancel,
+        ));
         assert_waiting(first.as_mut()).await;
-        let mut blocked =
-            Box::pin(dispatcher.dispatch_write(&node, &value, Instant::now(), &cancel));
+        let mut blocked = Box::pin(dispatcher.dispatch_write(
+            incarnation,
+            &node,
+            &value,
+            {
+                let received_at = Instant::now();
+                WriteTiming {
+                    received_at,
+                    deadline: received_at
+                        .checked_add(Duration::from_secs(30))
+                        .ok_or_else(|| NorthwardError::ConfigurationError {
+                            message: "Test service deadline overflow".into(),
+                        })?,
+                }
+            },
+            &cancel,
+        ));
         assert_waiting(blocked.as_mut()).await;
         assert_eq!(
             dispatcher
@@ -538,10 +932,13 @@ mod tests {
             dispatcher.pending.lock().map_err(owner_error)?.value_bytes,
             16
         );
-        dispatcher.on_write_point_response(response(
-            request(&mut receiver)?,
-            ControlOperationState::ServiceAccepted,
-        ))?;
+        dispatcher.on_write_point_response(Arc::new(NorthwardData::WritePointResponse(
+            response(
+                dispatcher.node_cache.allocation_budget(),
+                request(&mut receiver)?,
+                ControlOperationState::ServiceAccepted,
+            ),
+        )))?;
         assert_eq!(first.await?, StatusCode::GoodCompletesAsynchronously);
         assert!(receiver.try_recv().is_err());
         Ok(())
@@ -549,12 +946,28 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_caller_cancellation_retains_bounded_host_ownership_until_late_response(
-    ) -> NorthwardResult<()> {
-        let (dispatcher, mut receiver, node) = fixture(DataType::Boolean, 1, 16)?;
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::Boolean, 1, 16, Transform::default())?;
         let cancel = CancellationToken::new();
         let value = Variant::Boolean(true);
         let received = Instant::now();
-        let mut first = Box::pin(dispatcher.dispatch_write(&node, &value, received, &cancel));
+        let mut first = Box::pin(
+            dispatcher.dispatch_write(
+                incarnation,
+                &node,
+                &value,
+                WriteTiming {
+                    received_at: received,
+                    deadline: (received)
+                        .checked_add(Duration::from_secs(30))
+                        .ok_or_else(|| NorthwardError::ConfigurationError {
+                            message: "Test service deadline overflow".into(),
+                        })?,
+                },
+                &cancel,
+            ),
+        );
         assert_waiting(first.as_mut()).await;
         let admitted = request(&mut receiver)?;
         assert_eq!(admitted.received_at, received);
@@ -562,15 +975,38 @@ mod tests {
         drop(first);
         assert!(matches!(
             dispatcher
-                .dispatch_write(&node, &value, Instant::now(), &cancel)
+                .dispatch_write(
+                    incarnation,
+                    &node,
+                    &value,
+                    {
+                        let received_at = Instant::now();
+                        WriteTiming {
+                            received_at,
+                            deadline: received_at
+                                .checked_add(Duration::from_secs(30))
+                                .ok_or_else(|| NorthwardError::ConfigurationError {
+                                    message: "Test service deadline overflow".into(),
+                                })?,
+                        }
+                    },
+                    &cancel
+                )
                 .await,
-            Err(NorthwardError::ResourceExhausted { .. })
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::ResourceExhausted { .. },
+                ..
+            })
         ));
         let replacement_listener = dispatcher.clone();
-        let mut mismatched = response(admitted.clone(), ControlOperationState::ProtocolSucceeded);
+        let mut mismatched = response(
+            dispatcher.node_cache.allocation_budget(),
+            admitted.clone(),
+            ControlOperationState::ProtocolSucceeded,
+        );
         mismatched.point_id = 88;
         assert!(replacement_listener
-            .on_write_point_response(mismatched)
+            .on_write_point_response(Arc::new(NorthwardData::WritePointResponse(mismatched)))
             .is_err());
         assert_eq!(
             dispatcher
@@ -581,9 +1017,12 @@ mod tests {
                 .len(),
             1
         );
-        replacement_listener.on_write_point_response(response(
-            admitted,
-            ControlOperationState::ProtocolSucceeded,
+        replacement_listener.on_write_point_response(Arc::new(
+            NorthwardData::WritePointResponse(response(
+                dispatcher.node_cache.allocation_budget(),
+                admitted,
+                ControlOperationState::ProtocolSucceeded,
+            )),
         ))?;
         assert!(dispatcher
             .pending
@@ -600,33 +1039,86 @@ mod tests {
 
     #[tokio::test]
     async fn variable_payload_budget_is_shared_and_oversized_values_never_enter_the_queue(
-    ) -> NorthwardResult<()> {
-        let (dispatcher, mut receiver, node) = fixture(DataType::String, 3, 32)?;
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::String, 3, 32, Transform::default())?;
         let cancel = CancellationToken::new();
         let value = Variant::String("x".repeat(32).into());
-        let mut first = Box::pin(dispatcher.dispatch_write(&node, &value, Instant::now(), &cancel));
+        let mut first = Box::pin(dispatcher.dispatch_write(
+            incarnation,
+            &node,
+            &value,
+            {
+                let received_at = Instant::now();
+                WriteTiming {
+                    received_at,
+                    deadline: received_at
+                        .checked_add(Duration::from_secs(30))
+                        .ok_or_else(|| NorthwardError::ConfigurationError {
+                            message: "Test service deadline overflow".into(),
+                        })?,
+                }
+            },
+            &cancel,
+        ));
         assert_waiting(first.as_mut()).await;
         assert!(matches!(
             dispatcher
-                .dispatch_write(&node, &Variant::String("x".into()), Instant::now(), &cancel)
+                .dispatch_write(
+                    incarnation,
+                    &node,
+                    &Variant::String("x".into()),
+                    {
+                        let received_at = Instant::now();
+                        WriteTiming {
+                            received_at,
+                            deadline: received_at
+                                .checked_add(Duration::from_secs(30))
+                                .ok_or_else(|| NorthwardError::ConfigurationError {
+                                    message: "Test service deadline overflow".into(),
+                                })?,
+                        }
+                    },
+                    &cancel
+                )
                 .await,
-            Err(NorthwardError::ResourceExhausted { .. })
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::ResourceExhausted { .. },
+                ..
+            })
         ));
-        dispatcher.on_write_point_response(response(
-            request(&mut receiver)?,
-            ControlOperationState::ProtocolSucceeded,
-        ))?;
+        dispatcher.on_write_point_response(Arc::new(NorthwardData::WritePointResponse(
+            response(
+                dispatcher.node_cache.allocation_budget(),
+                request(&mut receiver)?,
+                ControlOperationState::ProtocolSucceeded,
+            ),
+        )))?;
         assert_eq!(first.await?, StatusCode::Good);
         assert!(matches!(
             dispatcher
                 .dispatch_write(
+                    incarnation,
                     &node,
                     &Variant::String("x".repeat(33).into()),
-                    Instant::now(),
+                    {
+                        let received_at = Instant::now();
+                        WriteTiming {
+                            received_at,
+                            deadline: received_at
+                                .checked_add(Duration::from_secs(30))
+                                .ok_or_else(|| NorthwardError::ConfigurationError {
+                                    message: "Test service deadline overflow".into(),
+                                })?,
+                        }
+                    },
                     &cancel
                 )
                 .await,
-            Err(NorthwardError::ResourceExhausted { .. })
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::ResourceExhausted { .. },
+                ..
+            })
         ));
         assert!(receiver.try_recv().is_err());
         Ok(())
@@ -634,23 +1126,59 @@ mod tests {
 
     #[tokio::test]
     async fn old_batch_deadline_and_cancelled_session_cannot_enqueue_a_later_node(
-    ) -> NorthwardResult<()> {
-        let (dispatcher, mut receiver, node) = fixture(DataType::Boolean, 1, 16)?;
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::Boolean, 1, 16, Transform::default())?;
         let cancel = CancellationToken::new();
         let value = Variant::Boolean(true);
         let entered = Instant::now() - Duration::from_secs(6);
         assert!(matches!(
             dispatcher
-                .dispatch_write(&node, &value, entered, &cancel)
+                .dispatch_write(
+                    incarnation,
+                    &node,
+                    &value,
+                    WriteTiming {
+                        received_at: entered,
+                        deadline: (entered).checked_add(Duration::from_secs(30)).ok_or_else(
+                            || NorthwardError::ConfigurationError {
+                                message: "Test service deadline overflow".into(),
+                            }
+                        )?
+                    },
+                    &cancel
+                )
                 .await,
-            Err(NorthwardError::Timeout { .. })
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::Timeout { .. },
+                ..
+            })
         ));
         cancel.cancel();
         assert!(matches!(
             dispatcher
-                .dispatch_write(&node, &value, Instant::now(), &cancel)
+                .dispatch_write(
+                    incarnation,
+                    &node,
+                    &value,
+                    {
+                        let received_at = Instant::now();
+                        WriteTiming {
+                            received_at,
+                            deadline: received_at
+                                .checked_add(Duration::from_secs(30))
+                                .ok_or_else(|| NorthwardError::ConfigurationError {
+                                    message: "Test service deadline overflow".into(),
+                                })?,
+                        }
+                    },
+                    &cancel
+                )
                 .await,
-            Err(NorthwardError::NotConnected)
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::NotConnected,
+                ..
+            })
         ));
         assert!(receiver.try_recv().is_err());
         assert!(dispatcher
@@ -664,28 +1192,56 @@ mod tests {
 
     #[tokio::test]
     async fn host_admission_rejection_without_device_metadata_releases_the_original_request(
-    ) -> NorthwardResult<()> {
-        let (dispatcher, mut receiver, node) = fixture(DataType::Boolean, 1, 16)?;
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::Boolean, 1, 16, Transform::default())?;
         let cancel = CancellationToken::new();
         let value = Variant::Boolean(true);
-        let mut first = Box::pin(dispatcher.dispatch_write(&node, &value, Instant::now(), &cancel));
+        let mut first = Box::pin(dispatcher.dispatch_write(
+            incarnation,
+            &node,
+            &value,
+            {
+                let received_at = Instant::now();
+                WriteTiming {
+                    received_at,
+                    deadline: received_at
+                        .checked_add(Duration::from_secs(30))
+                        .ok_or_else(|| NorthwardError::ConfigurationError {
+                            message: "Test service deadline overflow".into(),
+                        })?,
+                }
+            },
+            &cancel,
+        ));
         assert_waiting(first.as_mut()).await;
         let admitted = request(&mut receiver)?;
-        dispatcher.on_write_point_response(WritePointResponse::rejected(
-            admitted.request_id,
-            admitted.point_id,
-            0,
-            "".into(),
-            "".into(),
-            WritePointError::new(
-                WritePointErrorKind::ResourceExhausted,
-                "host admission is full",
+        let receiving = response_credit(
+            dispatcher.node_cache.allocation_budget(),
+            &admitted.request_id,
+            ["", ""],
+        );
+        let message = receiving.format(format_args!("host admission is full"))?;
+        dispatcher.on_write_point_response(Arc::new(NorthwardData::WritePointResponse(
+            WritePointResponse::rejected(
+                WritePointResponseTarget {
+                    request_id: admitted.request_id,
+                    point_id: admitted.point_id,
+                    device_id: 0,
+                    device_name: "".into(),
+                    point_key: "".into(),
+                },
+                WritePointError::new(WritePointErrorKind::ResourceExhausted, message),
+                Utc::now(),
+                receiving,
             ),
-            Utc::now(),
-        ))?;
+        )))?;
         assert!(matches!(
             first.await,
-            Err(NorthwardError::ResourceExhausted { .. })
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::ResourceExhausted { .. },
+                ..
+            })
         ));
         assert!(dispatcher
             .pending
@@ -693,6 +1249,167 @@ mod tests {
             .map_err(owner_error)?
             .requests
             .is_empty());
+        Ok(())
+    }
+    /// A recent bridge entry cannot renew an already expired native service deadline.
+    #[tokio::test]
+    async fn original_service_deadline_refuses_recent_bridge_entry_before_host_admission(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::Boolean, 2, 32, Transform::default())?;
+        let received_at = Instant::now();
+        let timing = WriteTiming {
+            received_at,
+            deadline: received_at - Duration::from_nanos(1),
+        };
+        let result = dispatcher
+            .dispatch_write(
+                incarnation,
+                &node,
+                &Variant::Boolean(true),
+                timing,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::Timeout { .. },
+                ..
+            })
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert!(dispatcher
+            .pending
+            .lock()
+            .map_err(owner_error)?
+            .requests
+            .is_empty());
+        Ok(())
+    }
+
+    /// The original service budget bounds queue admission even when the host maximum is much longer.
+    #[tokio::test]
+    async fn original_service_deadline_bounds_full_host_queue_without_late_submission(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dispatcher, mut receiver, node, incarnation) =
+            fixture(DataType::Boolean, 2, 32, Transform::default())?;
+        let cancel = CancellationToken::new();
+        let value = Variant::Boolean(true);
+        let entered = Instant::now();
+        let mut first = Box::pin(dispatcher.dispatch_write(
+            incarnation,
+            &node,
+            &value,
+            WriteTiming {
+                received_at: entered,
+                deadline: entered + Duration::from_secs(2),
+            },
+            &cancel,
+        ));
+        assert_waiting(first.as_mut()).await;
+        let received = Instant::now();
+        let second = dispatcher.dispatch_write(
+            incarnation,
+            &node,
+            &value,
+            WriteTiming {
+                received_at: received,
+                deadline: received + Duration::from_millis(25),
+            },
+            &cancel,
+        );
+        let result = tokio::time::timeout(Duration::from_millis(250), second)
+            .await
+            .expect("original service deadline must bound host queue admission");
+        assert!(matches!(
+            result,
+            Err(WriteDispatchFailure {
+                cause: NorthwardError::Timeout { .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            dispatcher
+                .pending
+                .lock()
+                .map_err(owner_error)?
+                .requests
+                .len(),
+            1,
+            "unsubmitted timed-out write retained admission ownership"
+        );
+        let intent = request(&mut receiver)?;
+        assert!(
+            receiver.try_recv().is_err(),
+            "expired request was submitted to host queue"
+        );
+        dispatcher.on_write_point_response(Arc::new(NorthwardData::WritePointResponse(
+            response(
+                dispatcher.node_cache.allocation_budget(),
+                intent,
+                ControlOperationState::ProtocolSucceeded,
+            ),
+        )))?;
+        assert_eq!(first.await?, StatusCode::Good);
+        assert!(dispatcher
+            .pending
+            .lock()
+            .map_err(owner_error)?
+            .requests
+            .is_empty());
+        Ok(())
+    }
+
+    /// SDK intent authority reaches Core unchanged, including the original native receipt instant.
+    #[tokio::test]
+    async fn host_write_intent_retains_exact_original_receipt_and_effective_deadline(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for service_budget in [Duration::from_millis(100), Duration::from_secs(30)] {
+            let (dispatcher, mut receiver, node, incarnation) =
+                fixture(DataType::Boolean, 2, 32, Transform::default())?;
+            let cancel = CancellationToken::new();
+            let value = Variant::Boolean(true);
+            let received_at = Instant::now() - Duration::from_millis(10);
+            let original_deadline = received_at + service_budget;
+            let host_max = Duration::from_millis(dispatcher.config.write_timeout_ms);
+            let expected_deadline = received_at + service_budget.min(host_max);
+            let mut write = Box::pin(dispatcher.dispatch_write(
+                incarnation,
+                &node,
+                &value,
+                WriteTiming {
+                    received_at,
+                    deadline: original_deadline,
+                },
+                &cancel,
+            ));
+            assert_waiting(write.as_mut()).await;
+            let intent = request(&mut receiver)?;
+            assert_eq!(
+                intent.received_at, received_at,
+                "bridge replaced the native receipt"
+            );
+            let timeout = intent
+                .timeout_ms
+                .ok_or_else(|| NorthwardError::ConfigurationError {
+                    message: "Actual SDK write intent lost its deadline budget".into(),
+                })?;
+            assert_eq!(
+                intent.received_at + Duration::from_millis(timeout),
+                expected_deadline,
+                "Core journal/driver authority differs from native/plugin-clamped deadline"
+            );
+            assert!(expected_deadline <= original_deadline);
+            dispatcher.on_write_point_response(Arc::new(NorthwardData::WritePointResponse(
+                response(
+                    dispatcher.node_cache.allocation_budget(),
+                    intent,
+                    ControlOperationState::ProtocolSucceeded,
+                ),
+            )))?;
+            assert_eq!(write.await?, StatusCode::Good);
+        }
         Ok(())
     }
 }

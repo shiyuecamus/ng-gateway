@@ -1,70 +1,60 @@
-//! Exercise both native control phases without a gateway dispatch fixture.
+//! Native fixture operations use the same public admission/read/write boundaries as production.
+use futures::future::BoxFuture;
 use rust_ethernet_ip::{
-    control::{ControlFailure, PreparedWrite},
-    error::EtherNetIpError,
-    request::{ControlCompletion, ReadCompletion, RequestOptions},
-    scalar::{
-        read::{
-            types::{ReadTarget, ReadTypes},
-            ReadPlan,
-        },
-        ScalarAddress,
+    client::{
+        controller::{ControllerPolicy, SymbolicModel},
+        operation::{IoAuthority, Operation},
+        schema::SchemaLimits,
+        selection::{AddressKind, TagSelection},
+        write::{WriteCompletion, WriteFailure, WriteLimits, WritePlan},
+        ConnectionPolicy, MessagingMode, ReadObservation, ReadTarget,
     },
-    EipClient, PlcValue,
+    EipClient, EtherNetIpStream, PlcValue, RoutePath,
 };
-
-pub async fn execute_native_control(
-    client: EipClient,
-    tag: &str,
-    value: PlcValue,
-    options: RequestOptions,
-) -> Result<ControlCompletion, ControlFailure> {
-    let address = tag.parse().map_err(|error| ControlFailure {
-        observed_write_reply: None,
-        error,
-        stage: rust_ethernet_ip::control::FailureStage::BeforeWriter,
-        client: None,
-    })?;
-    PreparedWrite::new(client, &address, value, options)
-        .await?
-        .send()
-        .await
+use rust_ethernet_ip_protocol::{
+    cip::ControllerIdentity,
+    values::{TextEncoding, ValueCodec},
+};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+struct Authority {
+    request: CancellationToken,
+    session: CancellationToken,
 }
-
-/// Admit and encode one physical fixture batch before entering the native transport.
-pub async fn read_physical(
-    client: EipClient,
-    names: &[&str],
-    storage: ReadTypes,
-    options: RequestOptions,
-) -> rust_ethernet_ip::Result<ReadCompletion> {
-    let addresses = names
-        .iter()
-        .map(|name| name.parse())
-        .collect::<rust_ethernet_ip::Result<Vec<ScalarAddress>>>()?;
-    let references = addresses
-        .iter()
-        .map(|address| ReadTarget::new(address, storage))
-        .collect::<rust_ethernet_ip::Result<Vec<_>>>()?;
-    let mut plan = ReadPlan::new(&references, u16::MAX)?.into_iter();
-    let batch = plan
-        .next()
-        .ok_or_else(|| EtherNetIpError::Protocol("empty native fixture plan".into()))?;
-    if plan.next().is_some() {
-        return Err(EtherNetIpError::Protocol(
-            "fixture requires exactly one admitted batch".into(),
-        ));
+impl IoAuthority for Authority {
+    fn check(&self) -> io::Result<()> {
+        if self.request.is_cancelled() || self.session.is_cancelled() {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(())
+        }
     }
-    client.read_scalar_batch(&batch, options).await
+    fn cancelled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            tokio::select! { biased; _=self.request.cancelled()=>{}, _=self.session.cancelled()=>{} }
+        })
+    }
 }
-
-/// Explicit synthetic test identity; never a production configuration default.
-pub fn controller_contract(
-    profile: rust_ethernet_ip::controller::ControllerProfile,
-) -> rust_ethernet_ip::Result<rust_ethernet_ip::controller::ControllerContract> {
-    rust_ethernet_ip::controller::ControllerContract::new(
-        profile,
-        rust_ethernet_ip::controller::ControllerIdentity {
+pub fn operation(
+    deadline: Instant,
+    request: CancellationToken,
+    session: CancellationToken,
+    response_bytes: usize,
+) -> rust_ethernet_ip::Result<Operation> {
+    Operation::new(
+        deadline,
+        response_bytes,
+        Arc::new(Authority { request, session }),
+    )
+}
+pub fn controller_policy(model: SymbolicModel) -> ControllerPolicy {
+    ControllerPolicy {
+        model,
+        identity: ControllerIdentity {
             vendor_id: 1,
             device_type: 14,
             product_code: 0x1234,
@@ -72,5 +62,95 @@ pub fn controller_contract(
             revision_minor: 2,
             serial_number: 0x76543210,
         },
+    }
+}
+pub async fn connected_stream<S: EtherNetIpStream + 'static>(
+    stream: S,
+    route: Option<RoutePath>,
+    mode: MessagingMode,
+    model: SymbolicModel,
+    operation: Operation,
+) -> rust_ethernet_ip::Result<EipClient> {
+    let mut client = EipClient::connect_with_stream_policy(
+        stream,
+        ConnectionPolicy {
+            route,
+            messaging_mode: mode,
+            value_codec: ValueCodec::new(TextEncoding::Latin1, 65535)?,
+            schema_limits: SchemaLimits::default(),
+        },
+        operation,
+    )
+    .await?;
+    client.admit_controller(controller_policy(model)).await?;
+    Ok(client)
+}
+pub async fn execute_native_control(
+    client: EipClient,
+    tag: &str,
+    value: PlcValue,
+    operation: Operation,
+) -> Result<WriteCompletion, Box<WriteFailure>> {
+    let logical = rust_ethernet_ip::TagPath::parse(tag).map_err(|error| {
+        Box::new(WriteFailure {
+            error: error.into(),
+            writer_entered: false,
+            native_status: None,
+            observed_write_reply: None,
+            client: None,
+        })
+    })?;
+    let target = TagSelection::try_from((&logical, AddressKind::Atomic)).map_err(|error| {
+        Box::new(WriteFailure {
+            error,
+            writer_entered: false,
+            native_status: None,
+            observed_write_reply: None,
+            client: None,
+        })
+    })?;
+    WritePlan::prepare(
+        client,
+        &target,
+        value,
+        operation,
+        WriteLimits {
+            value_bytes: 65535,
+            working_bytes: 1024 * 1024,
+        },
+    )
+    .await?
+    .dispatch()
+    .await
+}
+pub async fn read_physical(
+    mut client: EipClient,
+    names: &[&str],
+    storage: &[u16],
+    operation: Operation,
+) -> rust_ethernet_ip::Result<(EipClient, Vec<ReadObservation>)> {
+    client.set_operation(operation)?;
+    let targets: Vec<_> = names
+        .iter()
+        .map(|name| ReadTarget {
+            tag_name: name,
+            accepted_types: storage,
+            value_bytes: 65535,
+            text: storage
+                .iter()
+                .any(|kind| matches!(kind, 0xD0 | 0xDA | 0xCE)),
+            binary: false,
+        })
+        .collect();
+    let values = client.read_typed_batch(&targets).await?;
+    Ok((client, values))
+}
+/// A new original operation for fixture connection setup only.
+pub fn setup_operation() -> rust_ethernet_ip::Result<Operation> {
+    operation(
+        Instant::now() + Duration::from_secs(3),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        65535,
     )
 }

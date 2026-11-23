@@ -1,9 +1,8 @@
-use opcua::{
-    client::Session,
-    types::{NodeId, ReadValueId, StatusCode, TimestampsToReturn, Variant},
-};
+use opcua_client::Session;
 use opcua_client::{services::Read, UARequest};
-use std::{sync::Arc, time::Instant};
+use opcua_types::admission::shared::SharedDecoded;
+use opcua_types::{NodeId, ReadValueId, StatusCode, TimestampsToReturn, Variant};
+use std::time::Instant;
 
 /// Unified, best-effort view of OPC UA server capabilities.
 ///
@@ -88,7 +87,10 @@ fn variant_to_u32(v: &Variant) -> Option<u32> {
 /// Probe a unified set of server capability limits in a **single** `Read` call.
 ///
 /// Any error is logged and results in an empty/default capacity.
-pub(super) async fn probe_capacity(session: &Arc<Session>, deadline: Instant) -> ServerCapacity {
+pub(super) async fn probe_capacity(
+    session: &SharedDecoded<Session>,
+    deadline: Instant,
+) -> ServerCapacity {
     // Read-related:
     // - Server_ServerCapabilities_MaxArrayLength (11702)
     // - Server_ServerCapabilities_MaxStringLength (11703)
@@ -125,7 +127,7 @@ pub(super) async fn probe_capacity(session: &Arc<Session>, deadline: Instant) ->
         .await
     {
         Ok(response) => {
-            let Some(values) = response.results else {
+            let Some(values) = response.results.as_ref() else {
                 return out;
             };
             if values.len() != nodes.len() {

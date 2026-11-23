@@ -6,30 +6,37 @@
 //! - **SystemConfiguration** (`system-configuration` + `core-foundation`):
 //!   BSD-interface → network-service mapping, IPv4/IPv6/DNS/Gateway reading,
 //!   link-state monitoring.
-//! - **`network-interface`** crate: Cross-platform interface/address enumeration
-//!   (supplements SC for address details).
+//! - **Darwin routing sysctl**: Complete interface/address snapshots copied into
+//!   an admitted caller buffer before checked, allocation-free decoding.
 //!
-//! CLI tools (`networksetup`, `ifconfig`) are retained **only** as a thin
-//! fallback layer for IP configuration writes (DHCP/Static/DNS), because
+//! CLI tools (`networksetup`, `ifconfig`) provide bounded service-order/link/MTU
+//! read fallbacks and IP configuration writes (DHCP/Static/DNS), because
 //! SystemConfiguration's `SCNetworkConfigurationOverride` API requires
 //! entitlements that a non-bundled binary typically does not have.
 
+mod data;
+mod snapshot;
+
+use self::{
+    data::InterfaceRows,
+    snapshot::{InterfaceSnapshot, Record},
+};
+use super::settings_data::SavedConnections;
 use crate::network::platform::{self, PlatformNetworkManager};
 use async_trait::async_trait;
-use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-use ng_gateway_error::{network::NetworkError, NGResult};
-use ng_gateway_models::domain::prelude::{
-    ApMode, ApStatus, ConfigureApRequest, ConfigureInterfaceRequest, ForgetWifiRequest,
-    InterfaceKind, IpConfig, IpMethod, Ipv4AddressInfo, Ipv4Config, Ipv6AddressInfo, Ipv6Config,
+use ng_gateway_error::{network::NetworkError, NGError, NGResult};
+use ng_gateway_models::domain::network::{
+    ApMode, ApStatus, ConfigureApRequest, ForgetWifiRequest, InterfaceKind, IpConfig, IpMethod,
     LinkState, NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary,
     PlatformSupport, SavedWifiConnection, StaApCapability, WifiAccessPoint, WifiBand,
     WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest, WifiMode, WifiSecurity,
     WifiStaStatus, WirelessInterfaceCapability,
 };
+use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_runtime::allocation::{Buffer, Shared};
 use objc2::rc::Retained;
 use objc2_core_wlan::{
-    CWChannelBand, CWConfiguration, CWInterface, CWNetwork, CWNetworkProfile, CWSecurity,
-    CWWiFiClient,
+    CWChannelBand, CWConfiguration, CWNetwork, CWNetworkProfile, CWSecurity, CWWiFiClient,
 };
 use objc2_foundation::{NSData, NSOrderedSet, NSSet, NSString};
 use std::{
@@ -37,28 +44,27 @@ use std::{
     collections::{BTreeMap, HashSet},
     env,
     ffi::c_void,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    process::Command as StdCommand,
+    net::IpAddr,
     time::{Duration, Instant},
 };
 use system_configuration::{
     core_foundation::{
         array::CFArray,
-        base::TCFType,
+        base::{CFRange, CFType, TCFType},
         dictionary::CFDictionary,
-        string::{CFString, CFStringRef},
+        string::{kCFStringEncodingUTF8, CFString, CFStringGetBytes, CFStringRef},
     },
     dynamic_store::SCDynamicStoreBuilder,
     network_configuration::SCNetworkService,
     preferences::SCPreferences,
 };
-use tokio::process::Command;
-use tracing::{debug, info};
+use tokio::runtime::Handle;
+use tracing::info;
 
 /// macOS network manager backed by CoreWLAN + SystemConfiguration.
 ///
 /// All Wi-Fi control-plane operations go through CoreWLAN natively.
-/// Interface/IP discovery uses SystemConfiguration + `network-interface` crate.
+/// Interface/IP discovery uses SystemConfiguration and a bounded Darwin snapshot.
 /// IP configuration writes still delegate to `networksetup` CLI as a pragmatic
 /// fallback (the SC write APIs require root + entitlements on modern macOS).
 pub struct MacosNetworkManager;
@@ -73,195 +79,108 @@ impl MacosNetworkManager {
     pub fn new() -> Self {
         Self
     }
-}
 
-// ═══════════════════════════════════════════════════════════════════════════
-// CoreWLAN helpers — run blocking ObjC calls on a dedicated thread.
-//
-// CoreWLAN methods are synchronous and must not block the Tokio runtime.
-// We use `spawn_blocking` consistently to isolate them.
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Obtain the shared `CWWiFiClient` singleton and execute `f` with the
-/// default `CWInterface`.
-///
-/// Returns `Err` if no Wi-Fi interface is available.
-async fn with_default_interface<F, T>(f: F) -> Result<T, NetworkError>
-where
-    F: FnOnce(&CWInterface) -> Result<T, NetworkError> + Send + 'static,
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let client = unsafe { CWWiFiClient::sharedWiFiClient() };
-        let iface = unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
-            "No Wi-Fi interface".to_string(),
-        ))?;
-        f(&iface)
-    })
-    .await
-    .map_err(|e| NetworkError::CommandFailed {
-        command: "CoreWLAN spawn_blocking".to_string(),
-        reason: format!("task join failed: {e}"),
-    })?
-}
-
-/// Obtain the shared `CWWiFiClient` singleton and resolve a specific
-/// interface by name, falling back to the default if `name` is `None`.
-async fn with_named_interface<F, T>(name: Option<&str>, f: F) -> Result<T, NetworkError>
-where
-    F: FnOnce(&CWInterface) -> Result<T, NetworkError> + Send + 'static,
-    T: Send + 'static,
-{
-    let name_owned = name.map(|s| s.to_string());
-    tokio::task::spawn_blocking(move || {
-        let client = unsafe { CWWiFiClient::sharedWiFiClient() };
-        let iface = if let Some(ref n) = name_owned {
-            let ns = NSString::from_str(n);
-            unsafe { client.interfaceWithName(Some(&ns)) }.ok_or(
-                NetworkError::InterfaceNotFound(format!("Wi-Fi interface '{n}' not found")),
-            )?
-        } else {
-            unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
-                "No Wi-Fi interface".to_string(),
-            ))?
-        };
-        f(&iface)
-    })
-    .await
-    .map_err(|e| NetworkError::CommandFailed {
-        command: "CoreWLAN spawn_blocking".to_string(),
-        reason: format!("task join failed: {e}"),
-    })?
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// PlatformNetworkManager implementation
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[async_trait]
-impl PlatformNetworkManager for MacosNetworkManager {
-    // ─── Discovery ───
-
-    async fn list_interfaces(&self) -> NGResult<Vec<NetworkInterfaceSummary>> {
-        let ni_interfaces = NetworkInterface::show().map_err(|e| NetworkError::CommandFailed {
-            command: "NetworkInterface::show".to_string(),
-            reason: format!("Failed to enumerate interfaces: {e}"),
-        })?;
-
-        let mut service_map = build_service_map_native();
-        // Merge networksetup-derived map for interfaces missing from native (e.g. when
-        // SCPreferences lacks access). Native entries take precedence.
-        for (bsd, info) in build_service_map_from_networksetup() {
-            service_map.entry(bsd).or_insert(info);
-        }
-        let sc_ip_map = read_sc_ip_state();
-
-        // CoreWLAN is the authoritative source for Wi-Fi interface names on macOS.
-        let wifi_names: HashSet<String> = tokio::task::spawn_blocking(|| {
-            let client = unsafe { CWWiFiClient::sharedWiFiClient() };
-            let names = unsafe { client.interfaceNames() };
-            names
-                .map(|arr| {
-                    arr.to_vec()
-                        .into_iter()
-                        .map(|s| s.to_string())
-                        .collect::<HashSet<_>>()
-                })
-                .unwrap_or_default()
+    /// Submit one native read through the existing host registry and original data scope.
+    async fn native_read<T, F>(
+        &self,
+        receiving: RequestInput<()>,
+        make: F,
+    ) -> NGResult<RequestInput<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&RequestInput<()>, &Handle) -> NGResult<T> + Send + 'static,
+    {
+        let original = receiving.origin().allocation_budget().clone();
+        let request =
+            Shared::try_new(&original, move || receiving).map_err(platform::input_failure)?;
+        platform::native_input(request, move |request| {
+            // PreparedBlockingTask enters the actual owning runtime before invoking this callback.
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            make(request, &runtime)
         })
         .await
-        .unwrap_or_default();
+    }
 
-        // Merge multi-address entries from network-interface crate.
-        let mut merged: BTreeMap<String, NetworkInterfaceSummary> = BTreeMap::new();
-        for ni in &ni_interfaces {
-            if should_skip_interface(&ni.name) {
-                continue;
-            }
-            let kind = classify_interface(&ni.name, &service_map, &wifi_names);
-            let entry = merged.entry(ni.name.clone()).or_insert_with(|| {
-                let display = service_map
-                    .get(&ni.name)
-                    .map(|s| s.service_name.clone())
-                    .or(Some(ni.name.clone()));
-                NetworkInterfaceSummary {
-                    name: ni.name.clone(),
-                    display_name: display,
-                    kind,
-                    link_state: LinkState::Down,
-                    mac_address: ni.mac_addr.clone(),
-                    ipv4: None,
-                    ipv6: None,
-                    wifi_mode: if kind == InterfaceKind::Wifi {
-                        Some(WifiMode::Station)
-                    } else {
-                        None
-                    },
-                    connected_ssid: None,
-                    ap_ssid: None,
-                    signal_dbm: None,
-                    signal_quality: None,
-                    speed_mbps: None,
-                    rx_bytes: None,
-                    tx_bytes: None,
+    /// Resolve the native map first, then use the bounded, reaped CLI fallback if needed.
+    async fn resolve_service_name(
+        &self,
+        name: &str,
+        receiving: &RequestInput<()>,
+    ) -> NGResult<String> {
+        let name = received_text(receiving, name)?;
+        let native_name = received_text(receiving, &name)?;
+        let native = self
+            .native_read(receiving.context(), move |receiving, _| {
+                Ok(build_service_map_native(receiving)?
+                    .remove(&native_name)
+                    .map(|info| info.service_name))
+            })
+            .await?;
+        if let Some(name) = native.into_parts().value {
+            return Ok(name);
+        }
+        build_service_map_from_networksetup(receiving)
+            .await?
+            .remove(&name)
+            .map(|info| info.service_name)
+            .ok_or_else(|| {
+                NetworkError::InterfaceNotFound(format!(
+                    "No macOS network service found for interface '{name}'"
+                ))
+                .into()
+            })
+    }
+    /// Read the complete interface snapshot only inside the existing host native owner.
+    async fn read_interfaces(
+        &self,
+        receiving: &RequestInput<()>,
+    ) -> NGResult<Vec<NetworkInterfaceSummary>> {
+        let snapshot =
+            InterfaceSnapshot::read(receiving.origin().allocation_budget(), || receiving.check())
+                .map_err(platform::input_failure)?;
+        let count = snapshot
+            .records()
+            .try_fold(0usize, |count, record| {
+                let record = record?;
+                if matches!(record, Record::Interface(_)) {
+                    count
+                        .checked_add(1)
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+                } else {
+                    Ok(count)
                 }
-            });
-
-            for addr in &ni.addr {
-                match addr {
-                    Addr::V4(v4) => {
-                        let prefix = v4.netmask.map(netmask_to_prefix_v4).unwrap_or(24);
-                        let info = Ipv4AddressInfo {
-                            address: IpAddr::V4(v4.ip),
-                            prefix_length: prefix,
-                        };
-                        entry
-                            .ipv4
-                            .get_or_insert_with(|| Ipv4Config {
-                                addresses: Vec::new(),
-                                gateway: None,
-                                dns: Vec::new(),
-                                search_domains: Vec::new(),
-                                method: IpMethod::Dhcp,
-                            })
-                            .addresses
-                            .push(info);
-                        entry.link_state = LinkState::Up;
-                    }
-                    Addr::V6(v6) => {
-                        let prefix = v6.netmask.map(netmask_to_prefix_v6).unwrap_or(64);
-                        let info = Ipv6AddressInfo {
-                            address: IpAddr::V6(v6.ip),
-                            prefix_length: prefix,
-                        };
-                        entry
-                            .ipv6
-                            .get_or_insert_with(|| Ipv6Config {
-                                addresses: Vec::new(),
-                                gateway: None,
-                                dns: Vec::new(),
-                                method: IpMethod::Dhcp,
-                            })
-                            .addresses
-                            .push(info);
-                        entry.link_state = LinkState::Up;
-                    }
+            })
+            .map_err(platform::input_failure)?;
+        let mut service_map = build_service_map_native(receiving)?;
+        // Native services retain precedence over the original CLI fallback.
+        for (bsd, info) in build_service_map_from_networksetup(receiving).await? {
+            service_map.entry(bsd).or_insert(info);
+        }
+        let mut sc_ip_map = read_sc_ip_state(receiving)?;
+        let wifi_names = received_wifi_names(receiving)?;
+        let mut merged = InterfaceRows::new(receiving, count)?;
+        for record in snapshot.records() {
+            match record.map_err(platform::input_failure)? {
+                Record::Interface(interface) => {
+                    merged.push_interface(interface, &service_map, &wifi_names)?
                 }
+                Record::Address(address) => merged.push_address(address)?,
             }
         }
-
+        let mut interfaces = merged.finish()?;
         // Enrich with SystemConfiguration dynamic store data (gateway, DNS, method).
-        for (iface_name, summary) in &mut merged {
-            if let Some(sc) = sc_ip_map.get(iface_name.as_str()) {
+        for summary in &mut interfaces {
+            let iface_name = &summary.name;
+            if let Some(sc) = sc_ip_map.remove(iface_name.as_str()) {
                 if let Some(ref mut v4) = summary.ipv4 {
                     if v4.gateway.is_none() {
                         v4.gateway = sc.gateway;
                     }
                     if v4.dns.is_empty() {
-                        v4.dns.clone_from(&sc.dns);
+                        v4.dns = sc.dns;
                     }
                     if !sc.search_domains.is_empty() {
-                        v4.search_domains.clone_from(&sc.search_domains);
+                        v4.search_domains = sc.search_domains;
                     }
                     v4.method = sc.method;
                 }
@@ -269,8 +188,9 @@ impl PlatformNetworkManager for MacosNetworkManager {
 
             // For Wi-Fi interfaces: enrich with CoreWLAN status (SSID, signal).
             if summary.kind == InterfaceKind::Wifi {
-                if let Ok(wifi_info) = get_corewlan_iface_status(Some(iface_name)).await {
-                    summary.connected_ssid = wifi_info.ssid.clone();
+                {
+                    let wifi_info = CoreWlanIfaceStatus::read(Some(iface_name), receiving)?;
+                    summary.connected_ssid = wifi_info.ssid;
                     summary.signal_dbm = wifi_info.signal_dbm;
                     summary.signal_quality = wifi_info.signal_quality;
                     summary.speed_mbps = wifi_info.speed_mbps;
@@ -279,7 +199,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
 
             // Link state fallback via ifconfig when no IP address is present.
             if summary.link_state == LinkState::Down {
-                if let Some(up) = check_interface_up(iface_name).await {
+                if let Some(up) = check_interface_up(receiving, iface_name).await? {
                     if up {
                         summary.link_state = LinkState::Up;
                     }
@@ -287,19 +207,26 @@ impl PlatformNetworkManager for MacosNetworkManager {
             }
         }
 
-        let mut interfaces: Vec<NetworkInterfaceSummary> = merged.into_values().collect();
-        interfaces.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(interfaces)
     }
-
-    async fn get_interface(&self, name: &str) -> NGResult<NetworkInterfaceDetail> {
-        let interfaces = self.list_interfaces().await?;
-        let summary = interfaces
+    /// Resolve and enrich one interface within the same admitted native operation.
+    async fn read_interface(
+        &self,
+        name: &str,
+        receiving: &RequestInput<()>,
+    ) -> NGResult<NetworkInterfaceDetail> {
+        let interfaces = self.read_interfaces(receiving).await?;
+        let summary = match interfaces
             .into_iter()
-            .find(|i| i.name == name)
-            .ok_or(NetworkError::InterfaceNotFound(name.to_string()))?;
+            .find(|interface| interface.name == name)
+        {
+            Some(summary) => summary,
+            None => {
+                return Err(NetworkError::InterfaceNotFound(received_text(receiving, name)?).into())
+            }
+        };
 
-        let mtu = get_interface_mtu(name).await;
+        let mtu = get_interface_mtu(receiving, name).await?;
 
         Ok(NetworkInterfaceDetail {
             summary,
@@ -313,51 +240,165 @@ impl PlatformNetworkManager for MacosNetworkManager {
             tx_errors: None,
         })
     }
+    /// Enrich CoreWLAN state without nesting another blocking task or losing the receiver.
+    async fn read_wifi_status(
+        &self,
+        interface_name: Option<&str>,
+        receiving: &RequestInput<()>,
+    ) -> NGResult<WifiStaStatus> {
+        let iface_name_owned = interface_name
+            .map(|name| received_text(receiving, name))
+            .transpose()?;
 
-    async fn detect_capabilities(&self) -> NGResult<NetworkCapabilities> {
-        let wifi_interfaces = tokio::task::spawn_blocking(|| {
-            let client = unsafe { CWWiFiClient::sharedWiFiClient() };
-            let names = unsafe { client.interfaceNames() };
-            names
-                .map(|arr| {
-                    arr.to_vec()
-                        .into_iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+        // Read CoreWLAN state on a blocking thread.
+        let cw_status = CoreWlanIfaceStatus::read(interface_name, receiving)?;
+
+        // Read IP/DNS/Gateway from interface list for the Wi-Fi interface.
+        let interfaces =
+            optional_native(self.read_interfaces(receiving).await)?.unwrap_or_default();
+        let iface_name_ref = cw_status
+            .interface_name
+            .as_deref()
+            .or(iface_name_owned.as_deref());
+
+        let ipv4 = iface_name_ref
+            .and_then(|name| {
+                interfaces
+                    .into_iter()
+                    .find(|interface| interface.name == name)
+            })
+            .and_then(|interface| interface.ipv4)
+            .filter(|_| cw_status.connected);
+        let (ip_address, gateway, dns) = ipv4.map_or((None, None, Vec::new()), |ipv4| {
+            (
+                ipv4.addresses.first().map(|value| value.address),
+                ipv4.gateway,
+                ipv4.dns,
+            )
+        });
+
+        Ok(WifiStaStatus {
+            connected: cw_status.connected,
+            interface_name: cw_status.interface_name,
+            ssid: cw_status.ssid,
+            bssid: cw_status.bssid,
+            security: cw_status.security,
+            band: cw_status.band,
+            channel: cw_status.channel,
+            frequency: cw_status.frequency,
+            signal_dbm: cw_status.signal_dbm,
+            signal_quality: cw_status.signal_quality,
+            ip_address,
+            gateway,
+            dns,
+            speed_mbps: cw_status.speed_mbps,
+            connected_secs: None,
+        })
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CoreWLAN helpers — run blocking ObjC calls on a dedicated thread.
+//
+// CoreWLAN methods are synchronous and must not block the Tokio runtime.
+// We use `spawn_blocking` consistently to isolate them.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PlatformNetworkManager implementation
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[async_trait]
+impl PlatformNetworkManager for MacosNetworkManager {
+    // ─── Discovery ───
+
+    async fn list_interfaces(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<NetworkInterfaceSummary>>> {
+        self.native_read(receiving, |receiving, runtime| {
+            runtime.block_on(Self.read_interfaces(receiving))
         })
         .await
-        .unwrap_or_default();
+    }
 
-        let has_wifi = !wifi_interfaces.is_empty();
-
-        let wireless_caps: Vec<WirelessInterfaceCapability> = wifi_interfaces
-            .iter()
-            .map(|name| WirelessInterfaceCapability {
-                name: name.clone(),
-                phy: String::new(),
-                supported_modes: vec!["managed".to_string()],
-                supports_sta_ap_concurrent: false,
-                supported_bands: vec![WifiBand::Band2_4Ghz, WifiBand::Band5Ghz],
-                current_mode: Some(WifiMode::Station),
-            })
-            .collect();
-
-        Ok(NetworkCapabilities {
-            platform: PlatformSupport::Partial,
-            os: "macos".to_string(),
-            arch: env::consts::ARCH.to_string(),
-            network_manager_available: false,
-            network_manager_version: None,
-            can_configure_interfaces: true,
-            can_scan_wifi: has_wifi,
-            can_connect_wifi: has_wifi,
-            can_manage_ap: false,
-            ap_mode: ApMode::Unavailable,
-            sta_ap_capability: StaApCapability::Unknown,
-            wireless_interfaces: wireless_caps,
+    async fn get_interface(
+        &self,
+        name: &str,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkInterfaceDetail>> {
+        let name = received_text(&receiving, name)?;
+        self.native_read(receiving, move |receiving, runtime| {
+            runtime.block_on(Self.read_interface(&name, receiving))
         })
+        .await
+    }
+
+    async fn detect_capabilities(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkCapabilities>> {
+        self.native_read(receiving, |receiving, _| {
+            let client = unsafe { CWWiFiClient::sharedWiFiClient() };
+            let names = unsafe { client.interfaceNames() };
+            let count = names.as_ref().map_or(0, |names| names.len());
+            let original = receiving.origin().allocation_budget();
+            let mut wireless =
+                Buffer::try_with_capacity(original, count).map_err(platform::input_failure)?;
+            if let Some(names) = names {
+                for name in names.iter() {
+                    let name = received_ns_text(receiving, &name)?;
+                    let mode = received_text(receiving, "managed")?;
+                    let mut modes =
+                        Buffer::try_with_capacity(original, 1).map_err(platform::input_failure)?;
+                    modes
+                        .try_push_with(|| mode)
+                        .map_err(platform::input_failure)?;
+                    let mut bands =
+                        Buffer::try_with_capacity(original, 2).map_err(platform::input_failure)?;
+                    bands
+                        .try_push_with(|| WifiBand::Band2_4Ghz)
+                        .map_err(platform::input_failure)?;
+                    bands
+                        .try_push_with(|| WifiBand::Band5Ghz)
+                        .map_err(platform::input_failure)?;
+                    let supported_modes = modes
+                        .transfer(receiving.storage_credit())
+                        .map_err(platform::input_failure)?;
+                    let supported_bands = bands
+                        .transfer(receiving.storage_credit())
+                        .map_err(platform::input_failure)?;
+                    wireless
+                        .try_push_with(|| WirelessInterfaceCapability {
+                            name,
+                            phy: String::new(),
+                            supported_modes,
+                            supports_sta_ap_concurrent: false,
+                            supported_bands,
+                            current_mode: Some(WifiMode::Station),
+                        })
+                        .map_err(platform::input_failure)?;
+                }
+            }
+            let has_wifi = !wireless.is_empty();
+            Ok(NetworkCapabilities {
+                platform: PlatformSupport::Partial,
+                os: received_text(receiving, "macos")?,
+                arch: received_text(receiving, env::consts::ARCH)?,
+                network_manager_available: false,
+                network_manager_version: None,
+                can_configure_interfaces: true,
+                can_scan_wifi: has_wifi,
+                can_connect_wifi: has_wifi,
+                can_manage_ap: false,
+                ap_mode: ApMode::Unavailable,
+                sta_ap_capability: StaApCapability::Unknown,
+                wireless_interfaces: wireless
+                    .transfer(receiving.storage_credit())
+                    .map_err(platform::input_failure)?,
+            })
+        })
+        .await
     }
 
     // ─── Interface Configuration ───
@@ -365,99 +406,15 @@ impl PlatformNetworkManager for MacosNetworkManager {
     async fn configure_interface(
         &self,
         name: &str,
-        config: &ConfigureInterfaceRequest,
+        ip_config: &IpConfig,
+        context: &RequestInput<()>,
     ) -> NGResult<()> {
-        let service_name = resolve_service_name(name)?;
-
-        match &config.ip_config {
-            IpConfig::Dhcp {
-                dns,
-                search_domains,
-            } => {
-                run_networksetup(&["-setdhcp", &service_name]).await?;
-
-                if let Some(ref servers) = dns {
-                    if servers.is_empty() {
-                        run_networksetup(&["-setdnsservers", &service_name, "Empty"]).await?;
-                    } else {
-                        let mut args = vec!["-setdnsservers".to_string(), service_name.clone()];
-                        args.extend(servers.iter().map(|d| d.to_string()));
-                        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                        run_networksetup(&refs).await?;
-                    }
-                } else {
-                    run_networksetup(&["-setdnsservers", &service_name, "Empty"]).await?;
-                }
-
-                if let Some(ref domains) = search_domains {
-                    if domains.is_empty() {
-                        run_networksetup(&["-setsearchdomains", &service_name, "Empty"]).await?;
-                    } else {
-                        let mut args = vec!["-setsearchdomains".to_string(), service_name.clone()];
-                        args.extend(domains.clone());
-                        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                        run_networksetup(&refs).await?;
-                    }
-                }
-            }
-            IpConfig::Static { config: static_cfg } => {
-                let mask = prefix_to_netmask_v4(static_cfg.prefix_length);
-                let gateway_str = static_cfg
-                    .gateway
-                    .map(|g| g.to_string())
-                    .unwrap_or_default();
-
-                if gateway_str.is_empty() {
-                    run_networksetup(&[
-                        "-setmanual",
-                        &service_name,
-                        &static_cfg.ip_address.to_string(),
-                        &mask,
-                        "0.0.0.0",
-                    ])
-                    .await?;
-                } else {
-                    run_networksetup(&[
-                        "-setmanual",
-                        &service_name,
-                        &static_cfg.ip_address.to_string(),
-                        &mask,
-                        &gateway_str,
-                    ])
-                    .await?;
-                }
-
-                if let Some(ref servers) = static_cfg.dns {
-                    if servers.is_empty() {
-                        run_networksetup(&["-setdnsservers", &service_name, "Empty"]).await?;
-                    } else {
-                        let mut args = vec!["-setdnsservers".to_string(), service_name.clone()];
-                        args.extend(servers.iter().map(|d| d.to_string()));
-                        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                        run_networksetup(&refs).await?;
-                    }
-                }
-
-                if let Some(ref domains) = static_cfg.search_domains {
-                    if domains.is_empty() {
-                        run_networksetup(&["-setsearchdomains", &service_name, "Empty"]).await?;
-                    } else {
-                        let mut args = vec!["-setsearchdomains".to_string(), service_name.clone()];
-                        args.extend(domains.clone());
-                        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                        run_networksetup(&refs).await?;
-                    }
-                }
-            }
-            IpConfig::Disabled => {
-                run_networksetup(&["-setv4off", &service_name]).await?;
-            }
-        }
-
-        Ok(())
+        let service_name = self.resolve_service_name(name, context).await?;
+        let commands =
+            super::interface_commands::InterfaceCommands::macos(context, &service_name, ip_config)
+                .map_err(platform::input_failure)?;
+        super::command_batch::run("networksetup", commands).await
     }
-
-    // ─── Wi-Fi ───
 
     async fn scan_wifi(&self, interface_name: Option<&str>) -> NGResult<Vec<WifiAccessPoint>> {
         let iface_name = interface_name.map(|s| s.to_string());
@@ -514,105 +471,132 @@ impl PlatformNetworkManager for MacosNetworkManager {
 
     async fn wifi_connect_preflight(
         &self,
-        request: &WifiConnectRequest,
-    ) -> NGResult<WifiConnectPreflight> {
-        Ok(WifiConnectPreflight {
-            ssid: request.ssid.clone(),
-            ap_will_stop: false,
-            connection_will_be_lost: false,
-            ap_can_restore: false,
-            warnings: Vec::new(),
-        })
+        request: &RequestInput<WifiConnectRequest>,
+    ) -> NGResult<RequestInput<WifiConnectPreflight>> {
+        WifiConnectPreflight::receive(request, false, false, false, &[])
+            .map_err(platform::input_failure)
     }
 
-    async fn connect_wifi(&self, request: &WifiConnectRequest) -> NGResult<WifiStaStatus> {
-        let ssid = request.ssid.clone();
-        let password = request.password.clone();
-        let bssid = request.bssid.clone();
-        let iface_name = request.interface_name.clone();
-
-        info!(ssid = %ssid, bssid = ?bssid, "Connecting to Wi-Fi via CoreWLAN");
+    async fn connect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiConnectRequest>>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
+        info!(ssid = %request.ssid, bssid = ?request.bssid, "Connecting to Wi-Fi via CoreWLAN");
 
         // Phase 1: Scan for the target network and connect via CoreWLAN.
-        let connect_iface_name =
-            tokio::task::spawn_blocking(move || -> Result<String, NetworkError> {
-                let client = unsafe { CWWiFiClient::sharedWiFiClient() };
-                let iface = if let Some(ref name) = iface_name {
-                    let ns = NSString::from_str(name);
-                    unsafe { client.interfaceWithName(Some(&ns)) }.ok_or(
-                        NetworkError::InterfaceNotFound(format!(
-                            "Wi-Fi interface '{name}' not found"
-                        )),
-                    )?
-                } else {
-                    unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
-                        "No Wi-Fi interface".to_string(),
-                    ))?
-                };
+        let connect_iface_name = platform::native_input(request.clone(), |request| {
+            let ssid = &request.ssid;
+            let password = &request.password;
+            let bssid = &request.bssid;
+            let iface_name = &request.interface_name;
+            let client = unsafe { CWWiFiClient::sharedWiFiClient() };
+            let iface = if let Some(name) = iface_name {
+                let ns = NSString::from_str(name);
+                unsafe { client.interfaceWithName(Some(&ns)) }.ok_or(
+                    NetworkError::InterfaceNotFound(format!("Wi-Fi interface '{name}' not found")),
+                )?
+            } else {
+                unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
+                    "No Wi-Fi interface".to_string(),
+                ))?
+            };
 
-                let resolved_name = unsafe { iface.interfaceName() }
-                    .map(|s| s.to_string())
-                    .unwrap_or("en0".to_string());
+            let native_name = unsafe { iface.interfaceName() };
+            let resolved_name = request
+                .derive(|| {
+                    let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                        request.origin().allocation_budget().clone(),
+                    );
+                    let value = match native_name {
+                        Some(ref value) => super::settings_data::formatted(
+                            &mut credit,
+                            format_args!("{}", **value),
+                        )?,
+                        None => super::settings_data::text(&mut credit, "en0")?,
+                    };
+                    Ok((value, credit))
+                })
+                .map_err(platform::input_failure)?
+                .into_parts()
+                .value;
 
-                // Ensure Wi-Fi power is on.
-                let power_on = unsafe { iface.powerOn() };
-                if !power_on {
-                    unsafe { iface.setPower_error(true) }.map_err(|e| {
-                        NetworkError::WifiError(format!("Failed to enable Wi-Fi power: {e}"))
-                    })?;
+            // Ensure Wi-Fi power is on.
+            let power_on = unsafe { iface.powerOn() };
+            if !power_on {
+                unsafe { iface.setPower_error(true) }.map_err(|e| {
+                    NetworkError::WifiError(format!("Failed to enable Wi-Fi power: {e}"))
+                })?;
+            }
+
+            // Scan to find the target network.
+            let ssid_data = NSData::with_bytes(ssid.as_bytes());
+            let scan_set: Retained<NSSet<CWNetwork>> = unsafe {
+                iface.scanForNetworksWithSSID_error(Some(&ssid_data))
+            }
+            .map_err(|e| NetworkError::WifiError(format!("Scan for target SSID failed: {e}")))?;
+
+            let mut networks = ng_gateway_runtime::allocation::Buffer::try_with_capacity(
+                request.origin().allocation_budget(),
+                scan_set.len(),
+            )
+            .map_err(platform::input_failure)?;
+            // Official NSSet::to_vec uses the same iterator/order; admit visible Rust records first.
+            for network in scan_set.iter() {
+                networks
+                    .try_push_with(|| network)
+                    .map_err(platform::input_failure)?;
+            }
+
+            if networks.is_empty() {
+                return Err(NetworkError::WifiError(format!(
+                    "Target SSID '{ssid}' not found in scan results"
+                ))
+                .into());
+            }
+
+            // Preserve first matching BSSID and original first-network fallback.
+            let mut target = networks.first();
+            if let Some(target_bssid) = bssid {
+                for network in networks.iter() {
+                    if let Some(native_bssid) = unsafe { network.bssid() } {
+                        let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                            request.origin().allocation_budget().clone(),
+                        );
+                        let value = super::settings_data::formatted(
+                            &mut credit,
+                            format_args!("{}", *native_bssid),
+                        )
+                        .map_err(platform::input_failure)?;
+                        let value =
+                            ng_gateway_runtime::allocation::BackingOwner::new(value, credit);
+                        if value.eq_ignore_ascii_case(target_bssid) {
+                            target = Some(network);
+                            break;
+                        }
+                    }
                 }
+            }
+            let target = target.ok_or(NetworkError::WifiError(format!(
+                "No matching network for SSID '{ssid}'"
+            )))?;
 
-                // Scan to find the target network.
-                let ssid_data = NSData::with_bytes(ssid.as_bytes());
-                let scan_set: Retained<NSSet<CWNetwork>> =
-                    unsafe { iface.scanForNetworksWithSSID_error(Some(&ssid_data)) }.map_err(
-                        |e| NetworkError::WifiError(format!("Scan for target SSID failed: {e}")),
-                    )?;
+            // Connect using CoreWLAN native API.
+            let ns_password = password.as_deref().map(NSString::from_str);
+            unsafe { iface.associateToNetwork_password_error(target, ns_password.as_deref()) }
+                .map_err(|e| {
+                    NetworkError::WifiError(format!("CoreWLAN association failed: {e}"))
+                })?;
 
-                let networks: Vec<Retained<CWNetwork>> = scan_set.to_vec();
-
-                if networks.is_empty() {
-                    return Err(NetworkError::WifiError(format!(
-                        "Target SSID '{ssid}' not found in scan results"
-                    )));
-                }
-
-                // Select the best matching network (optionally by BSSID).
-                let target = if let Some(ref target_bssid) = bssid {
-                    networks
-                        .iter()
-                        .find(|n| {
-                            unsafe { n.bssid() }
-                                .map(|b| b.to_string().eq_ignore_ascii_case(target_bssid))
-                                .unwrap_or(false)
-                        })
-                        .or(networks.first())
-                } else {
-                    networks.first()
-                }
-                .ok_or(NetworkError::WifiError(format!(
-                    "No matching network for SSID '{ssid}'"
-                )))?;
-
-                // Connect using CoreWLAN native API.
-                let ns_password = password.as_deref().map(NSString::from_str);
-                unsafe { iface.associateToNetwork_password_error(target, ns_password.as_deref()) }
-                    .map_err(|e| {
-                        NetworkError::WifiError(format!("CoreWLAN association failed: {e}"))
-                    })?;
-
-                Ok(resolved_name)
-            })
-            .await
-            .map_err(|e| NetworkError::CommandFailed {
-                command: "connect_wifi spawn_blocking".to_string(),
-                reason: format!("task join failed: {e}"),
-            })??;
+            Ok(resolved_name)
+        })
+        .await?;
 
         // Phase 2: Poll until the association is confirmed and IP is ready.
         let connect_deadline = Instant::now() + Duration::from_secs(15);
         let mut status = loop {
-            let current = self.wifi_sta_status(Some(&connect_iface_name)).await?;
+            let current = self
+                .wifi_sta_status(Some(&connect_iface_name), request.context())
+                .await?;
             if current.connected && current.ssid.as_deref() == Some(request.ssid.as_str()) {
                 break current;
             }
@@ -628,97 +612,81 @@ impl PlatformNetworkManager for MacosNetworkManager {
 
         // Phase 3: Apply static IP if requested.
         if let Some(ref ip_config) = request.ip_config {
-            self.configure_interface(
-                &connect_iface_name,
-                &ConfigureInterfaceRequest {
-                    ip_config: ip_config.clone(),
-                },
-            )
-            .await?;
+            self.configure_interface(&connect_iface_name, ip_config, &request.context())
+                .await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            status = self.wifi_sta_status(Some(&connect_iface_name)).await?;
+            status = self
+                .wifi_sta_status(Some(&connect_iface_name), request.context())
+                .await?;
         }
 
         info!(ssid = %request.ssid, "Wi-Fi connection established via CoreWLAN");
         Ok(status)
     }
 
-    async fn disconnect_wifi(&self, request: &WifiDisconnectRequest) -> NGResult<()> {
-        let iface_name = request.interface_name.clone();
+    async fn disconnect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiDisconnectRequest>>,
+    ) -> NGResult<()> {
+        info!(interface = ?request.interface_name, "Disconnecting Wi-Fi via CoreWLAN");
 
-        info!(interface = ?iface_name, "Disconnecting Wi-Fi via CoreWLAN");
-
-        with_named_interface(iface_name.as_deref(), |iface: &CWInterface| {
+        let completed = platform::native_input(request, |request| {
+            let client = unsafe { CWWiFiClient::sharedWiFiClient() };
+            let iface = if let Some(name) = request.interface_name.as_deref() {
+                let ns = NSString::from_str(name);
+                unsafe { client.interfaceWithName(Some(&ns)) }.ok_or(
+                    NetworkError::InterfaceNotFound(format!("Wi-Fi interface '{name}' not found")),
+                )?
+            } else {
+                unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
+                    "No Wi-Fi interface".to_string(),
+                ))?
+            };
             unsafe { iface.disassociate() };
             Ok(())
         })
         .await?;
+        drop(completed);
 
         info!("Wi-Fi disconnected via CoreWLAN");
         Ok(())
     }
 
-    async fn wifi_sta_status(&self, interface_name: Option<&str>) -> NGResult<WifiStaStatus> {
-        let iface_name_owned = interface_name.map(|s| s.to_string());
-
-        // Read CoreWLAN state on a blocking thread.
-        let cw_status = get_corewlan_iface_status(interface_name).await?;
-
-        // Read IP/DNS/Gateway from interface list for the Wi-Fi interface.
-        let interfaces = self.list_interfaces().await.unwrap_or_default();
-        let iface_name_ref = cw_status
-            .interface_name
-            .as_deref()
-            .or(iface_name_owned.as_deref());
-
-        let wifi_iface = iface_name_ref.and_then(|n| interfaces.iter().find(|i| i.name == n));
-
-        let (ip_address, gateway, dns) = if cw_status.connected {
-            let ip = wifi_iface
-                .and_then(|w| w.ipv4.as_ref())
-                .and_then(|v4| v4.addresses.first())
-                .map(|a| a.address);
-            let gw = wifi_iface
-                .and_then(|w| w.ipv4.as_ref())
-                .and_then(|v4| v4.gateway);
-            let d = wifi_iface
-                .and_then(|w| w.ipv4.as_ref())
-                .map(|v4| v4.dns.clone())
-                .unwrap_or_default();
-            (ip, gw, d)
-        } else {
-            (None, None, Vec::new())
-        };
-
-        Ok(WifiStaStatus {
-            connected: cw_status.connected,
-            interface_name: cw_status.interface_name,
-            ssid: cw_status.ssid,
-            bssid: cw_status.bssid,
-            security: cw_status.security,
-            band: cw_status.band,
-            channel: cw_status.channel,
-            frequency: cw_status.frequency,
-            signal_dbm: cw_status.signal_dbm,
-            signal_quality: cw_status.signal_quality,
-            ip_address,
-            gateway,
-            dns,
-            speed_mbps: cw_status.speed_mbps,
-            connected_secs: None,
+    async fn wifi_sta_status(
+        &self,
+        interface_name: Option<&str>,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
+        let name = interface_name
+            .map(|name| received_text(&receiving, name))
+            .transpose()?;
+        self.native_read(receiving, move |receiving, runtime| {
+            runtime.block_on(Self.read_wifi_status(name.as_deref(), receiving))
         })
+        .await
     }
 
-    async fn list_saved_wifi_connections(&self) -> NGResult<Vec<SavedWifiConnection>> {
-        let current_status = self.wifi_sta_status(None).await.ok();
-        let current_iface = self
-            .list_interfaces()
-            .await
-            .ok()
-            .and_then(|ifaces| ifaces.into_iter().find(|i| i.kind == InterfaceKind::Wifi));
+    async fn list_saved_wifi_connections(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<SavedWifiConnection>>> {
+        let current_status =
+            optional_native(self.wifi_sta_status(None, receiving.context()).await)?;
+        let current_iface = self.list_interfaces(receiving.context()).await;
+        let current_iface = optional_native(current_iface)?.and_then(|ifaces| {
+            ifaces
+                .into_parts()
+                .value
+                .into_iter()
+                .find(|i| i.kind == InterfaceKind::Wifi)
+        });
 
-        let saved = tokio::task::spawn_blocking(
-            move || -> Result<Vec<SavedWifiConnection>, NetworkError> {
+        let original = receiving.origin().allocation_budget().clone();
+        let request =
+            Shared::try_new(&original, move || receiving).map_err(platform::input_failure)?;
+        let saved = platform::native_input(
+            request,
+            move |request| -> NGResult<Vec<SavedWifiConnection>> {
                 let client = unsafe { CWWiFiClient::sharedWiFiClient() };
                 let iface = unsafe { client.interface() }.ok_or(
                     NetworkError::InterfaceNotFound("No Wi-Fi interface".to_string()),
@@ -733,12 +701,12 @@ impl PlatformNetworkManager for MacosNetworkManager {
                 let profiles: Retained<NSOrderedSet<CWNetworkProfile>> =
                     unsafe { config.networkProfiles() };
 
-                let current_ssid = current_status.as_ref().and_then(|s| s.ssid.clone());
+                let current_ssid = current_status.as_ref().and_then(|s| s.ssid.as_deref());
 
                 // Iterate via objectEnumerator since NSOrderedSet doesn't
                 // expose to_vec() in objc2-foundation.
                 let enumerator = unsafe { profiles.objectEnumerator() };
-                let mut connections: Vec<SavedWifiConnection> = Vec::new();
+                let mut connections = SavedConnections::new(request.origin().allocation_budget());
                 loop {
                     let profile: Option<Retained<CWNetworkProfile>> =
                         unsafe { objc2::msg_send![&enumerator, nextObject] };
@@ -747,22 +715,27 @@ impl PlatformNetworkManager for MacosNetworkManager {
                         None => break,
                     };
 
-                    let ssid = match unsafe { profile.ssid() } {
-                        Some(s) => s.to_string(),
-                        None => continue,
+                    let Some(native_ssid) = (unsafe { profile.ssid() }) else {
+                        continue;
                     };
+                    let ssid = connections
+                        .formatted(format_args!("{}", *native_ssid))
+                        .map_err(platform::input_failure)?;
                     if ssid.is_empty() {
                         continue;
                     }
 
-                    let is_active = current_ssid.as_deref() == Some(&ssid);
+                    connections.reserve_row().map_err(platform::input_failure)?;
+                    let is_active = current_ssid == Some(ssid.as_str());
                     let security = cw_security_to_wifi_security(unsafe { profile.security() });
 
                     let ip_config = if is_active {
                         current_iface
                             .as_ref()
                             .and_then(|iface| iface.ipv4.as_ref())
-                            .map(ip_config_from_ipv4)
+                            .map(|value| connections.ipv4(value))
+                            .transpose()
+                            .map_err(platform::input_failure)?
                             .unwrap_or(IpConfig::Dhcp {
                                 dns: None,
                                 search_domains: None,
@@ -774,57 +747,68 @@ impl PlatformNetworkManager for MacosNetworkManager {
                         }
                     };
 
-                    connections.push(SavedWifiConnection {
-                        uuid: ssid.clone(),
-                        ssid,
-                        is_active,
-                        autoconnect: true,
-                        security,
-                        ip_config,
-                        last_connected: None,
-                    });
+                    let uuid = connections.text(&ssid).map_err(platform::input_failure)?;
+                    connections
+                        .push(SavedWifiConnection {
+                            uuid,
+                            ssid,
+                            is_active,
+                            autoconnect: true,
+                            security,
+                            ip_config,
+                            last_connected: None,
+                        })
+                        .map_err(platform::input_failure)?;
                 }
 
-                Ok(connections)
+                connections
+                    .finish(request.storage_credit())
+                    .map_err(platform::input_failure)
             },
         )
-        .await
-        .map_err(|e| NetworkError::CommandFailed {
-            command: "list_saved_wifi_connections spawn_blocking".to_string(),
-            reason: format!("task join failed: {e}"),
-        })??;
-
+        .await?;
         Ok(saved)
     }
 
-    async fn forget_wifi(&self, request: &ForgetWifiRequest) -> NGResult<()> {
-        let target_ssid = request.uuid.clone();
-
-        info!(ssid = %target_ssid, "Forgetting Wi-Fi network via CoreWLAN");
-
-        // Resolve the Wi-Fi interface name for networksetup.
-        let wifi_iface =
-            with_default_interface(|iface: &CWInterface| -> Result<String, NetworkError> {
-                unsafe { iface.interfaceName() }
-                    .map(|s| s.to_string())
-                    .ok_or_else(|| {
-                        NetworkError::InterfaceNotFound("Wi-Fi interface name unknown".to_string())
-                    })
-            })
-            .await?;
-
-        // Use `networksetup -removepreferredwirelessnetwork` as it's the most
-        // reliable way to remove a saved network without complex NSOrderedSet
-        // manipulation and authorization dialogs.
-        run_networksetup(&["-removepreferredwirelessnetwork", &wifi_iface, &target_ssid]).await?;
-
+    async fn forget_wifi(&self, request: Shared<RequestInput<ForgetWifiRequest>>) -> NGResult<()> {
+        info!(ssid = %request.uuid, "Forgetting Wi-Fi network via CoreWLAN");
+        let iface = platform::native_input(request.clone(), |request| {
+            let client = unsafe { CWWiFiClient::sharedWiFiClient() };
+            let iface = unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
+                "No Wi-Fi interface".to_string(),
+            ))?;
+            let native_name = unsafe { iface.interfaceName() }.ok_or_else(|| {
+                NetworkError::InterfaceNotFound("Wi-Fi interface name unknown".to_string())
+            })?;
+            let name = request
+                .derive(|| {
+                    let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                        request.origin().allocation_budget().clone(),
+                    );
+                    let value = super::settings_data::formatted(
+                        &mut credit,
+                        format_args!("{}", *native_name),
+                    )?;
+                    Ok((value, credit))
+                })
+                .map_err(platform::input_failure)?
+                .into_parts()
+                .value;
+            Ok(name)
+        })
+        .await?;
+        let commands = super::interface_commands::InterfaceCommands::forget(
+            &request.context(),
+            &iface,
+            &request.uuid,
+        )
+        .map_err(platform::input_failure)?;
+        super::command_batch::run("networksetup", commands).await?;
         info!(ssid = %request.uuid, "Wi-Fi network forgotten via CoreWLAN");
         Ok(())
     }
 
-    // ─── AP Hotspot (not supported on macOS) ───
-
-    async fn ap_status(&self) -> NGResult<ApStatus> {
+    async fn ap_status(&self, _context: &RequestInput<()>) -> NGResult<ApStatus> {
         Ok(ApStatus {
             active: false,
             interface_name: None,
@@ -842,21 +826,21 @@ impl PlatformNetworkManager for MacosNetworkManager {
         })
     }
 
-    async fn start_ap(&self) -> NGResult<ApStatus> {
+    async fn start_ap(&self, _context: RequestInput<()>) -> NGResult<ApStatus> {
         Err(
             NetworkError::PlatformNotSupported("AP mode is not available on macOS".to_string())
                 .into(),
         )
     }
 
-    async fn stop_ap(&self) -> NGResult<ApStatus> {
+    async fn stop_ap(&self, _context: RequestInput<()>) -> NGResult<ApStatus> {
         Err(
             NetworkError::PlatformNotSupported("AP mode is not available on macOS".to_string())
                 .into(),
         )
     }
 
-    async fn configure_ap(&self, _config: &ConfigureApRequest) -> NGResult<ApStatus> {
+    async fn configure_ap(&self, _config: RequestInput<ConfigureApRequest>) -> NGResult<ApStatus> {
         Err(
             NetworkError::PlatformNotSupported("AP mode is not available on macOS".to_string())
                 .into(),
@@ -884,12 +868,12 @@ struct CoreWlanIfaceStatus {
 }
 
 /// Read Wi-Fi status from CoreWLAN for the named (or default) interface.
-async fn get_corewlan_iface_status(
-    interface_name: Option<&str>,
-) -> Result<CoreWlanIfaceStatus, NetworkError> {
-    let name_owned = interface_name.map(|s| s.to_string());
-
-    tokio::task::spawn_blocking(move || {
+impl CoreWlanIfaceStatus {
+    /// Read native state on the actual owning callback; no nested blocking task is created.
+    fn read(interface_name: Option<&str>, receiving: &RequestInput<()>) -> NGResult<Self> {
+        let name_owned = interface_name
+            .map(|name| received_text(receiving, name))
+            .transpose()?;
         let client = unsafe { CWWiFiClient::sharedWiFiClient() };
         let iface = if let Some(ref name) = name_owned {
             let ns = NSString::from_str(name);
@@ -918,11 +902,18 @@ async fn get_corewlan_iface_status(
         };
 
         let resolved_name = unsafe { iface.interfaceName() }
-            .map(|s| s.to_string())
+            .as_ref()
+            .map(|value| received_ns_text(receiving, value))
+            .transpose()?
             .or(name_owned);
-
-        let ssid = unsafe { iface.ssid() }.map(|s| s.to_string());
-        let bssid = unsafe { iface.bssid() }.map(|s| s.to_string());
+        let ssid = unsafe { iface.ssid() }
+            .as_ref()
+            .map(|value| received_ns_text(receiving, value))
+            .transpose()?;
+        let bssid = unsafe { iface.bssid() }
+            .as_ref()
+            .map(|value| received_ns_text(receiving, value))
+            .transpose()?;
         let connected = ssid.is_some();
         let security = if connected {
             Some(cw_security_to_wifi_security(unsafe { iface.security() }))
@@ -976,12 +967,7 @@ async fn get_corewlan_iface_status(
             signal_quality,
             speed_mbps: tx_rate,
         })
-    })
-    .await
-    .map_err(|e| NetworkError::CommandFailed {
-        command: "get_corewlan_iface_status".to_string(),
-        reason: format!("task join failed: {e}"),
-    })?
+    }
 }
 
 /// Convert a `CWNetwork` scan result to our domain `WifiAccessPoint`.
@@ -1088,9 +1074,6 @@ struct MacosServiceInfo {
     service_name: String,
     /// The hardware port type if known.
     hardware_port: Option<String>,
-    /// The SC service ID (UUID) for dynamic store lookups.
-    #[allow(dead_code)]
-    service_id: Option<String>,
 }
 
 /// IP state read from the SystemConfiguration dynamic store.
@@ -1108,20 +1091,22 @@ extern "C" {
 }
 
 /// Get the user-visible name of an SCNetworkService (e.g. "Wi-Fi", "Ethernet").
-fn sc_service_name(service: &SCNetworkService) -> Option<String> {
+fn sc_service_name(service: &SCNetworkService) -> Option<CFString> {
     let raw_ref = service.as_CFTypeRef();
     let name_ref = unsafe { SCNetworkServiceGetName(raw_ref) };
     if name_ref.is_null() {
         return None;
     }
     let cf_str = unsafe { CFString::wrap_under_get_rule(name_ref) };
-    Some(cf_str.to_string())
+    Some(cf_str)
 }
 
 /// Build a BSD interface → network service mapping using SystemConfiguration's
 /// `SCNetworkService` API. This is the authoritative source on macOS, replacing
 /// the old `networksetup -listnetworkserviceorder` CLI parsing.
-fn build_service_map_native() -> BTreeMap<String, MacosServiceInfo> {
+fn build_service_map_native(
+    receiving: &RequestInput<()>,
+) -> NGResult<BTreeMap<String, MacosServiceInfo>> {
     let mut map = BTreeMap::new();
 
     let prefs = SCPreferences::default(&CFString::new("ng-gateway"));
@@ -1132,60 +1117,78 @@ fn build_service_map_native() -> BTreeMap<String, MacosServiceInfo> {
             continue;
         }
         let service_name = match sc_service_name(&service) {
-            Some(name) => name,
+            Some(name) => received_cf_text(receiving, &name)?,
             None => continue,
         };
-        let service_id = service.id().map(|id| id.to_string());
         if let Some(iface) = service.network_interface() {
             if let Some(bsd_name) = iface.bsd_name() {
-                let bsd = bsd_name.to_string();
-                let hw_type = iface.interface_type_string().map(|t| t.to_string());
+                let bsd = received_cf_text(receiving, &bsd_name)?;
+                let hw_type = iface
+                    .interface_type_string()
+                    .as_ref()
+                    .map(|value| received_cf_text(receiving, value))
+                    .transpose()?;
+                if !map.contains_key(&bsd) {
+                    receiving
+                        .reserve(std::mem::size_of::<(String, MacosServiceInfo)>())
+                        .map_err(platform::input_failure)?;
+                }
                 map.insert(
                     bsd,
                     MacosServiceInfo {
                         service_name,
                         hardware_port: hw_type,
-                        service_id,
                     },
                 );
             }
         }
     }
 
-    map
+    Ok(map)
 }
 
 /// Read IP state for all interfaces from the SystemConfiguration dynamic store.
 ///
 /// Queries `State:/Network/Service/<id>/IPv4` and `State:/Network/Service/<id>/DNS`
 /// for each known service, building a `bsd_name → ScIpState` map.
-fn read_sc_ip_state() -> BTreeMap<String, ScIpState> {
+fn read_sc_ip_state(receiving: &RequestInput<()>) -> NGResult<BTreeMap<String, ScIpState>> {
     let mut result = BTreeMap::new();
 
     let store = match SCDynamicStoreBuilder::new("ng-gateway").build() {
         Some(s) => s,
-        None => return result,
+        None => return Ok(result),
     };
     let prefs = SCPreferences::default(&CFString::new("ng-gateway"));
     let services = SCNetworkService::get_services(&prefs);
 
     for service in services.iter() {
         let service_id = match service.id() {
-            Some(id) => id.to_string(),
+            Some(id) => received_cf_text(receiving, &id)?,
             None => continue,
         };
         let bsd_name = service
             .network_interface()
-            .and_then(|i| i.bsd_name())
-            .map(|n| n.to_string());
+            .and_then(|interface| interface.bsd_name())
+            .as_ref()
+            .map(|name| received_cf_text(receiving, name))
+            .transpose()?;
         let bsd_name = match bsd_name {
             Some(n) => n,
             None => continue,
         };
 
-        let ipv4_key = format!("State:/Network/Service/{service_id}/IPv4");
-        let dns_key = format!("State:/Network/Service/{service_id}/DNS");
-        let setup_ipv4_key = format!("Setup:/Network/Service/{service_id}/IPv4");
+        let ipv4_key = received_formatted(
+            receiving,
+            format_args!("State:/Network/Service/{service_id}/IPv4"),
+        )?;
+        let dns_key = received_formatted(
+            receiving,
+            format_args!("State:/Network/Service/{service_id}/DNS"),
+        )?;
+        let setup_ipv4_key = received_formatted(
+            receiving,
+            format_args!("Setup:/Network/Service/{service_id}/IPv4"),
+        )?;
 
         let mut state = ScIpState {
             gateway: None,
@@ -1197,10 +1200,10 @@ fn read_sc_ip_state() -> BTreeMap<String, ScIpState> {
         // Read IPv4 state (router/gateway, method).
         if let Some(val) = store.get(ipv4_key.as_str()) {
             if let Some(dict) = val.downcast_into::<CFDictionary>() {
-                state.gateway =
-                    get_cf_dict_string(&dict, "Router").and_then(|s| s.parse::<IpAddr>().ok());
+                state.gateway = get_cf_dict_string(receiving, &dict, "Router")?
+                    .and_then(|s| s.parse::<IpAddr>().ok());
 
-                if let Some(method) = get_cf_dict_string(&dict, "ConfigMethod") {
+                if let Some(method) = get_cf_dict_string(receiving, &dict, "ConfigMethod")? {
                     if method.contains("Manual") {
                         state.method = IpMethod::Static;
                     }
@@ -1212,7 +1215,7 @@ fn read_sc_ip_state() -> BTreeMap<String, ScIpState> {
         if state.method == IpMethod::Dhcp {
             if let Some(val) = store.get(setup_ipv4_key.as_str()) {
                 if let Some(dict) = val.downcast_into::<CFDictionary>() {
-                    if let Some(method) = get_cf_dict_string(&dict, "ConfigMethod") {
+                    if let Some(method) = get_cf_dict_string(receiving, &dict, "ConfigMethod")? {
                         if method.contains("Manual") {
                             state.method = IpMethod::Static;
                         }
@@ -1224,34 +1227,58 @@ fn read_sc_ip_state() -> BTreeMap<String, ScIpState> {
         // Read DNS state.
         if let Some(val) = store.get(dns_key.as_str()) {
             if let Some(dict) = val.downcast_into::<CFDictionary>() {
-                state.dns = get_cf_dict_string_array(&dict, "ServerAddresses")
-                    .into_iter()
-                    .filter_map(|s| s.parse::<IpAddr>().ok())
-                    .collect();
-                state.search_domains = get_cf_dict_string_array(&dict, "SearchDomains");
+                let names = get_cf_dict_string_array(receiving, &dict, "ServerAddresses")?;
+                let mut dns =
+                    Buffer::try_with_capacity(receiving.origin().allocation_budget(), names.len())
+                        .map_err(platform::input_failure)?;
+                for name in names {
+                    if let Ok(address) = name.parse::<IpAddr>() {
+                        dns.try_push_with(|| address)
+                            .map_err(platform::input_failure)?;
+                    }
+                }
+                state.dns = dns
+                    .transfer(receiving.storage_credit())
+                    .map_err(platform::input_failure)?;
+                state.search_domains = get_cf_dict_string_array(receiving, &dict, "SearchDomains")?;
             }
         }
 
+        if !result.contains_key(&bsd_name) {
+            receiving
+                .reserve(std::mem::size_of::<(String, ScIpState)>())
+                .map_err(platform::input_failure)?;
+        }
         result.insert(bsd_name, state);
     }
 
-    result
+    Ok(result)
 }
 
 /// Build BSD interface → service mapping by parsing `networksetup -listnetworkserviceorder`.
 ///
 /// Used as fallback when SystemConfiguration API returns empty or lacks an interface
 /// (e.g. when the process runs without full preferences access).
-fn build_service_map_from_networksetup() -> BTreeMap<String, MacosServiceInfo> {
+async fn build_service_map_from_networksetup(
+    receiving: &RequestInput<()>,
+) -> NGResult<BTreeMap<String, MacosServiceInfo>> {
     let mut map = BTreeMap::new();
-    let output = match StdCommand::new("networksetup")
-        .args(["-listnetworkserviceorder"])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return map,
+    let owner = receiving
+        .origin()
+        .output_owner()
+        .map_err(platform::input_failure)?;
+    let result = super::command_batch::read_child(
+        receiving,
+        &owner,
+        "networksetup",
+        &["-listnetworkserviceorder"],
+        &[],
+    )
+    .await;
+    let Some(output) = optional_native(result)? else {
+        return Ok(map);
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = super::command_batch::lossy_text(receiving, output.as_ref())?;
     let mut current_service: Option<String> = None;
     for line in stdout.lines() {
         let line = line.trim();
@@ -1259,8 +1286,12 @@ fn build_service_map_from_networksetup() -> BTreeMap<String, MacosServiceInfo> {
         if line.starts_with('(') {
             if let Some(close) = line.find(')') {
                 let after = line[close + 1..].trim();
-                if !after.is_empty() && !after.to_lowercase().starts_with("hardware") {
-                    current_service = Some(after.to_string());
+                if !after.is_empty()
+                    && !after
+                        .get(..8)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hardware"))
+                {
+                    current_service = Some(received_text(receiving, after)?);
                 }
             }
         }
@@ -1272,41 +1303,27 @@ fn build_service_map_from_networksetup() -> BTreeMap<String, MacosServiceInfo> {
                 let hw_end = line.find("Device:").unwrap_or(line.len());
                 let hw_port = line[hw_start..hw_end].trim().trim_end_matches(',').trim();
                 if let Some(ref svc) = current_service {
+                    if !map.contains_key(device_str) {
+                        receiving
+                            .reserve(std::mem::size_of::<(String, MacosServiceInfo)>())
+                            .map_err(platform::input_failure)?;
+                    }
                     map.insert(
-                        device_str.to_string(),
+                        received_text(receiving, device_str)?,
                         MacosServiceInfo {
-                            service_name: svc.clone(),
+                            service_name: received_text(receiving, svc)?,
                             hardware_port: if hw_port.is_empty() {
                                 None
                             } else {
-                                Some(hw_port.to_string())
+                                Some(received_text(receiving, hw_port)?)
                             },
-                            service_id: None,
                         },
                     );
                 }
             }
         }
     }
-    map
-}
-
-/// Resolve BSD interface name → macOS network service name for `networksetup` CLI.
-///
-/// Tries native SystemConfiguration first; falls back to parsing
-/// `networksetup -listnetworkserviceorder` when native returns empty or lacks the interface.
-fn resolve_service_name(bsd_name: &str) -> Result<String, NetworkError> {
-    let native = build_service_map_native();
-    if let Some(info) = native.get(bsd_name) {
-        return Ok(info.service_name.clone());
-    }
-    let cli_map = build_service_map_from_networksetup();
-    cli_map
-        .get(bsd_name)
-        .map(|info| info.service_name.clone())
-        .ok_or(NetworkError::InterfaceNotFound(format!(
-            "No macOS network service found for interface '{bsd_name}'"
-        )))
+    Ok(map)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1314,64 +1331,61 @@ fn resolve_service_name(bsd_name: &str) -> Result<String, NetworkError> {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Extract a string value from a CFDictionary by key.
-fn get_cf_dict_string(dict: &CFDictionary, key: &str) -> Option<String> {
-    let cf_key = CFString::new(key);
-    let value_ptr = dict.find(cf_key.as_CFTypeRef())?;
-    let cf_str = unsafe { CFString::wrap_under_get_rule(*value_ptr as CFStringRef) };
-    Some(cf_str.to_string())
+fn get_cf_dict_string(
+    receiving: &RequestInput<()>,
+    dict: &CFDictionary,
+    key: &'static str,
+) -> NGResult<Option<String>> {
+    let key = CFString::from_static_string(key);
+    let Some(value) = dict.find(key.as_CFTypeRef()) else {
+        return Ok(None);
+    };
+    // SAFETY: CFDictionary retains each returned CFType value through this synchronous projection.
+    let value = unsafe { CFType::wrap_under_get_rule(*value as _) };
+    value
+        .downcast::<CFString>()
+        .as_ref()
+        .map(|text| received_cf_text(receiving, text))
+        .transpose()
 }
 
-/// Extract a string array from a CFDictionary by key.
-fn get_cf_dict_string_array(dict: &CFDictionary, key: &str) -> Vec<String> {
-    type CfArray = CFArray<CFString>;
-
-    let cf_key = CFString::new(key);
-    let value_ptr = match dict.find(cf_key.as_CFTypeRef()) {
-        Some(v) => v,
-        None => return Vec::new(),
+/// Copy a validated native string array only after admitting the complete destination array.
+fn get_cf_dict_string_array(
+    receiving: &RequestInput<()>,
+    dict: &CFDictionary,
+    key: &'static str,
+) -> NGResult<Vec<String>> {
+    let key = CFString::from_static_string(key);
+    let Some(value) = dict.find(key.as_CFTypeRef()) else {
+        return Ok(Vec::new());
     };
-
-    let arr: CfArray = unsafe { TCFType::wrap_under_get_rule(*value_ptr as _) };
-    arr.iter().map(|s| (*s).to_string()).collect()
+    // SAFETY: the native dictionary retains the returned CFType while this function borrows it.
+    let value = unsafe { CFType::wrap_under_get_rule(*value as _) };
+    let Some(array) = value.downcast::<CFArray>() else {
+        return Ok(Vec::new());
+    };
+    let count = usize::try_from(array.len())
+        .map_err(|_| platform::input_failure(std::io::ErrorKind::InvalidData.into()))?;
+    let mut values = Buffer::try_with_capacity(receiving.origin().allocation_budget(), count)
+        .map_err(platform::input_failure)?;
+    for value in array.iter() {
+        // SAFETY: the retained native CFArray owns each borrowed CFType during this iteration.
+        let value = unsafe { CFType::wrap_under_get_rule(*value) };
+        if let Some(value) = value.downcast::<CFString>() {
+            let text = received_cf_text(receiving, &value)?;
+            values
+                .try_push_with(|| text)
+                .map_err(platform::input_failure)?;
+        }
+    }
+    values
+        .transfer(receiving.storage_credit())
+        .map_err(platform::input_failure)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // CLI fallback helpers — minimal use for IP configuration writes
 // ═══════════════════════════════════════════════════════════════════════════
-
-/// Run a `networksetup` command and return its stdout on success.
-async fn run_networksetup(args: &[&str]) -> Result<String, NetworkError> {
-    debug!(command = %format!("networksetup {}", args.join(" ")), "Running networksetup");
-
-    let output = Command::new("networksetup")
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| NetworkError::CommandFailed {
-            command: format!("networksetup {}", args.join(" ")),
-            reason: e.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(NetworkError::CommandFailed {
-            command: format!("networksetup {}", args.join(" ")),
-            reason: format!(
-                "exit code {:?}: {}{}",
-                output.status.code(),
-                stderr.trim(),
-                if stdout.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" | stdout: {}", stdout.trim())
-                }
-            ),
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Interface classification and filtering — string-based heuristics
@@ -1411,13 +1425,31 @@ const WIFI_KEYWORDS: &[&str] = &["wi-fi", "wifi", "airport", "ieee80211"];
 /// Keywords indicating Ethernet hardware (Thunderbolt, USB LAN, etc.).
 const ETHERNET_KEYWORDS: &[&str] = &["ethernet", "thunderbolt", "usb"];
 
+/// Match the existing BSD prefix policy without an intermediate string.
 fn matches_any_prefix(name: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| name.starts_with(p))
 }
 
+/// Preserve Unicode lowercasing of hardware labels without an owned lowercase copy.
 fn str_contains_any(s: &str, keywords: &[&str]) -> bool {
-    let lower = s.to_lowercase();
-    keywords.iter().any(|k| lower.contains(k))
+    let ascii = s.is_ascii();
+    keywords.iter().any(|keyword| {
+        if keyword.is_empty() {
+            return true;
+        }
+        if ascii {
+            s.as_bytes()
+                .windows(keyword.len())
+                .any(|value| value.eq_ignore_ascii_case(keyword.as_bytes()))
+        } else {
+            s.char_indices().any(|(offset, _)| {
+                let mut lowered = s[offset..].chars().flat_map(char::to_lowercase);
+                keyword
+                    .chars()
+                    .all(|expected| lowered.next() == Some(expected))
+            })
+        }
+    })
 }
 
 /// Interfaces to exclude from enumeration.
@@ -1468,27 +1500,6 @@ fn classify_interface(
 // Network math and conversion utilities
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Convert an IPv4 subnet mask to CIDR prefix length.
-fn netmask_to_prefix_v4(mask: Ipv4Addr) -> u8 {
-    u32::from(mask).count_ones() as u8
-}
-
-/// Convert an IPv6 subnet mask to CIDR prefix length.
-fn netmask_to_prefix_v6(mask: Ipv6Addr) -> u8 {
-    u128::from(mask).count_ones() as u8
-}
-
-/// Convert CIDR prefix to dotted-decimal subnet mask string.
-fn prefix_to_netmask_v4(prefix: u8) -> String {
-    let mask = if prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    let octets = mask.to_be_bytes();
-    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
-}
-
 /// Convert a channel number and band to frequency in MHz.
 fn channel_to_frequency(channel: u32, band: Option<WifiBand>) -> Option<u32> {
     match band {
@@ -1507,79 +1518,177 @@ fn channel_to_frequency(channel: u32, band: Option<WifiBand>) -> Option<u32> {
     }
 }
 
-/// Derive an `IpConfig` from a read-only `Ipv4Config` (for saved connection display).
-fn ip_config_from_ipv4(v4: &Ipv4Config) -> IpConfig {
-    match v4.method {
-        IpMethod::Static => {
-            if let Some(first) = v4.addresses.first() {
-                IpConfig::Static {
-                    config: ng_gateway_models::domain::prelude::StaticIpConfig {
-                        ip_address: first.address,
-                        prefix_length: first.prefix_length,
-                        gateway: v4.gateway,
-                        dns: if v4.dns.is_empty() {
-                            None
-                        } else {
-                            Some(v4.dns.clone())
-                        },
-                        search_domains: if v4.search_domains.is_empty() {
-                            None
-                        } else {
-                            Some(v4.search_domains.clone())
-                        },
-                    },
-                }
-            } else {
-                IpConfig::Dhcp {
-                    dns: None,
-                    search_domains: None,
-                }
-            }
-        }
-        IpMethod::Disabled => IpConfig::Disabled,
-        IpMethod::Dhcp => {
-            let dns = if v4.dns.is_empty() {
-                None
-            } else {
-                Some(v4.dns.clone())
-            };
-            let search = if v4.search_domains.is_empty() {
-                None
-            } else {
-                Some(v4.search_domains.clone())
-            };
-            IpConfig::Dhcp {
-                dns,
-                search_domains: search,
-            }
-        }
-    }
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Thin CLI helpers for link state and MTU
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Check if an interface is UP via `ifconfig`.
-async fn check_interface_up(name: &str) -> Option<bool> {
-    let output = Command::new("ifconfig").arg(name).output().await.ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first_line = stdout.lines().next()?;
-    Some(first_line.contains("UP"))
+/// Copy UTF-8 directly into admitted caller storage, without CFString's eager Display buffer.
+fn received_cf_text(receiving: &RequestInput<()>, value: &CFString) -> NGResult<String> {
+    receiving.check().map_err(platform::input_failure)?;
+    let range = CFRange {
+        location: 0,
+        length: value.char_len(),
+    };
+    let mut required = 0;
+    // SAFETY: the retained immutable string and stack range/length remain live. A null output
+    // requests only the UTF-8 size; replacement bytes and external representation are disabled.
+    let converted = unsafe {
+        CFStringGetBytes(
+            value.as_concrete_TypeRef(),
+            range,
+            kCFStringEncodingUTF8,
+            0,
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut required,
+        )
+    };
+    if converted != range.length || required < 0 {
+        return Err(platform::input_failure(
+            std::io::ErrorKind::InvalidData.into(),
+        ));
+    }
+    let length = usize::try_from(required)
+        .map_err(|_| platform::input_failure(std::io::ErrorKind::InvalidData.into()))?;
+    let mut bytes = Buffer::try_new(receiving.origin().allocation_budget(), length, |_| 0)
+        .map_err(platform::input_failure)?;
+    let mut used = 0;
+    // SAFETY: the immutable input cannot grow between calls. The uniquely borrowed output has
+    // exactly the admitted, initialized `required` bytes and is not retained by CoreFoundation.
+    let converted = unsafe {
+        CFStringGetBytes(
+            value.as_concrete_TypeRef(),
+            range,
+            kCFStringEncodingUTF8,
+            0,
+            0,
+            bytes.as_mut_ptr(),
+            required,
+            &mut used,
+        )
+    };
+    if converted != range.length || used != required {
+        return Err(platform::input_failure(
+            std::io::ErrorKind::InvalidData.into(),
+        ));
+    }
+    receiving.check().map_err(platform::input_failure)?;
+    let bytes = bytes
+        .transfer(receiving.storage_credit())
+        .map_err(platform::input_failure)?;
+    String::from_utf8(bytes)
+        .map_err(|_| platform::input_failure(std::io::ErrorKind::InvalidData.into()))
 }
 
-/// Read the MTU of an interface via `ifconfig`.
-async fn get_interface_mtu(name: &str) -> Option<u32> {
-    let output = Command::new("ifconfig").arg(name).output().await.ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if let Some(pos) = line.find("mtu ") {
-            let mtu_str = &line[pos + 4..];
-            if let Some(end) = mtu_str.find(|c: char| !c.is_ascii_digit()) {
-                return mtu_str[..end].parse().ok();
-            }
-            return mtu_str.trim().parse().ok();
+/// NSString and CFString share Apple's public toll-free bridge; retain through the direct copy.
+fn received_ns_text(receiving: &RequestInput<()>, value: &NSString) -> NGResult<String> {
+    // SAFETY: NSString is toll-free bridged to CFString. The get-rule retain keeps the native
+    // object live, and this synchronous projection never mutates either representation.
+    let value = unsafe { CFString::wrap_under_get_rule((value as *const NSString).cast()) };
+    received_cf_text(receiving, &value)
+}
+
+/// Admit all owned interface-name rows before iterating the native CoreWLAN array.
+fn received_wifi_names(receiving: &RequestInput<()>) -> NGResult<HashSet<String>> {
+    receiving.check().map_err(platform::input_failure)?;
+    let client = unsafe { CWWiFiClient::sharedWiFiClient() };
+    let Some(names) = (unsafe { client.interfaceNames() }) else {
+        return Ok(HashSet::new());
+    };
+    let bytes = std::alloc::Layout::array::<String>(names.len())
+        .map_err(|_| platform::input_failure(std::io::ErrorKind::OutOfMemory.into()))?
+        .size();
+    receiving.reserve(bytes).map_err(platform::input_failure)?;
+    let mut result = HashSet::new();
+    result
+        .try_reserve(names.len())
+        .map_err(|_| platform::input_failure(std::io::ErrorKind::OutOfMemory.into()))?;
+    for name in names.iter() {
+        result.insert(received_ns_text(receiving, &name)?);
+    }
+    Ok(result)
+}
+
+/// Copy a receiving field only after its actual request has admitted the data bytes.
+fn received_text(receiving: &RequestInput<()>, value: &str) -> NGResult<String> {
+    receiving
+        .derive(|| {
+            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                receiving.origin().allocation_budget().clone(),
+            );
+            let value = super::settings_data::text(&mut credit, value)?;
+            Ok((value, credit))
+        })
+        .map(|value| value.into_parts().value)
+        .map_err(platform::input_failure)
+}
+
+/// Format native text directly into already admitted destination storage.
+fn received_formatted(
+    receiving: &RequestInput<()>,
+    value: std::fmt::Arguments<'_>,
+) -> NGResult<String> {
+    receiving
+        .derive(|| {
+            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
+                receiving.origin().allocation_budget().clone(),
+            );
+            let value = super::settings_data::formatted(&mut credit, value)?;
+            Ok((value, credit))
+        })
+        .map(|value| value.into_parts().value)
+        .map_err(platform::input_failure)
+}
+
+/// Native absence remains best effort; capacity, cancellation and deadline outcomes remain failures.
+fn optional_native<T>(result: NGResult<T>) -> NGResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            error @ (NGError::WebError(_) | NGError::DataAdmission | NGError::ServiceUnavailable),
+        ) => Err(error),
+        Err(error) => {
+            tracing::warn!(error = %error, "Optional native network observation failed");
+            Ok(None)
         }
     }
-    None
+}
+
+/// Read one native tool only while its output and real child wait have their original owner.
+async fn interface_output(receiving: &RequestInput<()>, name: &str) -> NGResult<Option<String>> {
+    let owner = receiving
+        .origin()
+        .output_owner()
+        .map_err(platform::input_failure)?;
+    let result =
+        super::command_batch::read_child(receiving, &owner, "ifconfig", &[name], &[]).await;
+    optional_native(result)?
+        .map(|bytes| super::command_batch::lossy_text(receiving, bytes.as_ref()))
+        .transpose()
+}
+
+/// Check the original UP token while preserving native best-effort absence.
+async fn check_interface_up(receiving: &RequestInput<()>, name: &str) -> NGResult<Option<bool>> {
+    Ok(interface_output(receiving, name)
+        .await?
+        .and_then(|output| output.lines().next().map(|line| line.contains("UP"))))
+}
+
+/// Read the original MTU token from bounded and actually retired native output.
+async fn get_interface_mtu(receiving: &RequestInput<()>, name: &str) -> NGResult<Option<u32>> {
+    let Some(stdout) = interface_output(receiving, name).await? else {
+        return Ok(None);
+    };
+    for line in stdout.lines() {
+        if let Some(pos) = line.find("mtu ") {
+            let mtu = &line[pos + 4..];
+            let value = match mtu.find(|c: char| !c.is_ascii_digit()) {
+                Some(end) => mtu[..end].parse().ok(),
+                None => mtu.trim().parse().ok(),
+            };
+            return Ok(value);
+        }
+    }
+    Ok(None)
 }

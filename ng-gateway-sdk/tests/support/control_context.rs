@@ -1,6 +1,10 @@
 //! Control progress fixtures for unit and explicitly invoked protocol tests only.
 #![cfg(test)]
 
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+};
 use ng_gateway_sdk::{
     control::{
         ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlSendPhase,
@@ -105,35 +109,57 @@ impl ControlProgress for JournalProbe {
     }
 }
 
-pub fn context(
-    device: &dyn RuntimeDevice,
-    binding: ControlBinding,
-    timeout: Duration,
-    journal: Option<Arc<JournalProbe>>,
-) -> ControlContext {
-    let operation_id = Uuid::new_v4();
-    ControlContext::new(
-        ControlIdentity {
-            operation_id,
-            principal: Arc::from("protocol-test"),
-            scope: Arc::from("isolated-fixture"),
-            idempotency_key: Arc::from(operation_id.to_string()),
-        },
-        ControlTarget {
-            channel_id: device.channel_id(),
-            device_id: device.id(),
-            binding,
-            authority_binding_revision: 1,
-            configuration_revision: 1,
-            generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+/// One actual original input owner can precede binding resolution in the protocol fixture.
+pub struct Input {
+    receiving: Shared<DataLease>,
+}
+impl Input {
+    /// Admit the real original input capability before resolving any parameter.
+    pub fn new() -> DriverResult<Self> {
+        let original = ByteBudget::try_new(1024 * 1024).map_err(|_| DriverError::DataAdmission)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })
+        .map_err(|_| DriverError::DataAdmission)?;
+        Ok(Self { receiving })
+    }
+    /// Borrow the same capability later stored in the actual driver context.
+    pub fn receiving(&self) -> &Shared<DataLease> {
+        &self.receiving
+    }
+    /// Construct this fixture context with the original input token, without replacing its domain.
+    pub fn context(
+        &self,
+        device: &dyn RuntimeDevice,
+        binding: ControlBinding,
+        timeout: Duration,
+        journal: Option<Arc<JournalProbe>>,
+    ) -> ControlContext {
+        let operation_id = Uuid::new_v4();
+        ControlContext::new(
+            ControlIdentity {
+                operation_id,
+                principal: Arc::from("protocol-test"),
+                scope: Arc::from("isolated-fixture"),
+                idempotency_key: Arc::from(operation_id.to_string()),
             },
-        },
-        Instant::now() + timeout,
-        CancellationToken::new(),
-        journal.unwrap_or_else(|| Arc::new(JournalProbe::default())),
-    )
+            ControlTarget {
+                channel_id: device.channel_id(),
+                device_id: device.id(),
+                binding,
+                authority_binding_revision: 1,
+                configuration_revision: 1,
+                generation: IngressGeneration {
+                    config_epoch: 1,
+                    session_epoch: 1,
+                },
+            },
+            Instant::now() + timeout,
+            CancellationToken::new(),
+            journal.unwrap_or_else(|| Arc::new(JournalProbe::default())),
+            self.receiving().clone(),
+        )
+    }
 }
 
 pub fn authority_id() -> PhysicalAuthorityId {

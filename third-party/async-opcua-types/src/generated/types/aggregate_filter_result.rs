@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.22.4
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AggregateFilterResult {
-    pub revised_start_time: opcua::types::data_types::UtcTime,
-    pub revised_processing_interval: opcua::types::data_types::Duration,
+    pub revised_start_time: crate::data_types::UtcTime,
+    pub revised_processing_interval: crate::data_types::Duration,
     pub revised_aggregate_configuration: super::aggregate_configuration::AggregateConfiguration,
 }
-impl opcua::types::MessageInfo for AggregateFilterResult {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::AggregateFilterResult_Encoding_DefaultBinary
+impl crate::MessageInfo for AggregateFilterResult {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AggregateFilterResultEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::AggregateFilterResult_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AggregateFilterResultEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::AggregateFilterResult_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::AggregateFilterResultEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::AggregateFilterResult
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::AggregateFilterResult
     }
 }

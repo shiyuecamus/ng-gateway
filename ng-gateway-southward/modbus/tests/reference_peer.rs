@@ -1,4 +1,5 @@
 //! Explicit native libmodbus TCP/RTU peer qualification through the real SDK supervisor.
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 mod common;
 use common::{build_init_context, build_modbus_tcp_topology, init_tracing};
 use ng_driver_modbus::{
@@ -8,13 +9,14 @@ use ng_driver_modbus::{
         ModbusPoint, Parity, StopBits,
     },
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
+    collection::{CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
     error::DriverResult,
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PendingIngressBudget, PointPatch,
-        SampleIngress, TimedIngressReceipt,
+        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        TimedIngressReceipt,
     },
     northward::NorthwardData,
     sample::QualityValidity,
@@ -85,6 +87,26 @@ impl SampleIngress for Generation {
     ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::UnsupportedEnvelope)
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -102,10 +124,13 @@ fn context(items: &[CollectItem], attempt: u64) -> DriverResult<CollectionContex
             },
             attempt,
         },
-        CollectionPoint::from_items(items)?,
+        CollectionPlan::from_items(items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
-        Arc::new(PendingIngressBudget::new(1024 * 1024)),
     )
 }
 
@@ -115,13 +140,45 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
     let path = std::env::var("NG_MODBUS_REFERENCE_PEER")?;
-    for (byte_order, word_order, serial) in [
-        (Endianness::BigEndian, Endianness::BigEndian, false),
-        (Endianness::BigEndian, Endianness::LittleEndian, false),
-        (Endianness::LittleEndian, Endianness::BigEndian, false),
-        (Endianness::LittleEndian, Endianness::LittleEndian, false),
+    for (byte_order, word_order, serial, host) in [
+        (
+            Endianness::BigEndian,
+            Endianness::BigEndian,
+            false,
+            "127.0.0.1",
+        ),
+        (
+            Endianness::BigEndian,
+            Endianness::LittleEndian,
+            false,
+            "127.0.0.1",
+        ),
+        (
+            Endianness::LittleEndian,
+            Endianness::BigEndian,
+            false,
+            "127.0.0.1",
+        ),
+        (
+            Endianness::LittleEndian,
+            Endianness::LittleEndian,
+            false,
+            "127.0.0.1",
+        ),
         #[cfg(target_os = "linux")]
-        (Endianness::BigEndian, Endianness::BigEndian, true),
+        (
+            Endianness::BigEndian,
+            Endianness::BigEndian,
+            true,
+            "127.0.0.1",
+        ),
+        // Exercise hostname resolution through the actual Modbus connector and supervisor.
+        (
+            Endianness::BigEndian,
+            Endianness::BigEndian,
+            false,
+            "localhost",
+        ),
     ] {
         let mut command = if serial {
             let mut command = tokio::process::Command::new("python3");
@@ -147,7 +204,8 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
         let ready: Value = serde_json::from_str(&ready)?;
         assert_eq!(ready["library"], "3.2.0");
         let port = u16::try_from(ready["port"].as_u64().unwrap_or(1))?;
-        let (mut channel, device, _) = build_modbus_tcp_topology("127.0.0.1", port, 1, Vec::new());
+        let (mut channel, device, _) = build_modbus_tcp_topology(host, port, 1, Vec::new());
+        eprintln!("native libmodbus endpoint={host} serial={serial}");
         channel.config.connection = if serial {
             ModbusConnection::Rtu {
                 port: ready["serial"]
@@ -161,7 +219,7 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
             }
         } else {
             ModbusConnection::Tcp {
-                host: "127.0.0.1".into(),
+                host: host.into(),
                 port,
             }
         };
@@ -351,8 +409,9 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
                 value: &value,
             },
         )?;
-        let control =
-            control_context::context(device.as_ref(), binding, Duration::from_secs(2), None);
+        let control = control_context::Input::new()
+            .expect("standalone original control input")
+            .context(device.as_ref(), binding, Duration::from_secs(2), None);
         assert!(matches!(
             driver
                 .write_point(Arc::clone(&device), Arc::clone(&points[0]), &value, control)
@@ -428,8 +487,9 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
                 parameters: &parameters,
             },
         )?;
-        let control =
-            control_context::context(device.as_ref(), binding, Duration::from_secs(2), None);
+        let control = control_context::Input::new()
+            .expect("standalone original control input")
+            .context(device.as_ref(), binding, Duration::from_secs(2), None);
         assert!(
             matches!(driver.execute_action(Arc::clone(&device), action, parameters, control).await?, ControlOutcome::ServiceAccepted { response: Some(evidence) } if evidence["acceptedRequests"] == 4 && evidence["notAttemptedRequests"] == 0)
         );

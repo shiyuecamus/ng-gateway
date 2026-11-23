@@ -1,0 +1,6 @@
+# Preserve the standalone lock's local dependency owners.
+[patch.crates-io]
+sqlx-sqlite = { path = "." }
+futures-intrusive = { path = "../futures-intrusive" }
+tokio = { path = "../tokio" }
+triomphe = { path = "../triomphe" }

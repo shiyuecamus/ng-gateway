@@ -2,7 +2,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Stat
 
 pub(super) async fn create(db: &DatabaseTransaction) -> Result<(), DbErr> {
     for sql in STATEMENTS {
-        db.execute(Statement::from_string(DatabaseBackend::Sqlite, *sql))
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, *sql))
             .await?;
     }
     Ok(())
@@ -95,7 +95,7 @@ const STATEMENTS: &[&str] = &[
         CHECK(state!='registered' OR (phase IS NULL AND phase_mask=0)),
         CHECK(state NOT IN ('serviceAccepted','partialServiceAccepted') OR requires_termination=0),
         CHECK(state!='partialServiceAccepted' OR phase IN ('action','parameterWrite')),
-        CHECK(state!='partialProtocolCompleted' OR (requires_termination=1 AND requires_release=0 AND phase='action')),
+        CHECK(state!='partialProtocolCompleted' OR (requires_termination=1 AND requires_release=0 AND phase IN ('action','operate'))),
         CHECK(json_extract(binding_json,'$.authorityId')=authority_id AND json_extract(binding_json,'$.requiresTermination')=requires_termination AND json_extract(binding_json,'$.requiresRelease')=requires_release),
         CHECK(json_array_length(binding_json,'$.footprints')>0 AND json_array_length(binding_json,'$.footprints')<=max_footprints)
     )"#,
@@ -148,6 +148,7 @@ const STATEMENTS: &[&str] = &[
         PRIMARY KEY(operation_id,sequence)
     )"#,
     "CREATE UNIQUE INDEX control_completion_once ON control_operation_event(operation_id) WHERE completion_fingerprint IS NOT NULL",
+    "CREATE UNIQUE INDEX control_late_selection_once ON control_operation_event(operation_id) WHERE state='indeterminate' AND phase IN ('select','selectWithValue') AND json_type(evidence,'$.lateSelection') IS NOT NULL",
     "CREATE INDEX control_operation_channel_state ON control_operation(channel_id,state)",
     r#"CREATE TRIGGER control_driver_guard_update BEFORE UPDATE ON driver
         BEGIN
@@ -286,7 +287,7 @@ const STATEMENTS: &[&str] = &[
                                 OR (o.requires_termination=0 AND (o.phase!='operate' OR o.requires_release=0) AND NEW.state='serviceAccepted')
                                 OR (o.requires_termination=0 AND o.phase IN ('action','parameterWrite') AND NEW.state='partialServiceAccepted')
                                 OR (NEW.state='protocolSucceeded' AND (o.phase!='operate' OR o.requires_release=0))
-                                OR (o.requires_termination=1 AND o.requires_release=0 AND o.phase='action' AND NEW.state='partialProtocolCompleted')
+                                OR (o.requires_termination=1 AND o.requires_release=0 AND o.phase IN ('action','operate') AND NEW.state='partialProtocolCompleted')
                                 OR NEW.state='awaitingTermination'
                                 OR (o.requires_release=1 AND o.phase='operate' AND (o.phase_mask & 12)!=0 AND NEW.state='releasePending')
                                 OR (NEW.state='failedBeforeDispatch' AND (o.phase_mask & 12)=0)))
@@ -298,6 +299,9 @@ const STATEMENTS: &[&str] = &[
                                 OR (o.requires_release=1 AND NEW.state='releasePending')))
                         OR (o.state='indeterminate' AND NEW.evidence IS NOT NULL AND
                             ((NEW.state='resolvedByOperator' AND NEW.actor IS NOT NULL)
+                                OR (o.phase IN ('select','selectWithValue') AND (o.phase_mask & 48)=0
+                                    AND NEW.state='indeterminate' AND NEW.actor IS NULL
+                                    AND json_type(NEW.evidence,'$.lateSelection') IS NOT NULL AND json_type(NEW.evidence,'$.lateSelection')!='null')
                                 OR (o.requires_release=1 AND o.phase='operate' AND NEW.state='releasePendingLate')
                                 OR (o.phase IS NOT NULL AND ((o.phase!='operate' OR o.requires_release=0) AND NEW.state IN ('protocolRejected','protocolSucceeded','partialProtocolCompleted')
                                     OR (o.phase IN ('action','parameterWrite','operate') AND o.requires_release=0 AND (o.phase_mask & 12)=0 AND NEW.state='failedBeforeDispatch')
@@ -321,9 +325,14 @@ const STATEMENTS: &[&str] = &[
                 AND replace(json_extract(NEW.cancellation_json,'$.requestedAt'),'Z','+00:00')=NEW.recorded_at
                 AND julianday(o.deadline)>julianday(NEW.recorded_at) AND (o.phase_mask & 48)=0
                 AND o.principal GLOB 'user:*' AND o.scope='control'
-                AND json_array_length(o.binding_json,'$.footprints')=1
-                AND json_extract(o.binding_json,'$.footprints[0].kind')='object'
-                AND json_extract(o.binding_json,'$.footprints[0].space')='iec61850.mms.control'
+                AND ((json_array_length(o.binding_json,'$.footprints')=1
+                    AND json_extract(o.binding_json,'$.footprints[0].kind')='object'
+                    AND json_extract(o.binding_json,'$.footprints[0].space')='iec61850.mms.control')
+                    OR (o.requires_termination=1 AND o.requires_release=0
+                        AND json_array_length(o.binding_json,'$.footprints')>0
+                        AND NOT EXISTS(SELECT 1 FROM json_each(o.binding_json,'$.footprints') f
+                            WHERE json_extract(f.value,'$.kind') IS NOT 'object'
+                                OR json_extract(f.value,'$.space') IS NOT 'iec104.ca-ioa')))
                 AND NEW.previous_state=o.state AND NEW.phase IS o.phase AND NEW.phase_mask=o.phase_mask
                 AND ((o.state='registered' AND o.phase IS NULL AND o.phase_mask=0 AND NEW.state='cancelled')
                     OR (o.state IN ('dispatching','selected') AND o.phase IN ('select','selectWithValue') AND NEW.state=o.state))

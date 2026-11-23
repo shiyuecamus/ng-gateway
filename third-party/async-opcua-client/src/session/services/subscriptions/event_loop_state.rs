@@ -1,12 +1,16 @@
+use crate::publication::PublicationDemand;
+use opcua_types::admission::shared::SharedDecoded;
 use std::{future::Future, time::Instant};
 
-use futures::{stream::FuturesUnordered, StreamExt};
-use opcua_types::StatusCode;
-use tokio::{select, sync::watch::Receiver};
+use futures::StreamExt;
+use opcua_core::admitted_requests::AdmittedRequests;
+use opcua_types::EncodingResult;
+use opcua_types::{Error, StatusCode};
+use tokio::select;
 use tracing::debug;
 
 use crate::{
-    session::{services::subscriptions::PublishLimits, session_debug, session_error},
+    session::{session_debug, session_error},
     SubscriptionActivity,
 };
 
@@ -31,9 +35,9 @@ pub trait SubscriptionCache {
 ///    waits for the consumer to be ready before passing the publish response to the
 ///    event loop.
 ///  - Custom subscription caches, for example for persisting subscription state.
-pub struct SubscriptionEventLoopState<T, R, S> {
-    trigger_publish_recv: tokio::sync::watch::Receiver<Instant>,
-    futures: FuturesUnordered<T>,
+pub struct SubscriptionEventLoopState<T: Future<Output = Result<bool, Error>>, R, S> {
+    publication: SharedDecoded<PublicationDemand>,
+    futures: AdmittedRequests<T>,
     last_external_trigger: Instant,
     // This is true if the client has received BadTooManyPublishRequests
     // and is waiting for a response before making further requests.
@@ -41,8 +45,6 @@ pub struct SubscriptionEventLoopState<T, R, S> {
     // This is true if the client has received a no_subscriptions response,
     // and is waiting for a manual trigger or successful response before resuming publishing.
     no_active_subscription: bool,
-    /// Receiver for publish limits updates
-    publish_limits_rx: Receiver<PublishLimits>,
     publish_source: R,
     subscription_cache: S,
     session_id: u32,
@@ -59,7 +61,7 @@ enum ActivityOrNext {
 #[path = "publish_loop_tests.rs"]
 mod publish_admission_loop_tests;
 
-impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: SubscriptionCache>
+impl<T: Future<Output = Result<bool, Error>>, R: Fn() -> T, S: SubscriptionCache>
     SubscriptionEventLoopState<T, R, S>
 {
     /// Construct a new subscription cache.
@@ -67,32 +69,30 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
     /// # Arguments
     ///
     /// * `session_id` - The session id for logging purposes.
-    /// * `trigger_publish_recv` - A channel used to transmit external publish triggers.
-    ///   This is used to trigger publish outside of the normal schedule, for example when
-    ///   a new subscription is created.
-    /// * `publish_limits_rx` - A channel used to receive updates to publish limits.
+    /// * `publication` - Original-domain demand owner with fixed hard request capacity.
     /// * `publish_source` - A function that produces a future that performs a publish operation.
     /// * `subscription_cache` - An implementation of the [SubscriptionCache] trait.
     pub fn new(
         session_id: u32,
-        trigger_publish_recv: tokio::sync::watch::Receiver<Instant>,
-        publish_limits_rx: Receiver<PublishLimits>,
+        publication: SharedDecoded<PublicationDemand>,
         publish_source: R,
         subscription_cache: S,
-    ) -> Self {
-        let last_external_trigger = *trigger_publish_recv.borrow();
-        Self {
+    ) -> EncodingResult<Self> {
+        let snapshot = publication.snapshot();
+        let maximum = snapshot.limits.max_pending_requests.get();
+        let futures = AdmittedRequests::new(publication.allocation_budget(), maximum)?;
+        let last_external_trigger = snapshot.trigger;
+        Ok(Self {
             last_external_trigger,
-            trigger_publish_recv,
-            futures: FuturesUnordered::new(),
+            publication,
+            futures,
             waiting_for_response: false,
             no_active_subscription: true,
-            publish_limits_rx,
             publish_source,
             subscription_cache,
             session_id,
             terminated: false,
-        }
+        })
     }
 
     fn wait_for_next_tick(
@@ -102,7 +102,7 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
         // Deliberately create a future that doesn't capture `self` at all.
         let should_wait_for_response = self.waiting_for_response && !self.futures.is_empty();
         let window_full =
-            self.futures.len() >= self.publish_limits_rx.borrow().max_publish_requests;
+            self.futures.len() >= self.publication.snapshot().limits.max_publish_requests;
         async move {
             if should_wait_for_response || window_full {
                 futures::future::pending().await
@@ -114,14 +114,16 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
         }
     }
 
-    async fn wait_for_next_publish(&mut self) -> Result<bool, StatusCode> {
+    async fn wait_for_next_publish(&mut self) -> Result<bool, Error> {
         if self.futures.is_empty() {
             futures::future::pending().await
         } else {
-            self.futures
-                .next()
-                .await
-                .unwrap_or(Err(StatusCode::BadInvalidState))
+            self.futures.next().await.unwrap_or_else(|| {
+                Err(Error::new(
+                    StatusCode::BadInvalidState,
+                    "Publish response stream ended",
+                ))
+            })
         }
     }
 
@@ -130,14 +132,16 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
     }
 
     /// Admit every trigger through one current window without cancelling existing work.
-    fn enqueue_publish(&mut self) -> bool {
-        if self.futures.len() >= self.publish_limits_rx.borrow().max_publish_requests
+    fn enqueue_publish(&mut self) -> Result<bool, StatusCode> {
+        if self.futures.len() >= self.publication.snapshot().limits.max_publish_requests
             || self.waiting_for_response
         {
-            return false;
+            return Ok(false);
         }
-        self.futures.push((self.publish_source)());
-        true
+        self.futures
+            .try_enqueue(|| (self.publish_source)())
+            .map_err(|error| error.status())?;
+        Ok(true)
     }
 
     /// Run an iteration of the event loop, returning each time a publish message is received.
@@ -146,9 +150,9 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
             return futures::future::pending().await;
         }
         let mut next = self.subscription_cache.next_publish_time(false);
-        let mut recv = self.trigger_publish_recv.clone();
+        let demand = self.publication.clone();
         loop {
-            match self.tick(next, &mut recv).await {
+            match self.tick(next, &demand).await {
                 ActivityOrNext::Activity(a) => {
                     self.terminated = matches!(&a, SubscriptionActivity::FatalFailure(_));
                     return a;
@@ -161,7 +165,7 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
     async fn tick(
         &mut self,
         mut next_publish: Option<Instant>,
-        recv: &mut Receiver<Instant>,
+        demand: &PublicationDemand,
     ) -> ActivityOrNext {
         // Part 4 requires another outstanding request to return after server
         // backoff. With none left, retire this association instead of probing it.
@@ -172,22 +176,26 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
         }
         let last_external_trigger = self.last_external_trigger;
         select! {
-            v = recv.wait_for(|i| i > &last_external_trigger) => {
-                if let Ok(v) = v {
-                    // Consume even a suppressed trigger; an already-ready watch
-                    // must not spin while the current Publish owner is blocked.
-                    self.last_external_trigger = *v;
-                    if self.enqueue_publish() {
+            trigger = demand.trigger_after(last_external_trigger) => {
+                self.last_external_trigger = trigger;
+                match self.enqueue_publish() {
+                    Ok(true) => {
                         debug!("Sending publish due to external trigger");
                         next_publish = self.subscription_cache.next_publish_time(true);
-                    }
+                    },
+                    Ok(false) => {},
+                    Err(status) => return ActivityOrNext::Activity(SubscriptionActivity::FatalFailure(status)),
                 }
                 self.no_active_subscription = false;
                 ActivityOrNext::Next(next_publish)
             }
             _ = self.wait_for_next_tick(next_publish) => {
-                if !self.no_active_subscription && self.enqueue_publish() {
-                    debug!("Sending publish due to internal tick");
+                if !self.no_active_subscription {
+                    match self.enqueue_publish() {
+                        Ok(true) => debug!("Sending publish due to internal tick"),
+                        Ok(false) => {},
+                        Err(status) => return ActivityOrNext::Activity(SubscriptionActivity::FatalFailure(status)),
+                    }
                 }
                 ActivityOrNext::Next(self.subscription_cache.next_publish_time(true))
             }
@@ -195,24 +203,21 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
                 match res {
                     Ok(more_notifications) => {
                         self.waiting_for_response = false;
-                        if (more_notifications
-                            || self.futures.len()
-                                < self
-                                    .publish_limits_rx
-                                    .borrow()
-                                    .min_publish_requests)
-                            && self.enqueue_publish()
-                        {
-                            debug!("Sending publish after receiving response");
-                            // Set the last publish time to avoid a buildup when
-                            // draining the queue exceeds one publishing interval.
-                            self.subscription_cache.next_publish_time(true);
+                        if more_notifications || self.futures.len() < self.publication.snapshot().limits.min_publish_requests {
+                            match self.enqueue_publish() {
+                                Ok(true) => {
+                                    debug!("Sending publish after receiving response");
+                                    self.subscription_cache.next_publish_time(true);
+                                },
+                                Ok(false) => {},
+                                Err(status) => return ActivityOrNext::Activity(SubscriptionActivity::FatalFailure(status)),
+                            }
                         }
                         self.no_active_subscription = false;
                         ActivityOrNext::Activity(SubscriptionActivity::Publish)
                     }
                     Err(e) => {
-                        match e {
+                        match e.status() {
                             StatusCode::BadTimeout => {
                                 session_debug!(self, "Publish request timed out");
                             }
@@ -227,7 +232,7 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
                             | StatusCode::BadSessionIdInvalid => {
                                 // If this happens we will probably eventually fail keep-alive, defer to that.
                                 session_error!(self, "Publish response indicates session is dead");
-                                return ActivityOrNext::Activity(SubscriptionActivity::FatalFailure(e))
+                                return ActivityOrNext::Activity(SubscriptionActivity::FatalFailure(e.status()))
                             }
                             StatusCode::BadNoSubscription => {
                                 session_debug!(
@@ -236,9 +241,11 @@ impl<T: Future<Output = Result<bool, StatusCode>>, R: Fn() -> T, S: Subscription
                                 );
                                 self.no_active_subscription = true;
                             },
-                            _ => ()
+                            // A malformed response or failed admission has already lost this
+                            // notification. Continuing could leave an incomplete baseline current.
+                            _ => return ActivityOrNext::Activity(SubscriptionActivity::FatalFailure(e.status())),
                         }
-                        ActivityOrNext::Activity(SubscriptionActivity::PublishFailed(e))
+                        ActivityOrNext::Activity(SubscriptionActivity::PublishFailed(e.status()))
                     }
                 }
             },

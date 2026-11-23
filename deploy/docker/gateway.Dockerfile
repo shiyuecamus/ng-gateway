@@ -1,11 +1,11 @@
 # Dockerfile for NG Gateway using XTask pattern
-# This Dockerfile leverages the xtask automation tool for building and deploying drivers
+# This Dockerfile uses xtask to build one host and module cohort.
 
 # Pin the Rust toolchain version used by the build stages.
 # Must stay in sync with `rust-toolchain.toml` and `[workspace.package].rust-version`
-# in the repository root `Cargo.toml`. Some upstream crates (e.g. sysinfo >= 0.39)
-# require rustc >= 1.95, so anything older will fail at `cargo chef cook`.
-ARG RUST_VERSION=1.95-bookworm
+# in the repository root `Cargo.toml`. The verified multi-platform digest retains
+# the exact compiler image for both Linux amd64 and arm64 builds.
+ARG RUST_VERSION=1.99.1-bookworm@sha256:e12566d5abc17a0da741628782cdb504b68b8961f5bfcf677936bf3e8b32de29
 ARG BASE_IMAGE=debian:bookworm-slim
 ARG PNPM_VERSION=10.28.2
 
@@ -86,7 +86,8 @@ RUN apt-get update && \
       # OpenSSL is built vendored via openssl-sys (ssl-vendored).
       # Keep perl available (commonly required by OpenSSL source build toolchain).
       perl \
-      cmake && \
+      cmake \
+      python3 && \
     rm -rf /var/lib/apt/lists/*
 
 # Install cargo-chef once in the shared build base to avoid repeating it per stage.
@@ -127,8 +128,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo chef cook --release --recipe-path recipe.json
 
 # ==============================================================================
-# STAGE 3: Builder - Build application and deploy drivers using XTask
-# This stage builds the application and uses xtask to automatically deploy drivers
+# STAGE 3: Builder - Build and stage the application and modules
 # ==============================================================================
 FROM build-base AS builder
 WORKDIR /app
@@ -143,24 +143,30 @@ COPY --from=cacher /usr/local/cargo /usr/local/cargo
 # Set build flags for smaller binary
 ENV RUSTFLAGS="-C strip=symbols"
 
-# Build application and deploy drivers/plugins using xtask.
-# Notes:
-# - This Docker image serves UI from filesystem mode (`/app/ui`), so we do NOT pack `ui-dist.zip` here.
-# - Embedded UI (`--features ui-embedded`) is intended for single-binary distributions (e.g. Homebrew),
-#   and is handled by packaging scripts (see `deploy/homebrew/package-binary.sh`).
-RUN cargo xtask build \
+# Publish the completed frontend through the same canonical host producer.
+COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /tmp/ng-ui-dist/
+RUN cargo xtask stage-ui --dist-dir /tmp/ng-ui-dist --out-dir ng-gateway-web/ui-dist
+RUN cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+
+# The image uses the immutable filesystem UI tree from /app/ui.
+RUN workdir="$(mktemp -d)" && \
+    trap 'rm -rf "$workdir"' EXIT && \
+    cargo xtask build \
     --profile release \
-    --without-ui
+    --without-ui \
+    --no-deploy \
+    --cohort-path-file "$workdir/cohort" \
+    -- --locked && \
+    IFS= read -r cohort < "$workdir/cohort" && \
+    target="$(rustc -vV | sed -n 's/^host: //p')" && \
+    python3 -B scripts/stage-build-cohort.py \
+      --source "$cohort" --output /app/gateway-release --target "${target}"
 
-# Verify drivers were deployed
-RUN echo "=== Deployed Drivers ===" && \
-    ls -lh /app/drivers/builtin/ && \
-    echo "======================="
-
-# Verify plugins were deployed
-RUN echo "=== Deployed Plugins ===" && \
-    ls -lh /app/plugins/builtin/ && \
-    echo "======================="
+# Stage and verify the target validator alongside the host and modules.
+RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \
+    python3 -B scripts/build-xsd-validator.py --target "${target}" \
+      --output /app/gateway-release/libexec --cache-dir /app/target/xsd-runtime/build && \
+    /bin/bash deploy/linux/scripts/runtime/verify-builtin.sh --package-only /app/gateway-release
 
 # ==============================================================================
 # STAGE 4: Runtime - Create the final minimal image
@@ -186,6 +192,7 @@ RUN apt-get update && \
       ca-certificates \
       curl \
       telnet \
+      util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -193,36 +200,26 @@ WORKDIR /app
 # Ensure PKI directory structure exists and is writable for OPC UA client
 RUN mkdir -p /app/pki/own /app/pki/private
 
-# Copy binary from builder
-COPY --from=builder --chmod=755 /app/target/release/ng-gateway-bin ./ng-gateway-bin
+# Copy the verified host, builtin modules and their common build manifest.
+COPY --from=builder --chmod=755 /app/gateway-release/bin/ng-gateway-bin ./ng-gateway-bin
+COPY --from=builder /app/gateway-release/drivers/builtin/ /app/drivers/builtin/
+COPY --from=builder /app/gateway-release/plugins/builtin/ /app/plugins/builtin/
+COPY --from=builder /app/gateway-release/libexec/ /app/libexec/
 
-COPY gateway.toml /app/gateway.toml
+COPY deploy/docker/resources/gateway.toml /app/gateway.toml
 
-# Copy all deployed drivers
-COPY --from=builder /app/drivers/builtin/ /app/drivers/builtin/
-
-# Copy all deployed plugins
-COPY --from=builder /app/plugins/builtin/ /app/plugins/builtin/
-
-# Copy UI static assets into runtime image (filesystem serving mode)
-COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /app/ui/
+# Copy only a verified immutable filesystem resource source.
+COPY --from=builder /app/ng-gateway-web/ui-dist/ /app/ui/
 
 # Set environment variables
 ENV RUST_LOG=info
 
-# Enable UI static serving by default in the all-in-one gateway image.
-# - API remains under /api
-# - UI is served from /app/ui (built in ui-builder stage)
-ENV NG__WEB__UI__ENABLED=true
-ENV NG__WEB__UI__MODE=filesystem
-ENV NG__WEB__UI__FILESYSTEM_ROOT=/app/ui
-
-# Runtime root directory for relative paths (./data, ./drivers, ./plugins, ./certs, ...).
-# Keep it aligned with WORKDIR so the runtime layout is stable.
-ENV NG__GENERAL__RUNTIME_DIR=/app
+# Runtime defaults live in the public Docker config copied above. Keeping TLS
+# mode-specific defaults out of ENV allows strict provided/managed overlays to
+# replace the disabled policy without retaining fields from another mode.
 
 # Expose default ports
-# Keep ports aligned with the default `gateway.toml` and offline compose packaging.
+# HTTP is enabled by the public config; HTTPS listens only after explicit identity selection.
 EXPOSE 5678
 EXPOSE 5679
 

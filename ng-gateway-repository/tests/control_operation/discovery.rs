@@ -20,22 +20,36 @@ fn search<'a>(principal: Option<&'a str>, limit: u32) -> ControlOperationSearch<
 async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_discovery(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let first = operation(
-        Repository::register(&db, request("history-one", "object:one"), &limits()).await?,
+        Repository::register(
+            &db,
+            &request("history-one", "object:one"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
     );
     let second = operation(
-        Repository::register(&db, request("history-two", "object:two"), &limits()).await?,
+        Repository::register(
+            &db,
+            &request("history-two", "object:two"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
     );
     let mut other_request = request("other-owner", "object:other");
     other_request.principal = "app:43".into();
-    let other = operation(Repository::register(&db, other_request, &limits()).await?);
+    let other = operation(Repository::register(&db, &other_request, &limits(), &receiving).await?);
     Repository::record_transition(
         &db,
         first.operation_id,
         State::Registered,
         None,
         evidence(State::Expired),
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -44,10 +58,11 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
         State::Registered,
         None,
         evidence(State::Indeterminate),
+        &receiving,
     )
     .await?;
 
-    let owner = Repository::list(&db, search(Some("app:42"), 1)).await?;
+    let owner = Repository::list(&db, search(Some("app:42"), 1), &receiving).await?;
     assert_eq!(owner.items.len(), 1);
     let cursor = owner.next_cursor.ok_or("first page lacks a cursor")?;
     assert_eq!(cursor.sequence, owner.items[0].record_sequence);
@@ -59,6 +74,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
             before: Some(cursor.sequence.parse()?),
             ..search(Some("app:42"), 1)
         },
+        &receiving,
     )
     .await?;
     assert_eq!(next.items.len(), 1);
@@ -75,6 +91,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
             unresolved_only: true,
             ..search(Some("app:42"), 25)
         },
+        &receiving,
     )
     .await?;
     assert_eq!(unresolved.items.len(), 1);
@@ -86,6 +103,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
             unresolved_only: true,
             ..search(None, 25)
         },
+        &receiving,
     )
     .await?;
     assert_eq!(all_unresolved.items.len(), 2);
@@ -99,6 +117,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
             state: Some(State::Expired),
             ..search(None, 25)
         },
+        &receiving,
     )
     .await?;
     assert_eq!(expired.items.len(), 1);
@@ -114,6 +133,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
             until: Some(other.created_at + Duration::seconds(1)),
             ..search(None, 25)
         },
+        &receiving,
     )
     .await?;
     assert_eq!(by_target.items.len(), 3);
@@ -123,7 +143,8 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
             ControlOperationSearch {
                 limit: 101,
                 ..search(None, 25)
-            }
+            },
+            &receiving
         )
         .await,
         Err(ControlError::InvalidInput(_))
@@ -135,7 +156,8 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
                 unresolved_only: true,
                 state: Some(State::Expired),
                 ..search(None, 25)
-            }
+            },
+            &receiving
         )
         .await,
         Err(ControlError::InvalidInput(_))
@@ -143,7 +165,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
 
     ng_gateway_storage::boot::initialize(&db).await?;
     let key = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "SELECT created_at_key FROM control_operation WHERE operation_id=?",
             [second.operation_id.to_string().into()],
@@ -160,7 +182,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
         )
     );
 
-    let plan = db.query_all(Statement::from_sql_and_values(
+    let plan = db.query_all_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "EXPLAIN QUERY PLAN SELECT operation_id FROM control_operation_discovery WHERE principal=? AND state NOT IN ('serviceAccepted','partialServiceAccepted','partialProtocolCompleted','protocolSucceeded','protocolRejected','failedBeforeDispatch','cancelled','expired','resolvedByOperator') ORDER BY record_sequence DESC LIMIT 25",
         ["app:42".into()],
@@ -180,6 +202,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
 #[tokio::test]
 async fn sequence_cursor_rejects_zero() -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let error = Repository::list(
         &db,
@@ -187,6 +210,7 @@ async fn sequence_cursor_rejects_zero() -> Result<(), Box<dyn Error>> {
             before: Some(0),
             ..search(None, 25)
         },
+        &receiving,
     )
     .await;
     assert!(matches!(error, Err(ControlError::InvalidInput(_))));

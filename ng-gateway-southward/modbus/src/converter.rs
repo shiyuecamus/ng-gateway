@@ -225,4 +225,46 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn rtu_port_identity_is_rejected_before_runtime_channel_construction() -> DriverResult<()> {
+        for (port, valid) in [
+            ("", false),
+            ("\0", false),
+            ("/dev/tty\0suffix", false),
+            ("/dev/pts/7", true),
+            ("COM12", true),
+            ("/dev/serial/by-id/owned port", true),
+        ] {
+            let model = ChannelModel {
+                id: 1,
+                name: "native RTU port admission".into(),
+                driver_id: 1,
+                collection_type: ng_gateway_sdk::southward::types::CollectionType::Report,
+                report_type: ng_gateway_sdk::southward::types::ReportType::Change,
+                period: None,
+                status: ng_gateway_sdk::southward::types::Status::Enabled,
+                connection_policy: Default::default(),
+                driver_config: serde_json::json!({
+                    "connection":{"kind":"rtu","port":port,"baudRate":9600,"dataBits":8,"stopBits":2,"parity":0},
+                    "byteOrder":0,"wordOrder":0,
+                }),
+            };
+            let result = ModbusConverter.convert_runtime_channel(model);
+            if valid {
+                let runtime = result?;
+                let channel = runtime.downcast_arc::<ModbusChannel>().map_err(|_| {
+                    DriverError::ConfigurationError("wrong test channel type".into())
+                })?;
+                assert!(
+                    matches!(&channel.config.connection, crate::types::ModbusConnection::Rtu { port: actual, .. } if actual == port)
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(DriverError::ConfigurationError(message)) if message.contains("RTU port"))
+                );
+            }
+        }
+        Ok(())
+    }
 }

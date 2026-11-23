@@ -33,6 +33,7 @@
 //! If you instead set a `CancellationToken` when creating the browser,
 //! cancel it, then wait for the stream to terminate, the browser will attempt
 //! to clean up any pending continuation points after all requests finish.
+//! The stream reports cancellation as an error after this cleanup attempt.
 //!
 //! It will also attempt to do this on an error, but without retries.
 //!
@@ -40,16 +41,19 @@
 //! probable freed by the server then, so you can ignore this and just
 //! drop the stream.
 
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::admission::{DecodeScope, Decoded};
+use opcua_types::Error;
 use opcua_types::{
-    BrowseDescription, BrowseDirection, BrowseResultMaskFlags, ByteString, NodeClassMask, NodeId,
+    BrowseDescription, BrowseDirection, BrowseResultMaskFlags, NodeClassMask, NodeId,
     ReferenceDescription, ReferenceTypeId, StatusCode,
 };
 use tokio_util::sync::CancellationToken;
 
 mod browse;
-mod result;
-
-pub use result::{BrowserResult, NodeDescription};
+mod continuation;
+pub mod result;
+mod storage;
 
 use crate::{RequestRetryPolicy, Session};
 
@@ -112,11 +116,29 @@ impl Default for BrowserConfig {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 struct RequestWithRetries {
     pub(self) request: BrowseDescription,
     pub(self) num_outer_retries: usize,
     pub(self) depth: usize,
+}
+
+impl RequestWithRetries {
+    /// Copy retry metadata and variable identifiers only after original-domain admission.
+    fn try_clone(&self, scope: &DecodeScope) -> Result<Self, Error> {
+        Ok(Self {
+            request: BrowseDescription {
+                node_id: self.request.node_id.try_clone(scope)?,
+                browse_direction: self.request.browse_direction,
+                reference_type_id: self.request.reference_type_id.try_clone(scope)?,
+                include_subtypes: self.request.include_subtypes,
+                node_class_mask: self.request.node_class_mask,
+                result_mask: self.request.result_mask,
+            },
+            num_outer_retries: self.num_outer_retries,
+            depth: self.depth,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -125,7 +147,7 @@ pub struct BrowseResultItem {
     pub(self) request: RequestWithRetries,
     pub(self) references: Vec<ReferenceDescription>,
     pub(self) status: StatusCode,
-    pub(self) request_continuation_point: Option<ByteString>,
+    pub(self) from_continuation: bool,
 }
 
 impl BrowseResultItem {
@@ -161,7 +183,7 @@ impl BrowseResultItem {
 
     /// Get whether this was the result of a `BrowseNext` oepration.
     pub fn is_browse_next(&self) -> bool {
-        self.request_continuation_point.is_some()
+        self.from_continuation
     }
 
     /// Depth of this reference in the recursive browse.
@@ -173,17 +195,29 @@ impl BrowseResultItem {
 
 /// Trait for deciding which nodes to browse next in a recursive browse.
 pub trait BrowserPolicy {
-    /// Given a parent node, and a list of references from that node,
-    /// return a list of nodes to browse next.
-    fn get_next(&self, results: &BrowseResultItem) -> Vec<BrowseDescription>;
+    /// Produce already-admitted recursion descriptions in the browser's original domain.
+    fn get_next(
+        &self,
+        results: &BrowseResultItem,
+        budget: &ByteBudget,
+    ) -> Result<Decoded<Vec<BrowseDescription>>, Error>;
 }
 
 impl<T> BrowserPolicy for T
 where
-    T: for<'a> Fn(&BrowseResultItem) -> Vec<BrowseDescription> + Send + Sync,
+    T: for<'a> Fn(
+            &'a BrowseResultItem,
+            &ByteBudget,
+        ) -> Result<Decoded<Vec<BrowseDescription>>, Error>
+        + Send
+        + Sync,
 {
-    fn get_next(&self, results: &BrowseResultItem) -> Vec<BrowseDescription> {
-        self(results)
+    fn get_next(
+        &self,
+        results: &BrowseResultItem,
+        budget: &ByteBudget,
+    ) -> Result<Decoded<Vec<BrowseDescription>>, Error> {
+        self(results, budget)
     }
 }
 
@@ -192,8 +226,12 @@ where
 pub struct NoneBrowserPolicy;
 
 impl BrowserPolicy for NoneBrowserPolicy {
-    fn get_next(&self, _results: &BrowseResultItem) -> Vec<BrowseDescription> {
-        Vec::new()
+    fn get_next(
+        &self,
+        _results: &BrowseResultItem,
+        budget: &ByteBudget,
+    ) -> Result<Decoded<Vec<BrowseDescription>>, Error> {
+        Ok(DecodeScope::new(budget).finish(Vec::new()))
     }
 }
 
@@ -210,17 +248,49 @@ pub struct BrowseFilter {
 }
 
 impl BrowserPolicy for BrowseFilter {
-    fn get_next(&self, results: &BrowseResultItem) -> Vec<BrowseDescription> {
+    fn get_next(
+        &self,
+        results: &BrowseResultItem,
+        budget: &ByteBudget,
+    ) -> Result<Decoded<Vec<BrowseDescription>>, Error> {
+        let scope = DecodeScope::new(budget);
         if self.max_depth > 0 && results.depth() >= self.max_depth {
-            return Vec::new();
+            return Ok(scope.finish(Vec::new()));
         }
-
-        results
+        let count = results
             .references
             .iter()
-            .filter(|r| r.node_id.server_index == 0)
-            .map(|r| self.new_description_from_node(r.node_id.node_id.clone()))
-            .collect()
+            .filter(|reference| reference.node_id.server_index == 0)
+            .count();
+        scope.reserve_array::<BrowseDescription>(count)?;
+        let mut descriptions = Vec::new();
+        descriptions.try_reserve_exact(count).map_err(|_| {
+            Error::new(
+                StatusCode::BadOutOfMemory,
+                "browser recursion descriptor allocation failed",
+            )
+        })?;
+        if descriptions.capacity() != count {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "browser recursion capacity differs from admitted plan",
+            ));
+        }
+        for reference in results
+            .references
+            .iter()
+            .filter(|reference| reference.node_id.server_index == 0)
+        {
+            descriptions.push(BrowseDescription {
+                node_id: reference.node_id.node_id.try_clone(&scope)?,
+                browse_direction: self.direction,
+                reference_type_id: self.reference_type_id.try_clone(&scope)?,
+                include_subtypes: self.include_subtypes,
+                node_class_mask: self.node_class_mask.bits(),
+                result_mask: self.result_mask.bits(),
+            });
+        }
+        Ok(scope.finish(descriptions))
     }
 }
 
@@ -293,6 +363,8 @@ pub struct Browser<'a, T, R> {
     pub(self) config: BrowserConfig,
     pub(self) session: &'a Session,
     pub(self) token: CancellationToken,
+    /// Optional original identity for multi-service model acquisition.
+    pub(self) expected_identity: Option<crate::session_identity::SessionIdentity>,
 }
 
 impl<'a, T, R> Browser<'a, T, R> {
@@ -304,6 +376,7 @@ impl<'a, T, R> Browser<'a, T, R> {
             retry_policy,
             config: BrowserConfig::default(),
             token: CancellationToken::new(),
+            expected_identity: None,
         }
     }
 
@@ -317,6 +390,7 @@ impl<'a, T, R> Browser<'a, T, R> {
             config: self.config,
             session: self.session,
             token: self.token,
+            expected_identity: self.expected_identity,
         }
     }
 
@@ -331,7 +405,17 @@ impl<'a, T, R> Browser<'a, T, R> {
             config: self.config,
             session: self.session,
             token: self.token,
+            expected_identity: self.expected_identity,
         }
+    }
+
+    /// Bind all browse and cleanup work to one original model-discovery identity.
+    pub(crate) fn bind_identity(
+        mut self,
+        expected: crate::session_identity::SessionIdentity,
+    ) -> Self {
+        self.expected_identity = Some(expected);
+        self
     }
 
     /// Set a new cancellation token. Once this is cancelled, the
@@ -383,3 +467,5 @@ impl<'a, T, R> Browser<'a, T, R> {
         self
     }
 }
+#[cfg(test)]
+mod continuation_peer_tests;

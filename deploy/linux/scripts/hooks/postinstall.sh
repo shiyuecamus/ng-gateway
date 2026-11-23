@@ -12,16 +12,50 @@ config_dir="/etc/ng-gateway"
 opt_dir="/opt/ng-gateway"
 systemd_dir="/lib/systemd/system"
 
+bash "${opt_dir}/scripts/verify-builtin.sh" --package-only
+
+for kind in drivers plugins; do
+  builtin="${runtime_dir}/${kind}/builtin"
+  packaged="${opt_dir}/${kind}/builtin"
+  previous="${builtin}.pre-package"
+  if [[ -L "${builtin}" ]]; then
+    if [[ ! "${builtin}" -ef "${packaged}" ]]; then
+      echo "[postinstall] Unexpected builtin link: ${builtin}" >&2
+      exit 1
+    fi
+  elif [[ -e "${builtin}" ]] && [[ ! -d "${builtin}" || -e "${previous}" || -L "${previous}" ]]; then
+    echo "[postinstall] Cannot preserve previous builtin directory: ${builtin}" >&2
+    exit 1
+  fi
+done
+
 if [[ -d /usr/lib/systemd/system ]]; then
   systemd_dir="/usr/lib/systemd/system"
 fi
 
 mkdir -p "${runtime_dir}" "${config_dir}"
 mkdir -p "${runtime_dir}/data" "${runtime_dir}/certs" "${runtime_dir}/pki/own" "${runtime_dir}/pki/private"
-mkdir -p "${runtime_dir}/drivers/builtin" "${runtime_dir}/drivers/custom"
-mkdir -p "${runtime_dir}/plugins/builtin" "${runtime_dir}/plugins/custom"
+mkdir -p "${runtime_dir}/drivers/custom" "${runtime_dir}/plugins/custom"
 chmod 0700 "${runtime_dir}/data" "${runtime_dir}/certs" "${runtime_dir}/pki" \
     "${runtime_dir}/pki/own" "${runtime_dir}/pki/private"
+
+# Keep runtime-relative database paths while taking builtin bytes from the package.
+for kind in drivers plugins; do
+  builtin="${runtime_dir}/${kind}/builtin"
+  if [[ -L "${builtin}" ]]; then
+    continue
+  fi
+  if [[ -d "${builtin}" ]]; then
+    mv -T --no-clobber -- "${builtin}" "${builtin}.pre-package"
+  fi
+  ln -sT -- "${opt_dir}/${kind}/builtin" "${builtin}"
+done
+
+if [[ ! "${runtime_dir}/drivers/builtin" -ef "${opt_dir}/drivers/builtin" ||
+      ! "${runtime_dir}/plugins/builtin" -ef "${opt_dir}/plugins/builtin" ]]; then
+  echo "[postinstall] Builtin directories do not refer to the installed package." >&2
+  exit 1
+fi
 
 # Copy default config on first install (do not overwrite users' config).
 if [[ ! -f "${config_dir}/gateway.toml" && -f "${opt_dir}/gateway.toml" ]]; then
@@ -37,79 +71,88 @@ if [[ ! -f "${config_dir}/env" ]]; then
   } > "${config_dir}/env"
 fi
 
-# Ensure builtin drivers/plugins are available under runtime working directory.
-if [[ -d "${opt_dir}/drivers/builtin" ]]; then
-  cp -af "${opt_dir}/drivers/builtin/." "${runtime_dir}/drivers/builtin/" 2>/dev/null || true
-fi
-if [[ -d "${opt_dir}/plugins/builtin" ]]; then
-  cp -af "${opt_dir}/plugins/builtin/." "${runtime_dir}/plugins/builtin/" 2>/dev/null || true
-fi
-
-# Reload systemd unit files if systemd is present.
+# A populated /run can be mounted into an offline root. Only a confirmed
+# booted target may call the system manager or probe the host network.
+systemd_mode=none
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl daemon-reload || true
-fi
-
-# ─── AP Hotspot Network Initialization ───
-#
-# Run init-network.sh which handles:
-# - Service sanitization (disable/mask conflicting dnsmasq/hostapd)
-# - Wireless hardware detection
-# - AP configuration generation
-# - AP systemd unit deployment and enablement
-#
-# NOTE: Service sanitization was previously duplicated here AND inside
-# init-network.sh. It is now consolidated inside init-network.sh only.
-init_script="${opt_dir}/scripts/init-network.sh"
-if [[ -f "${init_script}" ]]; then
-  echo "[postinstall] Running network initialization..."
-  bash "${init_script}" || {
-    echo "[postinstall] WARN: Network initialization had issues (non-fatal)."
-    echo "[postinstall] AP hotspot may need manual setup. See: ${init_script}"
-  }
-else
-  echo "[postinstall] WARN: init-network.sh not found, skipping AP setup."
-fi
-
-# ─── First-Boot Service (factory image support) ───
-#
-# Deploy and enable the first-boot service for factory-flashed devices.
-# On normal DEB installs (not from golden image), the service detects the
-# marker file already exists and exits immediately.
-if command -v systemctl >/dev/null 2>&1; then
-  fb_unit="${opt_dir}/systemd/ng-gateway-first-boot.service"
-  fb_dst="${systemd_dir}/ng-gateway-first-boot.service"
-  if [[ -f "$fb_unit" ]]; then
-    cp -f "$fb_unit" "$fb_dst"
-    systemctl daemon-reload || true
-    # Recreate install symlinks from the current unit definition so upgrades do
-    # not keep stale Wants/targets from older revisions.
-    systemctl reenable ng-gateway-first-boot.service 2>/dev/null || \
-      systemctl enable ng-gateway-first-boot.service 2>/dev/null || true
-    echo "[postinstall] First-boot service deployed and re-enabled"
+  systemd_mode=offline
+  if [[ -d /run/systemd/system ]] && command -v systemd-detect-virt >/dev/null 2>&1; then
+    detection=0
+    systemd-detect-virt --quiet --chroot 2>/dev/null || detection=$?
+    if [[ "$detection" -eq 1 ]]; then
+      systemd_mode=live
+    fi
   fi
 fi
 
-# On normal package installs we mark first-boot as already satisfied.
-# Factory images explicitly remove this marker during golden-sample sanitization,
-# so cloned devices still execute first-boot on their actual first power-on.
-mkdir -p "${runtime_dir}"
+# Package installation is separate from factory disk and identity initialization.
 if [[ ! -f "${runtime_dir}/.first-boot-done" ]]; then
   date -Iseconds > "${runtime_dir}/.first-boot-done"
-  echo "[postinstall] First-boot marker initialized for non-factory installs"
+fi
+factory_unit=ng-gateway-first-boot.service
+ap_unit=ng-gateway-ap-bootstrap.service
+ap_pending="${runtime_dir}/.ap-bootstrap-pending"
+init_script="${opt_dir}/scripts/init-network.sh"
+if [[ "$systemd_mode" != none ]]; then
+  cp -f "${opt_dir}/systemd/$ap_unit" "${systemd_dir}/$ap_unit"
+  if [[ -f "${opt_dir}/systemd/$factory_unit" ]]; then
+    cp -f "${opt_dir}/systemd/$factory_unit" "${systemd_dir}/$factory_unit"
+    if [[ "$systemd_mode" == offline ]]; then
+      systemctl --root=/ enable "$factory_unit"
+    fi
+  fi
 fi
 
-# ─── Enable and start the gateway service ───
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl enable ng-gateway.service 2>/dev/null || true
-  systemctl start ng-gateway.service 2>/dev/null || true
+if [[ "$systemd_mode" == live ]]; then
+  if ! systemctl daemon-reload; then
+    echo "[postinstall] Gateway service activation failed." >&2
+    exit 1
+  fi
+  if [[ -f "${opt_dir}/systemd/$factory_unit" ]]; then
+    systemctl reenable "$factory_unit" 2>/dev/null || systemctl enable "$factory_unit" 2>/dev/null ||
+      echo "[postinstall] WARN: Could not enable the factory first-boot unit." >&2
+  fi
+  if [[ -f "$init_script" ]]; then
+    ap_command=(bash "$init_script")
+    if [[ -f "$ap_pending" ]]; then
+      ap_command=(systemctl start "$ap_unit")
+    fi
+    if ! "${ap_command[@]}"; then
+      echo "[postinstall] WARN: Network initialization had issues. See: $init_script" >&2
+    fi
+  fi
+  if ! systemctl enable ng-gateway.service || ! systemctl start ng-gateway.service; then
+    echo "[postinstall] Gateway service activation failed." >&2
+    exit 1
+  fi
+  activation="The systemd start request completed. Check /health for runtime readiness."
+else
+  activation="Enable and start the service on the booted target."
+  if [[ -f "$init_script" ]]; then
+    touch -- "$ap_pending"
+    echo "[postinstall] AP initialization deferred to the booted target."
+  fi
+  if [[ "$systemd_mode" == offline ]]; then
+    if [[ -f "$ap_pending" ]] && ! systemctl --root=/ enable "$ap_unit"; then
+      echo "[postinstall] Could not enable deferred AP initialization." >&2
+      exit 1
+    fi
+    if ! systemctl --root=/ enable ng-gateway.service; then
+      echo "[postinstall] Could not enable the Gateway service in the offline root." >&2
+      exit 1
+    fi
+    activation="Gateway is enabled for boot."
+  fi
 fi
 
 cat <<EOF
 
 ============================================================
-NG Gateway installed successfully
+NG Gateway package configuration complete
 ============================================================
+
+Service activation:
+  ${activation}
 
 Runtime directory (WorkingDirectory):
   ${runtime_dir}
@@ -145,9 +188,9 @@ Web access (depends on [web.ui] settings):
   - UI:  http://127.0.0.1:8978/ (if UI enabled)
   - API: http://127.0.0.1:8978/api
 
-Default UI credentials (initial):
-  - username: system_admin
-  - password: system_admin
+First administrator sign-in:
+  - When initializing an administrator, Gateway logs the protected path to
+    bootstrap-admin.json, which contains the one-time credentials.
 
 Manual run (without systemd):
   cd ${runtime_dir} && ${opt_dir}/bin/ng-gateway-bin --config ${config_dir}/gateway.toml

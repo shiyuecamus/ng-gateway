@@ -3,26 +3,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+use opcua_types::admission::Decoded;
 use tokio::time::timeout_at;
 use tracing::{debug, trace};
 
+use crate::session_identity::SessionIdentitySlot;
 use crate::transport::{
-    admission::{ReplySender, RequestAdmission, RequestResponse, RequestSend},
+    admission::{reply::ReplySender, RequestAdmission, RequestResponse, RequestSend},
     OutgoingMessage,
 };
 use arc_swap::ArcSwap;
+use opcua_core::messages::OutboundMessage;
 use opcua_core::{
-    comms::secure_channel::SecureChannel, handle::AtomicHandle, sync::RwLock, trace_write_lock,
-    RequestMessage, ResponseMessage,
+    comms::secure_channel::SecureChannel, handle::AtomicHandle, messages::body::MessageBody,
+    sync::RwLock, trace_write_lock, RequestMessage, ResponseMessage,
 };
-use opcua_crypto::SecurityPolicy;
+use opcua_types::session::SessionAuthenticationToken;
 use opcua_types::{
-    DateTime, DiagnosticBits, IntegerId, MessageSecurityMode, NodeId, OpenSecureChannelRequest,
+    DateTime, DiagnosticBits, Error, IntegerId, OpenSecureChannelRequest,
     OpenSecureChannelResponse, RequestHeader, SecurityTokenRequestType, StatusCode,
 };
-
-/// Tokio channel for receiving requests in the transport.
-pub type RequestRecv = tokio::sync::mpsc::Receiver<OutgoingMessage>;
 
 /// The state of the secure channel used by the transport.
 pub struct SecureChannelState {
@@ -32,19 +32,19 @@ pub struct SecureChannelState {
     ignore_clock_skew: bool,
     /// Secure channel information
     secure_channel: Arc<RwLock<SecureChannel>>,
-    /// The session authentication token, used for session activation
-    authentication_token: Arc<ArcSwap<NodeId>>,
+    /// Identity and authentication token always belong to the same admitted response.
+    pub(super) identity: SessionIdentitySlot,
     /// The next handle to assign to a request
     request_handle: AtomicHandle,
 }
 
 pub(crate) struct Request {
-    payload: RequestMessage,
+    payload: MessageBody,
     sender: RequestSend,
     timeout: std::time::Duration,
     deadline: Option<Instant>,
     /// Retained after the caller is cancelled until the native owner exits.
-    admission: Arc<RequestAdmission>,
+    admission: RequestAdmission,
 }
 
 impl Request {
@@ -55,6 +55,34 @@ impl Request {
     ) -> Result<Self, StatusCode> {
         let payload = payload.into();
         let admission = sender.admit(&payload)?;
+        let encoded = MessageBody::new(&payload, &sender.encoding_context.read());
+        // Retire the source DTO before any error can release its count admission.
+        drop(payload);
+        let payload = encoded.map_err(|error| error.status())?;
+        Ok(Self {
+            payload,
+            sender,
+            timeout,
+            deadline: None,
+            admission,
+        })
+    }
+
+    pub(crate) fn admitted(
+        payload: Decoded<RequestMessage>,
+        sender: RequestSend,
+        timeout: Duration,
+    ) -> Result<Self, StatusCode> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            payload.allocation_budget(),
+            sender.encoding_context.read().allocation_budget(),
+        ) {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        let admission = sender.admit(payload.as_ref())?;
+        let encoded = MessageBody::new(payload.as_ref(), &sender.encoding_context.read());
+        drop(payload);
+        let payload = encoded.map_err(|error| error.status())?;
         Ok(Self {
             payload,
             sender,
@@ -87,10 +115,13 @@ impl Request {
         })
     }
 
-    pub(crate) async fn send(self) -> Result<ResponseMessage, StatusCode> {
-        let deadline = self.deadline()?;
-        let (sender, receive) = tokio::sync::oneshot::channel();
-        let reply = ReplySender::new(sender, Arc::clone(&self.admission));
+    pub(crate) async fn send(self) -> Result<Decoded<ResponseMessage>, Error> {
+        let request_handle = self.payload.request_handle();
+        let deadline = self.deadline().map_err(|status| {
+            Error::new(status, "Original request deadline expired")
+                .with_request_handle(request_handle)
+        })?;
+        let (reply, receive) = ReplySender::new(self.admission.clone())?;
         self.sender.enqueue(OutgoingMessage {
             request: self.payload,
             callback: Some(reply),
@@ -102,23 +133,19 @@ impl Request {
             .map_err(|_| StatusCode::BadTimeout)?
             .map_err(|_| StatusCode::BadConnectionClosed)?;
         drop(admission);
-        result
+        result.map_err(|error| error.with_request_handle(request_handle))
     }
 }
 
 impl SecureChannelState {
     const FIRST_REQUEST_HANDLE: u32 = 1;
 
-    pub(super) fn new(
-        ignore_clock_skew: bool,
-        secure_channel: Arc<RwLock<SecureChannel>>,
-        authentication_token: Arc<ArcSwap<NodeId>>,
-    ) -> Self {
+    pub(super) fn new(ignore_clock_skew: bool, secure_channel: Arc<RwLock<SecureChannel>>) -> Self {
         SecureChannelState {
             client_offset: ArcSwap::new(Arc::new(chrono::Duration::zero())),
             ignore_clock_skew,
             secure_channel,
-            authentication_token,
+            identity: SessionIdentitySlot::default(),
             request_handle: AtomicHandle::new(Self::FIRST_REQUEST_HANDLE),
         }
     }
@@ -135,7 +162,7 @@ impl SecureChannelState {
         let (security_mode, security_policy, client_nonce) = {
             let mut secure_channel = trace_write_lock!(self.secure_channel);
             let client_nonce = secure_channel.security_policy().random_nonce();
-            secure_channel.set_local_nonce(client_nonce.as_ref());
+            secure_channel.set_local_nonce(client_nonce.as_ref())?;
             (
                 secure_channel.security_mode(),
                 secure_channel.security_policy(),
@@ -148,7 +175,7 @@ impl SecureChannelState {
         debug!("security_policy = {:?}", security_policy);
 
         let request = OpenSecureChannelRequest {
-            request_header: self.make_request_header(timeout),
+            request_header: self.make_request_header(timeout, None),
             client_protocol_version: 0,
             request_type,
             security_mode,
@@ -192,25 +219,25 @@ impl SecureChannelState {
         {
             let mut secure_channel = trace_write_lock!(self.secure_channel);
             secure_channel.set_client_offset(**self.client_offset.load());
-            secure_channel.set_security_token(security_token);
-
-            if secure_channel.security_policy() != SecurityPolicy::None
-                && (secure_channel.security_mode() == MessageSecurityMode::Sign
-                    || secure_channel.security_mode() == MessageSecurityMode::SignAndEncrypt)
-            {
-                secure_channel.validate_secure_channel_nonce_length(&response.server_nonce)?;
-                secure_channel.set_remote_nonce_from_byte_string(&response.server_nonce)?;
-                secure_channel.derive_keys();
-            }
+            secure_channel.install_security_token(security_token, &response.server_nonce)?;
         }
         Ok(())
     }
 
     /// Construct a request header for the session. All requests after create session are expected
     /// to supply an authentication token.
-    pub(super) fn make_request_header(&self, timeout: Duration) -> RequestHeader {
+    pub(super) fn make_session_request_header(&self, timeout: Duration) -> RequestHeader {
+        self.identity
+            .with_token(|token| self.make_request_header(timeout, token))
+    }
+
+    pub(super) fn make_request_header(
+        &self,
+        timeout: Duration,
+        token: Option<&SessionAuthenticationToken>,
+    ) -> RequestHeader {
         RequestHeader {
-            authentication_token: self.authentication_token.load().as_ref().clone(),
+            authentication_token: token.cloned().unwrap_or_default(),
             timestamp: DateTime::now_with_offset(**self.client_offset.load()),
             request_handle: self.request_handle.next(),
             return_diagnostics: DiagnosticBits::empty(),
@@ -221,10 +248,6 @@ impl SecureChannelState {
 
     pub(super) fn request_handle(&self) -> IntegerId {
         self.request_handle.next()
-    }
-
-    pub(super) fn set_auth_token(&self, token: NodeId) {
-        self.authentication_token.store(Arc::new(token));
     }
 
     /// Get a reference to the secure channel.

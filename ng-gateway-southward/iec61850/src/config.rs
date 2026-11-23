@@ -985,7 +985,9 @@ pub(crate) fn selector(value: &str, max: usize) -> DriverResult<Vec<u8>> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|part| {
             let text = std::str::from_utf8(part)
                 .map_err(|_| config_error("selector is not hexadecimal"))?;

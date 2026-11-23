@@ -25,6 +25,7 @@ impl NorthwardModelConverter for ThingsBoardConverter {
             serde_json::from_value(config).map_err(|e| NorthwardError::SerializationError {
                 reason: e.to_string(),
             })?;
+        config.validate()?;
         Ok(Arc::new(config))
     }
 

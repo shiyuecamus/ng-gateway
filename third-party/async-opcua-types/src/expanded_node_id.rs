@@ -13,6 +13,7 @@ use std::{
     sync::LazyLock,
 };
 
+use crate::namespaces::NamespaceMap;
 use crate::{
     byte_string::ByteString,
     encoding::{BinaryDecodable, BinaryEncodable, EncodingResult},
@@ -21,7 +22,7 @@ use crate::{
     read_u16, read_u32, read_u8,
     status_code::StatusCode,
     string::*,
-    write_u16, write_u32, write_u8, Context, Error, NamespaceMap, UaNullable,
+    write_u16, write_u32, write_u8, Context, Error, UaNullable,
 };
 
 /// A NodeId that allows the namespace URI to be specified instead of an index.
@@ -243,8 +244,11 @@ mod json {
 mod xml {
     // ExpandedNodeId in XML is for some reason just the exact same
     // as a NodeId.
-    use crate::{xml::*, NodeId, UAString};
     use std::io::{Read, Write};
+    use {
+        crate::xml::encoding::*, crate::Context, crate::EncodingResult, crate::Error,
+        crate::NodeId, crate::UAString,
+    };
 
     use super::ExpandedNodeId;
 
@@ -255,7 +259,7 @@ mod xml {
     impl XmlEncodable for ExpandedNodeId {
         fn encode(
             &self,
-            writer: &mut XmlStreamWriter<&mut dyn Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
             context: &Context<'_>,
         ) -> EncodingResult<()> {
             let Some(node_id) = context.namespaces().resolve_node_id(self) else {
@@ -269,7 +273,7 @@ mod xml {
 
     impl XmlDecodable for ExpandedNodeId {
         fn decode(
-            reader: &mut XmlStreamReader<&mut dyn Read>,
+            reader: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
             context: &Context<'_>,
         ) -> EncodingResult<Self> {
             let node_id = NodeId::decode(reader, context)?;
@@ -455,16 +459,16 @@ impl fmt::Display for ExpandedNodeId {
             // svr=<serverindex>;ns=<namespaceindex>;<type>=<value>
             write!(f, "svr={};{}", self.server_index, self.node_id)
         } else {
-            // The % and ; chars have to be escaped out in the uri
-            let namespace_uri = String::from(self.namespace_uri.as_ref())
-                .replace('%', "%25")
-                .replace(';', "%3b");
-            // svr=<serverindex>;nsu=<uri>;<type>=<value>
-            write!(
-                f,
-                "svr={};nsu={};{}",
-                self.server_index, namespace_uri, self.node_id.identifier
-            )
+            // Stream escaping into the caller's sink, without unadmitted replacement strings.
+            write!(f, "svr={};nsu=", self.server_index)?;
+            for character in self.namespace_uri.as_ref().chars() {
+                match character {
+                    '%' => f.write_str("%25")?,
+                    ';' => f.write_str("%3b")?,
+                    character => write!(f, "{character}")?,
+                }
+            }
+            write!(f, ";{}", self.node_id.identifier)
         }
     }
 }
@@ -577,5 +581,21 @@ impl ExpandedNodeId {
         } else {
             Some(Cow::Borrowed(&self.node_id))
         }
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for ExpandedNodeId {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            node_id: crate::admission::cloning::AdmittedClone::try_clone(&self.node_id, scope)?,
+            namespace_uri: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.namespace_uri,
+                scope,
+            )?,
+            server_index: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.server_index,
+                scope,
+            )?,
+        })
     }
 }

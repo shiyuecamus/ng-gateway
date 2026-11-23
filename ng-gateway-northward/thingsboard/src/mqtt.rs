@@ -1,10 +1,15 @@
+use super::protocol_store::live::checkpoint_error;
 use super::{
-    config::ThingsBoardPluginConfig, normalize_client_id, provision::ProvisionCredentials,
+    config::{PublishLimits, ThingsBoardPluginConfig},
+    identity::ActiveIdentity,
+    provision::ProvisionCredentials,
+    tls_transport::{PreparedTransport, TransportPurpose},
 };
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
-use rumqttc::{AsyncClient, EventLoop, MqttOptions, TlsConfiguration, Transport};
-use std::time::Duration;
-use uuid::Uuid;
+use rumqttc::{AsyncClient, EventLoop, MqttOptions};
+use sha2::{Digest, Sha256};
+use std::{io, sync::Arc};
 
 /// Create MQTT client with credentials
 ///
@@ -21,78 +26,117 @@ use uuid::Uuid;
 /// * `Ok((AsyncClient, EventLoop))` - Client and event loop ready for use
 /// * `Err(...)` - Configuration or connection error
 pub(super) fn connect_mqtt_client(
-    config: &ThingsBoardPluginConfig,
+    config: &Arc<ThingsBoardPluginConfig>,
     credentials: &ProvisionCredentials,
+    identity: &ActiveIdentity,
+    transport: &Arc<PreparedTransport>,
 ) -> NorthwardResult<(AsyncClient, EventLoop)> {
-    // Build MQTT options
-    let mut mqtt_options =
-        MqttOptions::new(get_client_id(credentials), config.host(), config.port());
-
-    // Set authentication based on credentials
-    match credentials {
-        ProvisionCredentials::None => {
-            // No authentication required
-        }
-        ProvisionCredentials::AccessToken { token } => {
-            mqtt_options.set_credentials(token, "");
-        }
-        ProvisionCredentials::MqttBasic {
-            username, password, ..
-        } => {
-            mqtt_options.set_credentials(username, password);
-        }
-        ProvisionCredentials::X509Certificate {
-            certificate,
-            private_key,
-        } => {
-            // For X509, we need TLS configuration
-            let cert_bytes = certificate.as_bytes().to_vec();
-            let key_bytes = private_key.as_ref().map(|k| k.as_bytes().to_vec()).ok_or(
-                NorthwardError::ConfigurationError {
-                    message: "Private key is required for X509 authentication".to_string(),
-                },
-            )?;
-
-            let tls_config = TlsConfiguration::Simple {
-                ca: vec![], // TODO: Support CA certificate
-                alpn: None,
-                client_auth: Some((cert_bytes, key_bytes)),
-            };
-
-            mqtt_options.set_transport(Transport::Tls(tls_config));
-        }
+    config.validate()?;
+    if let super::config::ConnectionConfig::Provision {
+        provision_method, ..
+    } = &config.connection
+    {
+        credentials.validate_for(provision_method)?;
     }
+    // Build MQTT options
+    let mut client_id = String::new();
+    client_id
+        .try_reserve_exact(identity.as_ref().len())
+        .map_err(|_| NorthwardError::MemoryAdmission {
+            kind: std::io::ErrorKind::OutOfMemory,
+        })?;
+    client_id.push_str(identity.as_ref());
+    let mut mqtt_options = MqttOptions::new(client_id, (config.host(), config.port()));
+    let mut digest = Sha256::new();
+    serde_json::to_writer(ScopeDigest(&mut digest), &config.connection).map_err(|_| {
+        NorthwardError::ConfigurationError {
+            message: "MQTT connection scope encoding failed".into(),
+        }
+    })?;
+    digest.update([0]);
+    serde_json::to_writer(ScopeDigest(&mut digest), credentials).map_err(|_| {
+        NorthwardError::ConfigurationError {
+            message: "MQTT credential scope encoding failed".into(),
+        }
+    })?;
+    serde_json::to_writer(ScopeDigest(&mut digest), &config.communication.transport).map_err(
+        |_| NorthwardError::ConfigurationError {
+            message: "MQTT transport scope encoding failed".into(),
+        },
+    )?;
+    digest.update(transport.fingerprint);
+    mqtt_options.set_session_store_scope(STANDARD_NO_PAD.encode(digest.finalize()));
+    let protocol = Arc::clone(&identity.protocol);
+    let native_store: Arc<dyn rumqttc::SessionStore> = protocol;
+    mqtt_options.set_session_store_arc(native_store);
+
+    transport
+        .authenticate(&mut mqtt_options, credentials)
+        .map_err(checkpoint_error)?;
+    transport.apply(&mut mqtt_options, TransportPurpose::Normal);
 
     // Set MQTT options from communication config
-    mqtt_options.set_keep_alive(Duration::from_secs(config.communication.keep_alive as u64));
+    mqtt_options.set_keep_alive(config.communication.keep_alive);
     mqtt_options.set_clean_session(config.communication.clean_session);
 
-    // Create client and event loop.
-    // The capacity controls rumqttc's internal request channel. `try_publish` will
-    // return `TrySendError::Full` when this buffer is exhausted, providing non-blocking
-    // backpressure aligned with the Kafka/Pulsar outbound queue pattern.
-    let capacity = config.communication.outbound_queue_capacity.max(10);
-    let (client, event_loop) = AsyncClient::new(mqtt_options, capacity);
-
-    Ok((client, event_loop))
+    config.communication.validate()?;
+    let limits = PublishLimits::try_from(&config.communication)?;
+    mqtt_options
+        .try_set_inflight(limits.native_inflight)
+        .map_err(|error| NorthwardError::ConfigurationError {
+            message: error.to_string(),
+        })?;
+    // Incoming uses Remaining Length; outgoing checks the full serialized packet.
+    // Two topic-length bytes, optional packet id and the complete fixed header fit this bound.
+    let outgoing_packet_bytes = config.communication.outgoing_packet_bytes()?;
+    mqtt_options.set_max_packet_size(
+        config.communication.max_incoming_packet_bytes,
+        outgoing_packet_bytes,
+    );
+    // Native queued plus in-flight notices never exceed the explicit two-lane window.
+    let capacity = usize::from(limits.native_inflight);
+    AsyncClient::builder(mqtt_options)
+        .capacity(capacity)
+        .try_build()
+        .map_err(|error| NorthwardError::ConfigurationError {
+            message: error.to_string(),
+        })
 }
 
-/// Get client ID from credentials
-///
-/// # Arguments
-/// * `credentials` - Provision credentials
-///
-/// # Returns
-/// * Client ID string (from credentials or auto-generated)
-#[inline]
-fn get_client_id(credentials: &ProvisionCredentials) -> String {
-    match credentials {
-        ProvisionCredentials::MqttBasic { client_id, .. } => normalize_client_id(client_id),
-        _ => {
-            // Use a short 8-hex suffix to keep length small and compatible
-            let short = Uuid::new_v4().simple().to_string();
-            let short8 = &short[..8];
-            normalize_client_id(format!("ng-gw-{}", short8))
+/// Hash borrowed configuration without constructing or logging a credentials JSON tree.
+pub(crate) struct ScopeDigest<'a>(pub(crate) &'a mut Sha256);
+impl io::Write for ScopeDigest<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn poll_error(error: rumqttc::ConnectionError) -> NorthwardError {
+    if matches!(&error, rumqttc::ConnectionError::SessionRestore(_)) {
+        return NorthwardError::ConfigurationError {message:"persistent MQTT checkpoint is incompatible with current native options; explicit clean-session reset required".into()};
+    }
+    if let rumqttc::ConnectionError::SessionStore(source) = &error {
+        if let Some(source) = source.downcast_ref::<std::io::Error>() {
+            match source.kind() {
+                std::io::ErrorKind::OutOfMemory => {
+                    return NorthwardError::MemoryAdmission {
+                        kind: source.kind(),
+                    }
+                }
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData => {
+                    return NorthwardError::ConfigurationError {
+                        message: source.to_string(),
+                    }
+                }
+                _ => {}
+            }
         }
+    }
+    NorthwardError::MqttError {
+        reason: error.to_string(),
     }
 }

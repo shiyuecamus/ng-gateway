@@ -167,13 +167,22 @@ pub(crate) fn native_factory_context(
 )> {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
     let context = ng_gateway_sdk::southward::model::SouthwardInitContext {
+        allocation_budget: {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        },
         channel_id: channel.id(),
         runtime_channel: channel,
         devices: vec![Arc::clone(&device)],
         points_by_device: std::collections::HashMap::from([(device.id(), vec![point])]),
         ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
         prepared: Some(prepared),
-        pending_ingress: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+        pending_ingress: fixture.manager.runtime.pending_ingress_budget.clone(),
         ethernet_captures: Arc::clone(&fixture.manager.runtime.ethernet_captures),
         revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
         transport_meter: Arc::new(
@@ -237,7 +246,7 @@ pub(crate) fn compiled_wire_into_real_receiver(
             clock_origin: Instant::now(),
             ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
             retained_frames: Pool::new(128 * 1024)?,
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(&fixture.manager.runtime.ethernet_captures),
         },
     )?;
@@ -298,7 +307,7 @@ fn real_receiver_owns_local_catalog_until_its_retired_source_is_destroyed() -> T
             clock_origin: Instant::now(),
             ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
             retained_frames: Pool::new(128 * 1024)?,
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(&registry),
         },
     )?;
@@ -367,7 +376,7 @@ fn real_receivers_share_the_host_model_budget_and_reject_before_overcommit() -> 
             clock_origin: Instant::now(),
             ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
             retained_frames: Pool::new(128 * 1024)?,
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(&registry),
         })
     };
@@ -423,7 +432,7 @@ fn real_receiver_rejects_unselected_type_graph_outside_its_model_budget() -> Tes
             clock_origin: Instant::now(),
             ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
             retained_frames: Pool::new(128 * 1024)?,
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(&fixture.manager.runtime.ethernet_captures),
         },
     );
@@ -463,7 +472,7 @@ fn real_receiver_rejects_invalid_unselected_member_type_before_activation() -> T
             clock_origin: Instant::now(),
             ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
             retained_frames: Pool::new(128 * 1024)?,
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(&fixture.manager.runtime.ethernet_captures),
         },
     );
@@ -618,7 +627,7 @@ fn source_group(
             generation: fixture.ingress.generation()?,
             clock_origin: Instant::now(),
             ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(registry),
         },
         group::Limits {
@@ -706,7 +715,7 @@ fn real_source_group_expires_an_independent_source_during_continuous_healthy_inp
     assert_eq!(registry.reserved_bytes()?, 0);
     assert_eq!(
         fixture.manager.runtime.pending_ingress_budget.used_bytes(),
-        0
+        fixture.retained_baseline_bytes()
     );
     Ok(())
 }
@@ -950,7 +959,7 @@ fn receiver(
             clock_origin: Instant::now(),
             ingress,
             retained_frames: Arc::clone(pool),
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(&fixture.manager.runtime.ethernet_captures),
         },
     )?)
@@ -961,7 +970,7 @@ fn receiver(
 fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal() -> TestResult {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
     let pool = Pool::new(128 * 1024)?;
-    let samples = Arc::clone(&fixture.manager.runtime.pending_ingress_budget);
+    let samples = fixture.manager.runtime.pending_ingress_budget.clone();
     let mut receiver = receiver(
         &fixture,
         &pool,
@@ -1019,7 +1028,10 @@ fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal(
         );
     }
     assert!(pool.used_bytes() > 0);
-    assert!(samples.used_bytes() > 0);
+    assert!(
+        samples.used_bytes()
+            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
     receiver.advance(
         receiver.next_deadline()?.ok_or("source deadline")?,
         Utc::now(),
@@ -1040,7 +1052,7 @@ fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal(
     }
     drop(receiver);
     assert_eq!(pool.used_bytes(), 0);
-    assert_eq!(samples.used_bytes(), 0);
+    assert_eq!(samples.used_bytes(), fixture.retained_baseline_bytes());
     Ok(())
 }
 
@@ -1051,7 +1063,7 @@ fn real_receiver_capture_retirement_preserves_evidence_and_retries_refused_withd
     for refuse_first in [false, true] {
         let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
         let pool = Pool::new(128 * 1024)?;
-        let budget = Arc::clone(&fixture.manager.runtime.pending_ingress_budget);
+        let budget = fixture.manager.runtime.pending_ingress_budget.clone();
         let mut source = receiver(
             &fixture,
             &pool,
@@ -1127,7 +1139,7 @@ fn real_receiver_capture_retirement_preserves_evidence_and_retries_refused_withd
         }
         drop(source);
         assert_eq!(pool.used_bytes(), 0);
-        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     }
     Ok(())
 }
@@ -1284,7 +1296,7 @@ fn real_receiver_cannot_publish_partial_current_when_one_projected_point_is_abse
         .all(|entry| entry.sample.freshness != Freshness::Current)));
     assert_eq!(
         fixture.manager.runtime.pending_ingress_budget.used_bytes(),
-        0
+        fixture.retained_baseline_bytes()
     );
     assert_eq!(pool.used_bytes(), 0);
     Ok(())
@@ -1339,8 +1351,10 @@ fn real_receiver_rejects_an_old_capture_generation_without_rebinding_its_source(
 fn real_receiver_reserves_shared_sample_bytes_before_copying_or_host_admission() -> TestResult {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
     let pool = Pool::new(128 * 1024)?;
-    let budget = Arc::clone(&fixture.manager.runtime.pending_ingress_budget);
-    let blocked = budget.reserve(budget.limit()).ok_or("budget lease")?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let blocked = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("budget lease")?;
     let mut receiver = receiver(
         &fixture,
         &pool,
@@ -1360,7 +1374,7 @@ fn real_receiver_reserves_shared_sample_bytes_before_copying_or_host_admission()
     assert_eq!(receiver.status(), Status::Recovering);
     assert_eq!(pool.used_bytes(), 0);
     drop(blocked);
-    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     assert!(matches!(
         receiver.receive(
             packet(1)?,
@@ -1396,7 +1410,7 @@ fn real_receiver_reserves_shared_sample_bytes_before_copying_or_host_admission()
 fn real_receiver_reuses_unchanged_samples_under_an_exact_live_output_reservation() -> TestResult {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
     let pool = Pool::new(128 * 1024)?;
-    let budget = Arc::clone(&fixture.manager.runtime.pending_ingress_budget);
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
     let mut receiver = receiver(
         &fixture,
         &pool,
@@ -1448,7 +1462,7 @@ fn real_receiver_reuses_unchanged_samples_under_an_exact_live_output_reservation
     }
     drop(blocked);
     drop(receiver);
-    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     Ok(())
 }
 
@@ -1483,6 +1497,23 @@ impl SampleIngress for SlowIngress {
     ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
         let receipt = self.inner.accept_before(generation, data, deadline)?;
         std::thread::sleep(Duration::from_millis(150));
+        Ok(receipt)
+    }
+
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        let receipt = self
+            .inner
+            .accept_with_work(generation, data, deadline, work)?;
+        if deadline.is_some() {
+            std::thread::sleep(Duration::from_millis(150));
+        }
         Ok(receipt)
     }
 
@@ -1646,7 +1677,7 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
             clock_origin: Instant::now(),
             ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
             retained_frames: pool,
-            pending_samples: Arc::clone(&fixture.manager.runtime.pending_ingress_budget),
+            pending_samples: fixture.manager.runtime.pending_ingress_budget.clone(),
             ethernet: Arc::clone(&fixture.manager.runtime.ethernet_captures),
         },
     )?;

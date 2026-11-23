@@ -100,6 +100,19 @@ Gateway image pull policy
 {{- .Values.gateway.image.pullPolicy | default .Values.global.imagePullPolicy }}
 {{- end }}
 
+{{/* Match the Gateway's startup default and validated shutdown budget range. */}}
+{{- define "ng-gateway.shutdownTimeoutMs" -}}
+{{- $general := default (dict) .Values.gateway.config.general -}}
+{{- $timeout := 60000 -}}
+{{- if hasKey $general "shutdownTimeoutMs" -}}
+{{- $timeout = atoi (toString $general.shutdownTimeoutMs) -}}
+{{- end -}}
+{{- if or (lt $timeout 1) (gt $timeout 300000) -}}
+{{- fail "gateway.config.general.shutdownTimeoutMs must be a whole number of milliseconds in 1..=300000" -}}
+{{- end -}}
+{{- $timeout -}}
+{{- end }}
+
 Storage class
 */}}
 {{- define "ng-gateway.storageClass" -}}

@@ -22,6 +22,8 @@ workspace = true
 workspace = true
 [dependencies.ng-gateway-core]
 workspace = true
+[dependencies.ng-gateway-runtime]
+workspace = true
 
 # Tokio
 [dependencies.tokio]
@@ -52,8 +54,8 @@ workspace = true
 workspace = true
 [dev-dependencies.uuid]
 workspace = true
-[dev-dependencies.sea-orm]
+[dev-dependencies.async-opcua-client]
 workspace = true
-[dev-dependencies.async-opcua]
-version = "0.18"
-features = ["client"]
+[dev-dependencies.async-opcua-types]
+workspace = true
+

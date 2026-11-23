@@ -1,3 +1,5 @@
+#[cfg(any(feature = "json", feature = "xml"))]
+use std::io::Write;
 use std::str::FromStr;
 
 use crate::DateTime;
@@ -84,4 +86,45 @@ fn iso8601() {
     let lt_min_date = "0000-12-31T23:59:59Z";
     let dt = DateTime::parse_from_rfc3339(lt_min_date).unwrap();
     assert_eq!(epoch, dt.to_rfc3339());
+}
+
+#[cfg(any(feature = "json", feature = "xml"))]
+#[test]
+fn datetime_display_preserves_fraction_and_streams_into_its_admitted_sink(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for text in [
+        "2026-10-18T01:02:03Z",
+        "2026-10-18T01:02:03.123Z",
+        "2026-10-18T01:02:03.123456Z",
+        "2026-10-18T01:02:03.123456789Z",
+        "2016-12-31T23:59:60.5Z",
+    ] {
+        let source = DateTime::parse_from_rfc3339(text)?;
+        let expected = source.as_chrono().to_rfc3339();
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(2 * expected.len())
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let scope = crate::admission::DecodeScope::new(&budget);
+        let mut output = crate::admission::buffer::ByteBuffer::new(&scope, expected.len())?;
+        write!(&mut output, "{source}")?;
+        let output = output.finish()?;
+        assert_eq!(std::str::from_utf8(&output)?, expected);
+        assert_eq!(
+            budget.used_bytes(),
+            output.capacity()
+                + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        drop(output);
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+    }
+    Ok(())
 }

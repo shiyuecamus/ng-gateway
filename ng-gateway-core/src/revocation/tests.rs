@@ -66,7 +66,7 @@ async fn revocation_generations_survive_restart_and_reject_rollback_conflicts_an
     assert_eq!(RevocationRepository::list(&db, 10).await?.len(), 1);
     service.admit(vec![latest], context()).await?;
     assert!(db
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "DELETE FROM security_crl_generation"
         ))
@@ -230,7 +230,7 @@ async fn revocation_storage_failure_fences_cache_and_restart_reloads_only_commit
     .await?;
     let base = generation(1, &[1], 1)?;
     service.admit(vec![base], context()).await?;
-    db.execute(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TEMP TRIGGER injected_revocation_failure BEFORE UPDATE ON security_crl_generation BEGIN SELECT RAISE(ABORT,'injected revocation storage failure'); END")).await?;
+    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TEMP TRIGGER injected_revocation_failure BEFORE UPDATE ON security_crl_generation BEGIN SELECT RAISE(ABORT,'injected revocation storage failure'); END")).await?;
     let newer = CrlGeneration {
         number: CrlNumber::try_from(&[2][..])?,
         fingerprint: [2; 32],
@@ -242,7 +242,7 @@ async fn revocation_storage_failure_fences_cache_and_restart_reloads_only_commit
         Err(DriverError::ServiceUnavailable)
     ));
     service.shutdown().await?;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "DROP TRIGGER injected_revocation_failure",
     ))

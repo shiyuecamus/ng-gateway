@@ -5,11 +5,9 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.9
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ServerDiagnosticsSummaryDataType {
@@ -26,17 +24,17 @@ pub struct ServerDiagnosticsSummaryDataType {
     pub security_rejected_requests_count: u32,
     pub rejected_requests_count: u32,
 }
-impl opcua::types::MessageInfo for ServerDiagnosticsSummaryDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerDiagnosticsSummaryDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for ServerDiagnosticsSummaryDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerDiagnosticsSummaryDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerDiagnosticsSummaryDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerDiagnosticsSummaryDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerDiagnosticsSummaryDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerDiagnosticsSummaryDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ServerDiagnosticsSummaryDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ServerDiagnosticsSummaryDataType
     }
 }

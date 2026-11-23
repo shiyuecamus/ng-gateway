@@ -1,20 +1,21 @@
 //! Host ownership of polling attempts and cancellation-safe freshness disposition.
 
+use super::collection_fences::ConfiguredPointIds;
 use super::{
-    find_entry, map_rejection, sample_bytes, ChannelSampleIngress, PreparedBatch, SessionFence,
+    find_entry, map_rejection, BatchInput, ChannelSampleIngress, PreparedBatches, SessionFence,
 };
-use crate::southward::{
-    internal::snapshot_now_ms, snapshot_cache::SnapshotScope, SouthwardRuntime,
-};
+use crate::southward::{internal::snapshot_now_ms, SouthwardRuntime};
 use chrono::Utc;
 use ng_gateway_sdk::{
     collection::{
-        CollectionContext, CollectionIdentity, CollectionOutcome, CollectionPoint,
-        CollectionReceipt, PointCollectionStatus,
+        plan::{CollectionPlan, CollectionPointSpec},
+        CollectionContext, CollectionIdentity, CollectionOutcome, CollectionReceipt,
+        PointCollectionStatus,
     },
+    error::DriverError,
     ingress::{IngressError, IngressGeneration},
     sample::Freshness,
-    southward::types::Status,
+    southward::{types::Status, CollectItem},
 };
 use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -70,10 +71,105 @@ impl Drop for CollectionAttempt {
 }
 
 impl ChannelSampleIngress {
+    /// Build coverage once, before queueing, and retain host failure semantics
+    /// even when no variable metadata can be admitted.
+    pub(crate) fn collection_plan(
+        &self,
+        items: &[CollectItem],
+    ) -> Result<Arc<CollectionPlan>, IngressError> {
+        let runtime = self.runtime()?;
+        let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        if !session.active || session.revoked {
+            return Err(IngressError::Inactive);
+        }
+        for (device, points) in items {
+            for point in points.iter() {
+                if point.device_id() != device.id() {
+                    return Err(IngressError::UnregisteredPoint {
+                        point_id: point.id(),
+                    });
+                }
+                self.validate_collection_point(
+                    &runtime,
+                    CollectionPointSpec {
+                        device_id: device.id(),
+                        point_id: point.id(),
+                        point_key: point.key(),
+                        kind: point.r#type(),
+                    },
+                )?;
+            }
+        }
+        match CollectionPlan::from_items(items, runtime.pending_ingress_budget.clone()) {
+            Ok(plan) => Ok(plan),
+            Err(DriverError::ResourceExhausted { .. }) => {
+                // No queued owner exists. Invalidate older attempts while the same
+                // session lock excludes newer observations, then record failure.
+                for (_, points) in items {
+                    for point in points.iter() {
+                        session.collections.invalidate(point.id());
+                        self.stale_collection_point(
+                            &runtime,
+                            point.device_id(),
+                            point.id(),
+                            point.key(),
+                        )?;
+                    }
+                }
+                self.bus.notify();
+                Err(IngressError::BudgetExceeded {
+                    scope: "collection metadata",
+                    limit: runtime.pending_ingress_budget.limit(),
+                })
+            }
+            Err(_) => Err(IngressError::InvalidSample {
+                point_id: 0,
+                reason: "invalid collection coverage",
+            }),
+        }
+    }
+
+    /// Validate borrowed or admitted coverage against the current configuration.
+    fn validate_collection_point(
+        &self,
+        runtime: &SouthwardRuntime,
+        point: CollectionPointSpec<'_>,
+    ) -> Result<(), IngressError> {
+        let registered = runtime
+            .index
+            .point_entries_by_id
+            .get(&point.point_id)
+            .ok_or(IngressError::UnregisteredPoint {
+                point_id: point.point_id,
+            })?;
+        let meta = &registered.meta;
+        if meta.channel_id != self.channel_id
+            || meta.device_id != point.device_id
+            || meta.point_key.as_ref() != point.point_key
+            || meta.point_type != point.kind
+        {
+            return Err(IngressError::InvalidSample {
+                point_id: point.point_id,
+                reason: "collection coverage differs from configuration",
+            });
+        }
+        if !runtime
+            .index
+            .devices
+            .get(&point.device_id)
+            .is_some_and(|device| device.status == Status::Enabled)
+        {
+            return Err(IngressError::UnregisteredDevice {
+                device_id: point.device_id,
+            });
+        }
+        Ok(())
+    }
+
     /// Register coverage before waiting for global, FFI or native admission.
     pub(crate) fn begin_collection(
         self: &Arc<Self>,
-        expected: Arc<[CollectionPoint]>,
+        expected: Arc<CollectionPlan>,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<CollectionAttempt, IngressError> {
@@ -81,6 +177,9 @@ impl ChannelSampleIngress {
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         if !session.active || session.revoked {
             return Err(IngressError::Inactive);
+        }
+        if !expected.is_admitted_by(&runtime.pending_ingress_budget) {
+            return Err(IngressError::Unavailable);
         }
         // Even an already expired attempt must retain a host failure owner.
         // Context::remaining prevents dispatch; dropping the owner still marks
@@ -93,53 +192,54 @@ impl ChannelSampleIngress {
             .next_collection
             .checked_add(1)
             .ok_or(IngressError::RevisionExhausted)?;
-        for point in expected.iter() {
-            let registered = runtime
-                .index
-                .point_entries_by_id
-                .get(&point.point_id)
-                .ok_or(IngressError::UnregisteredPoint {
-                    point_id: point.point_id,
-                })?;
-            let meta = &registered.meta;
-            if meta.channel_id != self.channel_id
-                || meta.device_id != point.device_id
-                || meta.point_key != point.point_key
-                || meta.point_type != point.kind
-            {
-                return Err(IngressError::InvalidSample {
-                    point_id: point.point_id,
-                    reason: "collection coverage differs from configuration",
-                });
-            }
-            if !runtime
-                .index
-                .devices
-                .get(&point.device_id)
-                .is_some_and(|device| device.status == Status::Enabled)
-            {
-                return Err(IngressError::UnregisteredDevice {
-                    device_id: point.device_id,
-                });
-            }
+        for point in expected.points() {
+            self.validate_collection_point(&runtime, point.into())?;
         }
-        let context = CollectionContext::new(
-            CollectionIdentity {
-                generation,
-                attempt,
-            },
-            expected,
-            deadline,
-            cancel.child_token(),
-            Arc::clone(&runtime.pending_ingress_budget),
-        )
-        .map_err(|_| IngressError::InvalidSample {
-            point_id: 0,
-            reason: "invalid collection coverage",
-        })?;
-        for point in context.expected() {
-            session.collections.insert(point.point_id, attempt);
-        }
+        let admission = session
+            .collections
+            .register(expected.points(), attempt, || {
+                let configured = ConfiguredPointIds::new(&runtime.index, self.channel_id);
+                (configured.clone().count(), configured)
+            })
+            .and_then(|()| {
+                CollectionContext::new(
+                    CollectionIdentity {
+                        generation,
+                        attempt,
+                    },
+                    Arc::clone(&expected),
+                    deadline,
+                    cancel,
+                )
+                .map_err(|cause| match cause {
+                    DriverError::ResourceExhausted { .. } => IngressError::BudgetExceeded {
+                        scope: "collection cancellation",
+                        limit: runtime.pending_ingress_budget.limit(),
+                    },
+                    _ => IngressError::InvalidSample {
+                        point_id: 0,
+                        reason: "invalid collection coverage",
+                    },
+                })
+            });
+        let context = match admission {
+            Ok(context) => context,
+            Err(cause) => {
+                // No native owner was issued. Revoke older claims and preserve
+                // values while recording failure under the same session lock.
+                for point in expected.points() {
+                    session.collections.invalidate(point.point_id);
+                    self.stale_collection_point(
+                        &runtime,
+                        point.device_id,
+                        point.point_id,
+                        &point.point_key,
+                    )?;
+                }
+                self.bus.notify();
+                return Err(cause);
+            }
+        };
         session.next_collection = attempt;
         Ok(CollectionAttempt {
             ingress: Arc::clone(self),
@@ -163,7 +263,9 @@ impl ChannelSampleIngress {
             return Err(IngressError::Inactive);
         }
         if context.expected().iter().any(|point| {
-            session.collections.get(&point.point_id) != Some(&context.identity().attempt)
+            !session
+                .collections
+                .is_current(point.point_id, context.identity().attempt)
         }) {
             return Err(IngressError::ObsoleteCollection);
         }
@@ -191,8 +293,13 @@ impl ChannelSampleIngress {
         {
             return Err(IngressError::ObsoleteCollection);
         }
-        let mut batches =
-            self.prepare_batches(&runtime, context.identity().generation, outcome.data())?;
+        let mut batches = PreparedBatches::new(
+            self,
+            &runtime,
+            context.identity().generation,
+            BatchInput::Collection(outcome),
+            None,
+        )?;
         let mut failed_points = 0;
         let mut observations = 0;
         for (coverage, point) in outcome.coverage().iter().zip(context.expected()) {
@@ -200,9 +307,7 @@ impl ChannelSampleIngress {
                 PointCollectionStatus::Observed => observations += 1,
                 PointCollectionStatus::Missing => {
                     failed_points += 1;
-                    if let Some(batch) = self.prepare_missing_collection_point(&runtime, point)? {
-                        batches.push(batch);
-                    }
+                    batches.push_missing(self, &runtime, point)?;
                 }
                 PointCollectionStatus::Unavailable => {
                     failed_points += 1;
@@ -214,7 +319,7 @@ impl ChannelSampleIngress {
         }
         self.commit_batches(&runtime, batches, None)?;
         for point in context.expected() {
-            session.collections.remove(&point.point_id);
+            session.collections.invalidate(point.point_id);
         }
         self.bus.notify();
         Ok(CollectionReceipt {
@@ -234,77 +339,38 @@ impl ChannelSampleIngress {
             return Err(IngressError::ObsoleteGeneration);
         }
         for point in context.expected() {
-            if session.collections.get(&point.point_id) == Some(&context.identity().attempt) {
-                self.stale_collection_point(&runtime, point)?;
-                session.collections.remove(&point.point_id);
+            if session
+                .collections
+                .is_current(point.point_id, context.identity().attempt)
+            {
+                self.stale_collection_point(
+                    &runtime,
+                    point.device_id,
+                    point.point_id,
+                    &point.point_key,
+                )?;
+                session.collections.invalidate(point.point_id);
             }
         }
         self.bus.notify();
         Ok(())
     }
 
-    fn prepare_missing_collection_point(
-        &self,
-        runtime: &SouthwardRuntime,
-        point: &CollectionPoint,
-    ) -> Result<Option<PreparedBatch>, IngressError> {
-        let Some(snapshot) = runtime.device_snapshots.get(&point.device_id) else {
-            return Ok(None);
-        };
-        let Some(current) = find_entry(&snapshot, point.point_id) else {
-            return Ok(None);
-        };
-        if current.sample.point_key != point.point_key {
-            return Ok(None);
-        }
-        let scope = if snapshot.telemetry.contains_key(&point.point_id) {
-            SnapshotScope::Telemetry
-        } else if snapshot.client_attributes.contains_key(&point.point_id) {
-            SnapshotScope::ClientAttribute
-        } else if snapshot.shared_attributes.contains_key(&point.point_id) {
-            SnapshotScope::SharedAttribute
-        } else {
-            SnapshotScope::ServerAttribute
-        };
-        let old_bytes = current
-            .allocation
-            .as_ref()
-            .map_or(0, |allocation| allocation.bytes);
-        let old_channel_bytes = current
-            .allocation
-            .as_ref()
-            .filter(|allocation| Arc::ptr_eq(&allocation.channel, &self.retained_bytes))
-            .map_or(0, |allocation| allocation.bytes);
-        let mut next = current.clone();
-        let stale = current.sample.with_freshness(Freshness::Stale, Utc::now());
-        let changed = next
-            .apply(&stale, snapshot_now_ms())
-            .map_err(map_rejection)?;
-        let bytes = sample_bytes(&next.sample);
-        Ok(Some(PreparedBatch {
-            device_id: point.device_id,
-            device_name: snapshot.device_name.to_string(),
-            staged: vec![(scope, next, bytes)],
-            old_bytes,
-            old_channel_bytes,
-            new_bytes: bytes,
-            changed_samples: usize::from(changed),
-        }))
-    }
-
     fn stale_collection_point(
         &self,
         runtime: &SouthwardRuntime,
-        point: &CollectionPoint,
+        device_id: i32,
+        point_id: i32,
+        point_key: &str,
     ) -> Result<(), IngressError> {
-        let Some(mut snapshot) = runtime.device_snapshots.get_mut(&point.device_id) else {
+        let Some(mut snapshot) = runtime.device_snapshots.get_mut(&device_id) else {
             return Ok(());
         };
         let snapshot = snapshot.value_mut();
-        let Some(current) = find_entry(snapshot, point.point_id) else {
+        let Some(current) = find_entry(snapshot, point_id) else {
             return Ok(());
         };
-        if current.sample.point_key != point.point_key {
+        if current.sample.point_key.as_ref() != point_key {
             return Ok(());
         }
         let stale = current.sample.with_freshness(Freshness::Stale, Utc::now());
@@ -314,7 +380,7 @@ impl ChannelSampleIngress {
             &mut snapshot.shared_attributes,
             &mut snapshot.server_attributes,
         ] {
-            if let Some(entry) = entries.get_mut(&point.point_id) {
+            if let Some(entry) = entries.get_mut(&point_id) {
                 entry
                     .apply(&stale, snapshot_now_ms())
                     .map_err(map_rejection)?;

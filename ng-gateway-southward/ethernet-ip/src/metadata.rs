@@ -256,6 +256,16 @@ fn build_channel_nodes() -> Vec<Node> {
             Some(65535.0),
         ),
         (
+            "maxVariableBytes",
+            ui_text!(
+                en = "Complete native variable payload bytes",
+                zh = "完整原生变量载荷字节上限"
+            ),
+            65535,
+            1.0,
+            None,
+        ),
+        (
             "maxMetadataBytes",
             ui_text!(
                 en = "CIP qualification and metadata bytes per operation/cache",

@@ -1,4 +1,7 @@
 //! Explicit supported engineering fields; the converter remains authoritative.
+#[cfg(test)]
+mod import_tests;
+
 use ng_gateway_sdk::{
     ui_schema::{
         DriverSchemas, EnumItem, Field, Node, Operator, RuleValue, Rules, UiDataType, UiProps,

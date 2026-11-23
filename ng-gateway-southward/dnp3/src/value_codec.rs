@@ -1,7 +1,6 @@
 //! Strict projection of native measurement values; exactly one configured SDK Transform.
 
-use crate::types::PointMeta;
-use bytes::Bytes;
+use crate::points::PointMeta;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::codec::ValueCodec,
@@ -22,15 +21,13 @@ pub(crate) enum Value<'a> {
     Octets(&'a [u8]),
 }
 impl Value<'_> {
-    /// Conservative ownership reservation before any variable output allocation.
-    pub fn maximum_output_bytes(&self, meta: &PointMeta) -> usize {
-        std::mem::size_of::<ng_gateway_sdk::sample::PointSample>()
-            + meta.key.len()
-            + meta.device_name.len()
-            + match self {
-                Self::Octets(bytes) => bytes.len(),
-                _ => 64,
-            }
+    /// Variable value backing; scalar and container layouts are charged by their owners.
+    pub fn maximum_heap_bytes(&self) -> usize {
+        match self {
+            // Reserve both reference-count headers as the projection may share the backing.
+            Self::Octets(bytes) => bytes.len().saturating_add(4 * std::mem::size_of::<usize>()),
+            _ => 0,
+        }
     }
     /// Keep native information intact, then apply the canonical exact cast and uplink contract.
     pub fn project(&self, meta: &PointMeta) -> DriverResult<NGValue> {
@@ -45,7 +42,7 @@ impl Value<'_> {
             }
             Self::Octets(bytes) => match meta.wire_data_type() {
                 ng_gateway_sdk::southward::types::DataType::Binary => {
-                    NGValue::Binary(Bytes::copy_from_slice(bytes))
+                    NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(*bytes))
                 }
                 ng_gateway_sdk::southward::types::DataType::String => {
                     NGValue::String(Arc::from(std::str::from_utf8(bytes).map_err(|_| {

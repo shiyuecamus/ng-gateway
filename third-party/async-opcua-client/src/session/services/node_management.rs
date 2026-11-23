@@ -1,3 +1,6 @@
+use opcua_types::admission::Decoded;
+use opcua_types::session::SessionAuthenticationToken;
+use opcua_types::Error;
 use std::time::Duration;
 
 use crate::{
@@ -13,7 +16,7 @@ use opcua_types::{
     AddNodesItem, AddNodesRequest, AddNodesResponse, AddNodesResult, AddReferencesItem,
     AddReferencesRequest, AddReferencesResponse, DeleteNodesItem, DeleteNodesRequest,
     DeleteNodesResponse, DeleteReferencesItem, DeleteReferencesRequest, DeleteReferencesResponse,
-    IntegerId, NodeId, StatusCode,
+    IntegerId, StatusCode,
 };
 
 #[derive(Debug, Clone)]
@@ -41,7 +44,7 @@ impl AddNodes {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -66,27 +69,39 @@ impl AddNodes {
 impl UARequest for AddNodes {
     type Out = AddNodesResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.nodes_to_add.is_empty() {
-            builder_error!(self, "add_nodes, called with no nodes to add");
-            return Err(StatusCode::BadNothingToDo);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            if self.nodes_to_add.is_empty() {
+                builder_error!(self, "add_nodes, called with no nodes to add");
+                return Err(StatusCode::BadNothingToDo.into());
+            }
+            let request = AddNodesRequest {
+                request_header: self.header.header,
+                nodes_to_add: Some(self.nodes_to_add),
+            };
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::AddNodes(response) = response {
+                        builder_debug!(self, "add_nodes, success");
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "add_nodes failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        let request = AddNodesRequest {
-            request_header: self.header.header,
-            nodes_to_add: Some(self.nodes_to_add),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::AddNodes(response) = response {
-            builder_debug!(self, "add_nodes, success");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            builder_error!(self, "add_nodes failed");
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -115,7 +130,7 @@ impl AddReferences {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -140,27 +155,39 @@ impl AddReferences {
 impl UARequest for AddReferences {
     type Out = AddReferencesResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.references_to_add.is_empty() {
-            builder_error!(self, "add_references, called with no references to add");
-            return Err(StatusCode::BadNothingToDo);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            if self.references_to_add.is_empty() {
+                builder_error!(self, "add_references, called with no references to add");
+                return Err(StatusCode::BadNothingToDo.into());
+            }
+            let request = AddReferencesRequest {
+                request_header: self.header.header,
+                references_to_add: Some(self.references_to_add),
+            };
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::AddReferences(response) = response {
+                        builder_debug!(self, "add_references, success");
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "add_references failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        let request = AddReferencesRequest {
-            request_header: self.header.header,
-            references_to_add: Some(self.references_to_add),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::AddReferences(response) = response {
-            builder_debug!(self, "add_references, success");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            builder_error!(self, "add_references failed");
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -189,7 +216,7 @@ impl DeleteNodes {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -214,27 +241,39 @@ impl DeleteNodes {
 impl UARequest for DeleteNodes {
     type Out = DeleteNodesResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.nodes_to_delete.is_empty() {
-            builder_error!(self, "delete_nodes, called with no nodes to delete");
-            return Err(StatusCode::BadNothingToDo);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            if self.nodes_to_delete.is_empty() {
+                builder_error!(self, "delete_nodes, called with no nodes to delete");
+                return Err(StatusCode::BadNothingToDo.into());
+            }
+            let request = DeleteNodesRequest {
+                request_header: self.header.header,
+                nodes_to_delete: Some(self.nodes_to_delete),
+            };
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::DeleteNodes(response) = response {
+                        builder_debug!(self, "delete_nodes, success");
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "delete_nodes failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        let request = DeleteNodesRequest {
-            request_header: self.header.header,
-            nodes_to_delete: Some(self.nodes_to_delete),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::DeleteNodes(response) = response {
-            builder_debug!(self, "delete_nodes, success");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            builder_error!(self, "delete_nodes failed");
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -263,7 +302,7 @@ impl DeleteReferences {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -288,30 +327,42 @@ impl DeleteReferences {
 impl UARequest for DeleteReferences {
     type Out = DeleteReferencesResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.references_to_delete.is_empty() {
-            builder_error!(
-                self,
-                "delete_references, called with no references to delete"
-            );
-            return Err(StatusCode::BadNothingToDo);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            if self.references_to_delete.is_empty() {
+                builder_error!(
+                    self,
+                    "delete_references, called with no references to delete"
+                );
+                return Err(StatusCode::BadNothingToDo.into());
+            }
+            let request = DeleteReferencesRequest {
+                request_header: self.header.header,
+                references_to_delete: Some(self.references_to_delete),
+            };
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::DeleteReferences(response) = response {
+                        builder_debug!(self, "delete_references, success");
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "delete_references failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        let request = DeleteReferencesRequest {
-            request_header: self.header.header,
-            references_to_delete: Some(self.references_to_delete),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::DeleteReferences(response) = response {
-            builder_debug!(self, "delete_references, success");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            builder_error!(self, "delete_references failed");
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -327,18 +378,17 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<AddNodesResult>)` - A list of [`AddNodesResult`] corresponding to each add node operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn add_nodes(
         &self,
         nodes_to_add: &[AddNodesItem],
-    ) -> Result<Vec<AddNodesResult>, StatusCode> {
+    ) -> Result<Decoded<Vec<AddNodesResult>>, Error> {
         Ok(AddNodes::new(self)
             .nodes_to_add(nodes_to_add.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 
     /// Add references by sending a [`AddReferencesRequest`] to the server.
@@ -352,18 +402,17 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<StatusCode>)` - A list of `StatusCode` corresponding to each add reference operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn add_references(
         &self,
         references_to_add: &[AddReferencesItem],
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
         Ok(AddReferences::new(self)
             .references_to_add(references_to_add.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 
     /// Delete nodes by sending a [`DeleteNodesRequest`] to the server.
@@ -377,18 +426,17 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<StatusCode>)` - A list of `StatusCode` corresponding to each delete node operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn delete_nodes(
         &self,
         nodes_to_delete: &[DeleteNodesItem],
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
         Ok(DeleteNodes::new(self)
             .nodes_to_delete(nodes_to_delete.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 
     /// Delete references by sending a [`DeleteReferencesRequest`] to the server.
@@ -402,17 +450,16 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<StatusCode>)` - A list of `StatusCode` corresponding to each delete node operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn delete_references(
         &self,
         references_to_delete: &[DeleteReferencesItem],
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
         Ok(DeleteReferences::new(self)
             .references_to_delete(references_to_delete.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 }

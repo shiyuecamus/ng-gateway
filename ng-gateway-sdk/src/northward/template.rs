@@ -1,15 +1,8 @@
-use dashmap::DashMap;
-use handlebars::{
-    Context as HbContext, Handlebars, Helper, HelperDef, Output, RenderContext, RenderError,
-    RenderErrorReason,
-};
-use once_cell::sync::Lazy;
-use serde::Serialize;
-use serde_json::Value;
-use std::{
-    hash::{DefaultHasher, Hasher as _},
-    sync::RwLock,
-};
+//! Bounded rendering of the existing stable stream-routing grammar.
+use super::payload::RenderContext;
+use crate::error::NorthwardError;
+use std::fmt::{self, Write};
+use thiserror::Error;
 
 /// Stream routing accepts literals and stable identity substitutions only.
 /// Time-dependent helpers/fields would move successive states to different logs.
@@ -49,157 +42,132 @@ pub fn validate_stream_routing_template(template: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Render a topic/key template using **Handlebars** syntax.
-///
-/// Implementation notes:
-/// - We cache compiled templates by their original string to avoid recompilation on hot paths.
-/// - We keep handlebars **non-strict** to match prior behavior (missing keys -> empty string).
-pub fn render_template(template: &str, data: &Value) -> String {
-    static HB: Lazy<RwLock<Handlebars<'static>>> = Lazy::new(|| {
-        let mut hb = Handlebars::new();
-        // Keep missing keys as empty string, consistent with previous behavior.
-        hb.set_strict_mode(false);
-        // Avoid HTML escaping (topics/keys are plain text)
-        hb.register_escape_fn(handlebars::no_escape);
-        hb.register_helper("default", Box::new(DefaultHelper));
-        RwLock::new(hb)
-    });
-    static REG: Lazy<DashMap<String, String>> = Lazy::new(DashMap::new); // template -> name
+/// Failure before or during exact bounded routing output allocation.
+#[derive(Debug, Error)]
+pub enum RoutingError {
+    /// Configuration does not use the stable identity-only grammar.
+    #[error("{0}")]
+    InvalidTemplate(String),
+    /// UTF-8 output exceeds the caller's message or protocol ceiling.
+    #[error("rendered stream route exceeds {limit} bytes")]
+    Limit { limit: usize },
+    /// The controlled String backing could not be allocated.
+    #[error("stream routing allocation failed")]
+    Allocation,
+}
 
-    let name = if let Some(v) = REG.get(template) {
-        v.clone()
-    } else {
-        let processed = template.to_string();
-        let key = format!("t_{:x}", hash64(template.as_bytes()));
-
-        // Register only once (best-effort). Never panic on a poisoned lock.
-        if let Ok(mut hb) = HB.write() {
-            if hb.get_template(&key).is_none() {
-                // Best-effort: if registration fails, we fall back to direct render_template below.
-                let _ = hb.register_template_string(&key, processed);
-            }
+impl From<RoutingError> for NorthwardError {
+    /// Preserve configuration, hard-bound and allocation-refusal classifications.
+    fn from(error: RoutingError) -> Self {
+        match error {
+            RoutingError::InvalidTemplate(message) => Self::ConfigurationError { message },
+            RoutingError::Allocation => Self::MemoryAdmission {
+                kind: std::io::ErrorKind::OutOfMemory,
+            },
+            error => Self::SerializationError {
+                reason: error.to_string(),
+            },
         }
-
-        REG.insert(template.to_string(), key.clone());
-        key
-    };
-
-    // Render with cached template when possible. Never panic on a poisoned lock.
-    if let Ok(hb) = HB.read() {
-        return hb
-            .render(&name, data)
-            .or(hb.render_template(template, data))
-            .unwrap_or_default();
     }
-
-    // Lock poisoned: degrade gracefully by building a local renderer (no cache).
-    let mut hb = Handlebars::new();
-    hb.set_strict_mode(false);
-    hb.register_escape_fn(handlebars::no_escape);
-    hb.register_helper("default", Box::new(DefaultHelper));
-    hb.render_template(template, data).unwrap_or_default()
 }
 
-/// Render a topic/key template using **Handlebars** syntax from any serde-serializable context.
-///
-/// # Notes
-/// - This avoids forcing callers to allocate a `serde_json::Value` first.
-/// - Internally, Handlebars will still build its JSON context, but callers can pass borrowed
-///   views to avoid intermediate owned structures.
-pub fn render_template_serde<T: Serialize>(template: &str, data: &T) -> String {
-    static HB: Lazy<RwLock<Handlebars<'static>>> = Lazy::new(|| {
-        let mut hb = Handlebars::new();
-        hb.set_strict_mode(false);
-        hb.register_escape_fn(handlebars::no_escape);
-        hb.register_helper("default", Box::new(DefaultHelper));
-        RwLock::new(hb)
-    });
-    static REG: Lazy<DashMap<String, String>> = Lazy::new(DashMap::new); // template -> name
+/// Borrowed immutable formatter; rendering never creates a JSON context or cache entry.
+struct StreamRouting<'a, 'data> {
+    /// Already validated literal and identity substitutions.
+    template: &'a str,
+    /// Original context views; no sample data is cloned into a template engine.
+    context: &'a RenderContext<'data>,
+}
 
-    let name = if let Some(v) = REG.get(template) {
-        v.clone()
-    } else {
-        let processed = template.to_string();
-        let key = format!("t_{:x}", hash64(template.as_bytes()));
-        if let Ok(mut hb) = HB.write() {
-            if hb.get_template(&key).is_none() {
-                let _ = hb.register_template_string(&key, processed);
+impl fmt::Display for StreamRouting<'_, '_> {
+    /// Render the exact non-escaping, non-strict identity substitution contract.
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut remaining = self.template;
+        while let Some((literal, rest)) = remaining.split_once("{{") {
+            out.write_str(literal)?;
+            let (field, tail) = rest.split_once("}}").ok_or(fmt::Error)?;
+            match field.trim() {
+                "app_id" => write!(out, "{}", self.context.app_id)?,
+                "device_id" => write!(out, "{}", self.context.device_id)?,
+                "app_name" => out.write_str(&self.context.app_name)?,
+                "plugin_type" => out.write_str(&self.context.plugin_type)?,
+                "event_kind" => out.write_str(self.context.event_kind.as_str())?,
+                "device_name" => out.write_str(self.context.device_name)?,
+                "device_type" => out.write_str(self.context.device_type.unwrap_or_default())?,
+                "channel_name" => {
+                    out.write_str(self.context.channel_name.as_deref().unwrap_or_default())?
+                }
+                _ => return Err(fmt::Error),
             }
+            remaining = tail;
         }
-        REG.insert(template.to_string(), key.clone());
-        key
-    };
-
-    if let Ok(hb) = HB.read() {
-        return hb
-            .render(&name, data)
-            .or(hb.render_template(template, data))
-            .unwrap_or_default();
+        out.write_str(remaining)
     }
-
-    // Lock poisoned: degrade gracefully by building a local renderer (no cache).
-    let mut hb = Handlebars::new();
-    hb.set_strict_mode(false);
-    hb.register_escape_fn(handlebars::no_escape);
-    hb.register_helper("default", Box::new(DefaultHelper));
-    hb.render_template(template, data).unwrap_or_default()
 }
 
-/// Stable, non-cryptographic hash for cache keys.
-fn hash64(bytes: &[u8]) -> u64 {
-    let mut h = DefaultHasher::new();
-    h.write(bytes);
-    h.finish()
+/// Count bytes before allocation; UTF-8 characters are not mistaken for wire bytes.
+struct Length {
+    used: usize,
+    limit: usize,
+}
+impl fmt::Write for Length {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        self.used = self
+            .used
+            .checked_add(value.len())
+            .filter(|size| *size <= self.limit)
+            .ok_or(fmt::Error)?;
+        Ok(())
+    }
 }
 
-/// `{{default value "fallback"}}` helper.
-#[derive(Clone, Copy)]
-struct DefaultHelper;
+/// A second pass cannot grow the exact backing admitted by the first pass.
+struct ExactText {
+    value: String,
+    limit: usize,
+}
+impl fmt::Write for ExactText {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        if self
+            .value
+            .len()
+            .checked_add(value.len())
+            .is_none_or(|length| length > self.limit)
+        {
+            return Err(fmt::Error);
+        }
+        self.value.push_str(value);
+        Ok(())
+    }
+}
 
-impl HelperDef for DefaultHelper {
-    fn call<'reg: 'rc, 'rc>(
+impl RenderContext<'_> {
+    /// Measure stable routing before fallible allocation, then write without growing it.
+    /// Original-domain native lifetime admission is independent from this hard byte ceiling.
+    pub fn render_stream_routing(
         &self,
-        h: &Helper<'rc>,
-        _r: &'reg Handlebars<'reg>,
-        _ctx: &'rc HbContext,
-        _rc: &mut RenderContext<'reg, 'rc>,
-        out: &mut dyn Output,
-    ) -> Result<(), RenderError> {
-        let v0 = h.param(0).map(|p| p.value());
-        let v1 = h.param(1).map(|p| p.value());
-
-        let selected = match v0 {
-            None | Some(Value::Null) => v1,
-            Some(Value::String(s)) if s.is_empty() => v1,
-            _ => v0,
+        template: &str,
+        limit: usize,
+    ) -> Result<String, RoutingError> {
+        validate_stream_routing_template(template).map_err(RoutingError::InvalidTemplate)?;
+        let route = StreamRouting {
+            template,
+            context: self,
         };
-
-        match selected {
-            Some(v) => {
-                write!(out, "{}", handlebars::JsonRender::render(v)).map_err(RenderError::from)
-            }
-            None => Err(RenderErrorReason::Other("default helper requires 2 params".into()).into()),
-        }
+        let mut length = Length { used: 0, limit };
+        write!(length, "{route}").map_err(|_| RoutingError::Limit { limit })?;
+        let mut value = String::new();
+        value
+            .try_reserve_exact(length.used)
+            .map_err(|_| RoutingError::Allocation)?;
+        let mut text = ExactText {
+            value,
+            limit: length.used,
+        };
+        write!(text, "{route}").map_err(|_| RoutingError::Limit { limit })?;
+        Ok(text.value)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn render_basic() {
-        let data = json!({"a": "1"});
-        assert_eq!(render_template("x.{{a}}.y", &data), "x.1.y");
-    }
-
-    #[test]
-    fn render_default() {
-        let data = json!({});
-        assert_eq!(
-            render_template("x.{{default missing \"d\"}}.y", &data),
-            "x.d.y"
-        );
-    }
-}
+mod tests;

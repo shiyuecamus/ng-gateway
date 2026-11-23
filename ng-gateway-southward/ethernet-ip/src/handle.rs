@@ -27,7 +27,7 @@ use std::{sync::Arc, time::Duration as StdDuration};
 /// Ethernet/IP data-plane handle.
 pub struct EthernetIpHandle {
     pub(crate) inner: Arc<EthernetIpChannel>,
-    pub(crate) staging: Arc<ng_gateway_sdk::ingress::PendingIngressBudget>,
+    pub(crate) staging: ng_gateway_runtime::admission::ByteBudget,
     /// Published snapshot of the pool owned by the current supervised attempt.
     pool: ArcSwapOption<EipSessionPool>,
 }
@@ -38,7 +38,7 @@ impl EthernetIpHandle {
 
     pub(crate) fn new(
         inner: Arc<EthernetIpChannel>,
-        staging: Arc<ng_gateway_sdk::ingress::PendingIngressBudget>,
+        staging: ng_gateway_runtime::admission::ByteBudget,
     ) -> Self {
         Self {
             inner,
@@ -82,7 +82,6 @@ impl EthernetIpHandle {
         context
             .validate_completion_evidence(crate::control::completion_envelope_bound())
             .await?;
-        let profile = self.inner.config.scalar_profile()?;
         let pool = self.load_pool()?;
         let slot = pool.pick()?;
         let mut lease = tokio::select! {
@@ -102,15 +101,15 @@ impl EthernetIpHandle {
         let total = writes.len();
         let mut granted = false;
         for write in writes {
-            let options = match rust_ethernet_ip::request::RequestOptions::new(
-                context.deadline(),
-                context.cancellation().clone(),
-                pool.cancellation.clone(),
-                self.inner.config.message_mode.into(),
-                self.inner.config.max_response_bytes,
-                profile,
-                (&self.inner.config).into(),
-            ) {
+            let options: Result<rust_ethernet_ip::client::operation::Operation, DriverError> =
+                crate::operation::Input {
+                    deadline: context.deadline(),
+                    response_bytes: self.inner.config.max_response_bytes,
+                    request: context.cancellation().clone().into(),
+                    session: pool.cancellation.clone(),
+                }
+                .try_into();
+            let options = match options {
                 Ok(options) => options,
                 Err(error) => {
                     if pool.check().is_ok() {
@@ -128,11 +127,15 @@ impl EthernetIpHandle {
                     .try_into();
                 }
             };
-            let result = match rust_ethernet_ip::control::PreparedWrite::new(
+            let result = match rust_ethernet_ip::client::write::WritePlan::prepare(
                 current,
                 &write.address,
                 write.value,
                 options,
+                rust_ethernet_ip::client::write::WriteLimits {
+                    value_bytes: self.inner.config.max_variable_bytes,
+                    working_bytes: self.inner.config.max_pending_bytes,
+                },
             )
             .await
             {
@@ -148,8 +151,11 @@ impl EthernetIpHandle {
                         }
                     };
                     if let Err(error) = permission {
-                        let client = rust_ethernet_ip::EipClient::from(prepared);
+                        let mut client = prepared.into_client();
                         if pool.check().is_ok() {
+                            client
+                                .finish_operation()
+                                .map_err(|error| DriverError::SessionError(error.to_string()))?;
                             *lease = Some(client);
                             drop(retirement.disarm());
                         }
@@ -164,30 +170,19 @@ impl EthernetIpHandle {
                         .try_into();
                     }
                     granted = true;
-                    prepared.send().await
+                    prepared.dispatch().await
                 }
                 Err(failure) => Err(failure),
             };
             let completion = match result {
                 Ok(completion) => completion,
                 Err(failure) => {
-                    let started =
-                        failure.stage == rust_ethernet_ip::control::FailureStage::WriterEntered;
-                    let diagnostic = ControlDiagnostic::from(format_args!("{}", failure.error));
-                    let native_status = match failure.error {
-                        rust_ethernet_ip::error::EtherNetIpError::ServiceRejected {
-                            service,
-                            general_status,
-                            additional_status,
-                        } => Some(rust_ethernet_ip::request::ServiceStatus {
-                            service,
-                            general_status,
-                            additional_status,
-                        }),
-                        _ => None,
-                    };
-                    if let Some(client) = failure.client {
+                    let mut failure = *failure;
+                    if let Some(mut client) = failure.client.take() {
                         if pool.check().is_ok() {
+                            client
+                                .finish_operation()
+                                .map_err(|error| DriverError::SessionError(error.to_string()))?;
                             *lease = Some(client);
                             drop(retirement.disarm());
                         }
@@ -195,25 +190,17 @@ impl EthernetIpHandle {
                     return FailedBatch {
                         accepted,
                         total,
-                        failure: if started {
-                            WriteFailure::Indeterminate {
-                                diagnostic,
-                                native_status,
-                                observed_write_reply: failure.observed_write_reply,
-                            }
-                        } else {
-                            WriteFailure::NotSent {
-                                diagnostic,
-                                preparation_status: native_status,
-                            }
-                        },
+                        failure: failure.into(),
                     }
                     .try_into();
                 }
             };
             current = completion.client;
-            if completion.status.general_status != 0 {
+            if completion.status.status != 0 {
                 if pool.check().is_ok() {
+                    current
+                        .finish_operation()
+                        .map_err(|error| DriverError::SessionError(error.to_string()))?;
                     *lease = Some(current);
                     drop(retirement.disarm());
                 }
@@ -227,6 +214,9 @@ impl EthernetIpHandle {
             accepted += 1;
         }
         if pool.check().is_ok() {
+            current
+                .finish_operation()
+                .map_err(|error| DriverError::SessionError(error.to_string()))?;
             *lease = Some(current);
             drop(retirement.disarm());
         }
@@ -253,9 +243,22 @@ impl SouthwardHandle for EthernetIpHandle {
                 "EtherNet/IP device does not belong to this channel".into(),
             ));
         }
+        let bytes = crate::control::working_bytes(
+            &request,
+            self.inner.config.value_codec()?,
+            self.inner.config.max_variable_bytes,
+            self.inner.config.max_response_bytes,
+            self.inner.config.max_points,
+        )?;
+        let _working =
+            self.staging
+                .reserve(bytes)
+                .ok_or_else(|| DriverError::ResourceExhausted {
+                    resource: "CIP control preparation".into(),
+                })?;
         Ok(crate::control::binding(
             authority_id,
-            &crate::control::prepare(request, self.inner.config.scalar_profile()?)?,
+            &crate::control::prepare(request, self.inner.config.value_codec()?)?,
         ))
     }
 
@@ -292,14 +295,30 @@ impl SouthwardHandle for EthernetIpHandle {
                 "control route does not match this EtherNet/IP device/channel".into(),
             ));
         }
-        let writes = crate::control::prepare(
-            ControlBindingRequest::Action {
-                device: device.as_ref(),
-                action: action.as_ref(),
-                parameters: &parameters,
-            },
-            self.inner.config.scalar_profile()?,
+        let request = ControlBindingRequest::Action {
+            device: device.as_ref(),
+            action: action.as_ref(),
+            parameters: &parameters,
+        };
+        let bytes = crate::control::working_bytes(
+            &request,
+            self.inner.config.value_codec()?,
+            self.inner.config.max_variable_bytes,
+            self.inner.config.max_response_bytes,
+            self.inner.config.max_points,
         )?;
+        if bytes > self.inner.config.max_pending_bytes {
+            return Err(DriverError::ResourceExhausted {
+                resource: "CIP control working capacity".into(),
+            });
+        }
+        let _working =
+            self.staging
+                .reserve(bytes)
+                .ok_or_else(|| DriverError::ResourceExhausted {
+                    resource: "shared CIP control working bytes".into(),
+                })?;
+        let writes = crate::control::prepare(request, self.inner.config.value_codec()?)?;
         self.dispatch_writes(writes, context, ControlSendPhase::Action)
             .await
     }
@@ -319,14 +338,30 @@ impl SouthwardHandle for EthernetIpHandle {
                 "control route does not match this EtherNet/IP device/channel".into(),
             ));
         }
-        let writes = crate::control::prepare(
-            ControlBindingRequest::Point {
-                device: device.as_ref(),
-                point: point.as_ref(),
-                value,
-            },
-            self.inner.config.scalar_profile()?,
+        let request = ControlBindingRequest::Point {
+            device: device.as_ref(),
+            point: point.as_ref(),
+            value,
+        };
+        let bytes = crate::control::working_bytes(
+            &request,
+            self.inner.config.value_codec()?,
+            self.inner.config.max_variable_bytes,
+            self.inner.config.max_response_bytes,
+            self.inner.config.max_points,
         )?;
+        if bytes > self.inner.config.max_pending_bytes {
+            return Err(DriverError::ResourceExhausted {
+                resource: "CIP control working capacity".into(),
+            });
+        }
+        let _working =
+            self.staging
+                .reserve(bytes)
+                .ok_or_else(|| DriverError::ResourceExhausted {
+                    resource: "shared CIP control working bytes".into(),
+                })?;
+        let writes = crate::control::prepare(request, self.inner.config.value_codec()?)?;
         self.dispatch_writes(writes, context, ControlSendPhase::ParameterWrite)
             .await
     }

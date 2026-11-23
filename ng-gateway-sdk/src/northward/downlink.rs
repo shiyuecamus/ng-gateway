@@ -1,17 +1,19 @@
+use crate::error::{NorthwardError, NorthwardResult};
 use crate::northward::{
     codec::{decode_downlink_envelope, DecodeError},
     envelope::wire::EnvelopeKind,
-    mapping::{CompiledMappedJson, MappedJsonSpec, MappedRule},
+    mapping::{control::MappingControl, CompiledMappedJson, MappingError, MappingLimits},
     model::{ServerRpcResponse, WritePoint},
     payload::MappedJsonConfig,
     NorthwardEvent,
 };
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{io, sync::Arc};
 
 /// Downlink event kind used for mapping into `NorthwardEvent`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownlinkKind {
     WritePoint,
     CommandReceived,
@@ -133,6 +135,8 @@ pub enum DownlinkPayloadConfig {
     MappedJson {
         config: MappedJsonConfig,
         #[serde(default)]
+        limits: MappingLimits,
+        #[serde(default)]
         filter: MappedDownlinkFilterConfig,
     },
 }
@@ -193,218 +197,446 @@ pub enum FailurePolicy {
     Error,
 }
 
-/// One downlink route (event slot) built from `EventDownlink` config.
-///
-/// Notes:
-/// - Topic matching is NOT handled here. Downlink only supports exact topics.
-/// - Multiple routes can share the same topic.
-#[derive(Debug, Clone)]
-pub struct DownlinkRoute {
-    pub kind: DownlinkKind,
-    pub mapping: EventDownlink,
+/// One configured event route, compiled for the lifetime of its plugin configuration.
+#[derive(Debug)]
+struct Route {
+    kind: DownlinkKind,
+    payload: PreparedPayload,
 }
 
-/// Route table compiled from enabled downlink routes.
-///
-/// Design goals:
-/// - Exact topic subscription only.
-/// - Allow multiple routes on one topic (mixed event types).
-/// - Pre-group routes by topic for fast lookup in the consumer loop.
+/// Only executable mappings and their immutable limits enter message processing.
+#[derive(Debug)]
+enum PreparedPayload {
+    Envelope,
+    Mapped {
+        filter: MappedDownlinkFilterConfig,
+        limits: MappingLimits,
+        compiled: CompiledMappedJson,
+    },
+}
+
+impl PreparedPayload {
+    /// Prefer header/key routes, then pointer filters, typed envelopes, and unfiltered mappings.
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Envelope => 2,
+            Self::Mapped { filter, .. } => match filter {
+                MappedDownlinkFilterConfig::Property { .. }
+                | MappedDownlinkFilterConfig::Key { .. } => 0,
+                MappedDownlinkFilterConfig::JsonPointer { .. } => 1,
+                MappedDownlinkFilterConfig::None => 3,
+            },
+        }
+    }
+}
+
+/// Prepared logic and one acknowledgement policy for an exact subscribed topic.
+#[derive(Debug)]
+pub struct DownlinkTopic {
+    /// Native acknowledgement policy shared by all routes on this topic.
+    pub ack_policy: AckPolicy,
+    /// Error handling policy shared by all routes on this topic.
+    pub failure_policy: FailurePolicy,
+    routes: Vec<Route>,
+}
+
+/// Configuration-scoped exact topics and their charged executable mappings.
 #[derive(Debug)]
 pub struct DownlinkRouteTable {
-    pub topics: Arc<[String]>,
-    pub by_topic: HashMap<String, Arc<[DownlinkRoute]>>,
+    topics: Vec<String>,
+    bindings: Vec<DownlinkTopic>,
+    _storage: ByteLease,
 }
 
-/// Generic key-value pair for message properties/headers
-#[derive(Debug, Clone, Copy)]
-pub struct KeyValue<'a> {
-    pub key: &'a str,
-    pub value: &'a str,
+impl DownlinkRouteTable {
+    /// Compile all enabled routes before opening a native consumer.
+    pub fn compile(
+        enabled: bool,
+        configured: &[(DownlinkKind, &EventDownlink)],
+        original: &ByteBudget,
+    ) -> NorthwardResult<Option<Arc<Self>>> {
+        if !enabled {
+            return Ok(None);
+        }
+        if configured.len() > 3 {
+            return Err(configuration("at most one downlink route per event kind"));
+        }
+        let mut selected = Vec::with_capacity(configured.len());
+        let mut bytes = 0usize;
+        for &(kind, route) in configured {
+            if !route.enabled {
+                continue;
+            }
+            if selected.iter().any(|(_, other, _)| *other == kind) {
+                return Err(configuration("duplicate downlink event kind"));
+            }
+            let topic = exact_topic(&route.topic)?;
+            let mut retained = topic
+                .len()
+                .checked_add(size_of::<String>() + size_of::<DownlinkTopic>() + size_of::<Route>())
+                .ok_or_else(memory)?;
+            if let DownlinkPayloadConfig::MappedJson {
+                config,
+                limits,
+                filter,
+            } = &route.payload
+            {
+                limits
+                    .validate_config(config)
+                    .map_err(|error| configuration(error.to_string()))?;
+                retained = retained
+                    .checked_add(
+                        CompiledMappedJson::configuration_bytes(config).ok_or_else(memory)?,
+                    )
+                    .and_then(|total| total.checked_add(filter.bytes()?))
+                    .ok_or_else(memory)?;
+            }
+            bytes = bytes.checked_add(retained).ok_or_else(memory)?;
+            selected.push((topic, kind, route));
+        }
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        // Sort borrowed configuration. The same topic can have only one transport policy.
+        selected.sort_by_key(|(topic, _, _)| *topic);
+        for pair in selected.windows(2) {
+            if pair[0].0 == pair[1].0
+                && (pair[0].2.ack_policy != pair[1].2.ack_policy
+                    || pair[0].2.failure_policy != pair[1].2.failure_policy)
+            {
+                return Err(configuration(format!(
+                    "conflicting downlink policies for {}",
+                    pair[0].0
+                )));
+            }
+        }
+        let storage = original.reserve(bytes).ok_or_else(memory)?;
+        let control = MappingControl::default();
+        let mut topics = Vec::with_capacity(selected.len());
+        let mut bindings = Vec::<DownlinkTopic>::with_capacity(selected.len());
+        for group in selected.chunk_by(|a, b| a.0 == b.0) {
+            let (topic, _, first) = group[0];
+            let mut routes = Vec::with_capacity(group.len());
+            for &(_, kind, route) in group {
+                let payload = match &route.payload {
+                    DownlinkPayloadConfig::EnvelopeJson => PreparedPayload::Envelope,
+                    DownlinkPayloadConfig::MappedJson {
+                        config,
+                        limits,
+                        filter,
+                    } => PreparedPayload::Mapped {
+                        compiled: CompiledMappedJson::compile_config(config, limits, &control)
+                            .map_err(|error| match error {
+                                MappingError::Allocation => memory(),
+                                other => configuration(other.to_string()),
+                            })?,
+                        filter: filter.clone(),
+                        limits: limits.clone(),
+                    },
+                };
+                routes.push(Route { kind, payload });
+            }
+            routes.sort_by_key(|route| route.payload.priority());
+            topics.push(topic.to_owned());
+            bindings.push(DownlinkTopic {
+                ack_policy: first.ack_policy,
+                failure_policy: first.failure_policy,
+                routes,
+            });
+        }
+        Ok(Some(Arc::new(Self {
+            topics,
+            bindings,
+            _storage: storage,
+        })))
+    }
+
+    /// Return the stable, sorted list required by native subscriptions.
+    pub fn topics(&self) -> &[String] {
+        &self.topics
+    }
+
+    /// Resolve the exact logical topic without cloning its routes or policies.
+    pub fn topic(&self, name: &str) -> Option<&DownlinkTopic> {
+        let index = self
+            .topics
+            .binary_search_by(|topic| topic.as_str().cmp(name))
+            .ok()?;
+        self.bindings.get(index)
+    }
 }
 
-/// Downlink message metadata passed to filters.
-#[derive(Debug, Clone, Copy)]
-pub struct DownlinkMessageMeta<'a> {
-    /// Message key (partition_key), if available.
+/// Native metadata borrowed for one message. The property predicate avoids a copied header list.
+pub struct DownlinkMessageMeta<'a, F> {
+    /// Native message or partition key when present and representable.
     pub key: Option<&'a str>,
-    /// Message properties, if available.
-    pub properties: Option<&'a [KeyValue<'a>]>,
+    /// Match a key and value against the original native properties.
+    pub has_property: F,
 }
 
-/// Validate and normalize an exact Pulsar/Kafka topic string.
-///
-/// We intentionally reject templates/wildcards/regex-like prefixes to keep operational
-/// behavior predictable.
-pub fn validate_exact_topic(topic: &str) -> Result<String, String> {
-    let t = topic.trim();
-    if t.is_empty() {
-        return Err("downlink topic is empty".to_string());
+impl DownlinkTopic {
+    /// Try prepared routes in specificity order, preserving the first error if none match.
+    pub fn decode(
+        &self,
+        meta: &DownlinkMessageMeta<'_, impl Fn(&str, &str) -> bool>,
+        bytes: &[u8],
+        control: &MappingControl,
+    ) -> Result<Option<NorthwardEvent>, DecodeError> {
+        let mut first_error = None;
+        let mut input: Option<(&MappingLimits, Option<Value>)> = None;
+        let mut envelope_tried = false;
+        for route in &self.routes {
+            control.check().map_err(DecodeError::Mapping)?;
+            let result = match &route.payload {
+                PreparedPayload::Envelope => {
+                    if envelope_tried {
+                        continue;
+                    }
+                    envelope_tried = true;
+                    decode_downlink_envelope(bytes, |kind| {
+                        self.routes.iter().any(|route| {
+                            matches!(route.payload, PreparedPayload::Envelope)
+                                && EnvelopeKind::from(route.kind) == kind
+                        })
+                    })
+                }
+                PreparedPayload::Mapped {
+                    filter,
+                    limits,
+                    compiled,
+                } => {
+                    if input
+                        .as_ref()
+                        .is_none_or(|(previous, _)| !limits.same_input_limits(previous))
+                    {
+                        // Release the previous tree before admitting one under a different contract.
+                        drop(input.take());
+                        let parsed = match super::mapping::decode_input(bytes, limits, control) {
+                            Ok(value) => Some(value),
+                            Err(error) => {
+                                first_error.get_or_insert(match error {
+                                    MappingError::InputJson(error) => DecodeError::Json(error),
+                                    other => DecodeError::Mapping(other),
+                                });
+                                None
+                            }
+                        };
+                        input = Some((limits, parsed));
+                    }
+                    let Some((_, Some(value))) = &input else {
+                        continue;
+                    };
+                    if !filter.matches(meta, value) {
+                        continue;
+                    }
+                    compiled
+                        .apply(value, control)
+                        .map_err(DecodeError::Mapping)
+                        .and_then(|value| mapped_event(route.kind, value))
+                }
+            };
+            match result {
+                Ok(Some(event)) => {
+                    control.check().map_err(DecodeError::Mapping)?;
+                    return Ok(Some(event));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        control.check().map_err(DecodeError::Mapping)?;
+        first_error.map_or(Ok(None), Err)
     }
-    if t.contains("{{") || t.contains("}}") {
-        return Err("downlink topic must be exact (templates are not supported)".to_string());
-    }
-    if t.contains('*') {
-        return Err("downlink topic must be exact (wildcards are not supported)".to_string());
-    }
-    if t.starts_with("re:") || t.starts_with("regex:") {
-        return Err("downlink topic must be exact (regex is not supported)".to_string());
-    }
-    Ok(t.to_string())
 }
 
-/// Build a route table from enabled routes.
-pub fn build_route_table(routes: Vec<DownlinkRoute>) -> Result<DownlinkRouteTable, String> {
-    let mut by_topic: HashMap<String, Vec<DownlinkRoute>> = HashMap::new();
-
-    for mut r in routes {
-        let normalized = validate_exact_topic(&r.mapping.topic)?;
-        // Normalize to trimmed topic to keep grouping stable.
-        r.mapping.topic = normalized.clone();
-        by_topic.entry(normalized).or_default().push(r);
-    }
-
-    // Validate per-topic policies to avoid ambiguous ack/nack behavior.
-    //
-    // When multiple routes share one topic, they must agree on ack/failure policy.
-    for (topic, rs) in by_topic.iter() {
-        let Some(first) = rs.first() else {
-            continue;
-        };
-        for r in rs.iter().skip(1) {
-            if r.mapping.ack_policy != first.mapping.ack_policy {
-                return Err(format!(
-                    "downlink routes on the same topic must share the same ack_policy (topic={topic})"
-                ));
-            }
-            if r.mapping.failure_policy != first.mapping.failure_policy {
-                return Err(format!(
-                    "downlink routes on the same topic must share the same failure_policy (topic={topic})"
-                ));
-            }
+impl MappedDownlinkFilterConfig {
+    /// Reserve only strings that are retained in the executable filter.
+    fn bytes(&self) -> Option<usize> {
+        match self {
+            Self::None => Some(0),
+            Self::JsonPointer { pointer, equals } => pointer.len().checked_add(equals.len()),
+            Self::Property { key, equals } => key.len().checked_add(equals.len()),
+            Self::Key { equals } => Some(equals.len()),
         }
     }
 
-    // Stable topic list (unique).
-    let mut topics: Vec<String> = by_topic.keys().cloned().collect();
-    topics.sort();
-
-    // Compile per-topic route arrays (sorted by specificity to reduce work/noise).
-    let mut compiled: HashMap<String, Arc<[DownlinkRoute]>> =
-        HashMap::with_capacity(by_topic.len());
-    for (topic, mut rs) in by_topic {
-        rs.sort_by_key(|r| -route_specificity(r));
-        compiled.insert(topic, Arc::from(rs.into_boxed_slice()));
-    }
-
-    Ok(DownlinkRouteTable {
-        topics: Arc::from(topics.into_boxed_slice()),
-        by_topic: compiled,
-    })
-}
-
-#[inline]
-fn route_specificity(r: &DownlinkRoute) -> i32 {
-    match &r.mapping.payload {
-        // EnvelopeJson can cheaply ignore mismatched event kinds by reading event.kind.
-        DownlinkPayloadConfig::EnvelopeJson => 50,
-        DownlinkPayloadConfig::MappedJson { filter, .. } => match filter {
-            MappedDownlinkFilterConfig::None => 0,
-            // Prefer metadata-based filters, then JSON-pointer filters.
-            MappedDownlinkFilterConfig::Property { .. }
-            | MappedDownlinkFilterConfig::Key { .. } => 100,
-            MappedDownlinkFilterConfig::JsonPointer { .. } => 80,
-        },
-    }
-}
-
-/// Evaluate whether the route filter matches the current message.
-fn mapped_filter_matches(
-    meta: &DownlinkMessageMeta<'_>,
-    input: &Value,
-    filter: &MappedDownlinkFilterConfig,
-) -> bool {
-    match filter {
-        MappedDownlinkFilterConfig::None => true,
-        MappedDownlinkFilterConfig::JsonPointer { pointer, equals } => {
-            let Some(x) = input.pointer(pointer.as_str()) else {
-                return false;
-            };
-            match x {
-                Value::String(s) => s == equals,
-                Value::Number(n) => n.to_string() == *equals,
-                Value::Bool(b) => b.to_string() == *equals,
+    /// Inspect a borrowed input without cloning any broker property.
+    fn matches(
+        &self,
+        meta: &DownlinkMessageMeta<'_, impl Fn(&str, &str) -> bool>,
+        input: &Value,
+    ) -> bool {
+        match self {
+            Self::None => true,
+            Self::JsonPointer { pointer, equals } => match input.pointer(pointer) {
+                Some(Value::String(value)) => value == equals,
+                Some(Value::Number(value)) => value.to_string() == *equals,
+                Some(Value::Bool(value)) => (if *value { "true" } else { "false" }) == equals,
                 _ => false,
-            }
-        }
-        MappedDownlinkFilterConfig::Property { key, equals } => {
-            let Some(props) = meta.properties else {
-                return false;
-            };
-            props.iter().any(|kv| kv.key == *key && kv.value == *equals)
-        }
-        MappedDownlinkFilterConfig::Key { equals } => meta.key.is_some_and(|k| k == equals),
-    }
-}
-
-/// Decode a downlink message into a northward event.
-pub fn decode_event(
-    route: &DownlinkRoute,
-    meta: &DownlinkMessageMeta<'_>,
-    bytes: &[u8],
-) -> Result<Option<NorthwardEvent>, DecodeError> {
-    match &route.mapping.payload {
-        DownlinkPayloadConfig::EnvelopeJson => {
-            decode_downlink_envelope(bytes, EnvelopeKind::from(route.kind))
-        }
-        DownlinkPayloadConfig::MappedJson { config, filter } => {
-            decode_mapped(route.kind, meta, bytes, config, filter)
+            },
+            Self::Property { key, equals } => (meta.has_property)(key, equals),
+            Self::Key { equals } => meta.key.is_some_and(|key| key == equals),
         }
     }
 }
 
-fn decode_mapped(
-    kind: DownlinkKind,
-    meta: &DownlinkMessageMeta<'_>,
-    bytes: &[u8],
-    cfg: &MappedJsonConfig,
-    filter: &MappedDownlinkFilterConfig,
-) -> Result<Option<NorthwardEvent>, DecodeError> {
-    let input: Value = serde_json::from_slice(bytes)?;
-
-    // IMPORTANT: `mapped_json` filter is part of decode.
-    // If not matched, return Ok(None) (ignored, not an error).
-    if !mapped_filter_matches(meta, &input, filter) {
-        return Ok(None);
+/// Normalize the original topic without allocating any message-path string.
+fn exact_topic(topic: &str) -> NorthwardResult<&str> {
+    let topic = topic.trim();
+    if topic.is_empty()
+        || topic.contains("{{")
+        || topic.contains("}}")
+        || topic.contains('*')
+        || topic.starts_with("re:")
+        || topic.starts_with("regex:")
+    {
+        return Err(configuration(
+            "downlink topic must be a nonempty exact topic",
+        ));
     }
+    Ok(topic)
+}
 
-    let rules: Vec<MappedRule> = cfg
-        .iter()
-        .map(|(out_path, expr)| MappedRule {
-            out_path: out_path.clone(),
-            expr: expr.clone(),
-        })
-        .collect();
-    let spec = MappedJsonSpec { rules };
-    let compiled = CompiledMappedJson::compile(&spec)?;
+fn configuration(message: impl Into<String>) -> NorthwardError {
+    NorthwardError::ConfigurationError {
+        message: message.into(),
+    }
+}
 
-    let out = compiled.apply(&input)?;
+fn memory() -> NorthwardError {
+    NorthwardError::MemoryAdmission {
+        kind: io::ErrorKind::OutOfMemory,
+    }
+}
 
-    match kind {
+fn mapped_event(kind: DownlinkKind, value: Value) -> Result<Option<NorthwardEvent>, DecodeError> {
+    let event = match kind {
         DownlinkKind::WritePoint => {
-            let wp: WritePoint =
-                serde_json::from_value(out).map_err(|e| DecodeError::Payload(e.to_string()))?;
-            Ok(Some(NorthwardEvent::WritePoint(wp)))
+            serde_json::from_value::<WritePoint>(value).map(NorthwardEvent::WritePoint)
         }
         DownlinkKind::CommandReceived => {
-            let cmd: crate::northward::model::Command =
-                serde_json::from_value(out).map_err(|e| DecodeError::Payload(e.to_string()))?;
-            Ok(Some(NorthwardEvent::CommandReceived(cmd)))
+            serde_json::from_value(value).map(NorthwardEvent::CommandReceived)
         }
-        DownlinkKind::RpcResponseReceived => {
-            let resp: ServerRpcResponse =
-                serde_json::from_value(out).map_err(|e| DecodeError::Payload(e.to_string()))?;
-            Ok(Some(NorthwardEvent::RpcResponseReceived(resp)))
+        DownlinkKind::RpcResponseReceived => serde_json::from_value::<ServerRpcResponse>(value)
+            .map(NorthwardEvent::RpcResponseReceived),
+    };
+    event
+        .map(Some)
+        .map_err(|error| DecodeError::Payload(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn bad_mapping_refuses_activation_and_releases_reserved_storage() -> TestResult {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let baseline = original.used_bytes();
+        let config = EventDownlink {
+            enabled: true,
+            topic: "owned".into(),
+            payload: DownlinkPayloadConfig::MappedJson {
+                config: [("requestId".into(), "foo[".into())].into(),
+                limits: MappingLimits::default(),
+                filter: MappedDownlinkFilterConfig::None,
+            },
+            ..EventDownlink::default()
+        };
+        assert!(matches!(
+            DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &config)], &original),
+            Err(NorthwardError::ConfigurationError { .. })
+        ));
+        assert_eq!(original.used_bytes(), baseline);
+        assert!(DownlinkRouteTable::compile(
+            false,
+            &[(DownlinkKind::WritePoint, &config)],
+            &original
+        )?
+        .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_routes_keep_individual_limits_and_original_cancellation() -> TestResult {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let baseline = original.used_bytes();
+        let preferred = EventDownlink {
+            enabled: true,
+            topic: "owned".into(),
+            payload: DownlinkPayloadConfig::MappedJson {
+                config: [("unused".into(), "x".into())].into(),
+                limits: MappingLimits {
+                    max_value_bytes: 1,
+                    ..MappingLimits::default()
+                },
+                filter: MappedDownlinkFilterConfig::Key {
+                    equals: "preferred".into(),
+                },
+            },
+            ..EventDownlink::default()
+        };
+        let accepted = EventDownlink {
+            payload: DownlinkPayloadConfig::MappedJson {
+                config: [
+                    "requestId",
+                    "idempotencyKey",
+                    "pointId",
+                    "value",
+                    "valueType",
+                    "timestamp",
+                ]
+                .into_iter()
+                .map(|key| (key.into(), key.into()))
+                .collect(),
+                limits: MappingLimits::default(),
+                filter: MappedDownlinkFilterConfig::None,
+            },
+            ..preferred.clone()
+        };
+        let table = DownlinkRouteTable::compile(
+            true,
+            &[
+                (DownlinkKind::WritePoint, &accepted),
+                (DownlinkKind::CommandReceived, &preferred),
+            ],
+            &original,
+        )?
+        .ok_or("missing compiled topic")?;
+        assert!(original.used_bytes() > baseline);
+        assert_eq!(table.topics(), ["owned"]);
+        let route = table.topic("owned").ok_or("missing topic route")?;
+        let meta = DownlinkMessageMeta {
+            key: Some("preferred"),
+            has_property: |_: &str, _: &str| false,
+        };
+        let wire = serde_json::to_vec(&json!({
+            "requestId": "call-1", "idempotencyKey": "intent-1",
+            "pointId": 7, "value": "18446744073709551615",
+            "valueType": crate::southward::types::DataType::UInt64,
+            "timestamp": "2026-01-02T03:04:05Z"
+        }))?;
+        let token = tokio_util::sync::CancellationToken::new();
+        let control = MappingControl::for_attempt(
+            ng_gateway_runtime::cancellation::Cancellation::from(&token),
+        );
+        for _ in 0..3 {
+            assert!(
+                matches!(route.decode(&meta, &wire, &control), Ok(Some(NorthwardEvent::WritePoint(point))) if point.point_id == 7)
+            );
         }
+        token.cancel();
+        assert!(matches!(
+            route.decode(&meta, &wire, &control),
+            Err(DecodeError::Mapping(MappingError::Cancelled))
+        ));
+        drop(table);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
     }
 }

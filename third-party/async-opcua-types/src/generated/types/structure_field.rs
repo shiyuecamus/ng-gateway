@@ -5,33 +5,31 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.2.12/#12.2.12.10
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StructureField {
-    pub name: opcua::types::string::UAString,
-    pub description: opcua::types::localized_text::LocalizedText,
-    pub data_type: opcua::types::node_id::NodeId,
+    pub name: crate::string::UAString,
+    pub description: crate::localized_text::LocalizedText,
+    pub data_type: crate::node_id::NodeId,
     pub value_rank: i32,
     pub array_dimensions: Option<Vec<u32>>,
     pub max_string_length: u32,
     pub is_optional: bool,
 }
-impl opcua::types::MessageInfo for StructureField {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::StructureField_Encoding_DefaultBinary
+impl crate::MessageInfo for StructureField {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::StructureFieldEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::StructureField_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::StructureFieldEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::StructureField_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::StructureFieldEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::StructureField
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::StructureField
     }
 }

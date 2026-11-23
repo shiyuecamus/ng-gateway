@@ -179,6 +179,12 @@ impl Bus {
                 feature: "encrypted native response",
             });
         }
+        if schema.profile() == Profile::Standard2004 && frame.data.len() > 0x64 {
+            return Err(Error::Capacity {
+                resource: "CJ/T188-2004 read data bytes",
+                limit: 0x64,
+            });
+        }
         if frame.control.is_error() {
             if frame.data.len() != 3 {
                 return Err(Error::Field {

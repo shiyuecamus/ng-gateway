@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use crate::NamespaceMap;
+use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
     DataTypeId, NodeClass, NodeId, ObjectTypeId, QualifiedName, ReferenceTypeId, VariableTypeId,
 };
@@ -44,7 +44,7 @@ pub struct TypePropertyInverseRef {
 ///
 /// Each node manager is responsible for populating the type tree with
 /// its types.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct DefaultTypeTree {
     nodes: HashMap<NodeId, NodeClass>,
     subtypes_by_source: HashMap<NodeId, HashSet<NodeId>>,
@@ -96,13 +96,13 @@ impl TypeTree for DefaultTypeTree {
     /// `ancestor` is the same node, i.e. subtype in the OPC-UA sense.
     fn is_subtype_of(&self, child: &NodeId, ancestor: &NodeId) -> bool {
         let mut node = child;
-        loop {
+        for _ in 0..=self.nodes.len() {
             if node == ancestor {
-                break true;
+                return true;
             }
 
             let Some(class) = self.nodes.get(node) else {
-                break false;
+                return false;
             };
 
             if !matches!(
@@ -112,14 +112,16 @@ impl TypeTree for DefaultTypeTree {
                     | NodeClass::ReferenceType
                     | NodeClass::VariableType
             ) {
-                break false;
+                return false;
             }
 
             match self.subtypes_by_target.get(node) {
                 Some(n) => node = n,
-                None => break false,
+                None => return false,
             }
         }
+        // A valid single-parent graph cannot visit more nodes than this immutable tree owns.
+        false
     }
 
     /// Get a reference to a node in the type tree.
@@ -158,18 +160,16 @@ impl TypeTree for DefaultTypeTree {
 
 impl DefaultTypeTree {
     /// Create a new type tree with just the root nodes added.
-    pub fn new() -> Self {
+    pub fn new(namespaces: NamespaceMap) -> Self {
         let mut type_tree = Self {
             nodes: HashMap::new(),
             subtypes_by_source: HashMap::new(),
             subtypes_by_target: HashMap::new(),
             type_properties: HashMap::new(),
             property_to_type: HashMap::new(),
-            namespaces: NamespaceMap::new(),
+            namespaces,
         };
-        type_tree
-            .namespaces
-            .add_namespace("http://opcfoundation.org/UA/");
+
         type_tree
             .nodes
             .insert(ObjectTypeId::BaseObjectType.into(), NodeClass::ObjectType);

@@ -5,7 +5,7 @@ use tracing::{info, instrument};
 pub(super) async fn create_tables(db: &DatabaseTransaction) -> Result<(), DbErr> {
     let backend = DatabaseBackend::Sqlite;
     for initializer in initializers() {
-        db.execute(backend.build(&initializer.to_create_table_stmt(backend)))
+        db.execute(&initializer.to_create_table_stmt(backend))
             .await?;
     }
     Ok(())
@@ -18,7 +18,7 @@ pub(super) async fn create_indexes(db: &DatabaseTransaction) -> Result<(), DbErr
             .to_create_indexes_stmt(backend)
             .unwrap_or_default()
         {
-            db.execute(backend.build(&stmt)).await?;
+            db.execute(&stmt).await?;
         }
     }
     Ok(())
@@ -50,7 +50,7 @@ pub(super) async fn create_updated_at_triggers(db: &DatabaseTransaction) -> Resu
             "#
         );
 
-        db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
             .await?;
     }
 

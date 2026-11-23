@@ -78,6 +78,7 @@ impl ClientUserToken {
     /// The paths are not validated.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+
         if self.user.is_empty() {
             errors.push("User token has an empty name.".to_owned());
         }
@@ -142,7 +143,7 @@ impl ClientEndpoint {
 
     /// Returns the security policy for this endpoint.
     pub fn security_policy(&self) -> SecurityPolicy {
-        SecurityPolicy::from_str(&self.security_policy).unwrap()
+        SecurityPolicy::from_str(&self.security_policy).unwrap_or(SecurityPolicy::Unknown)
     }
 }
 
@@ -172,7 +173,7 @@ pub(crate) struct DecodingOptions {
 }
 
 impl DecodingOptions {
-    pub(crate) fn as_comms_decoding_options(&self) -> opcua_types::DecodingOptions {
+    pub(crate) fn as_comms_decoding_options(&self) -> opcua_types::DecodingOptions<'static> {
         opcua_types::DecodingOptions {
             max_chunk_count: self.max_chunk_count,
             max_message_size: self.max_message_size,
@@ -238,8 +239,7 @@ pub struct ClientConfig {
     /// Auto trusts server certificates. For testing/samples only unless you're sure what you're
     /// doing.
     pub(crate) trust_server_certs: bool,
-    /// Verify server certificates. For testing/samples only unless you're sure what you're
-    /// doing.
+    /// The validated application profile requires certificate verification; false is refused.
     pub(crate) verify_server_certs: bool,
     /// PKI folder, either absolute or relative to executable
     pub(crate) pki_dir: PathBuf,
@@ -317,6 +317,21 @@ impl Config for ClientConfig {
     /// Test if the config is valid, which requires at the least that
     fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if !self.verify_server_certs {
+            errors.push(
+                "Certificate verification cannot be disabled in the validated application profile"
+                    .to_owned(),
+            );
+        }
+        if self.pki_dir.as_os_str().is_empty() {
+            errors.push("PKI directory is empty".to_owned());
+        }
+        if !(opcua_types::session::SessionNonce::MIN_LENGTH
+            ..=opcua_types::session::SessionNonce::MAX_LENGTH)
+            .contains(&self.session_nonce_length)
+        {
+            errors.push("Session nonce length must be in 32..=128 octets".to_owned());
+        }
 
         if self.application_name.is_empty() {
             errors.push("Application name is empty".to_owned());
@@ -354,7 +369,8 @@ impl Config for ClientConfig {
             }
             // Check for invalid security policy and modes in endpoints
             self.endpoints.iter().for_each(|(id, e)| {
-                if SecurityPolicy::from_str(&e.security_policy).unwrap() != SecurityPolicy::Unknown
+                if SecurityPolicy::from_str(&e.security_policy).unwrap_or(SecurityPolicy::Unknown)
+                    != SecurityPolicy::Unknown
                 {
                     if MessageSecurityMode::Invalid
                         == MessageSecurityMode::from(e.security_mode.as_ref())
@@ -418,6 +434,7 @@ impl ClientConfig {
     pub fn client_identity_token(
         &self,
         user_token_id: impl Into<String>,
+        scope: opcua_types::admission::DecodeScope,
     ) -> Result<IdentityToken, Error> {
         let user_token_id = user_token_id.into();
         if user_token_id == ANONYMOUS_USER_TOKEN_ID {
@@ -439,7 +456,7 @@ impl ClientConfig {
                         "Client identity token with certificate does not have a private key",
                     ));
                 };
-                IdentityToken::new_x509_path(cert_path, private_key_path)
+                IdentityToken::new_x509_path(cert_path, private_key_path, scope)
             } else {
                 Err(Error::new(
                     StatusCode::BadInvalidArgument,
@@ -492,12 +509,6 @@ impl ClientConfig {
         })?;
 
         Ok(endpoint)
-    }
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self::new("", "")
     }
 }
 
@@ -600,13 +611,13 @@ mod defaults {
 }
 
 impl ClientConfig {
-    /// The default PKI directory
-    pub const PKI_DIR: &'static str = "pki";
-
-    /// Create a new default client config.
-    pub fn new(application_name: impl Into<String>, application_uri: impl Into<String>) -> Self {
-        let mut pki_dir = std::env::current_dir().unwrap();
-        pki_dir.push(Self::PKI_DIR);
+    /// Construct configuration for the explicit caller-owned PKI directory, without filesystem I/O.
+    pub fn new(
+        application_name: impl Into<String>,
+        application_uri: impl Into<String>,
+        pki_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let pki_dir = pki_dir.into();
 
         ClientConfig {
             application_name: application_name.into(),
@@ -661,61 +672,68 @@ mod tests {
     }
 
     fn sample_builder() -> ClientBuilder {
-        ClientBuilder::new()
-            .application_name("OPC UA Sample Client")
-            .application_uri("urn:SampleClient")
-            .create_sample_keypair(true)
-            .certificate_path("own/cert.der")
-            .private_key_path("private/private.pem")
-            .trust_server_certs(true)
-            .pki_dir("./pki")
-            .endpoints(vec![
-                (
-                    "sample_none",
-                    ClientEndpoint {
-                        url: String::from("opc.tcp://127.0.0.1:4855/"),
-                        security_policy: String::from(SecurityPolicy::None.to_str()),
-                        security_mode: String::from(MessageSecurityMode::None),
-                        user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
-                    },
-                ),
-                (
-                    "sample_basic128rsa15",
-                    ClientEndpoint {
-                        url: String::from("opc.tcp://127.0.0.1:4855/"),
-                        security_policy: String::from(SecurityPolicy::Basic128Rsa15.to_str()),
-                        security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
-                        user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
-                    },
-                ),
-                (
-                    "sample_basic256",
-                    ClientEndpoint {
-                        url: String::from("opc.tcp://127.0.0.1:4855/"),
-                        security_policy: String::from(SecurityPolicy::Basic256.to_str()),
-                        security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
-                        user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
-                    },
-                ),
-                (
-                    "sample_basic256sha256",
-                    ClientEndpoint {
-                        url: String::from("opc.tcp://127.0.0.1:4855/"),
-                        security_policy: String::from(SecurityPolicy::Basic256Sha256.to_str()),
-                        security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
-                        user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
-                    },
-                ),
-            ])
-            .default_endpoint("sample_none")
-            .user_token(
-                "sample_user",
-                ClientUserToken::user_pass("sample1", "sample1pwd"),
+        ClientBuilder::new("./pki", {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
             )
-            .user_token(
-                "sample_user2",
-                ClientUserToken::user_pass("sample2", "sample2pwd"),
-            )
+            .expect("test budget admission")
+        })
+        .application_name("OPC UA Sample Client")
+        .application_uri("urn:SampleClient")
+        .create_sample_keypair(true)
+        .certificate_path("own/cert.der")
+        .private_key_path("private/private.pem")
+        .trust_server_certs(true)
+        .endpoints(vec![
+            (
+                "sample_none",
+                ClientEndpoint {
+                    url: String::from("opc.tcp://127.0.0.1:4855/"),
+                    security_policy: String::from(SecurityPolicy::None.to_str()),
+                    security_mode: String::from(MessageSecurityMode::None),
+                    user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
+                },
+            ),
+            (
+                "sample_basic128rsa15",
+                ClientEndpoint {
+                    url: String::from("opc.tcp://127.0.0.1:4855/"),
+                    security_policy: String::from(SecurityPolicy::Basic128Rsa15.to_str()),
+                    security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
+                    user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
+                },
+            ),
+            (
+                "sample_basic256",
+                ClientEndpoint {
+                    url: String::from("opc.tcp://127.0.0.1:4855/"),
+                    security_policy: String::from(SecurityPolicy::Basic256.to_str()),
+                    security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
+                    user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
+                },
+            ),
+            (
+                "sample_basic256sha256",
+                ClientEndpoint {
+                    url: String::from("opc.tcp://127.0.0.1:4855/"),
+                    security_policy: String::from(SecurityPolicy::Basic256Sha256.to_str()),
+                    security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
+                    user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
+                },
+            ),
+        ])
+        .default_endpoint("sample_none")
+        .user_token(
+            "sample_user",
+            ClientUserToken::user_pass("sample1", "sample1pwd"),
+        )
+        .user_token(
+            "sample_user2",
+            ClientUserToken::user_pass("sample2", "sample2pwd"),
+        )
     }
 
     #[test]
@@ -836,6 +854,31 @@ mod tests {
         assert_eq!(
             config.validate().unwrap_err().join(", "),
             "User tokens contains the reserved \"ANONYMOUS\" id, Token ANONYMOUS failed to validate: User token has an empty name."
+        );
+    }
+
+    /// An absent PKI authority is refused before the client can construct its certificate store.
+    #[test]
+    fn empty_explicit_pki_directory_refuses_client_construction_before_native_io() {
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(1).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let result = ClientBuilder::new(PathBuf::new(), budget.clone())
+            .application_name("Explicit PKI authority")
+            .application_uri("urn:ng:explicit-pki-authority")
+            .create_sample_keypair(true)
+            .client();
+        assert!(
+            matches!(result,Err(errors) if errors.iter().any(|error|error=="PKI directory is empty"))
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
         );
     }
 }

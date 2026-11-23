@@ -2,14 +2,14 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Stat
 
 pub(super) async fn create(db: &DatabaseTransaction) -> Result<(), DbErr> {
     for sql in STATEMENTS {
-        db.execute(Statement::from_string(DatabaseBackend::Sqlite, *sql))
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, *sql))
             .await?;
     }
     for table in ["role", "relation", "casbin"] {
         for event in ["INSERT", "UPDATE", "DELETE"] {
             let name = format!("auth_policy_{table}_{}", event.to_ascii_lowercase());
             let sql = format!("CREATE TRIGGER {name} AFTER {event} ON {table} BEGIN UPDATE auth_policy_state SET revision=revision+1 WHERE id=1; END");
-            db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
                 .await?;
         }
     }

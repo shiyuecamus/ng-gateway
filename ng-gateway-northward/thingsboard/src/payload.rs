@@ -6,12 +6,18 @@
 //!
 //! # Performance
 //! - The device prefix is built once per publish batch and is reused for each chunk.
-//! - We intentionally write framing bytes directly to `Vec<u8>` for minimal overhead.
+//! - Encoded and scratch backing is pre-admitted in the original host domain.
 //! - All escaping is delegated to `serde_json` to ensure correctness.
 
+mod buffer;
+pub(super) mod wire;
+
+use buffer::Buffer;
+use bytes::Bytes;
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
 use serde::Serialize;
-use std::{io::Write as _, mem};
+use std::io::Write as _;
 
 // === Telemetry framing constants ===
 //
@@ -41,43 +47,59 @@ const ATTRIBUTES_AFTER_DEVICE: &[u8] = br#":{"#;
 /// Attributes payload suffix: `}}`.
 const ATTRIBUTES_SUFFIX: &[u8] = br#"}}"#;
 
+/// Reject unsupported payload ceilings before allocating any framing or scratch storage.
+fn validate_limit(limit: usize) -> NorthwardResult<()> {
+    if !(1..=268_435_450).contains(&limit) {
+        return Err(NorthwardError::ConfigurationError {
+            message: "ThingsBoard payload ceiling must be between 1 and 268435450 bytes".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Serialize one complete bounded payload without building an intermediate JSON value.
+pub(super) fn encode<T: Serialize + ?Sized>(
+    original: &ByteBudget,
+    limit: usize,
+    value: &T,
+) -> NorthwardResult<Bytes> {
+    validate_limit(limit)?;
+    let mut output = Buffer::new(original, limit)?;
+    serde_json::to_writer(&mut output, value).map_err(buffer::serialization)?;
+    Ok(output.freeze())
+}
+
 /// Serialize a JSON string (including escaping) into the buffer.
-#[inline]
-pub fn write_json_str(buf: &mut Vec<u8>, s: &str) -> NorthwardResult<()> {
-    serde_json::to_writer(buf, s).map_err(|e| NorthwardError::SerializationError {
-        reason: e.to_string(),
-    })
+fn write_json_str(buf: &mut Buffer, s: &str) -> NorthwardResult<()> {
+    serde_json::to_writer(buf, s).map_err(buffer::serialization)
 }
 
 /// Serialize an `NGValue` into JSON bytes without building a `serde_json::Value`.
 ///
 /// Uses `NGValue`'s `Serialize` implementation (default semantics).
-#[inline]
-pub fn write_json_value<T: Serialize + ?Sized>(buf: &mut Vec<u8>, v: &T) -> NorthwardResult<()> {
-    serde_json::to_writer(buf, v).map_err(|e| NorthwardError::SerializationError {
-        reason: e.to_string(),
-    })
+fn write_json_value<T: Serialize + ?Sized>(buf: &mut Buffer, v: &T) -> NorthwardResult<()> {
+    serde_json::to_writer(buf, v).map_err(buffer::serialization)
 }
 
 /// Build the device-level prefix bytes into `buf`.
 ///
 /// Writes: `{"<device>":[`
-fn build_device_prefix(buf: &mut Vec<u8>, device_name: &str) -> NorthwardResult<()> {
+fn build_device_prefix(buf: &mut Buffer, device_name: &str) -> NorthwardResult<()> {
     buf.clear();
-    buf.push(b'{');
+    buf.push(b'{')?;
     write_json_str(buf, device_name)?;
-    buf.extend_from_slice(TEL_ARRAY_OPEN);
+    buf.extend_from_slice(TEL_ARRAY_OPEN)?;
     Ok(())
 }
 
 /// Build attributes prefix bytes into `buf`.
 ///
 /// Writes: `{"<device>":{`
-pub fn build_attributes_prefix(buf: &mut Vec<u8>, device_name: &str) -> NorthwardResult<()> {
+fn build_attributes_prefix(buf: &mut Buffer, device_name: &str) -> NorthwardResult<()> {
     buf.clear();
-    buf.push(b'{');
+    buf.push(b'{')?;
     write_json_str(buf, device_name)?;
-    buf.extend_from_slice(ATTRIBUTES_AFTER_DEVICE);
+    buf.extend_from_slice(ATTRIBUTES_AFTER_DEVICE)?;
     Ok(())
 }
 
@@ -102,19 +124,13 @@ pub fn build_attributes_prefix(buf: &mut Vec<u8>, device_name: &str) -> Northwar
 pub struct TelemetryChunker {
     max_payload_bytes: usize,
     /// Device-level prefix: `{"<device>":[`
-    device_prefix: Vec<u8>,
+    device_prefix: Buffer,
     /// Current payload being built.
-    payload: Vec<u8>,
-    /// Double-buffer for swap-based flushing.
-    out: Vec<u8>,
+    payload: Buffer,
     /// Scratch buffers for key/value serialization.
-    scratch_key: Vec<u8>,
-    scratch_val: Vec<u8>,
-    /// Whether any key-value pair has been written in the **current ts-group entry**.
-    entry_has_values: bool,
-    /// Whether any ts-group entry has been written in the **current chunk**.
-    chunk_has_entries: bool,
-    /// The `ts_ms` of the currently open ts-group entry, or `None` if no entry is open.
+    scratch_key: Buffer,
+    scratch_val: Buffer,
+    /// Timestamp of the nonempty open entry, absent for a new chunk.
     current_ts: Option<i64>,
 }
 
@@ -124,14 +140,18 @@ impl TelemetryChunker {
     /// # Arguments
     /// - `device_name`: sub-device name in TB gateway API.
     /// - `max_payload_bytes`: hard cap for the serialized JSON bytes.
-    pub fn new(device_name: &str, max_payload_bytes: usize) -> NorthwardResult<Self> {
-        let max_payload_bytes = max_payload_bytes.max(256);
-        let mut device_prefix = Vec::with_capacity(128);
+    pub fn new(
+        original: &ByteBudget,
+        device_name: &str,
+        max_payload_bytes: usize,
+    ) -> NorthwardResult<Self> {
+        validate_limit(max_payload_bytes)?;
+        let mut device_prefix = Buffer::new(original, max_payload_bytes)?;
         build_device_prefix(&mut device_prefix, device_name)?;
 
         let overhead = device_prefix.len()
             + TEL_ENTRY_OPEN.len()
-            + 20 // max digits for i64 ts
+            + 1
             + TEL_VALUES_OPEN.len()
             + TEL_ENTRY_CLOSE.len()
             + TEL_SUFFIX.len();
@@ -143,19 +163,15 @@ impl TelemetryChunker {
             });
         }
 
-        let mut payload = Vec::with_capacity(max_payload_bytes.min(64 * 1024));
-        payload.extend_from_slice(&device_prefix);
-        let out = Vec::with_capacity(payload.capacity());
+        let mut payload = Buffer::new(original, max_payload_bytes)?;
+        payload.extend_from_slice(&device_prefix)?;
 
         Ok(Self {
             max_payload_bytes,
             device_prefix,
             payload,
-            out,
-            scratch_key: Vec::with_capacity(64),
-            scratch_val: Vec::with_capacity(64),
-            entry_has_values: false,
-            chunk_has_entries: false,
+            scratch_key: Buffer::new(original, max_payload_bytes)?,
+            scratch_val: Buffer::new(original, max_payload_bytes)?,
             current_ts: None,
         })
     }
@@ -171,130 +187,68 @@ impl TelemetryChunker {
         key: &str,
         value: &T,
         ts_ms: i64,
-    ) -> NorthwardResult<Option<Vec<u8>>> {
-        // If ts changed from the current open entry, close the current entry first.
-        if self.current_ts != Some(ts_ms) && self.current_ts.is_some() {
-            self.close_entry();
-        }
-
-        // Pre-serialize key and value into scratch buffers.
+    ) -> NorthwardResult<Option<Bytes>> {
         self.scratch_key.clear();
         self.scratch_val.clear();
         write_json_str(&mut self.scratch_key, key)?;
         write_json_value(&mut self.scratch_val, value)?;
 
-        // Calculate the space needed for this push.
-        let needs_new_entry = self.current_ts != Some(ts_ms);
-        let new_entry_overhead = if needs_new_entry {
-            let comma = if self.chunk_has_entries { 1 } else { 0 };
-            comma + TEL_ENTRY_OPEN.len() + 20 + TEL_VALUES_OPEN.len()
-        } else {
-            0
+        let digits = ts_ms.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+        let timestamp_bytes = digits + usize::from(ts_ms < 0);
+        let entry_start = TEL_ENTRY_OPEN.len() + timestamp_bytes + TEL_VALUES_OPEN.len();
+        let item = self.scratch_key.len() + 1 + self.scratch_val.len();
+        let close = TEL_ENTRY_CLOSE.len() + TEL_SUFFIX.len();
+        let fresh = self.device_prefix.len() + entry_start + item + close;
+        if fresh > self.max_payload_bytes {
+            return Err(NorthwardError::SerializationError {
+                reason: format!("ThingsBoard sample '{key}' requires {fresh} bytes, exceeding max_payload_bytes={}", self.max_payload_bytes),
+            });
+        }
+        let framing = match self.current_ts {
+            Some(current) if current == ts_ms => 1,
+            Some(_) => TEL_ENTRY_CLOSE.len() + 1 + entry_start,
+            None => entry_start,
         };
-        let comma_kv = if !needs_new_entry && self.entry_has_values {
-            1
+        let combined = self.payload.len() + framing + item + close;
+        let previous = if combined <= self.max_payload_bytes {
+            self.payload.reserve_to(combined)?;
+            None
         } else {
-            0
+            // Charge both frames before taking ownership of the current chunk.
+            let mut next = Buffer::new(self.payload.original(), self.max_payload_bytes)?;
+            next.reserve_to(fresh)?;
+            next.extend_from_slice(&self.device_prefix)?;
+            self.payload.extend_from_slice(TEL_ENTRY_CLOSE)?;
+            self.payload.extend_from_slice(TEL_SUFFIX)?;
+            self.current_ts = None;
+            Some(std::mem::replace(&mut self.payload, next).freeze())
         };
-        let kv_len = comma_kv + self.scratch_key.len() + 1 + self.scratch_val.len();
-        let close_overhead = TEL_ENTRY_CLOSE.len() + TEL_SUFFIX.len();
-        let total_needed = new_entry_overhead + kv_len + close_overhead;
-
-        // If it doesn't fit, flush current chunk and try again.
-        if self.payload.len() + total_needed > self.max_payload_bytes {
-            let flushed = self.flush_chunk();
-
-            // Recalculate after flush (entry is always new after flush).
-            let fresh_entry_overhead = TEL_ENTRY_OPEN.len() + 20 + TEL_VALUES_OPEN.len();
-            let fresh_total = fresh_entry_overhead
-                + self.scratch_key.len()
-                + 1
-                + self.scratch_val.len()
-                + TEL_ENTRY_CLOSE.len()
-                + TEL_SUFFIX.len();
-
-            if self.payload.len() + fresh_total > self.max_payload_bytes {
-                return Err(NorthwardError::SerializationError {
-                    reason: format!("ThingsBoard sample '{key}' requires {fresh_total} bytes, exceeding max_payload_bytes={}", self.max_payload_bytes),
-                });
+        if self.current_ts == Some(ts_ms) {
+            self.payload.push(b',')?;
+        } else {
+            if self.current_ts.is_some() {
+                self.payload.extend_from_slice(TEL_ENTRY_CLOSE)?;
+                self.payload.push(b',')?;
             }
-
-            self.open_entry(ts_ms);
-            self.append_kv();
-            return Ok(flushed);
+            self.payload.extend_from_slice(TEL_ENTRY_OPEN)?;
+            write!(self.payload, "{ts_ms}").map_err(buffer::serialization_io)?;
+            self.payload.extend_from_slice(TEL_VALUES_OPEN)?;
         }
-
-        // Normal path: open new entry if needed, then append kv.
-        if needs_new_entry {
-            self.open_entry(ts_ms);
-        }
-        self.append_kv();
-        Ok(None)
+        self.payload.extend_from_slice(&self.scratch_key)?;
+        self.payload.push(b':')?;
+        self.payload.extend_from_slice(&self.scratch_val)?;
+        self.current_ts = Some(ts_ms);
+        Ok(previous)
     }
 
     /// Finish the current chunk (if any ts-group entries exist).
-    pub fn finish(mut self) -> Option<Vec<u8>> {
-        if !self.chunk_has_entries && !self.entry_has_values {
-            return None;
+    pub fn finish(mut self) -> NorthwardResult<Option<Bytes>> {
+        if self.current_ts.is_none() {
+            return Ok(None);
         }
-        self.close_entry();
-        self.payload.extend_from_slice(TEL_SUFFIX);
-        Some(self.payload)
-    }
-
-    /// Open a new `{"ts":<ts_ms>,"values":{` entry.
-    fn open_entry(&mut self, ts_ms: i64) {
-        if self.chunk_has_entries {
-            self.payload.push(b',');
-        }
-        self.payload.extend_from_slice(TEL_ENTRY_OPEN);
-        write!(self.payload, "{ts_ms}").ok();
-        self.payload.extend_from_slice(TEL_VALUES_OPEN);
-        self.current_ts = Some(ts_ms);
-        self.entry_has_values = false;
-        self.chunk_has_entries = true;
-    }
-
-    /// Close the current `}}` entry.
-    fn close_entry(&mut self) {
-        if self.current_ts.is_some() {
-            self.payload.extend_from_slice(TEL_ENTRY_CLOSE);
-            self.current_ts = None;
-            self.entry_has_values = false;
-        }
-    }
-
-    /// Append the pre-serialized key:value from scratch buffers.
-    fn append_kv(&mut self) {
-        if self.entry_has_values {
-            self.payload.push(b',');
-        }
-        self.payload.extend_from_slice(&self.scratch_key);
-        self.payload.push(b':');
-        self.payload.extend_from_slice(&self.scratch_val);
-        self.entry_has_values = true;
-    }
-
-    /// Flush the current chunk and reset for a new one.
-    ///
-    /// Returns `Some(bytes)` if there was content to flush, `None` otherwise.
-    fn flush_chunk(&mut self) -> Option<Vec<u8>> {
-        if !self.chunk_has_entries && !self.entry_has_values {
-            return None;
-        }
-        self.close_entry();
-        self.payload.extend_from_slice(TEL_SUFFIX);
-
-        mem::swap(&mut self.payload, &mut self.out);
-        let out = mem::take(&mut self.out);
-
-        self.payload.clear();
-        self.payload.extend_from_slice(&self.device_prefix);
-        self.chunk_has_entries = false;
-        self.entry_has_values = false;
-        self.current_ts = None;
-
-        Some(out)
+        self.payload.extend_from_slice(TEL_ENTRY_CLOSE)?;
+        self.payload.extend_from_slice(TEL_SUFFIX)?;
+        Ok(Some(self.payload.freeze()))
     }
 }
 
@@ -303,19 +257,22 @@ impl TelemetryChunker {
 /// It guarantees that every returned chunk is `<= max_payload_bytes`.
 pub struct AttributesChunker {
     max_payload_bytes: usize,
-    prefix: Vec<u8>,
-    payload: Vec<u8>,
-    out: Vec<u8>,
-    scratch_key: Vec<u8>,
-    scratch_val: Vec<u8>,
+    prefix: Buffer,
+    payload: Buffer,
+    scratch_key: Buffer,
+    scratch_val: Buffer,
     wrote_any: bool,
 }
 
 impl AttributesChunker {
     /// Create a new attributes chunker.
-    pub fn new(device_name: &str, max_payload_bytes: usize) -> NorthwardResult<Self> {
-        let max_payload_bytes = max_payload_bytes.max(256);
-        let mut prefix = Vec::with_capacity(64);
+    pub fn new(
+        original: &ByteBudget,
+        device_name: &str,
+        max_payload_bytes: usize,
+    ) -> NorthwardResult<Self> {
+        validate_limit(max_payload_bytes)?;
+        let mut prefix = Buffer::new(original, max_payload_bytes)?;
         build_attributes_prefix(&mut prefix, device_name)?;
 
         if prefix.len() + ATTRIBUTES_SUFFIX.len() > max_payload_bytes {
@@ -329,17 +286,15 @@ impl AttributesChunker {
             });
         }
 
-        let mut payload = Vec::with_capacity(max_payload_bytes.min(64 * 1024));
-        payload.extend_from_slice(&prefix);
-        let out = Vec::with_capacity(payload.capacity());
+        let mut payload = Buffer::new(original, max_payload_bytes)?;
+        payload.extend_from_slice(&prefix)?;
 
         Ok(Self {
             max_payload_bytes,
             prefix,
             payload,
-            out,
-            scratch_key: Vec::with_capacity(64),
-            scratch_val: Vec::with_capacity(64),
+            scratch_key: Buffer::new(original, max_payload_bytes)?,
+            scratch_val: Buffer::new(original, max_payload_bytes)?,
             wrote_any: false,
         })
     }
@@ -349,7 +304,7 @@ impl AttributesChunker {
         &mut self,
         key: &str,
         value: &T,
-    ) -> NorthwardResult<Option<Vec<u8>>> {
+    ) -> NorthwardResult<Option<Bytes>> {
         self.scratch_key.clear();
         self.scratch_val.clear();
         write_json_str(&mut self.scratch_key, key)?;
@@ -360,11 +315,10 @@ impl AttributesChunker {
 
         if self.payload.len() + entry_len + ATTRIBUTES_SUFFIX.len() > self.max_payload_bytes {
             let flushed = if self.wrote_any {
-                self.payload.extend_from_slice(ATTRIBUTES_SUFFIX);
-                mem::swap(&mut self.payload, &mut self.out);
-                let out = mem::take(&mut self.out);
-                self.payload.clear();
-                self.payload.extend_from_slice(&self.prefix);
+                self.payload.extend_from_slice(ATTRIBUTES_SUFFIX)?;
+                let next = Buffer::new(self.payload.original(), self.max_payload_bytes)?;
+                let out = std::mem::replace(&mut self.payload, next).freeze();
+                self.payload.extend_from_slice(&self.prefix)?;
                 self.wrote_any = false;
                 Some(out)
             } else {
@@ -381,49 +335,58 @@ impl AttributesChunker {
             }
 
             if self.wrote_any {
-                self.payload.push(b',');
+                self.payload.push(b',')?;
             }
-            self.payload.extend_from_slice(&self.scratch_key);
-            self.payload.push(b':');
-            self.payload.extend_from_slice(&self.scratch_val);
+            self.payload.extend_from_slice(&self.scratch_key)?;
+            self.payload.push(b':')?;
+            self.payload.extend_from_slice(&self.scratch_val)?;
             self.wrote_any = true;
             return Ok(flushed);
         }
 
         if self.wrote_any {
-            self.payload.push(b',');
+            self.payload.push(b',')?;
         }
-        self.payload.extend_from_slice(&self.scratch_key);
-        self.payload.push(b':');
-        self.payload.extend_from_slice(&self.scratch_val);
+        self.payload.extend_from_slice(&self.scratch_key)?;
+        self.payload.push(b':')?;
+        self.payload.extend_from_slice(&self.scratch_val)?;
         self.wrote_any = true;
         Ok(None)
     }
 
     /// Finish the current chunk (if any).
-    pub fn finish(mut self) -> Option<Vec<u8>> {
+    pub fn finish(mut self) -> NorthwardResult<Option<Bytes>> {
         if !self.wrote_any {
-            return None;
+            return Ok(None);
         }
-        self.payload.extend_from_slice(ATTRIBUTES_SUFFIX);
-        Some(self.payload)
+        self.payload.extend_from_slice(ATTRIBUTES_SUFFIX)?;
+        Ok(Some(self.payload.freeze()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::wire::Reply;
     use super::*;
     use ng_gateway_sdk::value::NGValue;
     use std::sync::Arc;
 
     #[test]
     fn telemetry_single_ts_group() {
-        let mut c = TelemetryChunker::new("Device A", 10 * 1024).unwrap();
+        let mut c = TelemetryChunker::new(
+            &ByteBudget::try_new(1024 * 1024).expect("test original budget"),
+            "Device A",
+            10 * 1024,
+        )
+        .unwrap();
         c.push("temperature", &NGValue::Int64(42), 1483228800000)
             .unwrap();
         c.push("humidity", &NGValue::Int64(80), 1483228800000)
             .unwrap();
-        let bytes = c.finish().unwrap();
+        let bytes = c
+            .finish()
+            .expect("valid framed payload")
+            .expect("nonempty payload");
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
         let arr = parsed.get("Device A").unwrap().as_array().unwrap();
@@ -437,11 +400,19 @@ mod tests {
 
     #[test]
     fn telemetry_multiple_ts_groups() {
-        let mut c = TelemetryChunker::new("Device A", 10 * 1024).unwrap();
+        let mut c = TelemetryChunker::new(
+            &ByteBudget::try_new(1024 * 1024).expect("test original budget"),
+            "Device A",
+            10 * 1024,
+        )
+        .unwrap();
         c.push("temp", &NGValue::Float64(22.5), 1000).unwrap();
         c.push("pressure", &NGValue::Float64(101.3), 2000).unwrap();
         c.push("humidity", &NGValue::Int64(80), 2000).unwrap();
-        let bytes = c.finish().unwrap();
+        let bytes = c
+            .finish()
+            .expect("valid framed payload")
+            .expect("nonempty payload");
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
         let arr = parsed.get("Device A").unwrap().as_array().unwrap();
@@ -455,13 +426,89 @@ mod tests {
         assert_eq!(arr[1]["values"]["humidity"].as_str().unwrap(), "80");
     }
 
+    /// The wire byte count includes the actual signed timestamp and escaped names.
+    #[test]
+    fn telemetry_accepts_exact_json_limits_and_refuses_one_byte_short(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let device = "de\"vice";
+        let key = "metric\n\"温";
+        let value = "sample\\值";
+        for ts in [1_700_000_000_000, 0, -1, i64::MIN, i64::MAX] {
+            let expected = serde_json::to_vec(&serde_json::json!({
+                (device): [{"ts": ts, "values": {(key): value}}]
+            }))?;
+            let mut exact = TelemetryChunker::new(&original, device, expected.len())?;
+            assert!(exact.push(key, &value, ts)?.is_none());
+            assert_eq!(
+                exact.finish()?.ok_or("missing exact chunk")?.as_ref(),
+                expected
+            );
+            let mut short = TelemetryChunker::new(&original, device, expected.len() - 1)?;
+            assert!(matches!(
+                short.push(key, &value, ts),
+                Err(NorthwardError::SerializationError { .. })
+            ));
+            assert!(short.finish()?.is_none());
+        }
+        Ok(())
+    }
+
+    /// Refusing a new sample must leave every accepted entry and its budget intact.
+    #[test]
+    fn telemetry_preserves_the_current_chunk_on_oversize_and_rollover_pressure(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let baseline = original.used_bytes();
+        let first = serde_json::to_vec(&serde_json::json!({
+            "node": [{"ts": 10, "values": {"a": "first"}}]
+        }))?;
+        let second = serde_json::to_vec(&serde_json::json!({
+            "node": [{"ts": -1, "values": {"b": "other"}}]
+        }))?;
+        assert_eq!(first.len(), second.len());
+        let mut chunker = TelemetryChunker::new(&original, "node", first.len())?;
+        assert!(chunker.push("a", &"first", 10)?.is_none());
+        assert!(matches!(
+            chunker.push("b", &"other!", -1),
+            Err(NorthwardError::SerializationError { .. })
+        ));
+        let pressure = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or("pressure admission failed")?;
+        assert!(matches!(
+            chunker.push("b", &"other", -1),
+            Err(NorthwardError::MemoryAdmission { .. })
+        ));
+        drop(pressure);
+        let previous = chunker
+            .push("b", &"other", -1)?
+            .ok_or("missing previous chunk")?;
+        assert_eq!(previous.as_ref(), first);
+        assert_eq!(
+            chunker.finish()?.ok_or("missing second chunk")?.as_ref(),
+            second
+        );
+        drop(previous);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
     #[test]
     fn attributes_shape_matches_tb_gateway_api() {
-        let mut c = AttributesChunker::new("Device A", 10 * 1024).unwrap();
+        let mut c = AttributesChunker::new(
+            &ByteBudget::try_new(1024 * 1024).expect("test original budget"),
+            "Device A",
+            10 * 1024,
+        )
+        .unwrap();
         c.push("attribute1", &NGValue::String(Arc::<str>::from("value1")))
             .unwrap();
         c.push("attribute2", &NGValue::Int64(42)).unwrap();
-        let bytes = c.finish().unwrap();
+        let bytes = c
+            .finish()
+            .expect("valid framed payload")
+            .expect("nonempty payload");
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
         let obj = parsed.get("Device A").unwrap().as_object().unwrap();
@@ -483,14 +530,181 @@ mod tests {
                 value,
                 chrono::Utc::now(),
             );
-            let mut chunker = TelemetryChunker::new("meter", 4096)?;
+            let mut chunker = TelemetryChunker::new(
+                &ByteBudget::try_new(1024 * 1024).expect("test original budget"),
+                "meter",
+                4096,
+            )?;
             assert!(chunker.push("wide", &sample, 0)?.is_none());
-            let bytes = chunker.finish().ok_or("sample chunk missing")?;
+            let bytes = chunker.finish()?.ok_or("sample chunk missing")?;
             let json: serde_json::Value = serde_json::from_slice(&bytes)?;
             let restored: ng_gateway_sdk::sample::PointSample =
                 serde_json::from_value(json["meter"][0]["values"]["wide"].clone())?;
             assert_eq!(restored, sample);
         }
+        Ok(())
+    }
+
+    /// Refusal precedes serialization; the final native alias retains the original data charge.
+    #[test]
+    fn encoded_bytes_refuse_before_serialization_and_retain_original_credit_through_aliases(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct Observed<'a>(&'a std::cell::Cell<usize>);
+        impl Serialize for Observed<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.set(self.0.get() + 1);
+                serializer.serialize_str("native-owned")
+            }
+        }
+        let original = ByteBudget::try_new(4096)?;
+        let baseline = original.used_bytes();
+        let seen = std::cell::Cell::new(0);
+        let pressure = original
+            .reserve(original.limit() - baseline)
+            .ok_or("pressure admission")?;
+        assert!(matches!(
+            encode(&original, 256, &Observed(&seen)),
+            Err(NorthwardError::MemoryAdmission {
+                kind: std::io::ErrorKind::OutOfMemory
+            })
+        ));
+        assert_eq!(seen.get(), 0);
+        drop(pressure);
+        let body = encode(&original, 256, &Observed(&seen))?;
+        assert_eq!(seen.get(), 1);
+        assert_eq!(&body[..], br#""native-owned""#);
+        let held = original.used_bytes();
+        assert!(held >= baseline + body.len());
+        let alias = body.slice(1..4);
+        let clone = body.clone();
+        drop(body);
+        drop(clone);
+        assert_eq!(original.used_bytes(), held);
+        assert_eq!(&alias[..], b"nat");
+        drop(alias);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Oversized prefix and sample data stop in bounded original-domain writers.
+    #[test]
+    fn oversized_prefix_and_sample_fail_without_expanding_past_the_payload_ceiling(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let baseline = original.used_bytes();
+        assert!(matches!(
+            TelemetryChunker::new(&original, &"x".repeat(512), 256),
+            Err(NorthwardError::SerializationError { .. })
+        ));
+        assert_eq!(original.used_bytes(), baseline);
+        let mut telemetry = TelemetryChunker::new(&original, "meter", 256)?;
+        let held = original.used_bytes();
+        assert!(matches!(
+            telemetry.push("large", &"x".repeat(4096), 1),
+            Err(NorthwardError::SerializationError { .. })
+        ));
+        assert_eq!(original.used_bytes(), held);
+        drop(telemetry);
+        assert_eq!(original.used_bytes(), baseline);
+        let mut attributes = AttributesChunker::new(&original, "meter", 256)?;
+        assert!(matches!(
+            attributes.push("large", &"x".repeat(4096)),
+            Err(NorthwardError::SerializationError { .. })
+        ));
+        drop(attributes);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Borrowed RPC views preserve all original success, rejection and fallback wire shapes.
+    #[test]
+    fn borrowed_reply_views_preserve_platform_correlation_and_complete_json_results(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let baseline = original.used_bytes();
+        let mut response = ng_gateway_sdk::northward::model::ClientRpcResponse::success(
+            "2147483647".into(),
+            ng_gateway_sdk::northward::types::TargetType::SubDevice,
+            7,
+            Some("device-a".into()),
+            serde_json::json!({"operationId":"retained-operation", "state":"unknown", "wide":18446744073709551615u64}),
+        );
+        let body = encode(
+            &original,
+            8192,
+            &Reply::SubDevice {
+                device: "device-a",
+                id: i64::from(i32::MAX),
+                response: &response,
+            },
+        )?;
+        let wire: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            wire,
+            serde_json::json!({"device":"device-a","id":i32::MAX,"data":{"accepted":true,"operation":response.result}})
+        );
+        drop(body);
+        let body = encode(&original, 8192, &Reply::Gateway(&response))?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            response.result.clone().ok_or("result")?
+        );
+        drop(body);
+        response.result = None;
+        let body = encode(&original, 8192, &Reply::Gateway(&response))?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({"success":true})
+        );
+        drop(body);
+        response.error = Some("explicit rejection".into());
+        let body = encode(&original, 8192, &Reply::Gateway(&response))?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({"success":false,"error":"explicit rejection"})
+        );
+        drop(body);
+        let body = encode(
+            &original,
+            8192,
+            &Reply::SubDevice {
+                device: "device-a",
+                id: -7,
+                response: &response,
+            },
+        )?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::json!({"device":"device-a","id":-7,"data":{"accepted":false,"error":"explicit rejection"}})
+        );
+        drop(body);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// A native writer growth refusal remains a typed admission error and can recover safely.
+    #[test]
+    fn encoded_growth_refusal_preserves_the_original_domain_and_recovers(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(4096)?;
+        let baseline = original.used_bytes();
+        let pressure = original
+            .reserve(original.limit() - baseline - 64)
+            .ok_or("growth pressure")?;
+        let value = "x".repeat(128);
+        assert!(matches!(
+            encode(&original, 256, &value),
+            Err(NorthwardError::MemoryAdmission {
+                kind: std::io::ErrorKind::OutOfMemory
+            })
+        ));
+        assert_eq!(original.used_bytes(), original.limit() - 64);
+        drop(pressure);
+        assert_eq!(original.used_bytes(), baseline);
+        let output = encode(&original, 256, &value)?;
+        assert_eq!(serde_json::from_slice::<String>(&output)?, value);
+        drop(output);
+        assert_eq!(original.used_bytes(), baseline);
         Ok(())
     }
 }

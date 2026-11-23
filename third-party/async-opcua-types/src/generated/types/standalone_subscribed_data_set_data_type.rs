@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.10/#6.2.10.5
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StandaloneSubscribedDataSetDataType {
-    pub name: opcua::types::string::UAString,
-    pub data_set_folder: Option<Vec<opcua::types::string::UAString>>,
+    pub name: crate::string::UAString,
+    pub data_set_folder: Option<Vec<crate::string::UAString>>,
     pub data_set_meta_data: super::data_set_meta_data_type::DataSetMetaDataType,
-    pub subscribed_data_set: opcua::types::extension_object::ExtensionObject,
+    pub subscribed_data_set: crate::extension_object::ExtensionObject,
 }
-impl opcua::types::MessageInfo for StandaloneSubscribedDataSetDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::StandaloneSubscribedDataSetDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for StandaloneSubscribedDataSetDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::StandaloneSubscribedDataSetDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::StandaloneSubscribedDataSetDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::StandaloneSubscribedDataSetDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::StandaloneSubscribedDataSetDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::StandaloneSubscribedDataSetDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::StandaloneSubscribedDataSetDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::StandaloneSubscribedDataSetDataType
     }
 }

@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, EtherNetIpError>;
 
 /// Error types that can occur during EtherNet/IP communication
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum EtherNetIpError {
     /// IO error (network issues, connection problems)
     #[error("IO error: {0}")]
@@ -17,28 +18,27 @@ pub enum EtherNetIpError {
     #[error("Protocol error: {0}")]
     Protocol(String),
 
-    /// A managed symbolic operation is outside its explicit controller contract.
-    #[error("Controller contract denied operation: {reason}")]
-    ControllerContract { reason: &'static str },
-
-    /// A complete standard Identity response did not match the engineered target.
-    #[error("Controller identity does not match the expected endpoint: expected {expected:?}, actual {actual:?}")]
+    /// A complete native identity differs from the original engineered endpoint.
+    #[error("Controller identity mismatch: expected {expected:?}, actual {actual:?}")]
     ControllerIdentityMismatch {
-        expected: crate::controller::ControllerIdentity,
-        actual: crate::controller::ControllerIdentity,
+        /// Stable original engineered identity, without operational status/name.
+        expected: crate::protocol::cip::ControllerIdentity,
+        /// Complete stable identity observed on this native connection.
+        actual: crate::protocol::cip::ControllerIdentity,
     },
 
-    /// A validated, correlated negative response to a bounded native service.
-    #[error("Service 0x{service:02x} rejected with status 0x{general_status:02x}, additional {additional_status:?}")]
-    ServiceRejected {
-        service: u8,
-        general_status: u8,
-        additional_status: Vec<u16>,
+    /// A declared native metadata capacity refused work before further growth or I/O.
+    #[error("Metadata {resource} capacity {limit} exceeded")]
+    MetadataCapacity {
+        /// Exhausted business data dimension.
+        resource: &'static str,
+        /// Original declared upper bound.
+        limit: usize,
     },
 
-    /// The original request or owning native session has been revoked.
-    #[error("Native request or session cancelled")]
-    Cancelled,
+    /// A complete correlated remote service refusal, preserving all native status words.
+    #[error("Remote CIP service 0x{:02X} refused with status 0x{:02X}", .0.service, .0.status)]
+    RemoteReply(crate::protocol::cip::CipResponse),
 
     /// Tag not found in PLC
     #[error("Tag not found: {0}")]
@@ -46,19 +46,37 @@ pub enum EtherNetIpError {
 
     /// Data type mismatch
     #[error("Data type mismatch: expected {expected}, got {actual}")]
-    DataTypeMismatch { expected: String, actual: String },
+    DataTypeMismatch {
+        /// Data type required by the target.
+        expected: String,
+        /// Data type supplied by the caller or response.
+        actual: String,
+    },
 
     /// Write error with status code
     #[error("Write error: {message} (status: {status})")]
-    WriteError { status: u8, message: String },
+    WriteError {
+        /// CIP general status code.
+        status: u8,
+        /// Human-readable write failure detail.
+        message: String,
+    },
 
     /// Read error with status code
     #[error("Read error: {message} (status: {status})")]
-    ReadError { status: u8, message: String },
+    ReadError {
+        /// CIP general status code.
+        status: u8,
+        /// Human-readable read failure detail.
+        message: String,
+    },
 
     /// Invalid response from PLC
     #[error("Invalid response: {reason}")]
-    InvalidResponse { reason: String },
+    InvalidResponse {
+        /// Explanation of the malformed or inconsistent response.
+        reason: String,
+    },
 
     /// Timeout error
     #[error("Operation timed out after {0:?}")]
@@ -78,30 +96,28 @@ pub enum EtherNetIpError {
 
     /// CIP protocol error with status code (from PLC)
     #[error("CIP error 0x{code:02X}: {message}")]
-    CipError { code: u8, message: String },
+    CipError {
+        /// CIP general status code.
+        code: u8,
+        /// Human-readable controller response.
+        message: String,
+    },
 
     /// String is too long for the PLC's string type
     #[error("String too long: max length is {max_length}, but got {actual_length}")]
     StringTooLong {
+        /// Maximum encoded string byte length for the target type/path.
         max_length: usize,
+        /// Supplied UTF-8 byte length.
         actual_length: usize,
     },
 
     /// String contains invalid characters
     #[error("Invalid string: {reason}")]
-    InvalidString { reason: String },
-
-    /// String write operation failed
-    #[error("String write failed: {message} (status: {status})")]
-    StringWriteError { status: u8, message: String },
-
-    /// String read operation failed
-    #[error("String read failed: {message} (status: {status})")]
-    StringReadError { status: u8, message: String },
-
-    /// Invalid string response from PLC
-    #[error("Invalid string response: {reason}")]
-    InvalidStringResponse { reason: String },
+    InvalidString {
+        /// Explanation of the invalid length, encoding, or payload.
+        reason: String,
+    },
 
     /// Tag error
     #[error("Tag error: {0}")]
@@ -122,11 +138,21 @@ pub enum EtherNetIpError {
     /// Subscription error
     #[error("Subscription error: {0}")]
     Subscription(String),
+
+    /// Unsupported API surface retained only for 1.x compatibility.
+    #[error("Unsupported API `{api}`: {reason}")]
+    Unsupported {
+        /// API name that is no longer supported.
+        api: &'static str,
+        /// Reason the API is unsupported and the replacement to use.
+        reason: &'static str,
+    },
 }
 
 impl EtherNetIpError {
     /// Returns true if the error is likely retriable (e.g. timeout, connection lost).
     /// Use this to decide whether to retry an operation or reconnect.
+    #[must_use]
     pub fn is_retriable(&self) -> bool {
         matches!(
             self,
@@ -135,5 +161,80 @@ impl EtherNetIpError {
                 | EtherNetIpError::ConnectionLost(_)
                 | EtherNetIpError::Io(_)
         )
+    }
+}
+
+impl<T> From<std::sync::PoisonError<T>> for EtherNetIpError {
+    fn from(_: std::sync::PoisonError<T>) -> Self {
+        EtherNetIpError::Other("lock poisoned".to_string())
+    }
+}
+
+impl From<rust_ethernet_ip_tag_path::TagPathError> for EtherNetIpError {
+    fn from(error: rust_ethernet_ip_tag_path::TagPathError) -> Self {
+        EtherNetIpError::Protocol(error.to_string())
+    }
+}
+
+impl From<rust_ethernet_ip_protocol::ProtocolError> for EtherNetIpError {
+    fn from(error: rust_ethernet_ip_protocol::ProtocolError) -> Self {
+        EtherNetIpError::Protocol(error.to_string())
+    }
+}
+
+impl From<rust_ethernet_ip_types::TypeError> for EtherNetIpError {
+    fn from(error: rust_ethernet_ip_types::TypeError) -> Self {
+        EtherNetIpError::Protocol(error.to_string())
+    }
+}
+
+impl From<rust_ethernet_ip_udt::UdtError> for EtherNetIpError {
+    fn from(error: rust_ethernet_ip_udt::UdtError) -> Self {
+        match error {
+            rust_ethernet_ip_udt::UdtError::Protocol(message) => EtherNetIpError::Protocol(message),
+            rust_ethernet_ip_udt::UdtError::TagNotFound(tag) => EtherNetIpError::TagNotFound(tag),
+            rust_ethernet_ip_udt::UdtError::DataTypeMismatch { expected, actual } => {
+                EtherNetIpError::DataTypeMismatch { expected, actual }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn convert_poison_error() -> Result<()> {
+        let lock = Mutex::new(());
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let _guard = lock.lock().expect("test lock should not be poisoned yet");
+                panic!("poison test mutex");
+            });
+            assert!(handle.join().is_err());
+        });
+
+        let _guard = lock.lock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn poison_error_converts_to_other_variant() {
+        let err = convert_poison_error().expect_err("poisoned mutex should convert into an error");
+        assert!(matches!(
+            err,
+            EtherNetIpError::Other(message) if message == "lock poisoned"
+        ));
+    }
+
+    #[test]
+    fn unsupported_error_names_api_and_reason() {
+        let err = EtherNetIpError::Unsupported {
+            api: "old_api",
+            reason: "use new_api",
+        };
+
+        assert_eq!(err.to_string(), "Unsupported API `old_api`: use new_api");
     }
 }

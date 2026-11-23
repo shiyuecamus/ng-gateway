@@ -1,19 +1,27 @@
+mod ids;
+mod receiver;
+
+use crate::extractors::{ValidatedJson, ValidatedPath, ValidatedQuery};
+use crate::ingress::RequestArrival;
 use actix_web::{http::Method, web};
-use actix_web_validator::{Json, Path, Query};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, WebResult};
+use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{
-        AppSubInfo, AppSubPageParams, ChannelDeviceTree, DeviceTreeNode, NewAppSub, PageResult,
-        PathId, UpdateAppSub,
+    domain::{
+        app_sub::{
+            AppSubInfo, AppSubPageParams, ChannelDeviceTree, DeviceTreeNode, NewAppSub,
+            UpdateAppSub,
+        },
+        common::{PageResult, PathId},
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
     web::WebResponse,
     PermChecker,
 };
-use ng_gateway_repository::{AppSubRepository, ChannelRepository};
+use ng_gateway_repository::{app_sub::AppSubRepository, channel::ChannelRepository};
 use sea_orm::DatabaseConnection;
 use std::{sync::Arc, time::Instant};
 use tracing::{info, instrument};
@@ -95,15 +103,33 @@ pub(crate) async fn init_rbac_rules(
     Ok(())
 }
 /// Retrieve all northward subscriptions
-async fn list() -> WebResult<WebResponse<Vec<AppSubInfo>>> {
-    Ok(WebResponse::ok(AppSubRepository::find_all().await?))
+async fn list(
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<AppSubInfo>>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match AppSubRepository::list(input.storage_credit()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_list(snapshot, input))
 }
 
 /// Retrieve paginated list of northward subscriptions
-async fn page(params: Query<AppSubPageParams>) -> WebResult<WebResponse<PageResult<AppSubInfo>>> {
-    Ok(WebResponse::ok(
-        AppSubRepository::page(params.into_inner()).await?,
-    ))
+async fn page(
+    params: ValidatedQuery<AppSubPageParams>,
+) -> RequestInput<WebResult<WebResponse<PageResult<AppSubInfo>>>> {
+    let input = params.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|params| async { AppSubRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    match result.transpose() {
+        Ok(snapshot) => {
+            let parts = snapshot.into_parts();
+            receiver::receive_page(parts.value, parts.retention.wrap(()))
+        }
+        Err(error) => error.map(|error| Err(receiver::failure(error))),
+    }
 }
 
 /// Retrieve channel-device tree for subscription scope selection
@@ -131,33 +157,53 @@ async fn device_tree() -> WebResult<WebResponse<Vec<ChannelDeviceTree>>> {
 
 /// Create northward subscriptions (batch)
 pub async fn create(
-    sub: Json<NewAppSub>,
+    sub: ValidatedJson<NewAppSub>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    match state.gateway.create_sub(sub.into_inner()).await {
-        Ok(_) => Ok(WebResponse::ok(true)),
-        Err(e) => Ok(WebResponse::error(&e.to_string())),
-    }
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    state
+        .gateway
+        .create_sub(sub.into_inner())
+        .await
+        .map(|result| {
+            Ok(match result {
+                Ok(()) => WebResponse::ok(true),
+                Err(error) => WebResponse::error(&error.to_string()),
+            })
+        })
 }
 
 /// Update northward subscriptions (batch)
 pub async fn update(
-    sub: Json<UpdateAppSub>,
+    sub: ValidatedJson<UpdateAppSub>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    match state.gateway.update_sub(sub.into_inner()).await {
-        Ok(_) => Ok(WebResponse::ok(true)),
-        Err(e) => Ok(WebResponse::error(&e.to_string())),
-    }
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    state
+        .gateway
+        .update_sub(sub.into_inner())
+        .await
+        .map(|result| {
+            Ok(match result {
+                Ok(()) => WebResponse::ok(true),
+                Err(error) => WebResponse::error(&error.to_string()),
+            })
+        })
 }
 
 /// Delete northward subscription
 pub async fn delete(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    match state.gateway.delete_sub(params.id).await {
-        Ok(_) => Ok(WebResponse::ok(true)),
-        Err(e) => Ok(WebResponse::error(&e.to_string())),
-    }
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let input = arrival.fixed(params.id)?;
+    Ok(state.gateway.delete_sub(input).await.map(|result| {
+        Ok(match result {
+            Ok(()) => WebResponse::ok(true),
+            Err(error) => WebResponse::error(&error.to_string()),
+        })
+    }))
 }
+
+#[cfg(test)]
+#[path = "app_sub/app_sub_tests.rs"]
+mod receiving_tests;

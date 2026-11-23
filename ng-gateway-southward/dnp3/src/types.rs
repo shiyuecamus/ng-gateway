@@ -12,7 +12,7 @@ use dnp3::app::control::{
 };
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// DNP3 CROB Trip/Close Code (TCC) subset supported by the gateway.
 ///
@@ -570,6 +570,23 @@ impl Dnp3ChannelConfig {
                 return Err(invalid("monotonic deadline overflow"));
             }
         }
+        if let Dnp3Connection::Tls {
+            host,
+            port,
+            security,
+        } = &self.connection
+        {
+            if host.is_empty()
+                || host.len() > 255
+                || host
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+                || *port == 0
+            {
+                return Err(invalid("invalid TLS transport endpoint"));
+            }
+            security.validate()?;
+        }
         Ok(())
     }
 
@@ -603,7 +620,7 @@ impl Dnp3ChannelConfig {
 impl DriverConfig for Dnp3ChannelConfig {}
 
 /// DNP3 Connection Configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
@@ -613,6 +630,15 @@ impl DriverConfig for Dnp3ChannelConfig {}
 pub enum Dnp3Connection {
     /// DNP3 over TCP/IP
     Tcp { host: String, port: u16 },
+    /// Authenticated DNP3 over TLS. The TCP address and certificate identity are independent.
+    Tls {
+        /// Remote DNS address or IP address used to open the transport.
+        host: String,
+        /// Remote TCP port for this TLS endpoint.
+        port: u16,
+        /// Complete immutable client identity and server trust policy.
+        security: Dnp3TlsSecurity,
+    },
     /// DNP3 over UDP/IP
     Udp {
         host: String,
@@ -628,6 +654,42 @@ pub enum Dnp3Connection {
         stop_bits: StopBits,
         parity: Parity,
     },
+}
+
+/// One operator-managed PEM file. JSON holds only its reference and exact identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Dnp3TlsFile {
+    /// Absolute material path on the Gateway host.
+    pub path: PathBuf,
+    /// Lowercase SHA-256 of the complete encoded file.
+    pub sha256: String,
+}
+
+/// Explicit mutual TLS policy. The peer certificate must match the configured SAN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Dnp3TlsSecurity {
+    /// Server DNS or IP identity to validate, independent of the transport destination.
+    pub server_name: String,
+    /// PEM trust-anchor bundle for this outstation, with no ambient root store.
+    pub ca_certificate: Dnp3TlsFile,
+    /// PEM client chain with the leaf first.
+    pub client_certificate: Dnp3TlsFile,
+    /// Private PEM key for the client leaf.
+    pub private_key: Dnp3TlsFile,
+    /// Lowest TLS version allowed on this association.
+    pub min_tls_version: Dnp3TlsMinimum,
+}
+
+/// TLS version floor for a DNP3 association.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Dnp3TlsMinimum {
+    /// Permit TLS 1.2 and TLS 1.3.
+    Tls12,
+    /// Require TLS 1.3.
+    Tls13,
 }
 
 /// Serial Data Bits
@@ -971,37 +1033,5 @@ impl RuntimeParameter for Dnp3Parameter {
 
     fn transform(&self) -> &Transform {
         &self.transform
-    }
-}
-
-/// Runtime Metadata for Point lookup
-#[derive(Debug, Clone)]
-pub struct PointMeta {
-    /// Point identifier (primary key).
-    pub point_id: i32,
-    pub key: Arc<str>,
-    pub data_type: DataType,
-    pub transform: Transform,
-    pub kind: DataPointType,
-    pub device_id: i32,
-    /// Device name shared across all points of the same device.
-    ///
-    /// Using `Arc<str>` avoids cloning the device name `String` for every single
-    /// point during driver initialization and reduces allocations in hot paths.
-    pub device_name: Arc<str>,
-}
-
-impl PointMeta {
-    /// Get the wire data type (protocol-level, memory-layout semantics).
-    pub fn wire_data_type(&self) -> DataType {
-        self.data_type
-    }
-
-    /// Get the logical data type (gateway-facing semantics).
-    ///
-    /// This is derived from `transform.transform_data_type` and falls back to the
-    /// wire data type when not configured.
-    pub fn logical_data_type(&self) -> DataType {
-        self.transform.resolve_logical_datatype(self.data_type)
     }
 }

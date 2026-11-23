@@ -32,10 +32,30 @@ pub async fn reply(
     stream.write_all(&response).await
 }
 
-pub async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
+/// Establish the encapsulation session and answer the packet-capability probe.
+pub async fn register_and_negotiate(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> io::Result<()> {
     let registration = packet(stream).await?;
     assert_eq!(&registration[..2], &[0x65, 0]);
     reply(stream, &registration, None).await?;
+    let negotiation = packet(stream).await?;
+    if cip(&negotiation)? != [3, 2, 0x20, 2, 0x24, 1, 1, 0, 4, 0] {
+        return Err(io::Error::other(
+            "registration did not enter native packet negotiation",
+        ));
+    }
+    reply(
+        stream,
+        &negotiation,
+        Some(&[0x83, 0, 0, 0, 1, 0, 4, 0, 0, 0, 0xA0, 0x0F]),
+    )
+    .await
+}
+
+/// Admit the standard local fixture controller after session negotiation.
+pub async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
+    register_and_negotiate(stream).await?;
     let identity = packet(stream).await?;
     if cip(&identity)? != [1, 2, 0x20, 1, 0x24, 1] {
         return Err(io::Error::other(
@@ -52,7 +72,8 @@ fn identity_reply() -> Vec<u8> {
     ]
 }
 
-fn cip(frame: &[u8]) -> io::Result<&[u8]> {
+/// Extract the original CIP service from Direct or the fixture's UCMM envelope.
+pub fn cip(frame: &[u8]) -> io::Result<&[u8]> {
     let data = frame
         .get(40..)
         .ok_or_else(|| io::Error::other("short fixture CPF"))?;

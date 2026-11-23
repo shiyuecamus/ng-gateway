@@ -1,12 +1,13 @@
 use clap::Parser;
 use ng_gateway_sdk::ui_schema::{
-    DriverSchemas, FieldError, FlattenEntity, ValidatedRow, ValidationCode,
+    workbook::TemplateReadLimits, DriverSchemas, FieldError, FlattenEntity, ParsedDriverTemplate,
+    ValidatedRow, ValidationCode,
 };
 use std::{
     collections::{HashMap, HashSet},
     ffi::CStr,
     fs,
-    io::Cursor,
+    io::{Cursor, Read},
     os::raw::c_char,
     ptr, slice,
     time::Instant,
@@ -57,43 +58,51 @@ fn main() -> anyhow::Result<()> {
     let t_schemas = t0.elapsed();
 
     let t1 = Instant::now();
-    let bytes = fs::read(&xlsx_path)?;
+    let limits = TemplateReadLimits::default();
+    let mut file = fs::File::open(&xlsx_path)?.take(limits.max_file_bytes as u64 + 1);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= limits.max_file_bytes,
+        "workbook file byte limit exceeded"
+    );
     let t_read = t1.elapsed();
 
     let entity = FlattenEntity::DevicePoints;
 
     // Parse + validate meta + validate rows (this matches the web preview path).
     let t2 = Instant::now();
-    let template = schemas.build_template(entity, "zh-CN");
-    let (metadata, rows) = template.read_with_meta_from_reader(Cursor::new(bytes))?;
-    let t_parse = t2.elapsed();
-
     let driver_type = unsafe { cstr_to_string(ng_driver_type()) };
-    metadata.validate(&driver_type, entity)?;
-    let template = schemas.build_template(entity, &metadata.locale);
+    let ParsedDriverTemplate {
+        metadata,
+        template,
+        rows,
+    } = schemas.parse_template(Cursor::new(bytes), &driver_type, entity, &limits, || Ok(()))?;
+    let t_parse = t2.elapsed();
 
     let t3 = Instant::now();
     let total = rows.len();
-    let (valids, errors, warn_count) = template.validate_and_normalize_rows(rows, &metadata.locale);
+    let validation =
+        template.validate_and_normalize_rows(rows, &metadata.locale, &limits, || Ok(()))?;
+    let field_invalid = validation.summary.invalid;
+    let field_errors = validation.error_count;
+    let (valids, warn_count) = (validation.rows, validation.summary.warn);
     let group_errors = validate_device_group_consistency(&valids);
     let t_validate = t3.elapsed();
-
-    let mut all_errors = errors;
-    all_errors.extend(group_errors);
-
-    // Deduplicate invalid rows by row index.
-    let mut invalid_rows = HashSet::with_capacity(all_errors.len());
-    for e in &all_errors {
-        invalid_rows.insert(e.row);
-    }
+    let group_invalid = group_errors
+        .iter()
+        .map(|error| error.row)
+        .collect::<HashSet<_>>()
+        .len();
 
     tracing::info!(
         driver_type = driver_type,
         xlsx = xlsx_path,
         total_rows = total,
-        valid = total.saturating_sub(invalid_rows.len()),
-        invalid = invalid_rows.len(),
+        valid = total.saturating_sub(field_invalid + group_invalid),
+        invalid = field_invalid + group_invalid,
         warn = warn_count,
+        field_errors = field_errors,
         schemas_ms = t_schemas.as_millis(),
         read_ms = t_read.as_millis(),
         parse_ms = t_parse.as_millis(),

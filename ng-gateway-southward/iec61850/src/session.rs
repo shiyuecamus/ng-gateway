@@ -7,7 +7,7 @@ use crate::{
     },
     config::{config_error, Limits, MmsReference, RootReference, SboClass},
     connector, gi_owner,
-    handle::{ControlJob, Job, Live, MmsCatalog, MmsHandle, PollReply, ReportFieldEngineering},
+    handle::{ControlJob, Job, Live, MmsCatalog, MmsHandle, ReportFieldEngineering},
     mapping::{Mapping, MemberType, ScalarCodec},
     model::ControlPoint,
     query_owner,
@@ -18,14 +18,15 @@ use crate::{
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_gateway_sdk::{
     control::{ControlOutcome, ControlSendPhase},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
-    sample::PointSample,
     southward::types::CollectionType,
     supervision::{
         protocol::{RunOutcome, Session, SessionContext},
+        r#loop::SupervisorParams,
         state::{FailurePhase, FailureReport},
     },
 };
@@ -77,6 +78,7 @@ enum OwnerExit {
     Reconnect,
     Failed(FailureReport),
     Stopped,
+    TlsShutdownFailed(Arc<str>),
 }
 
 fn owner_failure(cause: &DriverError) -> OwnerExit {
@@ -247,6 +249,11 @@ impl Session for MmsSession {
                 }
                 OwnerExit::Failed(report) => return Ok(RunOutcome::Fatal(report)),
                 OwnerExit::Stopped => return Ok(RunOutcome::Disconnected),
+                OwnerExit::TlsShutdownFailed(reason) => {
+                    return Err(DriverError::ShutdownIncomplete {
+                        reason: reason.to_string(),
+                    });
+                }
             }
             tokio::select! {biased;_=ctx.cancel.cancelled()=>return Ok(RunOutcome::Disconnected),result=ended.changed()=>if result.is_err(){return Ok(RunOutcome::Disconnected);}}
         }
@@ -267,6 +274,11 @@ impl Session for MmsSession {
             self.task = None;
             if let Err(cause) = result {
                 self.shutdown_failure = Some(format!("MMS native owner join failed: {cause}"));
+            } else if let Some(ended) = &self.ended {
+                if let OwnerExit::TlsShutdownFailed(reason) = &*ended.borrow() {
+                    // A cancelled run observer may have missed the actor's terminal close result.
+                    self.shutdown_failure = Some(reason.to_string());
+                }
             }
         }
         if let Some(reason) = &self.shutdown_failure {
@@ -1281,6 +1293,7 @@ async fn verify_report_source(
         &handle.catalog,
         member_types.charged,
         limits,
+        handle.pending_ingress.clone(),
     )?;
     Ok(ReportActivation {
         source_index: engineering.source_index,
@@ -1328,15 +1341,68 @@ struct PollWork {
     roots: Vec<(usize, Vec<usize>)>,
     cursor: usize,
     flight: Option<Flight>,
-    samples: Vec<(usize, PointSample)>,
     result_bytes: OwnedSemaphorePermit,
     done: CancellationToken,
 }
 
 struct PollPreparation {
     roots: Vec<(usize, Vec<usize>)>,
-    samples: Vec<(usize, PointSample)>,
     result_bytes: OwnedSemaphorePermit,
+}
+
+impl PollPreparation {
+    /// Admit complete native working descriptors before their allocation.
+    fn new(job: &Job, catalog: &MmsCatalog, quota: &Arc<Semaphore>) -> DriverResult<Self> {
+        job.context.remaining()?;
+        let count = job.indices.len();
+        let descriptor_bytes = count
+            .checked_mul(
+                std::mem::size_of::<(usize, usize)>()
+                    + std::mem::size_of::<(usize, Vec<usize>)>()
+                    + std::mem::size_of::<usize>(),
+            )
+            .ok_or_else(|| error("poll descriptor layout overflow"))?;
+        let mut result_bytes = reserve_bytes(
+            quota,
+            descriptor_bytes
+                .checked_add(job.output.admitted_bytes())
+                .ok_or_else(|| error("poll aggregate layout overflow"))?,
+        )?;
+        let mut points = Vec::new();
+        points
+            .try_reserve_exact(count)
+            .map_err(|cause| error(format!("poll route allocation failed: {cause}")))?;
+        for index in job.indices.as_ref() {
+            points.push((catalog.point_roots[*index], *index));
+        }
+        points.sort_unstable();
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(count)
+            .map_err(|cause| error(format!("poll root allocation failed: {cause}")))?;
+        for group in points.chunk_by(|left, right| left.0 == right.0) {
+            job.context.remaining()?;
+            let mut indices = Vec::new();
+            indices
+                .try_reserve_exact(group.len())
+                .map_err(|cause| error(format!("poll index allocation failed: {cause}")))?;
+            indices.extend(group.iter().map(|(_, index)| *index));
+            roots.push((group[0].0, indices));
+        }
+        drop(points);
+        let temporary_bytes = count
+            .checked_mul(std::mem::size_of::<(usize, usize)>())
+            .ok_or_else(|| error("temporary poll route layout overflow"))?;
+        drop(
+            result_bytes
+                .split(temporary_bytes)
+                .ok_or_else(|| error("poll route quota split failed"))?,
+        );
+        Ok(Self {
+            roots,
+            result_bytes,
+        })
+    }
 }
 
 enum PollResponseError {
@@ -1352,64 +1418,9 @@ impl PollWork {
             roots: prepared.roots,
             cursor: 0,
             flight: None,
-            samples: prepared.samples,
             result_bytes: prepared.result_bytes,
             done: CancellationToken::new(),
         }
-    }
-
-    fn prepare(
-        job: &Job,
-        catalog: &MmsCatalog,
-        quota: &Arc<Semaphore>,
-    ) -> DriverResult<PollPreparation> {
-        let mut roots = BTreeMap::<usize, Vec<usize>>::new();
-        for index in job.indices.as_ref() {
-            roots
-                .entry(catalog.point_roots[*index])
-                .or_default()
-                .push(*index);
-        }
-        let base = job
-            .indices
-            .len()
-            .checked_mul(4 * std::mem::size_of::<(usize, PointSample)>())
-            .ok_or_else(|| error("sample descriptor charge overflow"))?;
-        let mut devices = HashSet::new();
-        let envelope_bytes = job
-            .indices
-            .as_ref()
-            .iter()
-            .try_fold(0usize, |bytes, index| {
-                let device_id = catalog.points[*index].device_id;
-                if devices.insert(device_id) {
-                    bytes
-                        .checked_add(
-                            catalog.devices[&device_id]
-                                .name
-                                .len()
-                                .checked_mul(2)
-                                .ok_or_else(|| error("device envelope charge overflow"))?,
-                        )
-                        .ok_or_else(|| error("device envelope charge overflow"))
-                } else {
-                    Ok(bytes)
-                }
-            })?;
-        let result_bytes = reserve_bytes(
-            quota,
-            base.checked_add(envelope_bytes)
-                .ok_or_else(|| error("output charge overflow"))?,
-        )?;
-        let mut samples = Vec::new();
-        samples
-            .try_reserve_exact(job.indices.len())
-            .map_err(|cause| error(format!("sample allocation failed: {cause}")))?;
-        Ok(PollPreparation {
-            roots: roots.into_iter().collect(),
-            samples,
-            result_bytes,
-        })
     }
 
     fn ready(&self) -> bool {
@@ -1479,6 +1490,46 @@ impl PollWork {
             PollResponseError::Protocol(error("Read response has no owned flight"))
         })?;
         let chunk = &self.roots[flight.start..flight.end];
+        let output = &mut self.job.output;
+        let result_bytes = &mut self.result_bytes;
+        let mut project = |index: usize,
+                           data: Option<&ng_proto_iec61850::mms::data::Data<'_>>|
+         -> Result<(), PollResponseError> {
+            let point = &catalog.points[index];
+            let mapping = &verified.mappings[index];
+            let maximum = mapping
+                .heap_bytes(point, data)
+                .map_err(PollResponseError::Local)?;
+            let mut native = reserve_bytes(quota, maximum).map_err(PollResponseError::Local)?;
+            let before = output.admitted_bytes();
+            output.project(point.id, maximum, |expected| {
+                let sample = if let Some(data) = data {
+                    match mapping.sample(point, data, received, generation, Arc::clone(&expected.point_key)) {
+                        Ok(sample) => sample,
+                        Err(cause) => {
+                            tracing::warn!(point_id=point.id,%cause,"MMS scalar mapping rejected; preserving previous value");
+                            crate::mapping::stale(point, generation, Arc::clone(&expected.point_key))
+                        }
+                    }
+                } else {
+                    crate::mapping::stale(point, generation, Arc::clone(&expected.point_key))
+                };
+                Ok(Some(sample))
+            }).map_err(PollResponseError::Local)?;
+            let retained = output
+                .admitted_bytes()
+                .checked_sub(before)
+                .filter(|retained| *retained <= maximum)
+                .ok_or_else(|| {
+                    PollResponseError::Local(error("poll retained layout exceeds its admission"))
+                })?;
+            drop(native.split(maximum - retained).ok_or_else(|| {
+                PollResponseError::Local(error("poll temporary quota split failed"))
+            })?);
+            result_bytes.merge(native);
+            Ok(())
+        };
+
         match pdu {
             mms::Pdu::Response {
                 service: mms::Response::Read { results, .. },
@@ -1498,24 +1549,7 @@ impl PollWork {
                                 ))
                             })?;
                             for index in indices {
-                                let point = &catalog.points[*index];
-                                let bytes = verified.mappings[*index]
-                                    .payload_bytes(data)
-                                    .map_err(PollResponseError::Local)?;
-                                self.result_bytes.merge(
-                                    reserve_bytes(quota, bytes)
-                                        .map_err(PollResponseError::Local)?,
-                                );
-                                let sample = match verified.mappings[*index]
-                                    .sample(point, data, received, generation)
-                                {
-                                    Ok(sample) => sample,
-                                    Err(cause) => {
-                                        tracing::warn!(point_id=point.id,%cause,"MMS scalar mapping rejected; preserving previous value");
-                                        crate::mapping::stale(point, generation)
-                                    }
-                                };
-                                self.samples.push((*index, sample));
+                                project(*index, Some(data))?;
                             }
                         }
                         AccessResult::Failure(cause) => {
@@ -1525,10 +1559,7 @@ impl PollWork {
                                     ?cause,
                                     "MMS per-variable access failed"
                                 );
-                                self.samples.push((
-                                    *index,
-                                    crate::mapping::stale(&catalog.points[*index], generation),
-                                ));
+                                project(*index, None)?;
                             }
                         }
                     }
@@ -1539,10 +1570,7 @@ impl PollWork {
                 tracing::warn!(?cause, "MMS Read service rejected");
                 for (_, indices) in chunk {
                     for index in indices {
-                        self.samples.push((
-                            *index,
-                            crate::mapping::stale(&catalog.points[*index], generation),
-                        ));
+                        project(*index, None)?;
                     }
                 }
                 Ok(())
@@ -1556,19 +1584,23 @@ impl PollWork {
         }
     }
 
-    fn finish(self, catalog: &MmsCatalog) {
+    fn finish(self) {
         self.done.cancel();
-        let Job {
-            reply,
-            point_quota,
-            context,
-            ..
-        } = self.job;
-        let data = catalog.envelopes(self.samples);
-        let result = context.remaining().map(|_| PollReply {
-            data,
-            point_quota,
-            result_bytes: self.result_bytes,
+        let Job { output, reply, .. } = self.job;
+        let mut result_bytes = self.result_bytes;
+        drop(self.roots);
+        let result = output.finish(Utc::now()).and_then(|outcome| {
+            let retained = outcome.retained_bytes();
+            let excess = result_bytes
+                .num_permits()
+                .checked_sub(retained)
+                .ok_or_else(|| error("poll native quota is smaller than its retained result"))?;
+            drop(
+                result_bytes
+                    .split(excess)
+                    .ok_or_else(|| error("poll working quota split failed"))?,
+            );
+            outcome.with_byte_quota(result_bytes)
         });
         if reply.send(result).is_err() {
             tracing::debug!("MMS poll receiver ended before delivery; host owns the loss");
@@ -1584,7 +1616,7 @@ impl PollWork {
     }
 }
 
-pub(crate) async fn watch_work(host: CancellationToken, done: CancellationToken) {
+pub(crate) async fn watch_work(host: Cancellation, done: CancellationToken) {
     tokio::select! {
         _ = host.cancelled() => {},
         _ = done.cancelled() => {},
@@ -1916,7 +1948,6 @@ pub(crate) async fn run_reporting(
             &handle.catalog,
             handle.ingress.as_ref(),
             generation,
-            &handle.channel.config.limits,
         )?;
         tracing::info!(
             source_index,
@@ -2071,13 +2102,16 @@ async fn run_owner(
     let mut interleaved_bytes = 0usize;
     let max_active = handle.channel.config.limits.max_pending_jobs;
     let mut security_failure = None;
+    let mut planned_shutdown = false;
     let max_controls = handle.channel.config.limits.max_pending_controls;
     'association: loop {
         if live.cancel.is_cancelled() {
+            planned_shutdown = true;
             break;
         }
         if let Err(cause) = link.check_security(&live.cancel).await {
             if live.cancel.is_cancelled() {
+                planned_shutdown = matches!(cause, DriverError::ServiceUnavailable);
                 break;
             }
             tracing::warn!(%cause, "MMS TLS material/time obligation failed");
@@ -2361,7 +2395,7 @@ async fn run_owner(
         let mut index = 0;
         while index < works.len() {
             if works[index].flight.is_none() && works[index].cursor == works[index].roots.len() {
-                works.swap_remove(index).finish(&handle.catalog);
+                works.swap_remove(index).finish();
             } else {
                 index += 1;
             }
@@ -2431,7 +2465,10 @@ async fn run_owner(
             } => event,
         };
         match event {
-            OwnerEvent::Shutdown => break,
+            OwnerEvent::Shutdown => {
+                planned_shutdown = true;
+                break;
+            }
             OwnerEvent::Wake | OwnerEvent::Timer => continue,
             OwnerEvent::Query(job) => match job {
                 Some(job) => {
@@ -2471,7 +2508,7 @@ async fn run_owner(
                                     "IEC CO object already has an active association owner".into(),
                                 ));
                             } else {
-                                watchers.push(watch_work(work.cancellation(), work.done()));
+                                watchers.push(watch_work(work.cancellation().into(), work.done()));
                                 co.push(work);
                             }
                         }
@@ -2538,7 +2575,7 @@ async fn run_owner(
                         break;
                     };
                     next_id = id;
-                    match PollWork::prepare(&job, &handle.catalog, &live.result_bytes) {
+                    match PollPreparation::new(&job, &handle.catalog, &live.result_bytes) {
                         Ok(prepared) => {
                             let work = PollWork::new(id, job, prepared);
                             watchers.push(watch_work(
@@ -2844,6 +2881,10 @@ async fn run_owner(
         }
     }
     let stopped = live.cancel.is_cancelled();
+    let close_deadline = planned_shutdown.then(|| {
+        let write_budget = Duration::from_millis(handle.channel.connection_policy.write_timeout_ms);
+        Instant::now() + write_budget.min(SupervisorParams::default().shutdown_timeout)
+    });
     live.cancel.cancel();
     jobs.close();
     close_controls(&mut controls);
@@ -2859,10 +2900,19 @@ async fn run_owner(
     }
     drop(works);
     drop(watchers);
+    let unfinished_write = sending.is_some();
     drop(sending);
     drop(early_response);
-    drop(writer);
-    drop(link);
+    if let Some(deadline) = close_deadline {
+        if let Err(cause) = link.close_tls(writer, unfinished_write, deadline).await {
+            return OwnerExit::TlsShutdownFailed(Arc::from(format!(
+                "MMS TLS close_notify failed: {cause}"
+            )));
+        }
+    } else {
+        drop(writer);
+        drop(link);
+    }
     if let Some(cause) = security_failure {
         owner_failure(&cause)
     } else if stopped {

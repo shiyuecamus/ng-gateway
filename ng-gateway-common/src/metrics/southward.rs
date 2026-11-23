@@ -7,12 +7,17 @@
 //! - Labels must remain bounded: `channel_id`, `driver`.
 //! - Do NOT include device_id / point_id / error_message / endpoint in labels.
 
+/// Configured device counter storage and pre-activation admission.
+pub mod devices;
+
+use self::devices::{DeviceMetrics, PreparedDeviceMetrics};
 use chrono::{DateTime, Utc};
 use dashmap::{mapref::entry::Entry, DashMap};
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::core::metrics::{
     ChannelMetricsSnapshot, DeviceMetricsSnapshot, SouthwardManagerMetricsSnapshot,
 };
+use parking_lot::Mutex;
 use prometheus::{
     core::Collector, opts, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
     IntGauge, IntGaugeVec, Registry,
@@ -22,22 +27,6 @@ use std::sync::{
     Arc, RwLock,
 };
 use tracing::warn;
-
-#[derive(Debug, Default)]
-struct SouthwardDeviceMetricEntry {
-    collect_success_total: AtomicU64,
-    collect_fail_total: AtomicU64,
-    collect_timeout_total: AtomicU64,
-    report_success_total: AtomicU64,
-    report_dropped_total: AtomicU64,
-    report_fail_total: AtomicU64,
-    last_report_ms: AtomicU64,
-    // EWMA + last collection latency (ns)
-    avg_collect_latency_ns: AtomicU64,
-    last_collect_latency_ns: AtomicU64,
-    // unix millis for last activity (collection end)
-    last_activity_ms: AtomicU64,
-}
 
 #[inline]
 fn register_collector_into(registry: &Registry, collector: Box<dyn Collector>, name: &'static str) {
@@ -79,7 +68,7 @@ pub struct SouthwardChannelMetricHandles {
     point_read_fail_total: IntCounter,
     point_read_timeout_total: IntCounter,
 
-    // report/push (publisher.try_publish)
+    // report/push (host ingress disposition)
     report_publish_success_total: IntCounter,
     report_publish_dropped_total: IntCounter,
     report_publish_fail_total: IntCounter,
@@ -94,7 +83,7 @@ pub struct SouthwardChannelMetricHandles {
     last_report_ms: AtomicU64,
 
     // per-device (in-memory, non-Prometheus): owned by this channel handle
-    device_metrics: DashMap<i32, SouthwardDeviceMetricEntry>,
+    device_metrics: Mutex<DeviceMetrics>,
 }
 
 impl SouthwardChannelMetricHandles {
@@ -136,57 +125,44 @@ impl SouthwardChannelMetricHandles {
         }
     }
 
-    /// Record one publish attempt from a report/subscription driver.
-    #[inline]
-    pub fn record_report_success(&self, now_ms: u64) {
-        self.report_publish_success_total.inc();
-        if now_ms > 0 {
-            self.last_report_ms.store(now_ms, Ordering::Relaxed);
-        }
-    }
-
-    /// Record a dropped publish attempt due to backpressure.
-    #[inline]
-    pub fn record_report_dropped(&self) {
-        self.report_publish_dropped_total.inc();
-    }
-
     /// Record a failed publish attempt (closed/other errors).
     #[inline]
     pub fn record_report_fail(&self) {
         self.report_publish_fail_total.inc();
     }
 
-    /// Best-practice: record a report publish outcome for a specific device.
-    ///
-    /// This is the **single entrypoint** for Report/Subscribe drivers to update:
-    /// - channel-level report counters (`southward_report_publish_total{result=...}`)
-    /// - per-device in-memory report counters + timestamps (WS/UI rows)
-    #[inline]
-    pub fn record_device_report_success(&self, device_id: i32, now_ms: u64) {
-        self.record_report_success(now_ms);
-        let entry = self.device_metrics.entry(device_id).or_default();
-        entry.report_success_total.fetch_add(1, Ordering::Relaxed);
-        entry.last_report_ms.store(now_ms, Ordering::Relaxed);
-        entry.last_activity_ms.store(now_ms, Ordering::Relaxed);
+    /// Install pre-admitted membership after the old source stops and before the
+    /// replacement driver generation activates. No report loss note may be pending.
+    pub fn install_devices(&self, prepared: PreparedDeviceMetrics) {
+        self.device_metrics.lock().install(prepared);
     }
 
-    #[inline]
-    pub fn record_device_report_dropped(&self, device_id: i32, now_ms: u64) {
-        self.record_report_dropped();
-        let entry = self.device_metrics.entry(device_id).or_default();
-        entry.report_dropped_total.fetch_add(1, Ordering::Relaxed);
-        entry.last_report_ms.store(now_ms, Ordering::Relaxed);
-        entry.last_activity_ms.store(now_ms, Ordering::Relaxed);
+    /// Note loss within the host's serialized ingress session. Disposition records
+    /// every dropped device once, after snapshot locks have been released.
+    pub fn note_report_drop(&self, device_id: i32) {
+        self.device_metrics.lock().note_drop(device_id);
     }
 
-    #[inline]
-    pub fn record_device_report_fail(&self, device_id: i32, now_ms: u64) {
-        self.record_report_fail();
-        let entry = self.device_metrics.entry(device_id).or_default();
-        entry.report_fail_total.fetch_add(1, Ordering::Relaxed);
-        entry.last_report_ms.store(now_ms, Ordering::Relaxed);
-        entry.last_activity_ms.store(now_ms, Ordering::Relaxed);
+    /// Record one host batch without allocating device identities or deduplication
+    /// storage. Notes and disposition must share the same host ingress session.
+    /// Unknown identities contribute one channel-only failure and no device row.
+    pub fn record_report_batch<I>(&self, ids: I, accepted: bool, now_ms: u64)
+    where
+        I: Iterator<Item = i32>,
+    {
+        let (devices, dropped, unknown) = self.device_metrics.lock().report(ids, accepted, now_ms);
+        if accepted {
+            self.report_publish_success_total.inc_by(devices);
+            if devices != 0 && now_ms > 0 {
+                self.last_report_ms.store(now_ms, Ordering::Relaxed);
+            }
+        } else {
+            self.report_publish_fail_total.inc_by(devices);
+        }
+        self.report_publish_dropped_total.inc_by(dropped);
+        if unknown {
+            self.report_publish_fail_total.inc();
+        }
     }
 
     /// Add measured transport bytes sent (gateway -> field).
@@ -205,68 +181,10 @@ impl SouthwardChannelMetricHandles {
         }
     }
 
-    /// Record one per-device collection result (in-memory).
-    #[inline]
-    pub fn record_device_collect_result(
-        &self,
-        device_id: i32,
-        ok: bool,
-        is_timeout: bool,
-        elapsed_ns: u64,
-        now_ms: u64,
-    ) {
-        let entry = self.device_metrics.entry(device_id).or_default();
-
-        if ok {
-            entry.collect_success_total.fetch_add(1, Ordering::Relaxed);
-        } else if is_timeout {
-            entry.collect_timeout_total.fetch_add(1, Ordering::Relaxed);
-        } else {
-            entry.collect_fail_total.fetch_add(1, Ordering::Relaxed);
-        }
-
-        entry
-            .last_collect_latency_ns
-            .store(elapsed_ns, Ordering::Relaxed);
-        let old = entry.avg_collect_latency_ns.load(Ordering::Relaxed);
-        let new = if old == 0 {
-            elapsed_ns
-        } else {
-            (old * 9 + elapsed_ns) / 10
-        };
-        entry.avg_collect_latency_ns.store(new, Ordering::Relaxed);
-        entry.last_activity_ms.store(now_ms, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn ns_to_ms(ns: u64) -> u64 {
-        // Best-effort: truncate sub-ms fractions.
-        ns / 1_000_000
-    }
-
     /// Snapshot per-device metrics for WS/UI. Returns `None` if never seen.
     #[inline]
     pub fn snapshot_device_metrics(&self, device_id: i32) -> Option<DeviceMetricsSnapshot> {
-        self.device_metrics.get(&device_id).map(|e| {
-            let v = e.value();
-
-            DeviceMetricsSnapshot {
-                collect_success_total: v.collect_success_total.load(Ordering::Relaxed),
-                collect_fail_total: v.collect_fail_total.load(Ordering::Relaxed),
-                collect_timeout_total: v.collect_timeout_total.load(Ordering::Relaxed),
-                avg_collect_latency_ms: Self::ns_to_ms(
-                    v.avg_collect_latency_ns.load(Ordering::Relaxed),
-                ),
-                last_collect_latency_ms: Self::ns_to_ms(
-                    v.last_collect_latency_ns.load(Ordering::Relaxed),
-                ),
-                report_success_total: v.report_success_total.load(Ordering::Relaxed),
-                report_dropped_total: v.report_dropped_total.load(Ordering::Relaxed),
-                report_fail_total: v.report_fail_total.load(Ordering::Relaxed),
-                last_report_ms: v.last_report_ms.load(Ordering::Relaxed),
-                last_activity_ms: v.last_activity_ms.load(Ordering::Relaxed),
-            }
-        })
+        self.device_metrics.lock().snapshot(device_id)
     }
 
     /// Record a successful southward I/O operation with latency.
@@ -342,15 +260,7 @@ impl SouthwardChannelMetricHandles {
             }
         }
 
-        for device_id in device_ids {
-            self.record_device_collect_result(
-                device_id,
-                outcome.ok,
-                outcome.is_timeout,
-                outcome.elapsed_ns,
-                outcome.now_ms,
-            );
-        }
+        self.device_metrics.lock().collect(device_ids, outcome);
     }
 
     #[inline]
@@ -404,14 +314,18 @@ impl SouthwardChannelMetricHandles {
     fn record_latency_ns(&self, elapsed_ns: u64) {
         self.last_latency_ns.store(elapsed_ns, Ordering::Relaxed);
 
-        // EWMA for cheap REST/WS snapshots.
-        let old = self.avg_latency_ns.load(Ordering::Relaxed);
-        let new = if old == 0 {
-            elapsed_ns
-        } else {
-            (old * 9 + elapsed_ns) / 10
-        };
-        self.avg_latency_ns.store(new, Ordering::Relaxed);
+        // Each completed sample contributes once, including concurrent callers.
+        // The widened weighted sum fits u128 and its average always fits u64.
+        // This closure always returns Some, so try_update cannot reject it.
+        let _ = self
+            .avg_latency_ns
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                Some(if old == 0 {
+                    elapsed_ns
+                } else {
+                    ((u128::from(old) * 9 + u128::from(elapsed_ns)) / 10) as u64
+                })
+            });
     }
 
     #[inline]
@@ -732,14 +646,6 @@ impl SouthwardMetricsHub {
         self.touch_manager_snapshot();
     }
 
-    /// Set connected channels for southward manager snapshot and Prometheus gauge.
-    #[inline]
-    pub(crate) fn set_connected_channels(&self, value: u64) {
-        self.connected_channels.store(value, Ordering::Relaxed);
-        self.channels_connected.set(value as i64);
-        self.touch_manager_snapshot();
-    }
-
     /// Increment connected channels counter and keep gauge in sync.
     ///
     /// # Notes
@@ -775,10 +681,26 @@ impl SouthwardMetricsHub {
         self.touch_manager_snapshot();
     }
 
-    /// Set active devices for southward manager snapshot.
-    #[inline]
-    pub(crate) fn set_active_devices(&self, value: u64) {
-        self.active_devices.store(value, Ordering::Relaxed);
+    /// Apply only the net activity change; independent channels never overwrite each other.
+    pub(crate) fn record_device_activity(&self, activated: u64, deactivated: u64) {
+        if activated == deactivated {
+            return;
+        }
+        if activated > deactivated {
+            self.active_devices
+                .fetch_add(activated - deactivated, Ordering::Relaxed);
+        } else {
+            let decrement = deactivated - activated;
+            let mut previous = self.active_devices.load(Ordering::Relaxed);
+            while let Err(current) = self.active_devices.compare_exchange_weak(
+                previous,
+                previous.saturating_sub(decrement),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                previous = current;
+            }
+        }
         self.touch_manager_snapshot();
     }
 
@@ -1047,7 +969,7 @@ impl SouthwardMetricsHub {
                     last_latency_ns: AtomicU64::new(0),
                     last_state_change_ms: AtomicU64::new(0),
                     last_report_ms: AtomicU64::new(0),
-                    device_metrics: DashMap::new(),
+                    device_metrics: Mutex::new(DeviceMetrics::default()),
                 });
                 v.insert(Arc::clone(&handles));
                 Ok(handles)
@@ -1189,5 +1111,206 @@ impl SouthwardMetricsHub {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod device_metrics_admission_tests {
+    use super::*;
+    use crate::metrics::NGMetricsHub;
+    use ng_gateway_runtime::admission::ByteBudget;
+    use std::error::Error;
+
+    /// Rejected unregistered identities must never increase resident metric cardinality.
+    #[test]
+    fn unconfigured_report_failure_never_creates_device_metrics() -> Result<(), Box<dyn Error>> {
+        let hub = NGMetricsHub::new()?;
+        let metrics = hub.register_southward_channel_metrics(10071, Arc::from("metrics-c2"))?;
+        assert!(metrics.snapshot_device_metrics(987654).is_none());
+        metrics.record_report_batch(std::iter::once(987654), false, 1234);
+        assert!(
+            metrics.snapshot_device_metrics(987654).is_none(),
+            "an unconfigured failed report allocated a resident device metric entry"
+        );
+        Ok(())
+    }
+
+    /// Collect statistics cannot create device configuration as a side effect.
+    #[test]
+    fn unconfigured_collection_never_creates_device_metrics() -> Result<(), Box<dyn Error>> {
+        let hub = NGMetricsHub::new()?;
+        let metrics = hub.register_southward_channel_metrics(10072, Arc::from("metrics-c2"))?;
+        metrics.record_collect_batch(
+            [987655],
+            CollectBatchOutcome {
+                ok: false,
+                is_timeout: false,
+                points: 1,
+                elapsed_ns: 100,
+                elapsed_seconds: 0.0000001,
+                now_ms: 1234,
+            },
+        );
+        assert!(
+            metrics.snapshot_device_metrics(987655).is_none(),
+            "an unconfigured collection allocated a resident device metric entry"
+        );
+        Ok(())
+    }
+    /// Configuration metadata is admitted before installation, including failed replacement.
+    #[test]
+    fn configured_metrics_are_admitted_deduplicated_and_retired_by_the_actual_owner(
+    ) -> Result<(), Box<dyn Error>> {
+        let hub = NGMetricsHub::new()?;
+        let metrics = hub.register_southward_channel_metrics(10073, Arc::from("metrics-c2"))?;
+        let denied = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(0).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        assert!(matches!(
+            PreparedDeviceMetrics::new(std::iter::once(10), denied.clone()),
+            Err(NGError::ResourceExhausted(_))
+        ));
+        assert_eq!(
+            denied.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let plan = PreparedDeviceMetrics::new([20, 10].into_iter(), budget.clone())?;
+        let bytes = plan.retained_bytes();
+        assert!(bytes > 0);
+        metrics.install_devices(plan);
+        assert_eq!(
+            budget.used_bytes(),
+            bytes + ByteBudget::control_bytes().expect("root layout")
+        );
+        assert!(metrics.snapshot_device_metrics(10).is_none());
+        metrics.record_report_batch([10, 10, 20, 20].into_iter(), true, 100);
+        metrics.note_report_drop(10);
+        metrics.note_report_drop(10);
+        metrics.record_report_batch([10, 10, 20].into_iter(), false, 200);
+        let first = metrics
+            .snapshot_device_metrics(10)
+            .ok_or("missing first counters")?;
+        assert_eq!(
+            (
+                first.report_success_total,
+                first.report_fail_total,
+                first.report_dropped_total
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(metrics.report_publish_success_total.get(), 2);
+        assert_eq!(metrics.report_publish_fail_total.get(), 2);
+        assert_eq!(metrics.report_publish_dropped_total.get(), 1);
+        metrics.record_collect_batch(
+            [10, 10],
+            CollectBatchOutcome {
+                ok: false,
+                is_timeout: true,
+                points: 2,
+                elapsed_ns: u64::MAX,
+                elapsed_seconds: 1.0,
+                now_ms: 250,
+            },
+        );
+        metrics.record_collect_batch(
+            [10],
+            CollectBatchOutcome {
+                ok: true,
+                is_timeout: false,
+                points: 1,
+                elapsed_ns: u64::MAX,
+                elapsed_seconds: 1.0,
+                now_ms: 251,
+            },
+        );
+        let first = metrics
+            .snapshot_device_metrics(10)
+            .ok_or("missing collection counters")?;
+        assert_eq!(first.collect_timeout_total, 1);
+        assert_eq!(first.avg_collect_latency_ms, u64::MAX / 1_000_000);
+        assert_eq!(metrics.snapshot_latency_ns(), (u64::MAX, u64::MAX));
+        let occupied = budget
+            .reserve(budget.limit() - budget.used_bytes())
+            .ok_or("remaining metadata quota")?;
+        metrics.record_report_batch([20, 20].into_iter(), true, 300);
+        metrics.record_report_batch([987654, 987654].into_iter(), false, 400);
+        assert!(metrics.snapshot_device_metrics(987654).is_none());
+        assert_eq!(budget.used_bytes(), budget.limit());
+        assert!(matches!(
+            PreparedDeviceMetrics::new([10, 30].into_iter(), budget.clone()),
+            Err(NGError::ResourceExhausted(_))
+        ));
+        assert_eq!(
+            metrics
+                .snapshot_device_metrics(20)
+                .ok_or("old membership lost on denial")?
+                .report_success_total,
+            2
+        );
+        drop(occupied);
+        let next = PreparedDeviceMetrics::new([30, 10].into_iter(), budget.clone())?;
+        let next_bytes = next.retained_bytes();
+        assert_eq!(
+            budget.used_bytes(),
+            bytes + next_bytes + ByteBudget::control_bytes().expect("root layout")
+        );
+        metrics.install_devices(next);
+        assert_eq!(
+            budget.used_bytes(),
+            next_bytes + ByteBudget::control_bytes().expect("root layout")
+        );
+        assert!(metrics.snapshot_device_metrics(20).is_none());
+        assert!(metrics.snapshot_device_metrics(30).is_none());
+        assert_eq!(
+            metrics
+                .snapshot_device_metrics(10)
+                .ok_or("retained counters lost")?
+                .report_dropped_total,
+            1
+        );
+        hub.unregister_southward_channel_metrics(10073, "metrics-c2");
+        assert_eq!(
+            budget.used_bytes(),
+            next_bytes + ByteBudget::control_bytes().expect("root layout")
+        );
+        let retained = Arc::clone(&metrics);
+        drop(metrics);
+        assert_eq!(
+            budget.used_bytes(),
+            next_bytes + ByteBudget::control_bytes().expect("root layout")
+        );
+        drop(retained);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_metrics_membership_returns_all_admitted_credit() -> Result<(), Box<dyn Error>> {
+        for ids in [[0, 10], [10, 10]] {
+            let budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
+                    .expect("test budget admission")
+            };
+            assert!(matches!(
+                PreparedDeviceMetrics::new(ids.into_iter(), budget.clone()),
+                Err(NGError::ConfigurationError(_))
+            ));
+            assert_eq!(
+                budget.used_bytes(),
+                ByteBudget::control_bytes().expect("root layout")
+            );
+        }
+        Ok(())
     }
 }

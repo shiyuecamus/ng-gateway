@@ -17,8 +17,9 @@ mod receiver_fixture;
 async fn macos_native_runtime_preserves_point_quality_and_independent_source_expiration(
 ) -> anyhow::Result<()> {
     use ng_driver_iec61850::goose::{group, receiver, runtime::Runtime};
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
-        ingress::{IngressGeneration, PendingIngressBudget, SampleIngress},
+        ingress::{IngressGeneration, SampleIngress},
         sample::Freshness,
         southward::{RuntimeDevice, RuntimePoint},
     };
@@ -131,7 +132,11 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         });
     }
     let host = Arc::new(receiver_fixture::Host::default());
-    let pending = Arc::new(PendingIngressBudget::new(128 * 1024));
+    let pending = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
     let sources = group::Sources::new(
         inputs,
         group::Context {
@@ -142,7 +147,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
             },
             clock_origin: capture.clock_origin(),
             ingress: Arc::clone(&host) as Arc<dyn SampleIngress>,
-            pending_samples: Arc::clone(&pending),
+            pending_samples: pending.clone(),
             ethernet: Arc::clone(&registry),
         },
         group::Limits {
@@ -296,7 +301,10 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         .await?;
     opener.shutdown().await?;
     assert_eq!(registry.reserved_bytes()?, 0);
-    assert_eq!(pending.used_bytes(), 0);
+    assert_eq!(
+        pending.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
     Ok(())
 }
 

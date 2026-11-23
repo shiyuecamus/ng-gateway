@@ -6,8 +6,8 @@ use crate::{
         DynNodeManager, NodeManagers, RequestContext,
     },
     session::{
-        controller::Response,
         message_handler::Request,
+        response::Response,
         services::{invoke_service_concurrently_mut, ServiceCb},
     },
 };
@@ -22,7 +22,7 @@ use tracing_futures::Instrument;
 pub(crate) async fn add_nodes(
     node_managers: NodeManagers,
     request: Request<AddNodesRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
 
     let nodes_to_add = take_service_items!(
@@ -81,21 +81,21 @@ pub(crate) async fn add_nodes(
     let (results, diagnostic_infos) =
         consume_results(to_add, request.request.request_header.return_diagnostics);
 
-    Response {
-        message: AddNodesResponse {
+    Response::encode(
+        &(AddNodesResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results,
             diagnostic_infos,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }
 
 pub(crate) async fn add_references(
     node_managers: NodeManagers,
     request: Request<AddReferencesRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let mut context = request.context();
 
     let references_to_add = take_service_items!(
@@ -153,21 +153,21 @@ pub(crate) async fn add_references(
     let (results, diagnostic_infos) =
         consume_results(to_add, request.request.request_header.return_diagnostics);
 
-    Response {
-        message: AddReferencesResponse {
+    Response::encode(
+        &(AddReferencesResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results,
             diagnostic_infos,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }
 
 pub(crate) async fn delete_nodes(
     node_managers: NodeManagers,
     request: Request<DeleteNodesRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let mut context = request.context();
 
     let nodes_to_delete = take_service_items!(
@@ -260,21 +260,21 @@ pub(crate) async fn delete_nodes(
     let (results, diagnostic_infos) =
         consume_results(to_delete, request.request.request_header.return_diagnostics);
 
-    Response {
-        message: DeleteNodesResponse {
+    Response::encode(
+        &(DeleteNodesResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results,
             diagnostic_infos,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }
 
 pub(crate) async fn delete_references(
     node_managers: NodeManagers,
     request: Request<DeleteReferencesRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let mut context = request.context();
 
     let references_to_delete = take_service_items!(
@@ -329,13 +329,13 @@ pub(crate) async fn delete_references(
     let (results, diagnostic_infos) =
         consume_results(to_delete, request.request.request_header.return_diagnostics);
 
-    Response {
-        message: DeleteReferencesResponse {
+    Response::encode(
+        &(DeleteReferencesResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results,
             diagnostic_infos,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }

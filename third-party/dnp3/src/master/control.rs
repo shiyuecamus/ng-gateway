@@ -123,7 +123,11 @@ pub struct OwnedMaster {
 }
 
 impl OwnedMaster {
-    pub(crate) fn spawn(
+    /// Run a custom native I/O future with immediate cancellation and resumable completion.
+    ///
+    /// Dropping this owner cancels its future. Await [`Self::shutdown`] before
+    /// creating a replacement, including when another shutdown waiter was cancelled.
+    pub fn spawn(
         channel: crate::master::MasterChannel,
         future: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
@@ -141,6 +145,28 @@ impl OwnedMaster {
             channel,
             cancel,
             completion: Completion::Running(task),
+        }
+    }
+
+    /// Run one built master attempt, preserving its transport through bounded retirement.
+    #[cfg(feature = "unstable")]
+    pub fn spawn_task(
+        channel: crate::master::MasterChannel,
+        task: crate::master::MasterTask,
+        span: tracing::Span,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let future = tracing::Instrument::instrument(
+            async move {
+                task.run_with_stop(Some(&stop)).await;
+            },
+            span,
+        );
+        Self {
+            channel,
+            cancel,
+            completion: Completion::Running(tokio::spawn(future)),
         }
     }
 

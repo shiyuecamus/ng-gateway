@@ -1,10 +1,9 @@
-use crate::{
-    get_db_connection,
-    sort::{apply_sort_with_tiebreaker, effective_order},
-};
+pub mod read;
+
+use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{DeviceInfo, DevicePageParams, PageResult, SortParams},
+    domain::{common::SortParams, device::DevicePageParams},
     entities::device::{
         ActiveModel as DeviceActiveModel, Column as DeviceColumn, Entity as Device,
         Model as DeviceModel,
@@ -12,19 +11,9 @@ use ng_gateway_models::{
     enums::common::Status,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect,
 };
-use std::mem;
-
-/// Resolve `sortBy` field name to a device column.
-fn resolve_device_sort_column(sort_by: &str) -> Option<DeviceColumn> {
-    match sort_by {
-        "deviceName" => Some(DeviceColumn::DeviceName),
-        "id" => Some(DeviceColumn::Id),
-        _ => None,
-    }
-}
 
 /// Repository for device operations
 pub struct DeviceRepository;
@@ -63,40 +52,6 @@ impl DeviceRepository {
         }
     }
 
-    /// Insert device rows in batches to avoid exceeding backend SQL variable limits.
-    async fn insert_many_in_batches<C>(
-        conn: &C,
-        devices: Vec<DeviceActiveModel>,
-    ) -> StorageResult<Vec<DeviceModel>>
-    where
-        C: ConnectionTrait,
-    {
-        let batch_rows = Self::insert_batch_rows_for_backend(conn.get_database_backend()).max(1);
-
-        let mut created: Vec<DeviceModel> = Vec::with_capacity(devices.len());
-        let mut batch: Vec<DeviceActiveModel> = Vec::with_capacity(batch_rows);
-
-        for d in devices.into_iter() {
-            batch.push(d);
-            if batch.len() >= batch_rows {
-                let to_insert = mem::take(&mut batch);
-                let inserted = Device::insert_many(to_insert)
-                    .exec_with_returning_many(conn)
-                    .await?;
-                created.extend(inserted);
-            }
-        }
-
-        if !batch.is_empty() {
-            let inserted = Device::insert_many(batch)
-                .exec_with_returning_many(conn)
-                .await?;
-            created.extend(inserted);
-        }
-
-        Ok(created)
-    }
-
     /// Delete device rows by ids in batches to avoid exceeding backend SQL variable limits.
     async fn delete_by_ids_in_batches<C>(conn: &C, ids: Vec<i32>) -> StorageResult<Vec<DeviceModel>>
     where
@@ -116,25 +71,35 @@ impl DeviceRepository {
         Ok(deleted)
     }
 
-    /// Create many devices and return inserted models
-    pub async fn create_many<C>(
+    /// Insert the declared rows in the caller's transaction and verify every affected-row footprint.
+    pub(crate) async fn create_many(
         devices: Vec<DeviceActiveModel>,
-        db: Option<&C>,
-    ) -> StorageResult<Vec<DeviceModel>>
-    where
-        C: ConnectionTrait,
-    {
-        if devices.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        match db {
-            Some(conn) => Self::insert_many_in_batches(conn, devices).await,
-            None => {
-                let conn = get_db_connection().await?;
-                Self::insert_many_in_batches(&conn, devices).await
+        transaction: &sea_orm::DatabaseTransaction,
+    ) -> StorageResult<u64> {
+        let batch_rows =
+            Self::insert_batch_rows_for_backend(transaction.get_database_backend()).max(1);
+        let mut devices = devices.into_iter();
+        let mut total = 0_u64;
+        while !devices.as_slice().is_empty() {
+            let expected = u64::try_from(devices.len().min(batch_rows))
+                .map_err(|_| sea_orm::DbErr::Custom("bulk insert count overflow".into()))?;
+            let affected = Device::insert_many(devices.by_ref().take(batch_rows))
+                .exec_without_returning(transaction)
+                .await?;
+            if affected != expected {
+                return Err(
+                    ng_gateway_error::storage::StorageError::UnexpectedMutationCount {
+                        entity: "device",
+                        expected,
+                        affected,
+                    },
+                );
             }
+            total = total
+                .checked_add(affected)
+                .ok_or_else(|| sea_orm::DbErr::Custom("bulk affected count overflow".into()))?;
         }
+        Ok(total)
     }
 
     /// Find devices by IDs
@@ -209,50 +174,14 @@ impl DeviceRepository {
         Ok(())
     }
 
-    pub async fn page(params: DevicePageParams) -> StorageResult<PageResult<DeviceInfo>> {
-        let db = get_db_connection().await?;
-
-        let filtered = Device::find()
-            .apply_if(params.device_name.as_ref(), |q, device_name| {
-                q.filter(DeviceColumn::DeviceName.like(format!("%{device_name}%")))
-            })
-            .apply_if(params.device_type.as_ref(), |q, device_type| {
-                q.filter(DeviceColumn::DeviceType.like(format!("%{device_type}%")))
-            })
-            .apply_if(params.channel_id, |q, channel_id| {
-                q.filter(DeviceColumn::ChannelId.eq(channel_id))
-            })
-            .apply_if(params.status, |q, status| {
-                q.filter(DeviceColumn::Status.eq(status))
-            });
-
-        let query = if let Some(col) = params
-            .sort
-            .sort_by
-            .as_deref()
-            .and_then(resolve_device_sort_column)
-        {
-            let order = effective_order(&params.sort, Order::Asc);
-            apply_sort_with_tiebreaker(filtered, col, order, DeviceColumn::Id)
-        } else {
-            filtered.order_by(DeviceColumn::Id, Order::Asc)
-        };
-
-        let (page, page_size) = (params.page.page.unwrap(), params.page.page_size.unwrap());
-        let total = query.clone().count(&db).await?;
-        let paginator = query
-            .into_partial_model::<DeviceInfo>()
-            .paginate(&db, page_size as u64)
-            .fetch_page((page - 1) as u64)
-            .await?;
-
-        Ok(PageResult {
-            records: paginator,
-            total,
-            pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-            page,
-            page_size,
-        })
+    /// Capture a device page under its original receiving owner.
+    pub async fn page(
+        params: DevicePageParams,
+        receiving: &ng_gateway_runtime::allocation::Shared<
+            ng_gateway_runtime::admission::DataLease,
+        >,
+    ) -> Result<read::DeviceSnapshot, read::ReadError> {
+        read::DeviceSnapshot::page(get_db_connection().await?, params, receiving).await
     }
 
     /// Check if a device exists by name
@@ -283,45 +212,25 @@ impl DeviceRepository {
         Ok(device)
     }
 
-    /// Find device info by ID
-    pub async fn find_info_by_id(id: i32) -> StorageResult<Option<DeviceInfo>> {
-        let conn = get_db_connection().await?;
-        let device = Device::find_by_id(id)
-            .into_partial_model::<DeviceInfo>()
-            .one(&conn)
-            .await?;
-        Ok(device)
+    /// Capture an optional info row without conflating absence with corrupt data.
+    pub async fn detail(
+        id: i32,
+        receiving: &ng_gateway_runtime::allocation::Shared<
+            ng_gateway_runtime::admission::DataLease,
+        >,
+    ) -> Result<Option<read::DeviceSnapshot>, read::ReadError> {
+        read::DeviceSnapshot::detail(get_db_connection().await?, id, receiving).await
     }
-
-    /// Find all devices
-    pub async fn find_all() -> StorageResult<Vec<DeviceInfo>> {
-        let conn = get_db_connection().await?;
-        let devices = Device::find()
-            .into_partial_model::<DeviceInfo>()
-            .all(&conn)
-            .await?;
-        Ok(devices)
-    }
-
-    /// Find devices by channel ID with optional sort (defaults to deviceName asc).
-    pub async fn find_by_channel_id(
+    /// Capture all channel devices, retaining the original optional-sort semantics.
+    pub async fn by_channel(
         channel_id: i32,
-        sort: Option<&SortParams>,
-    ) -> StorageResult<Vec<DeviceInfo>> {
-        let conn = get_db_connection().await?;
-        let base = Device::find().filter(DeviceColumn::ChannelId.eq(channel_id));
-
-        let sorted = if let Some(col) = sort
-            .and_then(|s| s.sort_by.as_deref())
-            .and_then(resolve_device_sort_column)
-        {
-            let order = effective_order(sort.unwrap(), Order::Asc);
-            apply_sort_with_tiebreaker(base, col, order, DeviceColumn::Id)
-        } else {
-            apply_sort_with_tiebreaker(base, DeviceColumn::DeviceName, Order::Asc, DeviceColumn::Id)
-        };
-
-        Ok(sorted.into_partial_model::<DeviceInfo>().all(&conn).await?)
+        sort: SortParams,
+        receiving: &ng_gateway_runtime::allocation::Shared<
+            ng_gateway_runtime::admission::DataLease,
+        >,
+    ) -> Result<read::DeviceSnapshot, read::ReadError> {
+        read::DeviceSnapshot::by_channel(get_db_connection().await?, channel_id, sort, receiving)
+            .await
     }
 
     /// Find device IDs by channel ID (lightweight).

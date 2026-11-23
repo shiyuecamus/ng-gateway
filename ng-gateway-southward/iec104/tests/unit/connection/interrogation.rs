@@ -27,6 +27,81 @@ struct Link {
     owner: JoinHandle<()>,
 }
 
+/// Completing the writer and GI exchange cannot revoke the SDK work used to encode its reply.
+#[tokio::test]
+async fn admitted_sdk_native_work_stays_live_after_real_interrogation_and_encodes_reply(
+) -> anyhow::Result<()> {
+    struct Reservation(ng_gateway_runtime::admission::ByteBudget);
+    impl ng_gateway_sdk::capability::ResponseReservation for Reservation {
+        fn response_limit(&self) -> usize {
+            128
+        }
+        fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+            &self.0
+        }
+        fn reserve_response(
+            &self,
+            bytes: usize,
+        ) -> Result<ng_gateway_runtime::admission::ByteLease, ng_gateway_sdk::capability::Error>
+        {
+            self.0
+                .reserve(bytes)
+                .ok_or(ng_gateway_sdk::capability::Error::ResourceExhausted {
+                    resource: "GI response fixture",
+                })
+        }
+    }
+    let mut link = Link::open(ConnectionConfig::default()).await?;
+    let budget = {
+        let root =
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+        ng_gateway_runtime::admission::ByteBudget::try_new(
+            root.checked_add(65536).expect("test quota total"),
+        )
+        .expect("test budget admission")
+    };
+    let root = ng_gateway_runtime::cancellation::Authority::new(budget.clone())?;
+    let context = ng_gateway_sdk::capability::Context::new(
+        Instant::now() + Duration::from_secs(2),
+        root,
+        Arc::new(Reservation(budget.clone())),
+    )?;
+    let work = context.child()?;
+    let retained = work.clone();
+    let session = Arc::clone(&link.session);
+    let query = tokio::spawn(async move {
+        let completion = session
+            .interrogate(
+                request(100, 20)?,
+                work.deadline(),
+                work.cancellation().clone(),
+            )
+            .await?;
+        work.check()?;
+        let reply = work.respond(&())?;
+        Ok::<_, anyhow::Error>((completion, reply))
+    });
+    let frame = link.information().await?;
+    let asdu = frame
+        .asdu
+        .ok_or_else(|| anyhow::anyhow!("GI frame absent"))?;
+    link.response(&asdu, Cause::ActivationCon, 0, 1).await?;
+    link.response(&asdu, Cause::ActivationTerm, 1, 1).await?;
+    let (completion, reply) = timeout(Duration::from_secs(1), query).await???;
+    assert_eq!(completion.result, Conclusion::Completed);
+    assert_eq!(reply.as_ref(), b"null");
+    retained.check()?;
+    context.check()?;
+    drop(reply);
+    drop(retained);
+    drop(context);
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    link.stop().await
+}
+
 /// The caller is observed after its first poll enqueues a real bounded request.
 /// Drop must close both native queue gates before a later S-ACK frees the window.
 #[tokio::test]
@@ -48,7 +123,7 @@ async fn dropped_queued_read_cannot_escape_when_the_window_reopens() -> anyhow::
             .interrogate(
                 request(100, 20).map_err(Error::ErrAnyHow)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -106,7 +181,7 @@ async fn dropped_queued_read_cannot_escape_when_the_window_reopens() -> anyhow::
             .interrogate(
                 request(100, 20)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -139,7 +214,7 @@ async fn rejected_counter_read_returns_exact_facts_and_releases_its_owner() -> a
             .interrogate(
                 request(101, 5)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -164,7 +239,7 @@ async fn rejected_counter_read_returns_exact_facts_and_releases_its_owner() -> a
             .interrogate(
                 super::interrogation_tests::request(101, 5)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -269,7 +344,7 @@ async fn read_completion_requires_original_apci_causality_and_ordered_echo() -> 
             .interrogate(
                 request(100, 20)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -322,7 +397,7 @@ async fn deadline_retains_the_read_fence_without_blocking_another_service() -> a
             .interrogate(
                 request(100, 20).map_err(Error::ErrAnyHow)?,
                 Instant::now() + Duration::from_millis(150),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -341,7 +416,7 @@ async fn deadline_retains_the_read_fence_without_blocking_another_service() -> a
         .interrogate(
             request(100, 21)?,
             Instant::now() + Duration::from_secs(1),
-            CancellationToken::new(),
+            CancellationToken::new().into(),
         )
         .await;
     assert!(matches!(refused, Err(Error::ErrApplicationTargetBusy)));
@@ -351,7 +426,7 @@ async fn deadline_retains_the_read_fence_without_blocking_another_service() -> a
             .interrogate(
                 request(101, 5)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -385,7 +460,7 @@ async fn deadline_retains_the_read_fence_without_blocking_another_service() -> a
             .interrogate(
                 request(100, 20)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -414,7 +489,7 @@ async fn interrogation_survives_saturated_monitoring_admission() -> anyhow::Resu
             .interrogate(
                 request(100, 20)?,
                 Instant::now() + Duration::from_secs(5),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -462,7 +537,7 @@ async fn retained_query_capacity_and_shutdown_do_not_masquerade_as_completion() 
             .interrogate(
                 request(100, 20).map_err(Error::ErrAnyHow)?,
                 Instant::now() + Duration::from_millis(150),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -477,7 +552,7 @@ async fn retained_query_capacity_and_shutdown_do_not_masquerade_as_completion() 
             .interrogate(
                 request(101, 5)?,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new()
+                CancellationToken::new().into()
             )
             .await,
         Err(Error::ErrInterrogationCapacity)
@@ -490,7 +565,7 @@ async fn retained_query_capacity_and_shutdown_do_not_masquerade_as_completion() 
             .interrogate(
                 request(100, 20).map_err(Error::ErrAnyHow)?,
                 Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });

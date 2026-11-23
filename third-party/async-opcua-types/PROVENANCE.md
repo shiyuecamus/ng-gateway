@@ -1,7 +1,7 @@
 # Maintained native OPC UA values
 
-Upstream freeopcua/async-opcua async-opcua-types0.18.0, from commit
-5b854e3e2ff225038367d57807de3b36b5dd7c6c. Original registry sources
+Upstream freeopcua/async-opcua async-opcua-types0.19.0, from commit
+9ad28fc011002398f2e8a95696a50408a14531d9. Original registry sources
 and MPL-2.0 copyright notices are retained. This native dependency has no
 gateway SDK or driver dependency.
 
@@ -36,9 +36,12 @@ The checked optional JSON Variant and inline-matrix subset uses the legacy
 1.04 field/layout rules. ExtensionObject uses UaTypeId/UaEncoding/UaBody.
 These tests do not establish a complete 1.04 or 1.05 JSON mapping profile.
 
-Aggregate native bytes and host staging admission remain separate open
-work. Typed storage alone does not establish a decoded
-heap or process-RSS budget, or complete the gateway production plan.
+Native owned-data admission and host staging remain separate boundaries.
+Original-domain payload, String/Vec backing and logical typed index slots retain
+their leases through actual owners. Private Arc/hash metadata and native internal
+rehash peaks are unmeasured under resource profile B; no process-RSS cap or
+universal library-internal OOM recovery is claimed. Full production acceptance
+remains open.
 
 
 The maintained NumericRange definition is numeric_range::{Axis, NumericRange},
@@ -47,8 +50,8 @@ canonical decimal syntax and one exact binary String prefix. Old root range
 exports, public invalid range states and redundant validity factories are
 removed. Service wire fields remain UAString; semantic native service owners
 parse them into checked values and retain operation-level failure semantics.
-The exact upstream macros/core-namespace0.18.0 packages are also maintained at
-commit5b854e3e2ff225038367d57807de3b36b5dd7c6c to migrate generated consumers;
+The exact upstream macros/core-namespace0.19.0 packages are also maintained at
+commit9ad28fc011002398f2e8a95696a50408a14531d9 to migrate generated consumers;
 MPL-2.0 source headers, VCS records and licenses are preserved.
 
 Native String range positions are Unicode scalar values and ByteString range
@@ -66,3 +69,24 @@ retain their original encoding identity and opaque UTF-8 bytes.
 The JSON test oracle enables `serde_json/float_roundtrip` for exact finite IEEE parsing. OPC UA built-in numeric domains end at signed/unsigned 64-bit integers and Float/Double, so the test dependency does not enable `arbitrary_precision`. That unrelated representation feature propagates across workspace tests and changes generic Serde/JMESPath number handling; the full built-in integer and finite floating-point boundaries are covered by explicit regressions. Production JSON encoding/decoding remains owned by the existing native struson implementation.
 
 Native JSON numeric correction: Int64/UInt64 use decimal JSON strings as required by Part 6 section 5.4.2.3, with digits streamed to the JSON writer without an intermediate String. Finite Float/Double values remain JSON numbers; the only accepted floating-point strings are NaN, Infinity and -Infinity. Numeric overflow and nonzero underflow are rejected. Internal raw-value, ExtensionObject and raw-body forwarding readers permit the complete native IEEE exponent domain while retaining their existing lexical nesting settings. Caller-created readers must use the documented numeric reader setting; aggregate retention budgets remain a separate open item.
+
+E4 migration preserves exact positive-rank Argument dimensions rather than padding
+short shapes. Generated standard service and event NumericRange wire fields use
+UAString; semantic parsing remains at the original consumer boundary. The intrinsic
+SessionAuthenticationToken owner is session::SessionAuthenticationToken. Generated
+bitflags own their canonical AdmittedClone implementation. Existing custom metadata
+is exported by its actual custom owner rather than a public implementation module.
+
+SharedDecoded transfers the original decoded lease and shares its actual value;
+private Arc layout factories and parallel fallible conversions are removed. Concrete
+ExtensionObject body Box data is still admitted before decoding or its factory.
+Generated numeric Rust variants follow the checked name projection while preserving
+original SymbolName metadata and numeric/wire IDs. All callers migrate without aliases.
+
+The native generator renders models from bound inputs. Artifact limits and atomic
+publication belong to ng-gateway-engineering/opcua-codegen, whose CLI is
+`ng-gateway-opcua-codegen CONFIG_YAML ARTIFACT_JSON`. It replaces the old vendor
+artifact CLI. Generated Rust passes through the pinned repository Rustfmt step;
+raw and formatted artifacts remain separately bound. No generated file is hand edited.
+Tests and receipts are source-specific; this provenance does not assert held
+Session/security or final Gateway/performance/platform/recovery acceptance.

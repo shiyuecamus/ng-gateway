@@ -11,14 +11,17 @@
 pub mod channel;
 pub mod collector;
 pub mod control;
+mod extension_store;
 pub mod northward;
 pub mod queue;
+mod resource_quotas;
 pub mod southward;
 mod system;
 
 use self::{
     collector::{CollectorMetricsHub, CollectorResult},
     control::{ControlChannelMetricHandles, ControlMetricsHub},
+    extension_store::QuotaAlarmMetrics,
     northward::{NorthwardAppMetricHandles, NorthwardMetricsHub},
     queue::QueueMetricsHub,
     southward::{SouthwardChannelMetricHandles, SouthwardMetricsHub},
@@ -70,6 +73,7 @@ pub struct NGMetricsHub {
     southward: SouthwardMetricsHub,
     collector: CollectorMetricsHub,
     control: ControlMetricsHub,
+    quota_alarms: QuotaAlarmMetrics,
 
     // Snapshot-only: gateway-level derived error rate state (best-effort).
     last_error_rate_total_errors: AtomicU64,
@@ -95,6 +99,7 @@ impl NGMetricsHub {
         let southward = SouthwardMetricsHub::new(&registry)?;
         let collector = CollectorMetricsHub::new(&registry)?;
         let control = ControlMetricsHub::new(&registry)?;
+        let quota_alarms = QuotaAlarmMetrics::new(&registry)?;
 
         Ok(Self {
             registry,
@@ -104,6 +109,7 @@ impl NGMetricsHub {
             southward,
             collector,
             control,
+            quota_alarms,
             last_error_rate_total_errors: AtomicU64::new(0),
             last_error_rate_ts_ms: AtomicU64::new(0),
         })
@@ -115,10 +121,63 @@ impl NGMetricsHub {
         &self.registry
     }
 
+    /// Publish the moment the original sampler durably committed an observation.
+    pub fn record_quota_alarm_observation(
+        &self,
+        at_seconds: i64,
+        source_available: bool,
+        history_saturated: bool,
+        sampled_at: std::time::Instant,
+        notifications: Vec<ng_gateway_models::domain::resource_alarm::QuotaAlarmNotification>,
+    ) {
+        self.quota_alarms.committed(
+            at_seconds,
+            source_available,
+            history_saturated,
+            sampled_at,
+            notifications,
+        );
+    }
+
+    /// Update the last durable refusal-rate observation for independent management.
+    pub fn record_quota_management_alarm_observation(
+        &self,
+        at_seconds: i64,
+        history_saturated: bool,
+    ) {
+        self.quota_alarms
+            .management_committed(at_seconds, history_saturated);
+    }
+
+    /// Mark a failed original alarm transaction without moving successful freshness.
+    pub fn record_quota_alarm_fault(&self) {
+        self.quota_alarms.failed();
+    }
+
+    /// Publish bounded application alarm signals only after their transaction commits.
+    pub fn record_app_quota_alarm_observation(
+        &self,
+        observed_seconds: i64,
+        notifications: Vec<ng_gateway_models::domain::resource_alarm::AppQuotaAlarmNotification>,
+    ) {
+        self.quota_alarms
+            .apps_committed(observed_seconds, notifications);
+    }
+
+    /// Record independent application alarm persistence failure.
+    pub fn record_app_quota_alarm_fault(&self) {
+        self.quota_alarms.apps_failed();
+    }
+
     /// Access queue metrics hub (instrumented queues backend).
     #[inline]
     pub(crate) fn queue(&self) -> &QueueMetricsHub {
         &self.queue
+    }
+
+    /// Retire the notification sample when its observer stops.
+    pub fn stop_quota_alarm_notifications(&self) {
+        self.quota_alarms.clear_notifications();
     }
 
     /// Refresh scrape-time metrics to keep the exposition accurate.
@@ -126,6 +185,13 @@ impl NGMetricsHub {
     pub fn refresh_for_scrape(&self) {
         self.system.refresh();
         self.queue.refresh_all_queue_depths();
+    }
+
+    /// Whole-process RSS from the last original operating-system probe.
+    pub fn process_rss_observation(
+        &self,
+    ) -> Option<ng_gateway_models::domain::resource_quota::ProcessRssObservation> {
+        self.system.process_rss_observation()
     }
 
     /// Register northward app metrics and return pre-resolved handles.
@@ -294,12 +360,6 @@ impl NGMetricsHub {
         self.southward.set_total_channels(value);
     }
 
-    /// Set connected channels gauge for southward subsystem.
-    #[inline]
-    pub fn set_southward_connected_channels(&self, value: u64) {
-        self.southward.set_connected_channels(value);
-    }
-
     /// Increment connected channels for southward subsystem (transition-based).
     #[inline]
     pub fn inc_southward_connected_channels(&self) {
@@ -318,10 +378,10 @@ impl NGMetricsHub {
         self.southward.set_total_devices(value);
     }
 
-    /// Set southward active devices for manager snapshot.
-    #[inline]
-    pub fn set_southward_active_devices(&self, value: u64) {
-        self.southward.set_active_devices(value);
+    /// Record device-activity changes while their original source-generation fence is held.
+    pub fn record_southward_device_activity(&self, activated: u64, deactivated: u64) {
+        self.southward
+            .record_device_activity(activated, deactivated);
     }
 
     /// Set southward total data points for manager snapshot.
@@ -505,9 +565,29 @@ impl NGMetricsHub {
     /// - The caller is expected to expose the returned payload at `GET /metrics`.
     #[inline]
     pub fn gather_prometheus_text(&self) -> NGResult<PrometheusTextPayload> {
+        self.encode_prometheus_text(None)
+    }
+
+    /// Include the quota sample of the actual Gateway with its ordinary process metrics.
+    #[inline]
+    pub fn gather_prometheus_text_with_quotas(
+        &self,
+        quotas: &ng_gateway_models::domain::resource_quota::GatewayQuotaSnapshot,
+    ) -> NGResult<PrometheusTextPayload> {
+        self.encode_prometheus_text(Some(quotas))
+    }
+
+    fn encode_prometheus_text(
+        &self,
+        quotas: Option<&ng_gateway_models::domain::resource_quota::GatewayQuotaSnapshot>,
+    ) -> NGResult<PrometheusTextPayload> {
         self.refresh_for_scrape();
 
-        let metric_families = self.registry.gather();
+        let mut metric_families = self.registry.gather();
+        if let Some(quotas) = quotas {
+            metric_families.extend(resource_quotas::collect(quotas));
+        }
+        metric_families.extend(self.quota_alarms.notification_metrics());
 
         let encoder = TextEncoder::new();
         let mut buffer = Vec::with_capacity(8 * 1024);

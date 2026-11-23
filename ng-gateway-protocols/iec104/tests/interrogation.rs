@@ -126,13 +126,20 @@ fn negative_confirmations_and_standard_errors_are_terminal() -> TestResult {
 /// of driver configuration, and does not inherit another service or broadcast.
 #[test]
 fn native_admission_rejects_side_effects_broadcasts_and_other_services() -> TestResult {
-    for group in 1..=5 {
-        for freeze in 1..=3 {
-            let (request, _, _) = request(101, group | (freeze << 6), 1)?;
-            assert!(matches!(
-                Transaction::try_from(request),
-                Err(Error::CounterSideEffect)
-            ));
+    for raw in 0..=u8::MAX {
+        let prepared = request(101, raw, 1);
+        if (1..=5).contains(&(raw % 64)) {
+            let (request, _, _) = prepared?;
+            if raw < 64 {
+                assert_eq!(Transaction::try_from(request)?.qualifier(), raw);
+            } else {
+                assert!(matches!(
+                    Transaction::try_from(request),
+                    Err(Error::CounterSideEffect)
+                ));
+            }
+        } else {
+            assert!(prepared.is_err());
         }
     }
     for (type_id, qualifier) in [(100, 20), (101, 5)] {

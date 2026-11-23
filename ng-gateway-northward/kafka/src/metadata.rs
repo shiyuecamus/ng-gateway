@@ -3,6 +3,7 @@
 //! The gateway UI consumes this schema to render forms and validate inputs.
 //! Keep this module free of runtime side effects.
 
+use crate::config::KafkaHeaderLimits;
 use ng_gateway_sdk::{
     ui_schema::{
         EnumItem, Field, Group, Node, Operator, PluginConfigSchemas, RuleValue, Rules, UiDataType,
@@ -735,50 +736,53 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     }
     payload_union_cases.push(UnionCase {
         case_value: json!("mapped_json"),
-        children: vec![Node::Field(Box::new(Field {
-            path: payload_mapped_config_path.clone(),
-            label: ui_text!(en = "Mapped Fields", zh = "映射字段"),
-            data_type: UiDataType::Any,
-            default_value: Some(json!({})),
-            order: Some(1),
-            ui: Some(UiProps {
-                help: Some(ui_text!(
-                    en = "JSON object mapping: out_path -> expression",
-                    zh = "JSON 对象映射：out_path -> expression"
-                )),
-                ..Default::default()
-            }),
-            rules: Some(Rules {
-                required: Some(RuleValue::Value(true)),
-                ..Default::default()
-            }),
-            when: Some(vec![
-                When {
-                    target: uplink_enabled_path.into(),
-                    operator: Operator::Eq,
-                    value: json!(true),
-                    effect: WhenEffect::Visible,
-                },
-                When {
-                    target: enabled_path.clone(),
-                    operator: Operator::Eq,
-                    value: json!(true),
-                    effect: WhenEffect::Visible,
-                },
-                When {
-                    target: enabled_path.clone(),
-                    operator: Operator::Eq,
-                    value: json!(false),
-                    effect: WhenEffect::Invisible,
-                },
-                When {
-                    target: uplink_enabled_path.into(),
-                    operator: Operator::Eq,
-                    value: json!(false),
-                    effect: WhenEffect::Invisible,
-                },
-            ]),
-        }))],
+        children: vec![
+            mapping_limits_field(format!("uplink.{group_key}.payload.limits")),
+            Node::Field(Box::new(Field {
+                path: payload_mapped_config_path.clone(),
+                label: ui_text!(en = "Mapped Fields", zh = "映射字段"),
+                data_type: UiDataType::Any,
+                default_value: Some(json!({})),
+                order: Some(1),
+                ui: Some(UiProps {
+                    help: Some(ui_text!(
+                        en = "JSON object mapping: out_path -> expression",
+                        zh = "JSON 对象映射：out_path -> expression"
+                    )),
+                    ..Default::default()
+                }),
+                rules: Some(Rules {
+                    required: Some(RuleValue::Value(true)),
+                    ..Default::default()
+                }),
+                when: Some(vec![
+                    When {
+                        target: uplink_enabled_path.into(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: enabled_path.clone(),
+                        operator: Operator::Eq,
+                        value: json!(true),
+                        effect: WhenEffect::Visible,
+                    },
+                    When {
+                        target: enabled_path.clone(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
+                    When {
+                        target: uplink_enabled_path.into(),
+                        operator: Operator::Eq,
+                        value: json!(false),
+                        effect: WhenEffect::Invisible,
+                    },
+                ]),
+            })),
+        ],
     });
 
     Node::Group(Group {
@@ -961,6 +965,40 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
 }
 
 fn build_downlink_group() -> Node {
+    let limits = KafkaHeaderLimits::default();
+    let header_fields = [
+        (
+            "downlink.headerLimits.maxCount",
+            ui_text!(en = "Header count", zh = "头字段数量"),
+            limits.max_count,
+            KafkaHeaderLimits::MAX_COUNT,
+        ),
+        (
+            "downlink.headerLimits.maxBytes",
+            ui_text!(en = "Header bytes", zh = "头字段字节数"),
+            limits.max_bytes,
+            KafkaHeaderLimits::MAX_BYTES,
+        ),
+    ]
+    .into_iter()
+    .map(|(path, label, default, max)| {
+        Node::Field(Box::new(Field {
+            path: path.into(),
+            label,
+            data_type: UiDataType::Integer,
+            default_value: Some(json!(default)),
+            order: None,
+            ui: None,
+            rules: Some(Rules {
+                required: Some(RuleValue::Value(true)),
+                min: Some(RuleValue::Value(1.0)),
+                max: Some(RuleValue::Value(max as f64)),
+                ..Default::default()
+            }),
+            when: None,
+        }))
+    })
+    .collect();
     Node::Group(Group {
         id: "downlink".into(),
         label: ui_text!(en = "Downlink", zh = "下行"),
@@ -984,6 +1022,14 @@ fn build_downlink_group() -> Node {
                 }),
                 when: None,
             })),
+            Node::Group(Group {
+                id: "downlink-header-limits".into(),
+                label: ui_text!(en = "Consumer header limits", zh = "下行头字段上限"),
+                description: None,
+                collapsible: true,
+                order: Some(2),
+                children: header_fields,
+            }),
             build_downlink_event_group("writePoint", ui_text!(en = "Write Point", zh = "写点"), 3),
             build_downlink_event_group(
                 "commandReceived",
@@ -1102,7 +1148,7 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                     UnionCase { case_value: json!("envelope_json"), children: vec![] },
                     UnionCase {
                         case_value: json!("mapped_json"),
-                        children: vec![
+                        children: vec![mapping_limits_field(format!("downlink.{group_key}.payload.limits")),
                             Node::Field(Box::new(Field {
                                 path: payload_mapped_config_path.clone(),
                                 label: ui_text!(en = "Mapped Fields", zh = "映射字段"),
@@ -1293,4 +1339,17 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
             })),
         ],
     })
+}
+
+/// Operator-owned resource policy for mapped JSON, rendered only inside its payload case.
+fn mapping_limits_field(path: String) -> Node {
+    Node::Field(Box::new(Field {
+        path, label:ui_text!(en="Mapping resource limits",zh="映射资源上限"),
+        data_type:UiDataType::Any,
+        default_value:Some(json!(ng_gateway_sdk::northward::mapping::MappingLimits::default())),
+        order:Some(2), ui:Some(UiProps {help:Some(ui_text!(
+            en="Limits for rules, expression bytes, depth, value nodes/bytes and shared work units. Resource denial is never ignored by lossy mapping.",
+            zh="限制规则数、表达式字节、深度、值节点/字节及共享工作量；资源拒绝不会被容错映射忽略。")),..Default::default()}),
+        rules:None,when:None,
+    }))
 }

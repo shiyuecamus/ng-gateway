@@ -252,7 +252,7 @@ impl Session for Iec104Session {
                 jobs.spawn(async move {
                     let result = match Asdu::try_from(scheduled.target) {
                         Ok(asdu) => session
-                            .interrogate(asdu, scheduled.deadline, cancel)
+                            .interrogate(asdu, scheduled.deadline, cancel.into())
                             .await
                             .map_err(DriverError::from),
                         Err(error) => Err(error),

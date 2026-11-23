@@ -1,6 +1,4 @@
-mod active_value;
 mod auto_uuid;
-mod event;
 mod seed;
 
 use proc_macro::TokenStream;
@@ -28,23 +26,6 @@ pub fn derive_unseedable_initializer(input: TokenStream) -> TokenStream {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
-}
-
-/// Derives IntoActiveValue trait implementation for enums
-///
-/// This macro automatically implements the IntoActiveValue trait for enums
-/// that are used with sea-orm.
-#[proc_macro_derive(IntoActiveValue)]
-pub fn derive_into_active_value(input: TokenStream) -> TokenStream {
-    active_value::derive_into_active_value(input)
-}
-
-/// Derives Event trait implementation for structs
-///
-/// This macro automatically implements the NGEvent trait for the target struct
-#[proc_macro_derive(Event)]
-pub fn derive_ng_event(input: TokenStream) -> TokenStream {
-    event::derive_ng_event(input)
 }
 
 /// Automatically implements ActiveModelBehavior for sea-orm models

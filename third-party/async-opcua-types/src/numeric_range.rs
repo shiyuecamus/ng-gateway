@@ -29,6 +29,9 @@ pub enum NumericRangeError {
     /// The native axis vector could not be allocated.
     #[error("Cannot allocate OPC UA NumericRange axes")]
     Allocation,
+    /// The original allocation domain rejected axis storage or became unavailable.
+    #[error("Cannot admit OPC UA NumericRange axes: {0}")]
+    Admission(StatusCode),
 }
 
 impl From<NumericRangeError> for StatusCode {
@@ -36,6 +39,7 @@ impl From<NumericRangeError> for StatusCode {
         match error {
             NumericRangeError::InvalidSyntax => Self::BadIndexRangeInvalid,
             NumericRangeError::Allocation => Self::BadOutOfMemory,
+            NumericRangeError::Admission(status) => status,
         }
     }
 }
@@ -45,6 +49,7 @@ impl From<NumericRangeError> for Error {
         match error {
             NumericRangeError::InvalidSyntax => Self::decoding(error),
             NumericRangeError::Allocation => Self::new(StatusCode::BadOutOfMemory, error),
+            NumericRangeError::Admission(status) => Self::new(status, error),
         }
     }
 }
@@ -145,6 +150,45 @@ pub struct NumericRange {
 }
 
 impl NumericRange {
+    /// Parse under the actual original scope retained by the caller's result owner.
+    /// Empty and one-axis values allocate nothing; many-axis storage is admitted as one batch.
+    pub fn parse_scoped(
+        text: &str,
+        scope: &crate::admission::DecodeScope,
+    ) -> Result<Self, NumericRangeError> {
+        Self::parse_text(text, Some(scope))
+    }
+
+    fn parse_text(
+        text: &str,
+        scope: Option<&crate::admission::DecodeScope>,
+    ) -> Result<Self, NumericRangeError> {
+        if text.is_empty() {
+            return Ok(Self::default());
+        }
+        if !text.contains(',') {
+            return text.parse::<Axis>().map(Self::from);
+        }
+        let count = text.split(',').count();
+        if let Some(scope) = scope {
+            scope
+                .reserve_array::<Axis>(count)
+                .map_err(|error| NumericRangeError::Admission(error.status()))?;
+        }
+        let mut axes = Vec::new();
+        axes.try_reserve_exact(count)
+            .map_err(|_| NumericRangeError::Allocation)?;
+        if axes.capacity() != count {
+            return Err(NumericRangeError::Admission(StatusCode::BadInternalError));
+        }
+        for part in text.split(',') {
+            axes.push(part.parse::<Axis>()?);
+        }
+        Ok(Self {
+            axes: Axes::Many(axes.into_boxed_slice()),
+        })
+    }
+
     /// Whether the parameter does not restrict the value.
     pub fn is_none(&self) -> bool {
         matches!(self.axes, Axes::None)
@@ -160,7 +204,7 @@ impl NumericRange {
     }
 
     /// Exact text length, with one comma between adjacent axes.
-    fn text_len(&self) -> usize {
+    pub(crate) fn text_len(&self) -> usize {
         self.axes()
             .iter()
             .map(|axis| axis.text_len())
@@ -217,19 +261,7 @@ impl From<&[Axis]> for NumericRange {
 impl FromStr for NumericRange {
     type Err = NumericRangeError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text.is_empty() {
-            return Ok(Self::default());
-        }
-        if !text.contains(',') {
-            return text.parse::<Axis>().map(Self::from);
-        }
-        let mut axes = Vec::new();
-        for part in text.split(',') {
-            axes.try_reserve(1)
-                .map_err(|_| NumericRangeError::Allocation)?;
-            axes.push(part.parse::<Axis>()?);
-        }
-        Ok(Self::from(axes))
+        Self::parse_text(text, None)
     }
 }
 
@@ -287,6 +319,15 @@ impl SimpleBinaryEncodable for NumericRange {
 
 impl SimpleBinaryDecodable for NumericRange {
     fn decode<S: Read + ?Sized>(stream: &mut S, options: &DecodingOptions) -> EncodingResult<Self> {
+        if let Some(scope) = options.allocation {
+            let temporary = scope.child()?;
+            let value = <UAString as SimpleBinaryDecodable>::decode(
+                stream,
+                &options.with_scope(&temporary),
+            )?;
+            let value = temporary.finish(value);
+            return Self::parse_scoped(value.as_ref().as_ref(), scope).map_err(Error::from);
+        }
         let value = <UAString as SimpleBinaryDecodable>::decode(stream, options)?;
         Self::try_from(value).map_err(Error::from)
     }
@@ -314,6 +355,15 @@ impl crate::json::JsonDecodable for NumericRange {
         stream: &mut crate::json::JsonStreamReader<&mut dyn Read>,
         ctx: &crate::Context<'_>,
     ) -> EncodingResult<Self> {
+        if let Some(scope) = ctx.options().allocation {
+            let temporary = scope.child()?;
+            let value = <UAString as crate::json::JsonDecodable>::decode(
+                stream,
+                &ctx.with_decode_scope(&temporary),
+            )?;
+            let value = temporary.finish(value);
+            return Self::parse_scoped(value.as_ref().as_ref(), scope).map_err(Error::from);
+        }
         Self::try_from(<UAString as crate::json::JsonDecodable>::decode(
             stream, ctx,
         )?)
@@ -322,15 +372,15 @@ impl crate::json::JsonDecodable for NumericRange {
 }
 
 #[cfg(feature = "xml")]
-impl crate::xml::XmlType for NumericRange {
+impl crate::xml::encoding::XmlType for NumericRange {
     const TAG: &'static str = "NumericRange";
 }
 
 #[cfg(feature = "xml")]
-impl crate::xml::XmlEncodable for NumericRange {
+impl crate::xml::encoding::XmlEncodable for NumericRange {
     fn encode(
         &self,
-        stream: &mut crate::xml::XmlStreamWriter<&mut dyn Write>,
+        stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         _ctx: &crate::Context<'_>,
     ) -> EncodingResult<()> {
         if !self.is_none() {
@@ -341,13 +391,17 @@ impl crate::xml::XmlEncodable for NumericRange {
 }
 
 #[cfg(feature = "xml")]
-impl crate::xml::XmlDecodable for NumericRange {
+impl crate::xml::encoding::XmlDecodable for NumericRange {
     fn decode(
-        stream: &mut crate::xml::XmlStreamReader<&mut dyn Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
         ctx: &crate::Context<'_>,
     ) -> EncodingResult<Self> {
-        Self::try_from(<UAString as crate::xml::XmlDecodable>::decode(stream, ctx)?)
-            .map_err(Error::from)
+        // The native XML lexical reader remains subject to the full N19 parser admission audit.
+        let value = <UAString as crate::xml::encoding::XmlDecodable>::decode(stream, ctx)?;
+        match ctx.options().allocation {
+            Some(scope) => Self::parse_scoped(value.as_ref(), scope).map_err(Error::from),
+            None => Self::try_from(value).map_err(Error::from),
+        }
     }
 }
 
@@ -368,6 +422,34 @@ fn digits(value: u32) -> usize {
     }
 }
 
+impl crate::admission::cloning::AdmittedClone for NumericRange {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> EncodingResult<Self> {
+        let axes = match &self.axes {
+            Axes::None => Axes::None,
+            Axes::One(axis) => Axes::One(*axis),
+            Axes::Many(axes) => {
+                scope.reserve_array::<Axis>(axes.len())?;
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(axes.len()).map_err(|_| {
+                    Error::new(
+                        StatusCode::BadOutOfMemory,
+                        "Cannot allocate admitted range axes",
+                    )
+                })?;
+                if copy.capacity() != axes.len() {
+                    return Err(Error::new(
+                        StatusCode::BadInternalError,
+                        "Range axis backing differs from admission",
+                    ));
+                }
+                copy.extend_from_slice(axes);
+                Axes::Many(copy.into_boxed_slice())
+            }
+        };
+        Ok(Self { axes })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,7 +458,10 @@ mod tests {
     #[test]
     fn checked_ranges_normalize_and_encode_one_exact_string_prefix(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let context = ContextOwned::default();
+        let context = ContextOwned::new_default(
+            crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+            crate::DecodingOptions::default(),
+        );
         for (source, expected) in [
             ("", ""),
             ("0", "0"),
@@ -451,7 +536,10 @@ mod tests {
             index_range: "3:2".into(),
             ..Default::default()
         };
-        let context = ContextOwned::default();
+        let context = ContextOwned::new_default(
+            crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+            crate::DecodingOptions::default(),
+        );
         let mut wire = Vec::new();
         request.encode(&mut wire, &context.context())?;
         let decoded = ReadValueId::decode(&mut wire.as_slice(), &context.context())?;

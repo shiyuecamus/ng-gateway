@@ -24,12 +24,12 @@ impl NorthwardModelConverter for OpcuaServerConverter {
         &self,
         config: serde_json::Value,
     ) -> NorthwardResult<Arc<dyn PluginConfig>> {
-        let config: OpcuaServerPluginConfig =
+        let mut config: OpcuaServerPluginConfig =
             serde_json::from_value(config).map_err(|e| NorthwardError::SerializationError {
                 reason: e.to_string(),
             })?;
-        config.validate_write_limits()?;
-        validate_trusted_client_certs(&config.trusted_client_certs)?;
+        config.validate_resource_limits()?;
+        validate_trusted_client_certs(&mut config.trusted_client_certs)?;
         Ok(Arc::new(config))
     }
 

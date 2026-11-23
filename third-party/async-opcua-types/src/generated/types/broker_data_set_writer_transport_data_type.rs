@@ -5,32 +5,30 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.4.2/#6.4.2.5.7
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrokerDataSetWriterTransportDataType {
-    pub queue_name: opcua::types::string::UAString,
-    pub resource_uri: opcua::types::string::UAString,
-    pub authentication_profile_uri: opcua::types::string::UAString,
+    pub queue_name: crate::string::UAString,
+    pub resource_uri: crate::string::UAString,
+    pub authentication_profile_uri: crate::string::UAString,
     pub requested_delivery_guarantee: super::enums::BrokerTransportQualityOfService,
-    pub meta_data_queue_name: opcua::types::string::UAString,
-    pub meta_data_update_time: opcua::types::data_types::Duration,
+    pub meta_data_queue_name: crate::string::UAString,
+    pub meta_data_update_time: crate::data_types::Duration,
 }
-impl opcua::types::MessageInfo for BrokerDataSetWriterTransportDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerDataSetWriterTransportDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for BrokerDataSetWriterTransportDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerDataSetWriterTransportDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerDataSetWriterTransportDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerDataSetWriterTransportDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrokerDataSetWriterTransportDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrokerDataSetWriterTransportDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::BrokerDataSetWriterTransportDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::BrokerDataSetWriterTransportDataType
     }
 }

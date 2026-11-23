@@ -5,31 +5,29 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.21
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MonitoringParameters {
-    pub client_handle: opcua::types::IntegerId,
-    pub sampling_interval: opcua::types::data_types::Duration,
-    pub filter: opcua::types::extension_object::ExtensionObject,
-    pub queue_size: opcua::types::Counter,
+    pub client_handle: crate::IntegerId,
+    pub sampling_interval: crate::data_types::Duration,
+    pub filter: crate::extension_object::ExtensionObject,
+    pub queue_size: crate::Counter,
     pub discard_oldest: bool,
 }
-impl opcua::types::MessageInfo for MonitoringParameters {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoringParameters_Encoding_DefaultBinary
+impl crate::MessageInfo for MonitoringParameters {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoringParametersEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoringParameters_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoringParametersEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoringParameters_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoringParametersEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::MonitoringParameters
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::MonitoringParameters
     }
 }

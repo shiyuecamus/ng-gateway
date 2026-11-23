@@ -13,14 +13,10 @@ pub mod plugin;
 pub mod span_ext;
 pub mod split_file;
 
-pub use cleanup::{cleanup_logs_once, spawn_cleanup_worker, CleanupReport};
-pub use host::Logger;
-pub use span_ext::{AppIdExt, AppIdLayer, ChannelIdExt, ChannelIdLayer};
-pub use split_file::{LogRouteExtractorLayer, SplitFileLayer, SplitFileRegistry};
-
+use cleanup::CleanupWorker;
 use ng_gateway_error::NGResult;
 use ng_gateway_models::settings::Settings;
-use tokio_util::sync::CancellationToken;
+use ng_gateway_runtime::{cancellation::Cancellation, execution::RuntimeContext};
 
 /// Initialize logging subsystem (control + output + cleanup worker).
 ///
@@ -28,15 +24,14 @@ use tokio_util::sync::CancellationToken;
 /// This must run exactly once per process, before any heavy subsystems start.
 #[inline]
 pub fn init_log(
-    logger: &mut Logger,
+    logger: &mut host::Logger,
     settings: &Settings,
-    shutdown: CancellationToken,
-) -> NGResult<()> {
+    shutdown: Cancellation,
+    execution: &RuntimeContext,
+) -> NGResult<CleanupWorker> {
     control::init(settings.logging.control.clone().into())?;
     let output = settings.logging.output.get();
     logger.initialize(&output)?;
 
-    // Start background cleanup worker (best-effort, controlled by settings.logging.cleanup).
-    spawn_cleanup_worker(settings.clone(), shutdown);
-    Ok(())
+    CleanupWorker::start(settings.clone(), shutdown, execution)
 }

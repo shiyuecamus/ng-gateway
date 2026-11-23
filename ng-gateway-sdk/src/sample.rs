@@ -6,7 +6,7 @@ use self::time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus};
 use crate::{southward::types::DataType, value::NGValue};
 use chrono::{DateTime, Utc};
 use serde::{de, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
-use std::sync::Arc;
+use std::{alloc::Layout, fmt, sync::Arc};
 
 /// Normalized validity supplied by the source protocol.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +143,40 @@ pub struct PointSample {
 }
 
 impl PointSample {
+    /// Bound every immutable backing retained by a complete sample alias.
+    /// Unlike a pending collection projection, this includes the canonical key
+    /// and value. Shared fields are conservatively counted independently.
+    pub fn retained_heap_bytes(&self) -> Option<usize> {
+        let arc_bytes = |length| {
+            Layout::new::<[usize; 2]>()
+                .extend(Layout::array::<u8>(length).ok()?)
+                .ok()
+                .map(|(layout, _)| layout.pad_to_align().size())
+        };
+        let mut total = arc_bytes(self.point_key.len())?.checked_add(
+            self.value
+                .as_ref()
+                .map_or(Some(0), NGValue::pending_heap_bytes)?,
+        )?;
+        if let Some(source) = &self.origin.source_id {
+            total = total.checked_add(arc_bytes(source.len())?)?;
+        }
+        for raw in [
+            self.source_quality.raw.as_ref(),
+            self.time_quality
+                .as_ref()
+                .and_then(|quality| quality.raw.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            total = total
+                .checked_add(arc_bytes(raw.protocol.len())?)?
+                .checked_add(arc_bytes(raw.bytes.len())?)?;
+        }
+        Some(total)
+    }
+
     /// Create an observation without inventing source quality or source time.
     pub fn observed(
         point_id: i32,
@@ -259,7 +293,7 @@ mod tests {
             NGValue::UInt64(9_007_199_254_740_993),
             NGValue::Int128(i128::MIN),
             NGValue::Int128(i128::MAX),
-            NGValue::Binary(bytes::Bytes::from_static(&[0, 1, 255])),
+            NGValue::Binary(crate::value::binary::BinaryValue::from(&[0, 1, 255])),
             NGValue::String(Arc::from("170141183460469231731687303715884105727")),
         ] {
             let sample = PointSample::observed(1, Arc::from("value"), value, Utc::now());
@@ -467,7 +501,7 @@ impl<'de> Deserialize<'de> for PointSample {
                 let encoded = json
                     .as_str()
                     .ok_or_else(|| de::Error::custom("binary sample must be a hex string"))?;
-                Some(NGValue::Binary(bytes::Bytes::from(
+                Some(NGValue::Binary(crate::value::binary::BinaryValue::from(
                     hex::decode(encoded).map_err(de::Error::custom)?,
                 )))
             }
@@ -554,6 +588,27 @@ impl Serialize for PointSample {
     }
 }
 
+/// Fixed-width observational bits stream into the existing JSON string writer.
+enum SampleFloatBits {
+    Float32(u32),
+    Float64(u64),
+}
+
+impl fmt::Display for SampleFloatBits {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Float32(bits) => write!(formatter, "{bits:08x}"),
+            Self::Float64(bits) => write!(formatter, "{bits:016x}"),
+        }
+    }
+}
+
+impl Serialize for SampleFloatBits {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// Encode only observational non-finite floats with their exact IEEE-754 bits.
 /// Downlink scalar conversion intentionally does not accept this wire object.
 fn serialize_sample_value<S>(value: &Option<NGValue>, serializer: S) -> Result<S::Ok, S::Error>
@@ -562,10 +617,10 @@ where
 {
     let bits = match value {
         Some(NGValue::Float32(value)) if !value.is_finite() => {
-            Some(format!("{:08x}", value.to_bits()))
+            Some(SampleFloatBits::Float32(value.to_bits()))
         }
         Some(NGValue::Float64(value)) if !value.is_finite() => {
-            Some(format!("{:016x}", value.to_bits()))
+            Some(SampleFloatBits::Float64(value.to_bits()))
         }
         _ => None,
     };

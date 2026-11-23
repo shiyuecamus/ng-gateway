@@ -1,18 +1,9 @@
-use super::config::{ConnectionConfig, ProvisionMethod};
-use ng_gateway_sdk::{
-    error::{NorthwardError, NorthwardResult},
-    northward::extension::{ExtensionStore, ExtensionStoreExt},
-};
+pub(crate) mod attempt;
+pub(crate) mod store;
+use super::config::ProvisionMethod;
+use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
-use uuid::Uuid;
-
-/// Storage key for provision credentials in extension manager
-///
-/// This key is used to store and retrieve provision credentials
-/// from the extension manager for persistent storage.
-const STORAGE_KEY_PROVISION_CREDENTIALS: &str = "provision_credentials";
 
 /// Device provision request for ThingsBoard
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,7 +32,7 @@ pub struct ProvisionRequest {
     /// Client ID (for MQTT_BASIC type)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// Certificate hash (for X509_CERTIFICATE type)
+    /// Public certificate PEM in ThingsBoard's `hash` field (X509_CERTIFICATE).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
 }
@@ -69,7 +60,6 @@ impl ProvisionRequest {
     }
 
     /// Validate the provision request
-    #[allow(unused)]
     pub fn validate(&self) -> NorthwardResult<()> {
         if self.device_name.is_empty() {
             return Err(NorthwardError::ConfigurationError {
@@ -130,9 +120,12 @@ pub enum ProvisionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MqttBasicCredentials {
-    pub client_id: String,
-    pub user_name: String,
-    pub password: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub user_name: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 impl ProvisionResponse {
@@ -187,39 +180,21 @@ impl ProvisionResponse {
                     })?;
 
                 Ok(ProvisionCredentials::MqttBasic {
-                    client_id: creds.client_id,
-                    username: creds.user_name,
-                    password: creds.password,
+                    client_id: creds.client_id.unwrap_or_default(),
+                    username: creds.user_name.unwrap_or_default(),
+                    password: creds.password.unwrap_or_default(),
                 })
             }
             ProvisionMethod::X509Certificate => {
-                // Try to parse as object first (for certificate + key), then as string
-                if let Some(cert_obj) = credentials_value.as_object() {
-                    let cert = cert_obj.get("certificate").and_then(|v| v.as_str()).ok_or(
-                        NorthwardError::DeserializationError {
-                            reason: "Missing certificate in provision response".to_string(),
-                        },
-                    )?;
-
-                    let private_key = cert_obj
-                        .get("privateKey")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-
-                    Ok(ProvisionCredentials::X509Certificate {
-                        certificate: cert.to_string(),
-                        private_key,
-                    })
-                } else if let Some(cert) = credentials_value.as_str() {
-                    Ok(ProvisionCredentials::X509Certificate {
-                        certificate: cert.to_string(),
-                        private_key: None,
-                    })
-                } else {
-                    Err(NorthwardError::DeserializationError {
-                        reason: "Invalid certificate in provision response".to_string(),
-                    })
-                }
+                let certificate = credentials_value.as_str().ok_or_else(|| {
+                    NorthwardError::DeserializationError {
+                        reason: "X.509 provisioning must acknowledge a public certificate string"
+                            .into(),
+                    }
+                })?;
+                Ok(ProvisionCredentials::X509Certificate {
+                    certificate: certificate.into(),
+                })
             }
         }
     }
@@ -236,112 +211,104 @@ pub enum ProvisionCredentials {
     AccessToken { token: String },
     /// MQTT basic authentication (username/password)
     MqttBasic {
+        /// Server-assigned identity in provision mode; direct configuration owns its identity.
         client_id: String,
         username: String,
         password: String,
     },
     /// X.509 certificate authentication
-    X509Certificate {
-        certificate: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        private_key: Option<String>,
-    },
+    X509Certificate { certificate: String },
 }
 
-/// Load existing credentials from extension manager or prepare for new provision
-///
-/// # Arguments
-/// * `connection_config` - Connection configuration (to check if provision is needed)
-/// * `extension_manager` - Extension manager for persistent storage
-///
-/// # Returns
-/// * `Ok(Some(creds))` - Existing credentials found and loaded
-/// * `Ok(None)` - No existing credentials, need to provision
-/// * `Err(...)` - Failed to query extension manager
-///
-/// Returns:
-/// - `Ok(Some(creds))` for direct connection modes (UsernamePassword, Token, X509)
-/// - `Ok(None)` for Provision mode when credentials not found (need to provision)
-/// - `Err(_)` for configuration or I/O errors
-pub async fn load_or_prepare_credentials(
-    connection_config: &ConnectionConfig,
-    extension_store: &Arc<dyn ExtensionStore>,
-) -> NorthwardResult<Option<ProvisionCredentials>> {
-    match connection_config {
-        ConnectionConfig::None { .. } => {
-            // No credentials needed for None mode
-            Ok(Some(ProvisionCredentials::None))
-        }
-        ConnectionConfig::UsernamePassword {
-            client_id,
-            username,
-            password,
-            ..
-        } => {
-            // Direct connection with pre-configured credentials
-            Ok(Some(ProvisionCredentials::MqttBasic {
-                client_id: client_id.clone().unwrap_or(generate_client_id()),
-                username: username.clone(),
-                password: password.clone(),
-            }))
-        }
-        ConnectionConfig::Token { access_token, .. } => {
-            // Direct connection with token
-            Ok(Some(ProvisionCredentials::AccessToken {
-                token: access_token.clone(),
-            }))
-        }
-        ConnectionConfig::X509Certificate {
-            cert_path,
-            private_key_path,
-            ..
-        } => {
-            // Direct connection with certificate
-            // Read certificate files
-            let certificate = tokio::fs::read_to_string(cert_path).await.map_err(|e| {
-                NorthwardError::ConfigurationError {
-                    message: format!("Failed to read certificate file: {}", e),
-                }
-            })?;
-
-            let private_key = tokio::fs::read_to_string(private_key_path)
-                .await
-                .map_err(|e| NorthwardError::ConfigurationError {
-                    message: format!("Failed to read private key file: {}", e),
-                })?;
-
-            Ok(Some(ProvisionCredentials::X509Certificate {
-                certificate,
-                private_key: Some(private_key),
-            }))
-        }
-        ConnectionConfig::Provision { .. } => {
-            // Provision mode - try to load from extension manager
-            // Returns None if not found (caller should trigger provision)
-            extension_store
-                .get::<ProvisionCredentials>(STORAGE_KEY_PROVISION_CREDENTIALS)
-                .await
+impl ProvisionCredentials {
+    /// Validate credential identity without exposing secret values in errors.
+    pub(crate) fn validate_for(&self, method: &ProvisionMethod) -> NorthwardResult<()> {
+        let text = |value: &str| value.len() <= usize::from(u16::MAX) && !value.contains('\0');
+        let valid = match (self, method) {
+            (Self::AccessToken { token }, ProvisionMethod::AccessToken) => {
+                !token.is_empty() && text(token)
+            }
+            (
+                Self::MqttBasic {
+                    client_id,
+                    username,
+                    password,
+                },
+                ProvisionMethod::MqttBasic,
+            ) => {
+                text(client_id)
+                    && text(username)
+                    && password.len() <= usize::from(u16::MAX)
+                    && (!client_id.is_empty() || !username.is_empty())
+                    && (!username.is_empty() || password.is_empty())
+            }
+            (Self::X509Certificate { certificate }, ProvisionMethod::X509Certificate) => {
+                !certificate.is_empty()
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(NorthwardError::ConfigurationError {message:"provision credentials do not match the selected method or valid MQTT identity combinations".into()})
         }
     }
 }
 
-/// Store provision credentials to extension manager
-///
-/// # Arguments
-/// * `credentials` - Credentials to store
-/// * `extension_manager` - Extension manager for persistent storage
-pub async fn store_credentials(
-    credentials: &ProvisionCredentials,
-    extension_store: &Arc<dyn ExtensionStore>,
-) -> NorthwardResult<()> {
-    extension_store
-        .set(STORAGE_KEY_PROVISION_CREDENTIALS, credentials)
-        .await
-}
+#[cfg(test)]
+mod tests {
+    use super::{ProvisionCredentials, ProvisionResponse};
+    #[test]
+    fn x509_accepts_only_public_certificate_and_refuses_remote_private_key_object(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let response: ProvisionResponse = serde_json::from_value(
+            serde_json::json!({"status":"SUCCESS","credentialsType":"X509_CERTIFICATE","credentialsValue":"local-public-certificate"}),
+        )?;
+        assert!(
+            matches!(response.extract_credentials()?,ProvisionCredentials::X509Certificate {certificate} if certificate=="local-public-certificate")
+        );
+        let response: ProvisionResponse = serde_json::from_value(
+            serde_json::json!({"status":"SUCCESS","credentialsType":"X509_CERTIFICATE","credentialsValue":{"certificate":"remote","privateKey":"remote-key"}}),
+        )?;
+        assert!(matches!(
+            response.extract_credentials(),
+            Err(ng_gateway_sdk::error::NorthwardError::DeserializationError { .. })
+        ));
+        Ok(())
+    }
 
-/// Generate a client ID for MQTT connection
-///
-/// Format: "ng-gateway-" + UUID (36 chars total, within MQTT 3.1.1 limit)
-fn generate_client_id() -> String {
-    format!("ng-gw-{}", Uuid::new_v4().simple())
+    #[test]
+    fn basic_optional_wire_fields_preserve_valid_authentication_combinations(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (wire, valid) in [
+            (serde_json::json!({"clientId":"id"}), true),
+            (
+                serde_json::json!({"userName":"user","password":"secret"}),
+                true,
+            ),
+            (serde_json::json!({"clientId":"id","userName":"user"}), true),
+            (
+                serde_json::json!({"clientId":"id","userName":null,"password":null}),
+                true,
+            ),
+            (serde_json::json!({}), false),
+            (serde_json::json!({"password":"secret"}), false),
+            (
+                serde_json::json!({"clientId":"id","password":"secret"}),
+                false,
+            ),
+        ] {
+            let response: ProvisionResponse = serde_json::from_value(
+                serde_json::json!({"status":"SUCCESS","credentialsType":"MQTT_BASIC","credentialsValue":wire}),
+            )?;
+            let credential = response.extract_credentials()?;
+            assert_eq!(
+                credential
+                    .validate_for(&crate::config::ProvisionMethod::MqttBasic)
+                    .is_ok(),
+                valid
+            );
+        }
+        Ok(())
+    }
 }

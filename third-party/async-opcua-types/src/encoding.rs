@@ -6,6 +6,7 @@
 //! other primitives.
 
 use std::{
+    borrow::Cow,
     error::Error as StdError,
     fmt::{Debug, Display},
     io::{Cursor, Read, Result, Write},
@@ -17,7 +18,11 @@ use byteorder::{ByteOrder, LittleEndian, WriteBytesExt};
 use chrono::Duration;
 use tracing::error;
 
-use crate::{constants, status_code::StatusCode, Context, QualifiedName};
+use crate::admission::{cloning::AdmittedClone, shared::SharedDecoded, DecodeScope};
+use crate::{admission, constants, status_code::StatusCode, Context, QualifiedName};
+
+/// Exact bounded Binary optional-field masks.
+pub mod optional_fields;
 
 #[derive(Debug, Clone, Default)]
 /// Parsed data encoding.
@@ -30,7 +35,7 @@ pub enum DataEncoding {
     /// JSON data encoding.
     JSON,
     /// Some other data encoding.
-    Other(QualifiedName),
+    Other(SharedDecoded<QualifiedName>),
 }
 #[derive(Debug, Clone, Default)]
 /// Parsed data encoding, only built-in encodings.
@@ -44,21 +49,72 @@ pub enum BuiltInDataEncoding {
     JSON,
 }
 
-impl DataEncoding {
-    /// Parse data encoding from the browse name in a service call.
-    pub fn from_browse_name(name: QualifiedName) -> std::result::Result<Self, StatusCode> {
+impl TryFrom<(&QualifiedName, &DecodeScope)> for DataEncoding {
+    type Error = Error;
+
+    /// Preserve the runtime encoding-choice contract while retaining any nonstandard name.
+    fn try_from((name, scope): (&QualifiedName, &DecodeScope)) -> EncodingResult<Self> {
         match name.name.as_ref() {
             "Default Binary" | "" => Ok(Self::Binary),
             "Default XML" => Ok(Self::XML),
             "Default JSON" => Ok(Self::JSON),
-            _ if name.namespace_index != 0 => Ok(Self::Other(name)),
-            _ => Err(StatusCode::BadDataEncodingInvalid),
+            _ if name.namespace_index != 0 => Ok(Self::Other(SharedDecoded::build(
+                scope.child()?,
+                |scope| name.try_clone(scope),
+            )?)),
+            _ => Err(Error::new(
+                StatusCode::BadDataEncodingInvalid,
+                "Unknown standard data encoding name",
+            )),
         }
     }
 }
 
 /// Result of an encoding or decoding operation.
 pub type EncodingResult<T> = std::result::Result<T, Error>;
+
+/// Dynamic context storage retires its actual Box before returning that allocation's original credit.
+enum ErrorContext {
+    Static(StaticDiagnostic),
+    Owned {
+        value: Box<dyn StdError + Send + Sync>,
+        _lease: Option<ng_gateway_runtime::admission::ByteLease>,
+    },
+}
+
+#[derive(Debug)]
+struct StaticDiagnostic(&'static str);
+impl Display for StaticDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl StdError for StaticDiagnostic {}
+impl Display for ErrorContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(value) => Display::fmt(value, formatter),
+            Self::Owned { value, .. } => Display::fmt(value, formatter),
+        }
+    }
+}
+impl ErrorContext {
+    fn source(&self) -> &(dyn StdError + 'static) {
+        match self {
+            Self::Static(value) => value,
+            Self::Owned { value, .. } => &**value,
+        }
+    }
+}
+
+impl Debug for ErrorContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(value) => Debug::fmt(value, formatter),
+            Self::Owned { value, .. } => Debug::fmt(value, formatter),
+        }
+    }
+}
 
 #[derive(Debug)]
 /// General OPC-UA error.
@@ -69,7 +125,7 @@ pub struct Error {
     status: StatusCode,
     request_id: Option<u32>,
     request_handle: Option<u32>,
-    context: Box<dyn StdError + Send + Sync>,
+    context: ErrorContext,
 }
 
 impl Display for Error {
@@ -80,11 +136,21 @@ impl Display for Error {
 
 impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(&*self.context)
+        Some(self.context.source())
     }
 }
 
 impl Error {
+    /// Preserve a fixed diagnostic without allocating an unadmitted error payload.
+    pub const fn with_static(status: StatusCode, context: &'static str) -> Self {
+        Self {
+            status,
+            request_handle: None,
+            request_id: None,
+            context: ErrorContext::Static(StaticDiagnostic(context)),
+        }
+    }
+
     /// Create a new error with the specified `status` code and
     /// `context` as a dynamic error source.
     pub fn new(status: StatusCode, context: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
@@ -92,8 +158,34 @@ impl Error {
             status,
             request_handle: None,
             request_id: None,
-            context: context.into(),
+            context: ErrorContext::Owned {
+                value: context.into(),
+                _lease: None,
+            },
         }
+    }
+
+    /// Admit the concrete context Box and original payload before invoking its factory.
+    /// Existing external Rust error sources remain separate; network-derived owned diagnostics use this owner.
+    pub fn admitted<T: StdError + Send + Sync + 'static>(
+        status: StatusCode,
+        scope: DecodeScope,
+        build: impl FnOnce(&DecodeScope) -> EncodingResult<T>,
+    ) -> EncodingResult<Self> {
+        let mut storage = scope.allocation_lease()?;
+        if !storage.grow(std::alloc::Layout::new::<crate::admission::Decoded<T>>().size()) {
+            return Err(Self::from(StatusCode::BadEncodingLimitsExceeded));
+        }
+        let context = build(&scope)?;
+        Ok(Self {
+            status,
+            request_id: None,
+            request_handle: None,
+            context: ErrorContext::Owned {
+                value: Box::new(scope.finish(context)),
+                _lease: Some(storage),
+            },
+        })
     }
 
     /// Create a new error with status code `BadDecodingError` and
@@ -103,7 +195,10 @@ impl Error {
             status: StatusCode::BadDecodingError,
             request_handle: None,
             request_id: None,
-            context: context.into(),
+            context: ErrorContext::Owned {
+                value: context.into(),
+                _lease: None,
+            },
         }
     }
 
@@ -114,7 +209,10 @@ impl Error {
             status: StatusCode::BadEncodingError,
             request_handle: None,
             request_id: None,
-            context: context.into(),
+            context: ErrorContext::Owned {
+                value: context.into(),
+                _lease: None,
+            },
         }
     }
 
@@ -156,6 +254,17 @@ impl Error {
             Some((id, handle))
         } else {
             None
+        }
+    }
+}
+
+impl From<StatusCode> for Error {
+    fn from(status: StatusCode) -> Self {
+        Self {
+            status,
+            request_id: None,
+            request_handle: None,
+            context: ErrorContext::Static(StaticDiagnostic("OPC UA operation failed")),
         }
     }
 }
@@ -283,7 +392,7 @@ impl DepthGauge {
 
 #[derive(Clone, Debug)]
 /// General decoding options.
-pub struct DecodingOptions {
+pub struct DecodingOptions<'a> {
     /// Time offset between the client and the server, only used by the client when it's configured
     /// to ignore time skew.
     pub client_offset: Duration,
@@ -298,10 +407,12 @@ pub struct DecodingOptions {
     /// Maximum number of array elements. 0 actually means 0, i.e. no array permitted
     pub max_array_length: usize,
     /// Decoding depth gauge is used to check for recursion
-    pub decoding_depth_gauge: DepthGauge,
+    pub decoding_depth_gauge: Cow<'a, DepthGauge>,
+    /// Original message allocation policy, borrowed across nested primitive decoders.
+    pub allocation: Option<&'a admission::DecodeScope>,
 }
 
-impl Default for DecodingOptions {
+impl Default for DecodingOptions<'_> {
     fn default() -> Self {
         DecodingOptions {
             client_offset: Duration::zero(),
@@ -310,12 +421,43 @@ impl Default for DecodingOptions {
             max_string_length: constants::MAX_STRING_LENGTH,
             max_byte_string_length: constants::MAX_BYTE_STRING_LENGTH,
             max_array_length: constants::MAX_ARRAY_LENGTH,
-            decoding_depth_gauge: DepthGauge::default(),
+            decoding_depth_gauge: Cow::Owned(DepthGauge::default()),
+            allocation: None,
         }
     }
 }
 
-impl DecodingOptions {
+impl<'config: 'view, 'view> From<&'view DecodingOptions<'config>> for DecodingOptions<'view> {
+    fn from(options: &'view DecodingOptions<'config>) -> Self {
+        Self {
+            client_offset: options.client_offset,
+            max_message_size: options.max_message_size,
+            max_chunk_count: options.max_chunk_count,
+            max_string_length: options.max_string_length,
+            max_byte_string_length: options.max_byte_string_length,
+            max_array_length: options.max_array_length,
+            decoding_depth_gauge: Cow::Borrowed(options.decoding_depth_gauge.as_ref()),
+            allocation: options.allocation,
+        }
+    }
+}
+
+impl<'a> DecodingOptions<'a> {
+    /// Bind primitive and contextual decoders to the same original message scope.
+    pub fn with_scope<'b>(&'b self, scope: &'b admission::DecodeScope) -> DecodingOptions<'b> {
+        let mut options: DecodingOptions<'b> = DecodingOptions::from(self);
+        options.allocation = Some(scope);
+        options
+    }
+
+    /// Admit an array or byte body before its native allocation or element decoder.
+    pub fn admit_array<T>(&self, count: usize) -> EncodingResult<()> {
+        match self.allocation {
+            Some(scope) => scope.reserve_array::<T>(count),
+            None => Ok(()),
+        }
+    }
+
     /// This can be useful for decoding extension objects where the payload is not expected to contain
     /// a large value.
     pub fn minimal() -> Self {
@@ -323,7 +465,7 @@ impl DecodingOptions {
             max_string_length: 8192,
             max_byte_string_length: 8192,
             max_array_length: 8192,
-            decoding_depth_gauge: DepthGauge::minimal(),
+            decoding_depth_gauge: Cow::Owned(DepthGauge::minimal()),
             ..Default::default()
         }
     }
@@ -556,7 +698,14 @@ where
                 ctx.options().max_array_length
             )))
         } else {
-            let mut values: Vec<T> = Vec::with_capacity(len as usize);
+            ctx.options().admit_array::<T>(len as usize)?;
+            let mut values: Vec<T> = Vec::new();
+            values.try_reserve_exact(len as usize).map_err(|_| {
+                Error::new(
+                    StatusCode::BadOutOfMemory,
+                    "cannot allocate admitted native array",
+                )
+            })?;
             for _ in 0..len {
                 values.push(T::decode(stream, ctx)?);
             }
@@ -813,22 +962,22 @@ macro_rules! impl_encoded_as {
         }
 
         #[cfg(feature = "xml")]
-        impl $crate::xml::XmlEncodable for $ty {
+        impl $crate::xml::encoding::XmlEncodable for $ty {
             fn encode(
                 &self,
-                stream: &mut $crate::xml::XmlStreamWriter<&mut dyn std::io::Write>,
-                ctx: &$crate::xml::Context<'_>,
+                stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
+                ctx: &$crate::Context<'_>,
             ) -> $crate::EncodingResult<()> {
                 $to(self)?.encode(stream, ctx)
             }
         }
         #[cfg(feature = "xml")]
-        impl $crate::xml::XmlDecodable for $ty {
+        impl $crate::xml::encoding::XmlDecodable for $ty {
             fn decode(
-                stream: &mut $crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
-                ctx: &$crate::xml::Context<'_>,
+                stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
+                ctx: &$crate::Context<'_>,
             ) -> $crate::EncodingResult<Self> {
-                let inner = $crate::xml::XmlDecodable::decode(stream, ctx)?;
+                let inner = $crate::xml::encoding::XmlDecodable::decode(stream, ctx)?;
                 $from(inner)
             }
         }
@@ -882,5 +1031,114 @@ mod tests {
                 0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod admitted_error_context_tests {
+    use super::*;
+    use ng_gateway_runtime::admission::ByteBudget;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct Diagnostic {
+        text: crate::UAString,
+        budget: ByteBudget,
+        retired: Arc<AtomicBool>,
+    }
+    impl Debug for Diagnostic {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Diagnostic")
+                .field("text", &self.text)
+                .finish()
+        }
+    }
+    impl Display for Diagnostic {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            Display::fmt(&self.text, formatter)
+        }
+    }
+    impl StdError for Diagnostic {}
+    impl Drop for Diagnostic {
+        fn drop(&mut self) {
+            assert!(
+                self.budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"),
+                "diagnostic retired after its original credit"
+            );
+            self.retired.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn admitted_error_refuses_context_factory_at_full_original_quota() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(0).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let calls = AtomicUsize::new(0);
+        let retired = Arc::new(AtomicBool::new(false));
+        let result = Error::admitted(
+            StatusCode::BadTcpMessageTooLarge,
+            DecodeScope::new(&budget),
+            |scope| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Diagnostic {
+                    text: crate::UAString::copy_from("bounded peer failure", scope)?,
+                    budget: budget.clone(),
+                    retired: Arc::clone(&retired),
+                })
+            },
+        );
+        assert!(
+            matches!(result,Err(error)if error.status()==StatusCode::BadEncodingLimitsExceeded)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!retired.load(Ordering::Acquire));
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_error_retains_payload_context_box_and_typed_source_until_final_observer(
+    ) -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(8192).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let retired = Arc::new(AtomicBool::new(false));
+        let error = Error::admitted(
+            StatusCode::BadTcpMessageTooLarge,
+            DecodeScope::new(&budget),
+            |scope| {
+                Ok(Diagnostic {
+                    text: crate::UAString::copy_from("bounded peer failure", scope)?,
+                    budget: budget.clone(),
+                    retired: Arc::clone(&retired),
+                })
+            },
+        )?
+        .with_context(Some(99), Some(31337));
+        assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
+        assert_eq!(error.full_context(), Some((99, 31337)));
+        assert!(error.to_string().contains("bounded peer failure"));
+        let source = StdError::source(&error)
+            .and_then(StdError::source)
+            .expect("original typed diagnostic source");
+        assert!(source.downcast_ref::<Diagnostic>().is_some());
+        assert!(!retired.load(Ordering::Acquire));
+        drop(error);
+        assert!(retired.load(Ordering::Acquire));
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
     }
 }

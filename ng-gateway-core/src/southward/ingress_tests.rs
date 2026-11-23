@@ -1,4 +1,4 @@
-use super::{sample_bytes, ChannelSampleIngress, CommitPause};
+use super::{sample_bytes, ChannelSampleIngress, CommitPause, SnapshotScope};
 use crate::southward::{
     bus::SouthwardDataBus, index::PointEntry, observer::SouthwardChannelObserverFactory,
     topology::ChannelActivationState, ChannelInstance, DeviceInitTriple, DeviceInstance,
@@ -8,22 +8,25 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
 use dashmap::DashMap;
-use ng_gateway_common::metrics::NGMetricsHub;
+use ng_gateway_common::metrics::{southward::devices::PreparedDeviceMetrics, NGMetricsHub};
 use ng_gateway_error::NGError;
 use ng_gateway_models::{
+    domain::resource_quota::QuotaPolicyWitness,
     entities::{action, channel, device, point},
-    settings::Southward,
+    settings::{Southward, SouthwardRetainedStateLimits},
 };
+use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_sdk::collection::plan::{CollectionPlan, CollectionPointSpec};
 use ng_gateway_sdk::ingress::SourceTimeUpdate;
 use ng_gateway_sdk::sample::time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus};
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity, CollectionOutcome, CollectionPoint},
+    collection::{output::CollectionOutput, CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
     ingress::{IngressError, IngressGeneration, PointPatch, SampleIngress, SourceTimestamp},
     northward::{
-        model::{PointMeta, TelemetryData},
+        model::{AttributeData, PointMeta, TelemetryData},
         NorthwardData,
     },
     sample::{Freshness, PointSample, QualityValidity, SampleOrigin, SourceQuality},
@@ -50,8 +53,9 @@ use std::{
     error::Error,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        mpsc, Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -132,6 +136,7 @@ struct Point {
     device_id: i32,
     key: String,
     kind: DataType,
+    point_type: DataPointType,
     transform: Transform,
     minimum: Option<f64>,
     maximum: Option<f64>,
@@ -150,7 +155,7 @@ impl RuntimePoint for Point {
         &self.key
     }
     fn r#type(&self) -> DataPointType {
-        DataPointType::Telemetry
+        self.point_type
     }
     fn data_type(&self) -> DataType {
         self.kind
@@ -202,7 +207,7 @@ impl Driver for TestDriver {
         }
         if self
             .fail_stops
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -218,14 +223,13 @@ impl Driver for TestDriver {
         _: &[CollectItem],
         context: ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let data = context
+        context
             .run(async {
                 Err(DriverError::ExecutionError(
                     "fixture does not collect".into(),
                 ))
             })
-            .await?;
-        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+            .await
     }
     async fn execute_action(
         &self,
@@ -259,13 +263,31 @@ struct TestFactory {
 }
 #[async_trait]
 impl DriverFactory for TestFactory {
-    async fn create_driver(&self, _: SouthwardInitContext) -> DriverResult<Box<dyn Driver>> {
+    async fn create_driver(
+        &self,
+        context: SouthwardInitContext,
+    ) -> DriverResult<ng_gateway_runtime::allocation::Shared<dyn Driver>> {
+        let output_storage =
+            ng_gateway_runtime::allocation::PreparedShared::try_new(&context.allocation_budget)
+                .map_err(|error| {
+                    ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+                        "fixture driver output admission refused: {error}"
+                    ))
+                })?;
+
         self.creations.fetch_add(1, Ordering::AcqRel);
-        Ok(Box::new(TestDriver {
-            stops: Arc::clone(&self.stops),
-            fail_stops: Arc::clone(&self.fail_stops),
-            stop_delay_ms: Arc::clone(&self.stop_delay_ms),
-        }))
+        Ok(output_storage
+            .initialize(TestDriver {
+                stops: Arc::clone(&self.stops),
+                fail_stops: Arc::clone(&self.fail_stops),
+                stop_delay_ms: Arc::clone(&self.stop_delay_ms),
+            })
+            .map_err(|error| {
+                ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+                    "driver output initialization failed: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn ng_gateway_sdk::southward::Driver))
     }
     fn convert_runtime_channel(
         &self,
@@ -295,6 +317,7 @@ impl DriverFactory for TestFactory {
             device_id: model.device_id,
             key: model.key,
             kind: model.data_type,
+            point_type: model.r#type,
             transform: model.transform,
             minimum: model.min_value,
             maximum: model.max_value,
@@ -370,6 +393,7 @@ impl RuntimeParameter for BoundsParameter {
 }
 
 struct Fixture {
+    metric_bytes: AtomicUsize,
     factory_calls: Arc<AtomicUsize>,
     factory_stops: Arc<AtomicUsize>,
     factory_fail_stops: Arc<AtomicUsize>,
@@ -379,6 +403,100 @@ struct Fixture {
     observer: Arc<dyn Observer>,
     bus: Arc<SouthwardDataBus>,
 }
+
+impl Fixture {
+    /// Prepare one real retained fixture driver whose cleanup outlives a connection budget.
+    async fn prepare_process_stop_owner(
+        &self,
+        connect_timeout_ms: u64,
+        delay_ms: usize,
+        installed: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        self.manager.revoke_channel_ingress(1)?;
+        self.manager.stop_revoked_channel(1).await?;
+        let (mut channel, topology) = desired_topology(9, Status::Disabled);
+        channel.connection_policy = serde_json::to_value(ConnectionPolicy {
+            connect_timeout_ms,
+            ..ConnectionPolicy::default()
+        })?;
+        let validated = self
+            .manager
+            .validate_channel_configuration(&channel, &topology)?;
+        let prepared = self
+            .manager
+            .prepare_channel_activation(validated, 2, &self.bus)
+            .await?;
+        if installed {
+            self.manager.install_channel_activations(
+                self.manager
+                    .validate_install_batch(vec![prepared])
+                    .map_err(|rejected| rejected.error)?,
+            );
+        } else {
+            drop(prepared);
+        }
+        self.factory_stop_delay_ms
+            .store(delay_ms, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// A short connection budget cannot replace the original process retirement deadline.
+#[tokio::test]
+async fn process_shutdown_uses_original_deadline_for_installed_and_quarantined_owners(
+) -> Result<(), Box<dyn Error>> {
+    for installed in [true, false] {
+        let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+        fixture.prepare_process_stop_owner(1, 30, installed).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        fixture.manager.shutdown(deadline).await?;
+        assert_eq!(fixture.factory_stops.load(Ordering::Acquire), 1);
+        assert!(fixture.manager.runtime.candidates.is_empty());
+        assert!(fixture.manager.get_channel(1).is_none());
+    }
+    Ok(())
+}
+
+/// A long connection budget cannot extend a caller's shorter retirement deadline.
+#[tokio::test]
+async fn process_shutdown_deadline_expiry_retains_the_actual_unclosed_owner(
+) -> Result<(), Box<dyn Error>> {
+    for installed in [true, false] {
+        let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+        fixture
+            .prepare_process_stop_owner(1000, 100, installed)
+            .await?;
+        let old = fixture
+            .manager
+            .get_channel(1)
+            .map(|channel| channel.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(5);
+        assert!(matches!(
+            fixture.manager.shutdown(deadline).await,
+            Err(NGError::ShutdownError(_))
+        ));
+        if installed {
+            let old = old.ok_or("installed owner missing")?;
+            assert!(fixture
+                .manager
+                .get_channel(1)
+                .is_some_and(|current| Shared::ptr_eq(&old.driver, &current.driver)));
+            assert!(!old.ingress.shutdown_confirmed()?);
+        } else {
+            assert_eq!(fixture.manager.runtime.candidates.len(), 1);
+        }
+        // Independent fixture cleanup confirms the retained owner; it does not turn the failed wait into success.
+        fixture.factory_stop_delay_ms.store(0, Ordering::Release);
+        fixture
+            .manager
+            .shutdown(tokio::time::Instant::now() + Duration::from_millis(500))
+            .await?;
+        assert!(fixture.manager.runtime.candidates.is_empty());
+        assert!(fixture.manager.get_channel(1).is_none());
+    }
+    Ok(())
+}
+
 impl Fixture {
     fn new(kind: DataType, config: Southward) -> Result<Self, Box<dyn Error>> {
         let metrics = Arc::new(NGMetricsHub::new()?);
@@ -388,22 +506,52 @@ impl Fixture {
             Arc::new(config),
             Arc::new(ng_gateway_sdk::revocation::Unavailable),
             Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            {
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(256 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            },
         )?;
         let bus = Arc::new(SouthwardDataBus::new());
         let prom = metrics.register_southward_channel_metrics(1, Arc::from("test"))?;
+        let metric_plan = PreparedDeviceMetrics::new(
+            std::iter::once(10),
+            manager.runtime.pending_ingress_budget.clone(),
+        )?;
+        let metric_bytes = metric_plan.retained_bytes();
+        prom.install_devices(metric_plan);
         let ingress =
             ChannelSampleIngress::new(&manager.runtime, Arc::clone(&bus), Arc::clone(&prom), 1)?;
-        let driver: Arc<dyn Driver> = Arc::new(TestDriver::default());
+        let driver: ng_gateway_runtime::allocation::Shared<dyn Driver> =
+            ng_gateway_runtime::allocation::Shared::try_new(
+                &manager.allocation_budget,
+                TestDriver::default,
+            )
+            .map_err(|error| {
+                NGError::Error(format!("fixture driver output admission refused: {error}"))
+            })?
+            .map(|value| value as &dyn Driver);
         let factory_calls = Arc::new(AtomicUsize::new(0));
         let factory_stops = Arc::new(AtomicUsize::new(0));
         let factory_fail_stops = Arc::new(AtomicUsize::new(0));
         let factory_stop_delay_ms = Arc::new(AtomicUsize::new(0));
-        let factory: Arc<dyn DriverFactory + Send + Sync> = Arc::new(TestFactory {
-            creations: Arc::clone(&factory_calls),
-            stops: Arc::clone(&factory_stops),
-            fail_stops: Arc::clone(&factory_fail_stops),
-            stop_delay_ms: Arc::clone(&factory_stop_delay_ms),
-        });
+        let factory: Shared<dyn DriverFactory> =
+            Shared::try_new(&manager.allocation_budget, || TestFactory {
+                creations: Arc::clone(&factory_calls),
+                stops: Arc::clone(&factory_stops),
+                fail_stops: Arc::clone(&factory_fail_stops),
+                stop_delay_ms: Arc::clone(&factory_stop_delay_ms),
+            })
+            .map_err(|error| {
+                ng_gateway_error::NGError::Error(format!(
+                    "fixture factory admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn DriverFactory);
         let artifact = ng_gateway_models::domain::driver::DriverArtifactIdentity {
             checksum: "a".repeat(64),
             driver_type: "fixture".into(),
@@ -416,17 +564,14 @@ impl Fixture {
         };
         manager.southward_registry.insert(
             1,
-            super::super::loader::SouthwardRegistration::fixture(
-                Arc::clone(&factory),
-                artifact.clone(),
-            ),
+            super::super::loader::SouthwardRegistration::fixture(factory.clone(), artifact.clone()),
         );
         manager.runtime.index.channels.insert(
             1,
             ChannelInstance {
                 configuration_revision: 1,
                 ingress: Arc::clone(&ingress),
-                driver: Arc::clone(&driver),
+                driver: driver.clone(),
                 driver_factory: factory,
                 driver_artifact: artifact,
                 config: Arc::new(Channel::default()),
@@ -467,6 +612,7 @@ impl Fixture {
                 device_id: 10,
                 key: key.clone(),
                 kind,
+                point_type: DataPointType::Telemetry,
                 transform: Transform::default(),
                 minimum: None,
                 maximum: None,
@@ -504,6 +650,7 @@ impl Fixture {
                 driver_kind: Arc::from("test"),
             });
         let fixture = Self {
+            metric_bytes: AtomicUsize::new(metric_bytes),
             factory_calls,
             factory_stops,
             factory_fail_stops,
@@ -516,6 +663,12 @@ impl Fixture {
         fixture.phase(Phase::Connecting);
         Ok(fixture)
     }
+    /// Expected idle storage includes the live root and configured metric owners.
+    fn retained_baseline_bytes(&self) -> usize {
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+            + self.metric_bytes.load(Ordering::Relaxed)
+    }
+
     fn phase(&self, phase: Phase) {
         self.observer.on_state(&ConnectionState::arc_now(phase, 0));
     }
@@ -525,16 +678,15 @@ impl Fixture {
             .map(|_| ())
     }
     fn register_second_device(&self) -> Result<(), Box<dyn Error>> {
-        let driver = Arc::clone(
-            &self
-                .manager
-                .runtime
-                .index
-                .channels
-                .get(&1)
-                .ok_or("missing channel")?
-                .driver,
-        );
+        let driver = self
+            .manager
+            .runtime
+            .index
+            .channels
+            .get(&1)
+            .ok_or("missing channel")?
+            .driver
+            .clone();
         self.manager.runtime.index.devices.insert(
             11,
             DeviceInstance {
@@ -561,6 +713,7 @@ impl Fixture {
             device_id: 11,
             key: "point-9".into(),
             kind: DataType::Int32,
+            point_type: DataPointType::Telemetry,
             transform: Transform::default(),
             minimum: None,
             maximum: None,
@@ -593,6 +746,13 @@ impl Fixture {
             .runtime
             .index
             .set_device_points(11, vec![point]);
+        let metric_plan = PreparedDeviceMetrics::new(
+            [10, 11].into_iter(),
+            self.manager.runtime.pending_ingress_budget.clone(),
+        )?;
+        self.metric_bytes
+            .store(metric_plan.retained_bytes(), Ordering::Relaxed);
+        self.ingress.prom.install_devices(metric_plan);
         Ok(())
     }
 }
@@ -772,7 +932,13 @@ fn partial_report_batch_is_atomic_and_stale_or_wrong_source_cannot_restore_curre
 #[test]
 fn oversized_partial_report_preserves_value_and_invalidates_matching_freshness(
 ) -> Result<(), Box<dyn Error>> {
-    let mut fixture_sample = sample(7, NGValue::Binary(Bytes::from(vec![1; 16])));
+    let mut fixture_sample = sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            1;
+            16
+        ])),
+    );
     fixture_sample.origin.source_id = Some(Arc::from("report-source"));
     fixture_sample.origin.source_epoch = Some(1);
     let limit = sample_bytes(&fixture_sample);
@@ -784,7 +950,9 @@ fn oversized_partial_report_preserves_value_and_invalidates_matching_freshness(
         .ingress
         .accept(generation, &payload(vec![baseline]))?;
     let mut patch = point_patch(7, generation);
-    patch.value = Some(NGValue::Binary(Bytes::from(vec![2; 64])));
+    patch.value = Some(NGValue::Binary(
+        ng_gateway_sdk::value::binary::BinaryValue::from(vec![2; 64]),
+    ));
     assert!(matches!(
         fixture
             .ingress
@@ -800,7 +968,9 @@ fn oversized_partial_report_preserves_value_and_invalidates_matching_freshness(
         .ok_or("missing retained source evidence")?;
     assert_eq!(
         snapshot.telemetry[&7].sample.value,
-        Some(NGValue::Binary(Bytes::from(vec![1; 16])))
+        Some(NGValue::Binary(
+            ng_gateway_sdk::value::binary::BinaryValue::from(vec![1; 16])
+        ))
     );
     assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
     Ok(())
@@ -816,26 +986,30 @@ fn retained_ingress_work_and_report_patches_share_one_gateway_byte_limit(
     fixture
         .ingress
         .accept(generation, &payload(vec![baseline]))?;
-    let budget = Arc::clone(&fixture.manager.runtime.pending_ingress_budget);
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
     let collection = CollectionContext::new(
         CollectionIdentity {
             generation,
             attempt: 1,
         },
-        coverage(),
+        coverage(budget.clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
-        Arc::clone(&budget),
     )?;
-    let pending = CollectionOutcome::from_data(
-        &collection,
-        vec![NorthwardData::Telemetry(TelemetryData::new(
-            10,
-            "device",
-            vec![sample(7, NGValue::Int32(7))],
-        ))],
-    )?;
-    assert!(budget.used_bytes() > 0);
+    let mut output = CollectionOutput::new(&collection, std::iter::once((10, "device")), 0)?;
+    output.project(7, 0, |point| {
+        Ok(Some(PointSample::observed(
+            point.point_id,
+            Arc::clone(&point.point_key),
+            NGValue::Int32(7),
+            Utc::now(),
+        )))
+    })?;
+    let pending = output.finish(Utc::now())?;
+    assert!(
+        budget.used_bytes()
+            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
     let remaining = budget
         .limit()
         .checked_sub(budget.used_bytes())
@@ -864,21 +1038,155 @@ fn retained_ingress_work_and_report_patches_share_one_gateway_byte_limit(
     assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
     drop(occupied);
     drop(pending);
-    assert_eq!(budget.used_bytes(), 0);
+    drop(collection);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     Ok(())
 }
 
-fn coverage() -> Arc<[CollectionPoint]> {
-    [7, 8]
-        .into_iter()
-        .map(|point_id| CollectionPoint {
-            device_id: 10,
-            point_id,
-            point_key: Arc::from(format!("point-{point_id}")),
-            kind: DataPointType::Telemetry,
-        })
-        .collect::<Vec<_>>()
-        .into()
+/// Complete observation preparation must use the same pending-byte domain as
+/// poll results and partial reports, before allocating a host staging batch.
+#[test]
+fn full_envelope_staging_shares_pending_budget_and_recovers_without_partial_commit(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    fixture.accept(vec![sample(7, NGValue::Int32(1))])?;
+    let generation = fixture.ingress.generation()?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("pending byte domain unavailable")?;
+    let data = payload(vec![
+        sample(7, NGValue::Int32(2)),
+        sample(8, NGValue::Int32(99)),
+    ]);
+    let result = fixture.ingress.accept(generation, &data);
+    assert!(
+        matches!(
+            result,
+            Err(IngressError::BudgetExceeded {
+                scope: "pending ingress bytes",
+                ..
+            })
+        ),
+        "full pending byte domain admitted additional host staging: {result:?}"
+    );
+    assert_eq!(budget.used_bytes(), budget.limit());
+    let retained = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing retained state")?;
+    assert_eq!(retained.telemetry[&7].sample.value, Some(NGValue::Int32(1)));
+    assert_eq!(retained.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert!(!retained.telemetry.contains_key(&8));
+    drop(retained);
+    drop(occupied);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    let receipt = fixture.ingress.accept(generation, &data)?;
+    assert_eq!(receipt.accepted_samples, 2);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    let recovered = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing recovered state")?;
+    assert_eq!(
+        recovered.telemetry[&7].sample.value,
+        Some(NGValue::Int32(2))
+    );
+    assert_eq!(
+        recovered.telemetry[&8].sample.value,
+        Some(NGValue::Int32(99))
+    );
+    assert_eq!(recovered.telemetry[&7].sample.freshness, Freshness::Current);
+    Ok(())
+}
+
+/// Opaque SDK collection results already guarantee compact backing. Admission
+/// transfers it to the state owner while the original output lease is retained.
+#[test]
+fn admitted_collection_binary_backing_transfers_without_a_second_payload_copy(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Binary, Southward::default())?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let attempt = fixture.ingress.begin_collection(
+        coverage(fixture.manager.runtime.pending_ingress_budget.clone())?,
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    )?;
+    let mut output = CollectionOutput::new(attempt.context(), std::iter::once((10, "device")), 0)?;
+    output.project(7, 1024 + 4 * std::mem::size_of::<usize>(), |point| {
+        Ok(Some(PointSample::observed(
+            point.point_id,
+            Arc::clone(&point.point_key),
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                37u8;
+                1024
+            ])),
+            Utc::now(),
+        )))
+    })?;
+    let outcome = output.finish(Utc::now())?;
+    let pointer = match &outcome.data()[0] {
+        NorthwardData::Telemetry(data) => match &data.values[0].value {
+            Some(NGValue::Binary(value)) => value.as_ptr(),
+            _ => return Err("missing admitted binary".into()),
+        },
+        _ => return Err("unexpected admitted envelope".into()),
+    };
+    assert!(
+        budget.used_bytes()
+            > 1024
+                + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    let receipt = attempt.finish(outcome)?;
+    assert_eq!(receipt.accepted_samples, 1);
+    assert_eq!(receipt.failed_points, 1);
+    assert!(
+        budget.used_bytes() > fixture.retained_baseline_bytes(),
+        "live session lost its admitted fence capacity"
+    );
+    let snapshot = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing accepted binary")?;
+    let Some(NGValue::Binary(value)) = &snapshot.telemetry[&7].sample.value else {
+        return Err("stored point lost binary representation".into());
+    };
+    assert_eq!(
+        value.as_ptr(),
+        pointer,
+        "host copied already compact admitted collection backing"
+    );
+    assert_eq!(value.len(), 1024);
+    assert!(value.iter().all(|byte| *byte == 37));
+    fixture
+        .ingress
+        .retire_generation(fixture.ingress.generation()?)?;
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+fn coverage(
+    budget: ng_gateway_runtime::admission::ByteBudget,
+) -> DriverResult<Arc<CollectionPlan>> {
+    CollectionPlan::new(
+        [
+            CollectionPointSpec {
+                device_id: 10,
+                point_id: 7,
+                point_key: "point-7",
+                kind: DataPointType::Telemetry,
+            },
+            CollectionPointSpec {
+                device_id: 10,
+                point_id: 8,
+                point_key: "point-8",
+                kind: DataPointType::Telemetry,
+            },
+        ]
+        .into_iter(),
+        budget,
+    )
 }
 
 #[test]
@@ -890,16 +1198,20 @@ fn collection_partial_coverage_stales_only_missing_points_after_acceptance(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
-        coverage(),
+        coverage(fixture.manager.runtime.pending_ingress_budget.clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
-    let data = NorthwardData::Telemetry(TelemetryData::new(
-        10,
-        "device",
-        vec![sample(7, NGValue::UInt16(3))],
-    ));
-    let outcome = CollectionOutcome::from_data(attempt.context(), vec![data])?;
+    let mut output = CollectionOutput::new(attempt.context(), std::iter::once((10, "device")), 0)?;
+    output.project(7, 0, |point| {
+        Ok(Some(PointSample::observed(
+            point.point_id,
+            Arc::clone(&point.point_key),
+            NGValue::UInt16(3),
+            Utc::now(),
+        )))
+    })?;
+    let outcome = output.finish(Utc::now())?;
     let receipt = attempt.finish(outcome)?;
     assert_eq!(receipt.accepted_samples, 1);
     assert_eq!(receipt.failed_points, 1);
@@ -931,20 +1243,22 @@ fn collection_old_success_and_failure_cannot_replace_newer_attempt_or_push(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let old = fixture.ingress.begin_collection(
-        coverage(),
+        coverage(fixture.manager.runtime.pending_ingress_budget.clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
-    let old_result = CollectionOutcome::from_data(
-        old.context(),
-        vec![NorthwardData::Telemetry(TelemetryData::new(
-            10,
-            "device",
-            vec![sample(7, NGValue::UInt16(9))],
-        ))],
-    )?;
+    let mut output = CollectionOutput::new(old.context(), std::iter::once((10, "device")), 0)?;
+    output.project(7, 0, |point| {
+        Ok(Some(PointSample::observed(
+            point.point_id,
+            Arc::clone(&point.point_key),
+            NGValue::UInt16(9),
+            Utc::now(),
+        )))
+    })?;
+    let old_result = output.finish(Utc::now())?;
     let newer = fixture.ingress.begin_collection(
-        coverage(),
+        coverage(fixture.manager.runtime.pending_ingress_budget.clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -977,7 +1291,7 @@ fn collection_old_success_and_failure_cannot_replace_newer_attempt_or_push(
 }
 
 #[test]
-fn collection_valid_prefix_is_not_committed_when_later_envelope_is_invalid(
+fn collection_valid_prefix_is_not_committed_when_later_sample_is_invalid(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
     fixture.accept(vec![
@@ -985,25 +1299,22 @@ fn collection_valid_prefix_is_not_committed_when_later_envelope_is_invalid(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
-        coverage(),
+        coverage(fixture.manager.runtime.pending_ingress_budget.clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
-    let outcome = CollectionOutcome::from_data(
-        attempt.context(),
-        vec![
-            NorthwardData::Telemetry(TelemetryData::new(
-                10,
-                "device",
-                vec![sample(7, NGValue::UInt16(3))],
-            )),
-            NorthwardData::Telemetry(TelemetryData::new(
-                10,
-                "device",
-                vec![sample(8, NGValue::Boolean(true))],
-            )),
-        ],
-    )?;
+    let mut output = CollectionOutput::new(attempt.context(), std::iter::once((10, "device")), 0)?;
+    for (id, value) in [(7, NGValue::UInt16(3)), (8, NGValue::Boolean(true))] {
+        output.project(id, 0, |point| {
+            Ok(Some(PointSample::observed(
+                point.point_id,
+                Arc::clone(&point.point_key),
+                value,
+                Utc::now(),
+            )))
+        })?;
+    }
+    let outcome = output.finish(Utc::now())?;
     assert!(matches!(
         attempt.finish(outcome),
         Err(IngressError::TypeMismatch { point_id: 8 })
@@ -1134,20 +1445,17 @@ fn one_gi_batch_across_two_devices_rejects_all_before_any_current_state(
     let fixture = Fixture::new(DataType::Int32, Southward::default())?;
     fixture.register_second_device()?;
     let generation = fixture.ingress.generation()?;
-    let first = NorthwardData::Telemetry(TelemetryData::new(
-        10,
-        "device",
-        vec![sample(7, NGValue::Int32(7))],
-    ));
+    let first = TelemetryData::new(10, "device", vec![sample(7, NGValue::Int32(7))]);
     let rejected = NorthwardData::Telemetry(TelemetryData::new(
         11,
         "other",
         vec![sample(9, NGValue::Boolean(true))],
     ));
     assert!(matches!(
-        fixture
-            .ingress
-            .accept(generation, &[first.clone(), rejected]),
+        fixture.ingress.accept(
+            generation,
+            &[NorthwardData::Telemetry(first.clone()), rejected]
+        ),
         Err(IngressError::TypeMismatch { point_id: 9 })
     ));
     assert!(fixture.manager.get_device_snapshot(10).is_none());
@@ -1157,7 +1465,9 @@ fn one_gi_batch_across_two_devices_rejects_all_before_any_current_state(
         "other",
         vec![sample(9, NGValue::Int32(9))],
     ));
-    let receipt = fixture.ingress.accept(generation, &[first, second])?;
+    let receipt = fixture
+        .ingress
+        .accept(generation, &[NorthwardData::Telemetry(first), second])?;
     assert_eq!(receipt.accepted_samples, 2);
     assert_eq!(receipt.changed_samples, 2);
     assert_eq!(
@@ -1257,6 +1567,7 @@ fn snapshot_readers_cannot_observe_a_batch_between_device_envelopes() -> Result<
         )
     });
     pause.entered.wait();
+    let pending_during_publication = fixture.manager.runtime.pending_ingress_budget.used_bytes();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -1289,6 +1600,14 @@ fn snapshot_readers_cannot_observe_a_batch_between_device_envelopes() -> Result<
             .map_err(|_| "batch writer panicked")??
             .accepted_samples,
         2
+    );
+    assert!(
+        pending_during_publication > fixture.retained_baseline_bytes(),
+        "publication lost its actual preparation owner"
+    );
+    assert_eq!(
+        fixture.manager.runtime.pending_ingress_budget.used_bytes(),
+        fixture.retained_baseline_bytes()
     );
     Ok(())
 }
@@ -1465,7 +1784,13 @@ fn unknown_points_reject_the_entire_batch_before_replacing_any_state() -> Result
 #[test]
 fn byte_reservations_use_replacement_deltas_and_release_on_store_removal(
 ) -> Result<(), Box<dyn Error>> {
-    let original = sample(7, NGValue::Binary(Bytes::from(vec![1; 128])));
+    let original = sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            1;
+            128
+        ])),
+    );
     let charge = sample_bytes(&original);
     let fixture = Fixture::new(DataType::Binary, limits(charge, charge, charge)?)?;
     fixture.accept(vec![original])?;
@@ -1477,7 +1802,13 @@ fn byte_reservations_use_replacement_deltas_and_release_on_store_removal(
             .load(Ordering::Acquire),
         charge
     );
-    fixture.accept(vec![sample(7, NGValue::Binary(Bytes::from(vec![2; 128])))])?;
+    fixture.accept(vec![sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            2;
+            128
+        ])),
+    )])?;
     assert_eq!(
         fixture
             .manager
@@ -1491,7 +1822,13 @@ fn byte_reservations_use_replacement_deltas_and_release_on_store_removal(
         .get_device_snapshot(10)
         .ok_or("missing state")?;
     assert!(matches!(
-        fixture.accept(vec![sample(8, NGValue::Binary(Bytes::from(vec![3; 128])))]),
+        fixture.accept(vec![sample(
+            8,
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                3;
+                128
+            ]))
+        )]),
         Err(IngressError::BudgetExceeded {
             scope: "gateway",
             ..
@@ -1523,7 +1860,10 @@ fn byte_reservations_use_replacement_deltas_and_release_on_store_removal(
             .load(Ordering::Acquire),
         0
     );
-    assert_eq!(fixture.ingress.retained_bytes.load(Ordering::Acquire), 0);
+    assert_eq!(
+        fixture.ingress.retained_budget.used.load(Ordering::Acquire),
+        0
+    );
     assert_eq!(
         before.telemetry.len(),
         1,
@@ -1533,13 +1873,141 @@ fn byte_reservations_use_replacement_deltas_and_release_on_store_removal(
 }
 
 #[test]
+fn reported_state_survives_live_reduction_and_uses_the_new_limit_after_retirement(
+) -> Result<(), Box<dyn Error>> {
+    let report = |point, len, value| {
+        sample(
+            point,
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                value;
+                len
+            ])),
+        )
+    };
+    let first = report(7, 127, 1);
+    let second = report(8, 127, 2);
+    let larger = report(7, 128, 3);
+    let old_bytes = sample_bytes(&first) + sample_bytes(&second);
+    let reduced = sample_bytes(&larger);
+    assert!(old_bytes > reduced);
+    let fixture = Fixture::new(DataType::Binary, limits(reduced, old_bytes, old_bytes)?)?;
+    fixture.accept(vec![first, second])?;
+    let runtime = &fixture.manager.runtime;
+    let readback = || {
+        runtime.retained_state_quota.snapshot(
+            &runtime.ingress_bytes,
+            &runtime.pending_ingress_budget,
+            true,
+        )
+    };
+    let channel_readback = || {
+        fixture
+            .ingress
+            .retained_quota_snapshot(runtime, 1, true)
+            .ok_or("current channel quota sample missing")
+    };
+    let channel_initial = channel_readback()?;
+    assert!(channel_initial.accepting);
+    assert_eq!(channel_initial.channel_id, 1);
+    assert_eq!(channel_initial.retained.used.0, old_bytes as u64);
+    assert_eq!(channel_initial.retained.peak, channel_initial.retained.used);
+    let initial = readback();
+    assert_eq!(initial.retained.used.0, old_bytes as u64);
+    assert_eq!(initial.retained.peak, initial.retained.used);
+    let desired = SouthwardRetainedStateLimits {
+        max_sample_bytes: reduced,
+        max_channel_bytes: reduced,
+        max_state_bytes: reduced,
+    };
+    let expected = QuotaPolicyWitness {
+        owner_id: initial.owner_id,
+        policy_revision: initial.policy_revision,
+    };
+    let revision = runtime.retained_state_quota.publish(expected, desired)?;
+    assert!(matches!(
+        runtime.retained_state_quota.publish(expected, desired),
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    let draining = readback();
+    assert!(draining.draining);
+    assert_eq!(draining.retained.used, initial.retained.used);
+    assert_eq!(draining.retained.available.0, 0);
+    assert_eq!(draining.policy_revision.0, revision);
+    assert_eq!(draining.staging_limit_bytes, initial.staging_limit_bytes);
+    assert!(matches!(
+        fixture.accept(vec![larger.clone()]),
+        Err(IngressError::BudgetExceeded {
+            scope: "gateway",
+            ..
+        })
+    ));
+    assert_eq!(readback().refused_gateway_reservations.0, 1);
+    assert_eq!(readback().retained.used, initial.retained.used);
+    let channel_draining = channel_readback()?;
+    assert!(channel_draining.draining);
+    assert_eq!(channel_draining.policy_revision.0, revision);
+    assert_eq!(channel_draining.refused_gateway.0, 1);
+    assert_eq!(channel_draining.refused_channel.0, 0);
+    assert_eq!(channel_draining.retained.available.0, 0);
+    let retained = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing retained samples")?;
+    assert_eq!(retained.telemetry.len(), 2);
+    assert_eq!(retained.telemetry[&7].sample.value, report(7, 127, 1).value);
+
+    runtime.device_snapshots.remove(&10);
+    assert_eq!(readback().retained.used.0, 0);
+    let expected_value = larger.value.clone();
+    fixture.accept(vec![larger])?;
+    let after = readback();
+    assert!(!after.draining);
+    assert_eq!(after.retained.used.0, reduced as u64);
+    assert_eq!(after.retained.peak, initial.retained.peak);
+    assert_eq!(after.retained.limit.0, reduced as u64);
+    assert_eq!(after.owner_id, initial.owner_id);
+    let channel_after = channel_readback()?;
+    assert_eq!(channel_after.owner_id, channel_initial.owner_id);
+    assert_eq!(channel_after.retained.peak, channel_initial.retained.peak);
+    assert_eq!(channel_after.retained.used.0, reduced as u64);
+    assert_eq!(
+        channel_after.configuration_epoch,
+        channel_initial.configuration_epoch
+    );
+    assert!(!channel_after.draining);
+    assert_eq!(
+        fixture
+            .manager
+            .get_device_snapshot(10)
+            .ok_or("missing new sample")?
+            .telemetry[&7]
+            .sample
+            .value,
+        expected_value
+    );
+    Ok(())
+}
+
+#[test]
 fn channel_budget_failure_rolls_back_the_global_reservation() -> Result<(), Box<dyn Error>> {
-    let observed = sample(7, NGValue::Binary(Bytes::from(vec![1; 128])));
+    let observed = sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            1;
+            128
+        ])),
+    );
     let charge = sample_bytes(&observed);
     let fixture = Fixture::new(DataType::Binary, limits(charge, charge, charge * 3)?)?;
     fixture.accept(vec![observed])?;
     assert!(matches!(
-        fixture.accept(vec![sample(8, NGValue::Binary(Bytes::from(vec![2; 128])))]),
+        fixture.accept(vec![sample(
+            8,
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                2;
+                128
+            ]))
+        )]),
         Err(IngressError::BudgetExceeded {
             scope: "channel",
             ..
@@ -1554,9 +2022,58 @@ fn channel_budget_failure_rolls_back_the_global_reservation() -> Result<(), Box<
         charge
     );
     assert_eq!(
-        fixture.ingress.retained_bytes.load(Ordering::Acquire),
+        fixture.ingress.retained_budget.used.load(Ordering::Acquire),
         charge
     );
+    let channel = fixture
+        .ingress
+        .retained_quota_snapshot(&fixture.manager.runtime, 1, true)
+        .ok_or("current channel quota sample missing")?;
+    assert_eq!(channel.refused_channel.0, 1);
+    assert_eq!(channel.refused_gateway.0, 0);
+    assert_eq!(channel.retained.peak.0, charge as u64);
+
+    // An oversized batch is refused before attempting the original reservations.
+    let report = |point| {
+        sample(
+            point,
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                2;
+                128
+            ])),
+        )
+    };
+    assert!(matches!(
+        fixture.accept(vec![report(7), report(8)]),
+        Err(IngressError::BudgetExceeded {
+            scope: "channel",
+            ..
+        })
+    ));
+    let after_preparation = fixture
+        .ingress
+        .retained_quota_snapshot(&fixture.manager.runtime, 1, true)
+        .ok_or("current channel quota sample missing")?;
+    assert_eq!(after_preparation.refused_channel.0, 2);
+    assert_eq!(after_preparation.refused_gateway.0, 0);
+    assert_eq!(after_preparation.retained.used, channel.retained.used);
+
+    // A busy publication must not wait in the read-only management path.
+    let held = fixture
+        .ingress
+        .session
+        .lock()
+        .map_err(|_| "fixture lock failed")?;
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel(1);
+        let runtime = &fixture.manager.runtime;
+        let ingress = &fixture.ingress;
+        scope.spawn(move || send.send(ingress.retained_quota_snapshot(runtime, 1, true)));
+        let sampled = receive.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        assert!(sampled?.is_none());
+        Ok::<(), Box<dyn Error>>(())
+    })?;
     Ok(())
 }
 
@@ -1565,7 +2082,7 @@ fn stored_binary_does_not_retain_a_large_backing_frame() -> Result<(), Box<dyn E
     let fixture = Fixture::new(DataType::Binary, Southward::default())?;
     let frame = Bytes::from(vec![9; 1024 * 1024]);
     let slice = frame.slice(400..401);
-    fixture.accept(vec![sample(7, NGValue::Binary(slice.clone()))])?;
+    fixture.accept(vec![sample(7, NGValue::Binary(slice.as_ref().into()))])?;
     let snapshot = fixture
         .manager
         .get_device_snapshot(10)
@@ -1581,7 +2098,13 @@ fn stored_binary_does_not_retain_a_large_backing_frame() -> Result<(), Box<dyn E
 #[test]
 fn freshness_cannot_undercharge_the_value_retained_in_the_store() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new(DataType::Binary, Southward::default())?;
-    fixture.accept(vec![sample(7, NGValue::Binary(Bytes::from(vec![1; 128])))])?;
+    fixture.accept(vec![sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            1;
+            128
+        ])),
+    )])?;
     let snapshot = fixture
         .manager
         .get_device_snapshot(10)
@@ -1619,7 +2142,13 @@ fn freshness_cannot_undercharge_the_value_retained_in_the_store() -> Result<(), 
 #[test]
 fn configuration_replacement_reuses_retained_channel_budget_and_revokes_old_binding(
 ) -> Result<(), Box<dyn Error>> {
-    let observed = sample(7, NGValue::Binary(Bytes::from(vec![1; 128])));
+    let observed = sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            1;
+            128
+        ])),
+    );
     let charge = sample_bytes(&observed);
     let fixture = Fixture::new(DataType::Binary, limits(charge, charge, charge)?)?;
     let old = fixture.ingress.generation()?;
@@ -1631,8 +2160,8 @@ fn configuration_replacement_reuses_retained_channel_budget_and_revokes_old_bind
     let replacement =
         ChannelSampleIngress::new(&fixture.manager.runtime, Arc::clone(&fixture.bus), prom, 1)?;
     assert!(Arc::ptr_eq(
-        &replacement.retained_bytes,
-        &fixture.ingress.retained_bytes
+        &replacement.retained_budget,
+        &fixture.ingress.retained_budget
     ));
     fixture
         .manager
@@ -1642,19 +2171,37 @@ fn configuration_replacement_reuses_retained_channel_budget_and_revokes_old_bind
         .get_mut(&1)
         .ok_or("missing channel")?
         .ingress = Arc::clone(&replacement);
-    replacement.on_state(&ConnectionState::arc_now(Phase::Connecting, 0))?;
+    replacement.on_state(
+        &ConnectionState::arc_now(Phase::Connecting, 0),
+        &fixture.manager.metrics_hub,
+    )?;
     assert!(matches!(
         fixture.ingress.accept(
             old,
-            &payload(vec![sample(7, NGValue::Binary(Bytes::from(vec![2; 128])))])
+            &payload(vec![sample(
+                7,
+                NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                    2;
+                    128
+                ]))
+            )])
         ),
         Err(IngressError::ObsoleteGeneration)
     ));
     replacement.accept(
         replacement.generation()?,
-        &payload(vec![sample(7, NGValue::Binary(Bytes::from(vec![2; 128])))]),
+        &payload(vec![sample(
+            7,
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                2;
+                128
+            ])),
+        )]),
     )?;
-    assert_eq!(replacement.retained_bytes.load(Ordering::Acquire), charge);
+    assert_eq!(
+        replacement.retained_budget.used.load(Ordering::Acquire),
+        charge
+    );
     assert_eq!(
         fixture
             .manager
@@ -1664,7 +2211,7 @@ fn configuration_replacement_reuses_retained_channel_budget_and_revokes_old_bind
         charge
     );
     fixture.manager.runtime.device_snapshots.remove(&10);
-    assert_eq!(replacement.retained_bytes.load(Ordering::Acquire), 0);
+    assert_eq!(replacement.retained_budget.used.load(Ordering::Acquire), 0);
     assert_eq!(
         fixture
             .manager
@@ -1685,7 +2232,8 @@ fn desired_topology(address: u16, status: Status) -> (channel::Model, Vec<Device
         period: None,
         report_type: ng_gateway_models::enums::common::ReportType::Change,
         status: status.into(),
-        connection_policy: ConnectionPolicy::default(),
+        connection_policy: serde_json::to_value(ConnectionPolicy::default())
+            .expect("serialize default connection fixture policy"),
         driver_config: serde_json::json!({}),
     };
     let device = device::Model {
@@ -1764,9 +2312,10 @@ async fn changing_only_the_address_revokes_old_frames_and_installs_a_new_generat
     assert_eq!(fixture.factory_calls.load(Ordering::Acquire), 0);
     fixture.manager.revoke_channel_ingress(1)?;
     assert!(matches!(
-        fixture
-            .ingress
-            .on_state(&ConnectionState::arc_now(Phase::Connecting, 99)),
+        fixture.ingress.on_state(
+            &ConnectionState::arc_now(Phase::Connecting, 99),
+            &fixture.manager.metrics_hub
+        ),
         Err(IngressError::ObsoleteGeneration)
     ));
     assert!(matches!(
@@ -1845,7 +2394,10 @@ async fn failed_activation_is_fenced_against_a_late_connected_callback(
         .map(|channel| Arc::clone(&channel.ingress))
         .ok_or("missing failed channel")?;
     assert!(matches!(
-        ingress.on_state(&ConnectionState::arc_now(Phase::Connected, 1)),
+        ingress.on_state(
+            &ConnectionState::arc_now(Phase::Connected, 1),
+            &fixture.manager.metrics_hub
+        ),
         Err(IngressError::ObsoleteGeneration)
     ));
     assert!(fixture
@@ -1940,7 +2492,10 @@ async fn failed_candidate_cleanup_retains_unique_owner_and_blocks_new_preparatio
         Err(NGError::ShutdownError(_))
     ));
     assert!(fixture.manager.get_channel(1).is_some());
-    fixture.manager.shutdown().await?;
+    fixture
+        .manager
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     assert_eq!(fixture.factory_stops.load(Ordering::Acquire), 2);
     assert!(fixture.manager.runtime.candidates.is_empty());
     assert!(fixture.manager.get_channel(1).is_none());
@@ -1972,7 +2527,10 @@ async fn cancelled_candidate_cleanup_is_quarantined_and_retried_by_shutdown(
     .is_err());
     assert_eq!(fixture.manager.runtime.candidates.len(), 1);
     fixture.factory_stop_delay_ms.store(0, Ordering::Release);
-    fixture.manager.shutdown().await?;
+    fixture
+        .manager
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     assert_eq!(fixture.factory_stops.load(Ordering::Acquire), 2);
     assert!(fixture.manager.runtime.candidates.is_empty());
     Ok(())
@@ -1999,7 +2557,12 @@ async fn uninstalled_batch_drop_preserves_driver_and_old_stop_failure_retains_in
     drop(batch);
     assert_eq!(fixture.manager.runtime.candidates.len(), 1);
     assert_eq!(fixture.factory_stops.load(Ordering::Acquire), 0);
-    fixture.manager.stop_quarantined_candidates().await?;
+    fixture
+        .manager
+        .stop_quarantined_candidates(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .await?;
     assert_eq!(fixture.factory_stops.load(Ordering::Acquire), 1);
     let validated = fixture
         .manager
@@ -2031,15 +2594,20 @@ async fn uninstalled_batch_drop_preserves_driver_and_old_stop_failure_retains_in
         Err(NGError::ConfigurationError(_))
     ));
     assert!(matches!(
-        fixture.manager.shutdown().await,
+        fixture
+            .manager
+            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await,
         Err(NGError::ShutdownError(_))
     ));
-    assert!(fixture
-        .manager
-        .get_channel(1)
-        .is_some_and(|current| Arc::ptr_eq(&current.driver, &old.driver)));
+    assert!(fixture.manager.get_channel(1).is_some_and(|current| {
+        ng_gateway_runtime::allocation::Shared::ptr_eq(&current.driver, &old.driver)
+    }));
     assert!(fixture.manager.get_runtime_point(7).is_some());
-    fixture.manager.shutdown().await?;
+    fixture
+        .manager
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     assert!(fixture.manager.get_channel(1).is_none());
     Ok(())
 }
@@ -2155,12 +2723,24 @@ fn rejected_type_stales_only_the_known_planned_source_and_preserves_evidence(
 
 #[test]
 fn budget_rejection_marks_stale_even_when_no_state_bytes_remain() -> Result<(), Box<dyn Error>> {
-    let first = sample(7, NGValue::Binary(Bytes::from(vec![1; 128])));
+    let first = sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            1;
+            128
+        ])),
+    );
     let charged = sample_bytes(&first);
     let fixture = Fixture::new(DataType::Binary, limits(charged, charged, charged)?)?;
     fixture.accept(vec![first.clone()])?;
     assert!(matches!(
-        fixture.accept(vec![sample(7, NGValue::Binary(Bytes::from(vec![2; 129])))]),
+        fixture.accept(vec![sample(
+            7,
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+                2;
+                129
+            ]))
+        )]),
         Err(IngressError::BudgetExceeded {
             scope: "sample",
             ..
@@ -2181,7 +2761,7 @@ fn budget_rejection_marks_stale_even_when_no_state_bytes_remain() -> Result<(), 
         charged
     );
     assert_eq!(
-        fixture.ingress.retained_bytes.load(Ordering::Acquire),
+        fixture.ingress.retained_budget.used.load(Ordering::Acquire),
         charged
     );
     Ok(())
@@ -2493,10 +3073,11 @@ fn collection_expired_before_admission_still_has_a_host_failure_owner() -> Resul
         sample(7, NGValue::UInt16(1)),
         sample(8, NGValue::UInt16(2)),
     ])?;
-    let attempt =
-        fixture
-            .ingress
-            .begin_collection(coverage(), Instant::now(), CancellationToken::new())?;
+    let attempt = fixture.ingress.begin_collection(
+        coverage(fixture.manager.runtime.pending_ingress_budget.clone())?,
+        Instant::now(),
+        CancellationToken::new(),
+    )?;
     assert!(attempt.context().remaining().is_err());
     drop(attempt);
     let snapshot = fixture
@@ -2511,6 +3092,153 @@ fn collection_expired_before_admission_still_has_a_host_failure_owner() -> Resul
     );
     assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
     assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Stale);
+    Ok(())
+}
+
+/// Metadata denial must record freshness without allocating an unadmitted plan,
+/// invalidate older attempts, and permit later observations and collection recovery.
+#[test]
+fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
+    fixture.accept(vec![
+        sample(7, NGValue::UInt16(1)),
+        sample(8, NGValue::UInt16(2)),
+    ])?;
+    let runtime = &fixture.manager.runtime;
+    let budget = runtime.pending_ingress_budget.clone();
+    let device = runtime
+        .index
+        .devices
+        .get(&10)
+        .map(|device| Arc::clone(&device.config))
+        .ok_or("missing configured device")?;
+    let points = runtime
+        .index
+        .device_points_slice(10)
+        .ok_or("missing configured points")?;
+    let items = [(device, points)];
+    let old = fixture.ingress.begin_collection(
+        fixture.ingress.collection_plan(&items)?,
+        Instant::now() + Duration::from_secs(2),
+        CancellationToken::new(),
+    )?;
+    let mut output = CollectionOutput::new(old.context(), std::iter::once((10, "device")), 0)?;
+    output.project(7, 0, |point| {
+        Ok(Some(PointSample::observed(
+            point.point_id,
+            Arc::clone(&point.point_key),
+            NGValue::UInt16(9),
+            Utc::now(),
+        )))
+    })?;
+    let old_result = output.finish(Utc::now())?;
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining metadata capacity denied")?;
+    assert!(matches!(
+        fixture.ingress.collection_plan(&items),
+        Err(IngressError::BudgetExceeded {
+            scope: "collection metadata",
+            ..
+        })
+    ));
+    assert_eq!(budget.used_bytes(), budget.limit());
+    {
+        let state = runtime
+            .device_snapshots
+            .get(&10)
+            .ok_or("missing rejected-plan state")?;
+        assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(1)));
+        assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Stale);
+        assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Stale);
+    }
+    drop(occupied);
+    fixture.accept(vec![
+        sample(7, NGValue::UInt16(4)),
+        sample(8, NGValue::UInt16(5)),
+    ])?;
+    assert!(matches!(
+        old.finish(old_result),
+        Err(IngressError::ObsoleteCollection)
+    ));
+    {
+        let state = runtime
+            .device_snapshots
+            .get(&10)
+            .ok_or("missing newer observation")?;
+        assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(4)));
+        assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Current);
+        assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Current);
+    }
+    let recovered = fixture.ingress.begin_collection(
+        fixture.ingress.collection_plan(&items)?,
+        Instant::now() + Duration::from_secs(2),
+        CancellationToken::new(),
+    )?;
+    let mut output =
+        CollectionOutput::new(recovered.context(), std::iter::once((10, "device")), 0)?;
+    for id in [7, 8] {
+        output.project(id, 0, |point| {
+            Ok(Some(PointSample::observed(
+                point.point_id,
+                Arc::clone(&point.point_key),
+                NGValue::UInt16(6),
+                Utc::now(),
+            )))
+        })?;
+    }
+    assert_eq!(
+        recovered
+            .finish(output.finish(Utc::now())?)?
+            .accepted_samples,
+        2
+    );
+    {
+        let state = runtime
+            .device_snapshots
+            .get(&10)
+            .ok_or("missing recovered collection state")?;
+        for id in [7, 8] {
+            assert_eq!(state.telemetry[&id].sample.value, Some(NGValue::UInt16(6)));
+            assert_eq!(state.telemetry[&id].sample.freshness, Freshness::Current);
+        }
+    }
+    assert!(
+        budget.used_bytes() > fixture.retained_baseline_bytes(),
+        "session lost retained registry admission"
+    );
+    fixture
+        .ingress
+        .retire_generation(fixture.ingress.generation()?)?;
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+#[test]
+fn collection_plan_from_another_gateway_budget_cannot_register_an_attempt(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
+    let root27 =
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+    let foreign = ng_gateway_runtime::admission::ByteBudget::try_new(
+        root27.checked_add(8192).expect("test quota total"),
+    )
+    .expect("test budget admission");
+    let plan = coverage(foreign.clone())?;
+    assert!(matches!(
+        fixture.ingress.begin_collection(
+            plan,
+            Instant::now() + Duration::from_secs(1),
+            CancellationToken::new(),
+        ),
+        Err(IngressError::Unavailable)
+    ));
+    assert_eq!(foreign.used_bytes(), root27);
+    assert_eq!(
+        fixture.manager.runtime.pending_ingress_budget.used_bytes(),
+        fixture.retained_baseline_bytes()
+    );
     Ok(())
 }
 
@@ -2622,5 +3350,502 @@ fn host_publication_owns_state_change_time_without_replacing_reception(
     assert!(sample.state_changed_at >= before && sample.state_changed_at <= after);
     assert_ne!(sample.state_changed_at, forged);
     assert_ne!(sample.state_changed_at, received);
+    Ok(())
+}
+
+/// A persistent source must size the complete binary working footprint from
+/// its first baseline, so an identical next observation needs no additional credit.
+#[test]
+fn source_work_reuses_its_binary_working_bound_after_the_first_baseline(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Binary, Southward::default())?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let generation = fixture.ingress.generation()?;
+    let mut work = ng_gateway_sdk::ingress::IngressWork::new(generation, &budget);
+    let data = payload(vec![sample(
+        7,
+        NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(vec![
+            4u8, 2,
+        ])),
+    )]);
+    fixture
+        .ingress
+        .accept_with_work(generation, &data, None, &mut work)?;
+    let first_bound = work.reserved_bytes();
+    assert!(first_bound > 0);
+    assert_eq!(
+        budget.used_bytes(),
+        first_bound + fixture.retained_baseline_bytes()
+    );
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining work quota")?;
+    let result = fixture
+        .ingress
+        .accept_with_work(generation, &data, None, &mut work);
+    assert!(
+        result.is_ok(),
+        "unchanged binary source required new host working credit: {result:?}"
+    );
+    assert_eq!(work.reserved_bytes(), first_bound);
+    assert_eq!(budget.used_bytes(), budget.limit());
+    let snapshot = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing binary source baseline")?;
+    assert_eq!(
+        snapshot.telemetry[&7].sample.value,
+        Some(NGValue::Binary(
+            ng_gateway_sdk::value::binary::BinaryValue::from(vec![4u8, 2])
+        ))
+    );
+    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Current);
+    drop(occupied);
+    drop(work);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+/// An admitted expected plan does not authorize an unadmitted attempt registry.
+#[test]
+fn collection_fence_registration_requires_its_own_admission() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
+    fixture.accept(vec![
+        sample(7, NGValue::UInt16(1)),
+        sample(8, NGValue::UInt16(2)),
+    ])?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let plan = coverage(budget.clone())?;
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining fence capacity denied")?;
+    let result = fixture.ingress.begin_collection(
+        plan,
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(IngressError::BudgetExceeded {
+                scope: "collection fences",
+                ..
+            })
+        ),
+        "collection registered point attempt fences without any pending byte admission"
+    );
+    assert_eq!(
+        budget.used_bytes(),
+        occupied.bytes() + fixture.retained_baseline_bytes()
+    );
+    drop(occupied);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    let state = fixture
+        .manager
+        .runtime
+        .device_snapshots
+        .get(&10)
+        .ok_or("missing failed fence state")?;
+    assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(1)));
+    assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Stale);
+    Ok(())
+}
+
+/// Registry descriptor capacity stays charged while the real session retains it.
+#[test]
+fn collection_fence_capacity_stays_owned_until_session_reset() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let plan = coverage(budget.clone())?;
+    let metadata = plan.retained_bytes();
+    let attempt = fixture.ingress.begin_collection(
+        plan,
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    )?;
+    assert!(
+        budget.used_bytes() > metadata + fixture.retained_baseline_bytes(),
+        "live collection fence descriptors had no admitted byte owner"
+    );
+    drop(attempt);
+    assert!(
+        budget.used_bytes() > fixture.retained_baseline_bytes(),
+        "session retained registry capacity after returning all its credit"
+    );
+    fixture.phase(Phase::Reconnecting);
+    fixture.phase(Phase::Connecting);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+/// An existing plan and fence table do not admit another cancellation owner.
+#[test]
+fn collection_cancellation_requires_admission_after_fences_are_prepared(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
+    fixture.accept(vec![
+        sample(7, NGValue::UInt16(1)),
+        sample(8, NGValue::UInt16(2)),
+    ])?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let plan = coverage(budget.clone())?;
+    let first = fixture.ingress.begin_collection(
+        Arc::clone(&plan),
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    )?;
+    drop(first);
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining cancellation capacity denied")?;
+    let result = fixture.ingress.begin_collection(
+        Arc::clone(&plan),
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    );
+    assert!(
+        matches!(result, Err(IngressError::BudgetExceeded { .. })),
+        "a new cancellation owner was created without any byte admission"
+    );
+    drop(result);
+    drop(occupied);
+    let state = fixture
+        .manager
+        .runtime
+        .device_snapshots
+        .get(&10)
+        .ok_or("missing rejected cancellation state")?;
+    assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(1)));
+    assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Stale);
+    drop(state);
+    let recovered = fixture.ingress.begin_collection(
+        plan,
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    )?;
+    let mut output =
+        CollectionOutput::new(recovered.context(), std::iter::once((10, "device")), 0)?;
+    for id in [7, 8] {
+        output.project(id, 0, |point| {
+            Ok(Some(PointSample::observed(
+                point.point_id,
+                Arc::clone(&point.point_key),
+                NGValue::UInt16(9),
+                Utc::now(),
+            )))
+        })?;
+    }
+    let receipt = recovered.finish(output.finish(Utc::now())?)?;
+    assert_eq!(receipt.accepted_samples, 2);
+    assert_eq!(receipt.failed_points, 0);
+    let state = fixture
+        .manager
+        .runtime
+        .device_snapshots
+        .get(&10)
+        .ok_or("missing recovered cancellation state")?;
+    for id in [7, 8] {
+        assert_eq!(state.telemetry[&id].sample.value, Some(NGValue::UInt16(9)));
+        assert_eq!(state.telemetry[&id].sample.freshness, Freshness::Current);
+    }
+    Ok(())
+}
+
+/// Native work can retain cancellation after host disposition and session reset.
+#[test]
+fn collection_cancellation_credit_survives_the_last_native_signal() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let attempt = fixture.ingress.begin_collection(
+        coverage(budget.clone())?,
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    )?;
+    let native_signal = attempt.context().cancellation().clone();
+    drop(attempt);
+    assert!(native_signal.is_cancelled());
+    fixture.phase(Phase::Reconnecting);
+    fixture.phase(Phase::Connecting);
+    assert!(
+        budget.used_bytes() > fixture.retained_baseline_bytes(),
+        "native cancellation allocation outlived all its admission credit"
+    );
+    drop(native_signal);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+/// Metrics count one device once across multiple envelopes/patches, including
+/// rejected observations while all remaining transient credit is occupied.
+#[test]
+fn configured_report_metrics_deduplicate_full_patch_and_dropped_batches(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let generation = fixture.ingress.generation()?;
+    assert!(fixture.ingress.prom.snapshot_device_metrics(10).is_none());
+    let make = |id, value| {
+        let mut value = sample(id, NGValue::Int32(value));
+        value.origin = source_origin(generation);
+        NorthwardData::Telemetry(TelemetryData::new(10, "device", vec![value]))
+    };
+    let data = [make(7, 1), make(8, 2)];
+    fixture.ingress.accept(generation, &data)?;
+    assert_eq!(
+        fixture
+            .ingress
+            .prom
+            .snapshot_device_metrics(10)
+            .ok_or("missing successful report metrics")?
+            .report_success_total,
+        1
+    );
+    let mut first = point_patch(7, generation);
+    first.value = Some(NGValue::Int32(3));
+    let mut second = point_patch(8, generation);
+    second.value = Some(NGValue::Int32(4));
+    fixture
+        .ingress
+        .accept_patches(generation, &[first, second])?;
+    assert_eq!(
+        fixture
+            .ingress
+            .prom
+            .snapshot_device_metrics(10)
+            .ok_or("missing patch metrics")?
+            .report_success_total,
+        2
+    );
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining report quota")?;
+    assert!(matches!(
+        fixture
+            .ingress
+            .accept(generation, &[make(7, 5), make(8, 6)]),
+        Err(IngressError::BudgetExceeded { .. })
+    ));
+    assert_eq!(budget.used_bytes(), budget.limit());
+    let failed = fixture
+        .ingress
+        .prom
+        .snapshot_device_metrics(10)
+        .ok_or("missing failed report metrics")?;
+    assert_eq!(failed.report_fail_total, 1);
+    assert_eq!(failed.report_dropped_total, 1);
+    drop(occupied);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    fixture
+        .ingress
+        .accept(generation, &[make(7, 7), make(8, 8)])?;
+    assert_eq!(
+        fixture
+            .ingress
+            .prom
+            .snapshot_device_metrics(10)
+            .ok_or("missing recovered report metrics")?
+            .report_success_total,
+        3
+    );
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+/// Pressure on one source cannot withdraw an independent source sharing its channel.
+#[test]
+fn partial_quota_rejection_stales_only_the_matching_source() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let generation = fixture.ingress.generation()?;
+    let mut first = sample(7, NGValue::Int32(7));
+    first.origin = source_origin(generation);
+    let mut other = sample(8, NGValue::Int32(8));
+    other.origin = source_origin(generation);
+    other.origin.source_id = Some(Arc::from("independent-report-source"));
+    other.origin.source_epoch = Some(2);
+    fixture.accept(vec![first, other])?;
+    let before = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing independent baseline")?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining patch quota")?;
+    let mut patch = point_patch(7, generation);
+    patch.value = Some(NGValue::Int32(70));
+    assert!(matches!(
+        fixture
+            .ingress
+            .accept_patches(generation, std::slice::from_ref(&patch)),
+        Err(IngressError::BudgetExceeded { .. })
+    ));
+    let after = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing rejected patch state")?;
+    assert_eq!(after.telemetry[&7].sample.value, Some(NGValue::Int32(7)));
+    assert_eq!(after.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        after.telemetry[&8].sample.freshness,
+        Freshness::Current,
+        "one source patch quota rejection invalidated an unrelated active source"
+    );
+    assert_eq!(after.telemetry[&8].sample, before.telemetry[&8].sample);
+    drop(occupied);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    let mut recovered = sample(7, NGValue::Int32(71));
+    recovered.origin = source_origin(generation);
+    fixture.accept(vec![recovered])?;
+    fixture
+        .ingress
+        .accept_patches(generation, std::slice::from_ref(&patch))?;
+    let recovered = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing patch recovery")?;
+    assert_eq!(
+        recovered.telemetry[&7].sample.value,
+        Some(NGValue::Int32(70))
+    );
+    assert_eq!(recovered.telemetry[&8].sample, before.telemetry[&8].sample);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+/// A foreign source epoch never gains freshness authority by exhausting admission.
+#[test]
+fn partial_quota_rejection_never_invalidates_a_foreign_source_epoch() -> Result<(), Box<dyn Error>>
+{
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let generation = fixture.ingress.generation()?;
+    let mut baseline = sample(7, NGValue::Int32(7));
+    baseline.origin = source_origin(generation);
+    fixture.accept(vec![baseline])?;
+    let before = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing source baseline")?;
+    let budget = fixture.manager.runtime.pending_ingress_budget.clone();
+    let occupied = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining foreign patch quota")?;
+    let mut patch = point_patch(7, generation);
+    patch.origin.source_epoch = Some(99);
+    patch.value = Some(NGValue::Int32(99));
+    assert!(fixture
+        .ingress
+        .accept_patches(generation, std::slice::from_ref(&patch))
+        .is_err());
+    let after = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing refused source state")?;
+    assert_eq!(
+        after.telemetry[&7].sample.freshness,
+        Freshness::Current,
+        "a foreign source epoch invalidated the current source under quota pressure"
+    );
+    assert_eq!(after.telemetry[&7].sample, before.telemetry[&7].sample);
+    drop(occupied);
+    assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
+    Ok(())
+}
+
+/// A patch updates its established attribute namespace without creating a duplicate point.
+#[test]
+fn partial_projection_preserves_each_existing_attribute_namespace() -> Result<(), Box<dyn Error>> {
+    for namespace in [
+        SnapshotScope::ClientAttribute,
+        SnapshotScope::SharedAttribute,
+        SnapshotScope::ServerAttribute,
+    ] {
+        let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+        let index = &fixture.manager.runtime.index;
+        let original = index
+            .point_entries_by_id
+            .get(&7)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or("missing attribute point")?;
+        let mut meta = (*original.meta).clone();
+        meta.point_type = DataPointType::Attribute;
+        let point: Arc<dyn RuntimePoint> = Arc::new(Point {
+            address: 1,
+            id: 7,
+            device_id: 10,
+            key: "point-7".into(),
+            kind: DataType::Int32,
+            point_type: DataPointType::Attribute,
+            transform: Transform::default(),
+            minimum: None,
+            maximum: None,
+        });
+        index.point_entries_by_id.insert(
+            7,
+            Arc::new(PointEntry {
+                point: Arc::clone(&point),
+                meta: Arc::new(meta),
+            }),
+        );
+        let other = index
+            .point_entries_by_id
+            .get(&8)
+            .map(|entry| Arc::clone(&entry.point))
+            .ok_or("missing second point")?;
+        index.set_device_points(10, vec![point, other]);
+        let generation = fixture.ingress.generation()?;
+        let mut baseline = sample(7, NGValue::Int32(22));
+        baseline.origin = source_origin(generation);
+        let mut attributes = AttributeData {
+            device_id: 10,
+            device_name: "device".into(),
+            timestamp: Utc::now(),
+            client_attributes: Vec::new(),
+            shared_attributes: Vec::new(),
+            server_attributes: Vec::new(),
+        };
+        match namespace {
+            SnapshotScope::ClientAttribute => attributes.client_attributes.push(baseline),
+            SnapshotScope::SharedAttribute => attributes.shared_attributes.push(baseline),
+            SnapshotScope::ServerAttribute => attributes.server_attributes.push(baseline),
+            SnapshotScope::Telemetry => return Err("attribute namespace fixture changed".into()),
+        }
+        fixture
+            .ingress
+            .accept(generation, &[NorthwardData::Attributes(attributes)])?;
+        let mut patch = point_patch(7, generation);
+        patch.value = Some(NGValue::Int32(33));
+        fixture.ingress.accept_patches(generation, &[patch])?;
+        let snapshot = fixture
+            .manager
+            .get_device_snapshot(10)
+            .ok_or("missing patched attributes")?;
+        for (scope, entries) in [
+            (SnapshotScope::ClientAttribute, &snapshot.client_attributes),
+            (SnapshotScope::SharedAttribute, &snapshot.shared_attributes),
+            (SnapshotScope::ServerAttribute, &snapshot.server_attributes),
+        ] {
+            if scope == namespace {
+                assert_eq!(
+                    entries
+                        .get(&7)
+                        .ok_or("patch left its original namespace")?
+                        .sample
+                        .value,
+                    Some(NGValue::Int32(33))
+                );
+            } else {
+                assert!(
+                    !entries.contains_key(&7),
+                    "patch created a duplicate point in a different namespace"
+                );
+            }
+        }
+        assert_eq!(
+            fixture.manager.runtime.pending_ingress_budget.used_bytes(),
+            fixture.retained_baseline_bytes()
+        );
+    }
     Ok(())
 }

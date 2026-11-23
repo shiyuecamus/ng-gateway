@@ -1,33 +1,39 @@
 //! Authenticated operation evidence and explicit physical-authority engineering.
 
 use crate::{
+    extractors::{
+        query::{self, Parameters},
+        ValidatedPath, ValidatedQuery,
+    },
+    ingress::{ApiJsonLimits, RequestArrival, RequestJson},
+};
+use crate::{
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
     AppState,
 };
 use actix_web::{
-    http::{header, Method},
-    web, HttpResponse,
+    http::{header, Method, StatusCode},
+    web, CustomizeResponder, HttpMessage, HttpRequest, Responder,
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_common::{permission::NGPermChecker, NGAppContext};
-use ng_gateway_error::{rbac::RBACError, web::WebError, NGError, WebResult};
+use ng_gateway_common::permission::NGPermChecker;
+use ng_gateway_error::{rbac::RBACError, web::WebError, NGError, NGResult, WebResult};
 use ng_gateway_models::{
+    authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
     constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
-        control::{
-            ControlAuthority, ControlCapacity, ControlOperation, ControlRouteBinding,
-            ControlVerification,
-        },
+        control::{ControlAuthority, ControlOperation, ControlRouteBinding},
         control_request::{
-            CancelControlRequest, ControlCaller, ControlCapabilities, ControlOperationDetails,
-            ControlOperationPage, CreateControlAuthority, ProposeControlRoute,
-            ReconcileControlRequest, VerifyControlAuthority,
+            CancelControlRequest, ControlCaller, ControlCapabilities, ControlIdentityQuery,
+            ControlOperationDetails, ControlOperationPage, ControlServiceStatus,
+            CreateControlAuthority, ProposeControlRoute, ReconcileControlRequest,
+            VerifyControlAuthority,
         },
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
-    web::WebResponse,
+    web::{input::RequestInput, WebResponse},
     PermChecker,
 };
 use ng_gateway_repository::{
@@ -35,17 +41,45 @@ use ng_gateway_repository::{
     control_operation::{ControlOperationRepository, ControlOperationSearch},
     get_db_connection,
 };
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::BackingOwner,
+};
 use ng_gateway_sdk::{
     control_binding::PhysicalAuthorityId, control_operation::ControlOperationState,
 };
 use serde::Deserialize;
-use std::{sync::Arc, time::Instant};
+use std::{io, mem::size_of, sync::Arc};
 use uuid::Uuid;
+use validator::{Validate, ValidationErrors};
 
 pub(super) const ROUTER_PREFIX: &str = "/control";
 
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("/capabilities", web::get().to(capabilities))
+/// Receive the two submit responses without detaching native diagnostics from their input.
+pub(super) fn submit_response(
+    input: RequestInput<NGResult<ControlOperation>>,
+) -> RequestInput<WebResult<WebResponse<ControlOperation>>> {
+    let context = input.context();
+    input.map(|result| {
+        result.map(WebResponse::ok).map_err(|error| match error {
+            NGError::Json(error) => context
+                .storage_credit()
+                .format(format_args!("{error}"))
+                .map(WebError::InternalError)
+                .unwrap_or(WebError::TooManyRequests),
+            NGError::Timeout(duration) => context
+                .storage_credit()
+                .format(format_args!("Timeout: {} ms", duration.as_millis()))
+                .map(WebError::BadRequest)
+                .unwrap_or(WebError::TooManyRequests),
+            other => WebError::from(other),
+        })
+    })
+}
+
+pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
+    cfg.app_data(limits.control)
+        .route("/capabilities", web::get().to(capabilities))
         .route("/status", web::get().to(status))
         .route("/operations", web::get().to(list_operations))
         .route("/operations/by-key", web::get().to(find_by_key))
@@ -168,9 +202,9 @@ pub(super) fn caller(
     key: String,
     timeout_ms: Option<u64>,
     expected_revision: Option<String>,
-    received_at: Instant,
     expected_target: ng_gateway_models::domain::control_request::ControlTargetExpectation,
 ) -> WebResult<ControlCaller> {
+    let received_at = context.received_at;
     let user = context.principal.ok_or(WebError::Unauthorized)?;
     Ok(ControlCaller {
         principal: format!("user:{}", user.user_id),
@@ -187,11 +221,6 @@ pub(super) fn caller(
     })
 }
 
-fn principal(context: RequestContext) -> WebResult<String> {
-    let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    Ok(format!("user:{}", principal.user_id))
-}
-
 fn positive_decimal(value: &str, field: &str) -> WebResult<u64> {
     value
         .parse::<u64>()
@@ -204,69 +233,87 @@ fn positive_decimal(value: &str, field: &str) -> WebResult<u64> {
         })
 }
 
-async fn capacity() -> WebResult<ControlCapacity> {
-    let context = NGAppContext::instance().await;
-    Ok(ControlCapacity::from(&context.settings()?.general.control))
-}
-
+/// Read the complete retained details before the original visibility/cancel checks.
 async fn details(
-    path: web::Path<Uuid>,
-    context: RequestContext,
+    path: ValidatedPath<Uuid>,
+    request: HttpRequest,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<ControlOperationDetails>> {
-    let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let mut details = state
+) -> RequestInput<WebResult<WebResponse<ControlOperationDetails>>> {
+    let input = path.into_inner();
+    let principal = match ControlReadPrincipal::try_from(&request) {
+        Ok(value) => value,
+        Err(error) => return input.map(|_| Err(error)),
+    };
+    let context = input.context();
+    state
         .gateway
-        .control_operation(path.into_inner())
-        .await?
-        .ok_or_else(|| WebError::NotFound("Control operation".into()))?;
-    if details.operation.principal != format!("user:{}", principal.user_id)
-        && !may_read_all(principal.clone(), &state, "/control/operations/{id}").await?
-    {
-        return Err(WebError::NotFound("Control operation".into()));
-    }
-    details.can_cancel = details.can_cancel
-        && details.operation.principal == format!("user:{}", principal.user_id)
-        && super::point::execution_rule()
-            .map_err(|error| WebError::InternalError(error.to_string()))?
-            .check(
-                "POST",
-                "/control/operations/{id}/cancel",
-                ng_gateway_models::rbac::AuthorizationContext {
-                    principal: Arc::new(principal),
-                    authority: state.gateway.authentication(),
-                },
-            )
-            .await
-            .map_err(|error| WebError::InternalError(error.to_string()))?;
-    Ok(WebResponse::ok(details))
+        .control_operation(input)
+        .await
+        .then(|result| async move {
+            let receiving = context.storage_credit();
+            let mut details = result.map_err(WebError::from)?.ok_or_else(|| {
+                receiving
+                    .format(format_args!("Control operation"))
+                    .map(WebError::NotFound)
+                    .unwrap_or(WebError::TooManyRequests)
+            })?;
+            let owner = principal.owner(receiving)?;
+            if details.operation.principal != owner.as_str()
+                && !principal
+                    .may_read_all(state.gateway.authentication().as_ref(), receiving)
+                    .await?
+            {
+                return Err(receiving
+                    .format(format_args!("Control operation"))
+                    .map(WebError::NotFound)
+                    .unwrap_or(WebError::TooManyRequests));
+            }
+            details.can_cancel = details.can_cancel
+                && details.operation.principal == owner.as_str()
+                && principal
+                    .may_write_point(state.gateway.authentication().as_ref(), receiving)
+                    .await?;
+            Ok(WebResponse::ok(details))
+        })
+        .await
 }
 
 /// Accepted intent never promises an Operate rollback or a remote Cancel confirmation.
 async fn cancel(
     path: web::Path<Uuid>,
     context: RequestContext,
-    body: web::Json<CancelControlRequest>,
+    body: RequestJson<CancelControlRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<HttpResponse> {
-    let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let operation = state
+) -> RequestInput<WebResult<CustomizeResponder<WebResponse<ControlOperation>>>> {
+    let input = body.into_inner();
+    let principal = match context.principal {
+        Some(value) => value,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
         .gateway
-        .cancel_control_operation(path.into_inner(), body.into_inner(), principal)
-        .await?;
-    Ok(HttpResponse::Accepted()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(WebResponse::ok(operation)))
+        .cancel_control_operation(path.into_inner(), input, principal)
+        .await
+        .map(|result| {
+            result
+                .map(|operation| {
+                    WebResponse::ok(operation)
+                        .customize()
+                        .with_status(StatusCode::ACCEPTED)
+                        .insert_header((header::CACHE_CONTROL, "no-store"))
+                })
+                .map_err(WebError::from)
+        })
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum OperationAudience {
     Mine,
     All,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OperationListQuery {
     audience: Option<OperationAudience>,
@@ -281,239 +328,442 @@ struct OperationListQuery {
     limit: Option<u32>,
 }
 
-async fn list_operations(
-    query: web::Query<OperationListQuery>,
-    context: RequestContext,
-    state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<ControlOperationPage>> {
-    let query = query.into_inner();
-    let limit = query.limit.unwrap_or(25);
-    if !(1..=100).contains(&limit)
-        || query.unresolved_only.unwrap_or(false) && query.state.is_some()
-        || query.channel_id.is_some_and(|id| id <= 0)
-        || query.device_id.is_some_and(|id| id <= 0)
-        || query
-            .from
-            .zip(query.until)
-            .is_some_and(|(from, until)| from >= until)
-    {
-        return Err(WebError::BadRequest(
-            "Invalid control operation search bounds".into(),
-        ));
+/// Native query extraction has no new semantic validation: the original bounds
+/// remain inside the handler, before authentication and cursor conversion.
+impl Validate for OperationListQuery {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        Ok(())
     }
-    let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let owner = match query.audience.unwrap_or(OperationAudience::Mine) {
-        OperationAudience::Mine => Some(format!("user:{}", principal.user_id)),
-        OperationAudience::All => {
-            if !may_read_all(principal, &state, "/control/operations").await? {
-                return Err(WebError::Forbidden(
-                    "Cross-operator control discovery requires control:read".into(),
-                ));
-            }
-            None
-        }
-    };
-    let before = query
-        .before_sequence
-        .as_deref()
-        .map(|value| positive_decimal(value, "Cursor sequence").map(|number| number as i64))
-        .transpose()?;
-    Ok(WebResponse::ok(
-        ControlOperationRepository::list(
-            &get_db_connection().await?,
-            ControlOperationSearch {
-                principal: owner.as_deref(),
-                unresolved_only: query.unresolved_only.unwrap_or(false),
-                state: query.state,
-                channel_id: query.channel_id,
-                device_id: query.device_id,
-                authority_id: query.authority_id,
-                from: query.from,
-                until: query.until,
-                before,
-                limit,
-            },
-        )
-        .await
-        .map_err(NGError::from)?,
-    ))
 }
 
-async fn may_read_all(
-    principal: ng_gateway_models::authentication::AuthenticatedPrincipal,
-    state: &AppState,
-    path: &str,
-) -> WebResult<bool> {
-    has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])
-        .map_err(|error| WebError::InternalError(error.to_string()))?
-        .or(has_scope("control:read")
-            .map_err(|error| WebError::InternalError(error.to_string()))?)
-        .check(
-            "GET",
-            path,
-            ng_gateway_models::rbac::AuthorizationContext {
-                principal: Arc::new(principal),
-                authority: state.gateway.authentication(),
-            },
-        )
+impl Parameters for OperationListQuery {
+    fn text_peak(query_len: usize) -> io::Result<usize> {
+        query::bound::control_operation_text_peak(query_len)
+    }
+
+    fn retained_bytes(&self) -> io::Result<usize> {
+        Ok(self.before_sequence.as_ref().map_or(0, String::capacity))
+    }
+}
+
+impl OperationListQuery {
+    /// Interpret the original canonical decimal cursor without a temporary String.
+    fn cursor(&self, receiving: &DataLease) -> WebResult<Option<i64>> {
+        self.before_sequence
+            .as_deref()
+            .map(|value| {
+                let parsed = value.parse::<u64>().ok().filter(|number| {
+                    *number > 0
+                        && *number <= i64::MAX as u64
+                        && value.as_bytes().first().is_some_and(|first| *first != b'0')
+                        && value.bytes().all(|byte| byte.is_ascii_digit())
+                });
+                parsed.map(|number| number as i64).ok_or_else(|| {
+                    receiving
+                        .format(format_args!(
+                            "Cursor sequence must be a canonical positive decimal string"
+                        ))
+                        .map(WebError::BadRequest)
+                        .unwrap_or(WebError::TooManyRequests)
+                })
+            })
+            .transpose()
+    }
+}
+
+/// Control reads need only verified scalar identity, never another copy of JWT claims.
+#[derive(Clone, Copy)]
+struct ControlReadPrincipal {
+    user_id: i32,
+    credential_generation: i64,
+}
+
+impl TryFrom<&HttpRequest> for ControlReadPrincipal {
+    type Error = WebError;
+
+    fn try_from(request: &HttpRequest) -> WebResult<Self> {
+        let extensions = request.extensions();
+        let principal = extensions
+            .get::<AuthenticatedPrincipal>()
+            .ok_or(WebError::Unauthorized)?;
+        Ok(Self {
+            user_id: principal.user_id,
+            credential_generation: principal.credential_generation,
+        })
+    }
+}
+
+impl ControlReadPrincipal {
+    /// Preserve the original authenticated user filter with admitted exact text backing.
+    fn owner(self, receiving: &DataLease) -> WebResult<BackingOwner<String, ByteLease>> {
+        receiving
+            .budget()
+            .format(format_args!("user:{}", self.user_id))
+            .map_err(|_| WebError::TooManyRequests)
+    }
+
+    /// Evaluate the same two authority calls and short-circuit order as the original
+    /// AnyRole.or(Scope) rule, without cloning claims or building a dynamic rule graph.
+    async fn may_read_all(
+        self,
+        authority: &dyn AuthenticationAuthority,
+        receiving: &DataLease,
+    ) -> WebResult<bool> {
+        // Temporary permission backing retires after the awaited authority calls;
+        // only a returned diagnostic is merged into the final response receipt.
+        let working = DataLease::from(ByteLease::new(receiving.budget().clone()));
+        working
+            .grow(size_of::<String>())
+            .map_err(|_| WebError::TooManyRequests)?;
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(1)
+            .map_err(|_| WebError::TooManyRequests)?;
+        if roles.capacity() != 1 {
+            return Err(WebError::TooManyRequests);
+        }
+        roles.push(
+            working
+                .format(format_args!("{SYSTEM_ADMIN_ROLE_CODE}"))
+                .map_err(|_| WebError::TooManyRequests)?,
+        );
+        let role = Permission::AnyRole(roles);
+        let native_error = |_| {
+            receiving
+                .format(format_args!("{}", RBACError::Primitive))
+                .map(WebError::InternalError)
+                .unwrap_or(WebError::TooManyRequests)
+        };
+        if authority
+            .authorize(self.user_id, self.credential_generation, &role)
+            .await
+            .map_err(native_error)?
+            .allowed
+        {
+            return Ok(true);
+        }
+        let scope = Permission::Scope(
+            working
+                .format(format_args!("control:read"))
+                .map_err(|_| WebError::TooManyRequests)?,
+        );
+        authority
+            .authorize(self.user_id, self.credential_generation, &scope)
+            .await
+            .map(|decision| decision.allowed)
+            .map_err(native_error)
+    }
+
+    /// Preserve point.execution_rule's three separate policy observations and OR order.
+    async fn may_write_point(
+        self,
+        authority: &dyn AuthenticationAuthority,
+        receiving: &DataLease,
+    ) -> WebResult<bool> {
+        let working = DataLease::from(ByteLease::new(receiving.budget().clone()));
+        working
+            .grow(size_of::<String>())
+            .map_err(|_| WebError::TooManyRequests)?;
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(1)
+            .map_err(|_| WebError::TooManyRequests)?;
+        if roles.capacity() != 1 {
+            return Err(WebError::TooManyRequests);
+        }
+        roles.push(
+            working
+                .format(format_args!("{SYSTEM_ADMIN_ROLE_CODE}"))
+                .map_err(|_| WebError::TooManyRequests)?,
+        );
+        let role = Permission::AnyRole(roles);
+        let native_error = |_| {
+            receiving
+                .format(format_args!("{}", RBACError::Primitive))
+                .map(WebError::InternalError)
+                .unwrap_or(WebError::TooManyRequests)
+        };
+        if authority
+            .authorize(self.user_id, self.credential_generation, &role)
+            .await
+            .map_err(native_error)?
+            .allowed
+        {
+            return Ok(true);
+        }
+        let resource = Permission::Resource {
+            resource: working
+                .format(format_args!("{}", EntityType::Point))
+                .map_err(|_| WebError::TooManyRequests)?,
+            operation: working
+                .format(format_args!("{}", Operation::Write))
+                .map_err(|_| WebError::TooManyRequests)?,
+        };
+        if authority
+            .authorize(self.user_id, self.credential_generation, &resource)
+            .await
+            .map_err(native_error)?
+            .allowed
+        {
+            return Ok(true);
+        }
+        let scope = Permission::Scope(
+            working
+                .format(format_args!("point:write"))
+                .map_err(|_| WebError::TooManyRequests)?,
+        );
+        authority
+            .authorize(self.user_id, self.credential_generation, &scope)
+            .await
+            .map(|decision| decision.allowed)
+            .map_err(native_error)
+    }
+}
+
+/// Receive query, selected audit rows, diagnostics and final output in one arrival domain.
+async fn list_operations(
+    query: ValidatedQuery<OperationListQuery>,
+    request: HttpRequest,
+    state: web::Data<Arc<AppState>>,
+) -> RequestInput<WebResult<WebResponse<ControlOperationPage>>> {
+    let input = query.into_inner();
+    let context = input.context();
+    input
+        .then(|query| async move {
+            let receiving = context.storage_credit();
+            let limit = query.limit.unwrap_or(25);
+            if !(1..=100).contains(&limit)
+                || query.unresolved_only.unwrap_or(false) && query.state.is_some()
+                || query.channel_id.is_some_and(|id| id <= 0)
+                || query.device_id.is_some_and(|id| id <= 0)
+                || query
+                    .from
+                    .zip(query.until)
+                    .is_some_and(|(from, until)| from >= until)
+            {
+                return Err(receiving
+                    .format(format_args!("Invalid control operation search bounds"))
+                    .map(WebError::BadRequest)
+                    .unwrap_or(WebError::TooManyRequests));
+            }
+            // The extensions borrow ends before authorization can await. Only these
+            // two Copy identifiers cross that boundary; the original claims stay put.
+            let principal = ControlReadPrincipal::try_from(&request)?;
+            let owner = match query.audience.unwrap_or(OperationAudience::Mine) {
+                OperationAudience::Mine => Some(principal.owner(receiving)?),
+                OperationAudience::All => {
+                    if !principal
+                        .may_read_all(state.gateway.authentication().as_ref(), receiving)
+                        .await?
+                    {
+                        return Err(receiving
+                            .format(format_args!(
+                                "Cross-operator control discovery requires control:read"
+                            ))
+                            .map(WebError::Forbidden)
+                            .unwrap_or(WebError::TooManyRequests));
+                    }
+                    None
+                }
+            };
+            let before = query.cursor(receiving)?;
+            ControlOperationRepository::list(
+                &get_db_connection().await?,
+                ControlOperationSearch {
+                    principal: owner.as_ref().map(|value| value.as_str()),
+                    unresolved_only: query.unresolved_only.unwrap_or(false),
+                    state: query.state,
+                    channel_id: query.channel_id,
+                    device_id: query.device_id,
+                    authority_id: query.authority_id,
+                    from: query.from,
+                    until: query.until,
+                    before,
+                    limit,
+                },
+                receiving,
+            )
+            .await
+            .map(WebResponse::ok)
+            .map_err(|error| WebError::from(error.into_received_error(receiving)))
+        })
         .await
-        .map_err(|error| WebError::InternalError(error.to_string()))
 }
 
 async fn reconcile(
     path: web::Path<Uuid>,
-    body: web::Json<ReconcileControlRequest>,
+    body: RequestJson<ReconcileControlRequest>,
     context: RequestContext,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<ControlOperation>> {
-    let body = body.into_inner();
-    Ok(WebResponse::ok(
-        state
-            .gateway
-            .reconcile_control(
-                path.into_inner(),
-                principal(context)?,
-                body.expected_fingerprint,
-                body.reason,
-                body.evidence,
-            )
-            .await?,
-    ))
+) -> RequestInput<WebResult<WebResponse<ControlOperation>>> {
+    let input = body.into_inner();
+    let principal = match context.principal {
+        Some(value) => value,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
+        .gateway
+        .reconcile_control(path.into_inner(), input, principal)
+        .await
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
 
 async fn create_authority(
-    body: web::Json<CreateControlAuthority>,
+    body: RequestJson<CreateControlAuthority>,
     context: RequestContext,
-) -> WebResult<WebResponse<ControlAuthority>> {
-    let body = body.into_inner();
-    let result = ControlAuthorityRepository::create(
-        &get_db_connection().await?,
-        body.authority_id,
-        body.label,
-        &principal(context)?,
-        &capacity().await?,
-    )
-    .await
-    .map_err(NGError::from)?;
-    Ok(WebResponse::ok(result))
+    state: web::Data<Arc<AppState>>,
+) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
+    let input = body.into_inner();
+    let principal = match context.principal {
+        Some(value) => value,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
+        .gateway
+        .create_control_authority(input, principal)
+        .await
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
 
 async fn authority(
-    path: web::Path<PhysicalAuthorityId>,
-) -> WebResult<WebResponse<ControlAuthority>> {
-    Ok(WebResponse::ok(
-        ControlAuthorityRepository::get(&get_db_connection().await?, path.into_inner())
-            .await
-            .map_err(NGError::from)?
-            .ok_or_else(|| WebError::NotFound("Physical authority".into()))?,
-    ))
+    path: ValidatedPath<PhysicalAuthorityId>,
+) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
+    let input = path.into_inner();
+    let context = input.context();
+    input
+        .then(|id| async move {
+            // Preserve the original connection error's direct WebError classification.
+            let database = get_db_connection().await?;
+            let authority =
+                ControlAuthorityRepository::read_authority(&database, id, context.storage_credit())
+                    .await
+                    .map_err(|error| error.into_received_error(context.storage_credit()))?
+                    .ok_or_else(|| {
+                        context
+                            .storage_credit()
+                            .format(format_args!("Physical authority"))
+                            .map(WebError::NotFound)
+                            .unwrap_or(WebError::TooManyRequests)
+                    })?;
+            let authority = authority
+                .transfer(context.storage_credit())
+                .map_err(|_| WebError::TooManyRequests)?;
+            Ok(WebResponse::ok(authority))
+        })
+        .await
 }
 
 async fn verify_authority(
     path: web::Path<PhysicalAuthorityId>,
-    body: web::Json<VerifyControlAuthority>,
+    body: RequestJson<VerifyControlAuthority>,
     context: RequestContext,
-) -> WebResult<WebResponse<ControlAuthority>> {
-    let body = body.into_inner();
-    Ok(WebResponse::ok(
-        ControlAuthorityRepository::verify(
-            &get_db_connection().await?,
-            path.into_inner(),
-            positive_decimal(&body.expected_revision, "Revision")?,
-            ControlVerification {
-                principal: principal(context)?,
-                reason: body.reason,
-                evidence: body.evidence,
-            },
-            &capacity().await?,
-        )
+    state: web::Data<Arc<AppState>>,
+) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
+    let input = body.into_inner();
+    if let Err(error) = positive_decimal(&input.expected_revision, "Revision") {
+        return input.map(|_| Err(error));
+    }
+    let principal = match context.principal {
+        Some(value) => value,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
+        .gateway
+        .verify_control_authority(path.into_inner(), input, principal)
         .await
-        .map_err(NGError::from)?,
-    ))
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
 
 async fn invalidate_authority(
     path: web::Path<PhysicalAuthorityId>,
-    body: web::Json<VerifyControlAuthority>,
+    body: RequestJson<VerifyControlAuthority>,
     context: RequestContext,
-) -> WebResult<WebResponse<ControlAuthority>> {
-    let body = body.into_inner();
-    Ok(WebResponse::ok(
-        ControlAuthorityRepository::invalidate(
-            &get_db_connection().await?,
-            path.into_inner(),
-            positive_decimal(&body.expected_revision, "Revision")?,
-            ControlVerification {
-                principal: principal(context)?,
-                reason: body.reason,
-                evidence: body.evidence,
-            },
-            &capacity().await?,
-        )
+    state: web::Data<Arc<AppState>>,
+) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
+    let input = body.into_inner();
+    if let Err(error) = positive_decimal(&input.expected_revision, "Revision") {
+        return input.map(|_| Err(error));
+    }
+    let principal = match context.principal {
+        Some(value) => value,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
+        .gateway
+        .invalidate_control_authority(path.into_inner(), input, principal)
         .await
-        .map_err(NGError::from)?,
-    ))
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
 
-async fn route(path: web::Path<i32>) -> WebResult<WebResponse<Option<ControlRouteBinding>>> {
-    Ok(WebResponse::ok(
-        ControlAuthorityRepository::get_route(&get_db_connection().await?, path.into_inner())
+async fn route(
+    path: ValidatedPath<i32>,
+) -> RequestInput<WebResult<WebResponse<Option<ControlRouteBinding>>>> {
+    let input = path.into_inner();
+    let context = input.context();
+    input
+        .then(|device_id| async move {
+            let database = get_db_connection().await?;
+            let binding = ControlAuthorityRepository::read_route(
+                &database,
+                device_id,
+                context.storage_credit(),
+            )
             .await
-            .map_err(NGError::from)?,
-    ))
+            .map_err(|error| error.into_received_error(context.storage_credit()))?;
+            let binding = binding
+                .map(|binding| binding.transfer(context.storage_credit()))
+                .transpose()
+                .map_err(|_| WebError::TooManyRequests)?;
+            Ok(WebResponse::ok(binding))
+        })
+        .await
 }
 
 async fn propose_route(
     path: web::Path<i32>,
-    body: web::Json<ProposeControlRoute>,
+    body: RequestJson<ProposeControlRoute>,
     context: RequestContext,
-) -> WebResult<WebResponse<ControlRouteBinding>> {
-    let body = body.into_inner();
-    let proposal = ng_gateway_models::domain::control::ControlRouteProposal {
-        authority_id: body.authority_id,
-        channel_id: body.channel_id,
-        device_id: path.into_inner(),
-        expected_revision: body
-            .expected_revision
-            .as_deref()
-            .map(|value| positive_decimal(value, "Revision"))
-            .transpose()?,
-        route_snapshot: body.route_snapshot,
+    state: web::Data<Arc<AppState>>,
+) -> RequestInput<WebResult<WebResponse<ControlRouteBinding>>> {
+    let input = body.into_inner();
+    if let Err(error) = input
+        .expected_revision
+        .as_deref()
+        .map(|value| positive_decimal(value, "Revision"))
+        .transpose()
+    {
+        return input.map(|_| Err(error));
+    }
+    let principal = match context.principal {
+        Some(value) => value,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
     };
-    Ok(WebResponse::ok(
-        ControlAuthorityRepository::propose_route(
-            &get_db_connection().await?,
-            proposal,
-            &principal(context)?,
-            &body.reason,
-            &capacity().await?,
-        )
+    state
+        .gateway
+        .propose_control_route(path.into_inner(), input, principal)
         .await
-        .map_err(NGError::from)?,
-    ))
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
 
 async fn verify_route(
     path: web::Path<i32>,
-    body: web::Json<VerifyControlAuthority>,
+    body: RequestJson<VerifyControlAuthority>,
     context: RequestContext,
-) -> WebResult<WebResponse<ControlRouteBinding>> {
-    let body = body.into_inner();
-    Ok(WebResponse::ok(
-        ControlAuthorityRepository::verify_route(
-            &get_db_connection().await?,
-            path.into_inner(),
-            positive_decimal(&body.expected_revision, "Revision")?,
-            ControlVerification {
-                principal: principal(context)?,
-                reason: body.reason,
-                evidence: body.evidence,
-            },
-            &capacity().await?,
-        )
+    state: web::Data<Arc<AppState>>,
+) -> RequestInput<WebResult<WebResponse<ControlRouteBinding>>> {
+    let input = body.into_inner();
+    if let Err(error) = positive_decimal(&input.expected_revision, "Revision") {
+        return input.map(|_| Err(error));
+    }
+    let principal = match context.principal {
+        Some(value) => value,
+        None => return input.map(|_| Err(WebError::Unauthorized)),
+    };
+    state
+        .gateway
+        .verify_control_route(path.into_inner(), input, principal)
         .await
-        .map_err(NGError::from)?,
-    ))
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
 
 async fn capabilities(
@@ -554,21 +804,107 @@ async fn capabilities(
     }))
 }
 
+/// Preserve the query-free status read while retaining its original arrival receipt.
 async fn status(
+    arrival: RequestArrival,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<ng_gateway_models::domain::control_request::ControlServiceStatus>> {
-    Ok(WebResponse::ok(state.gateway.control_status()))
+) -> WebResult<RequestInput<WebResult<WebResponse<ControlServiceStatus>>>> {
+    let input = arrival.fixed(())?;
+    Ok(state
+        .gateway
+        .control_status(input)
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from)))
 }
 
+/// Preserve the server principal/key lookup without adding the details visibility gate.
 async fn find_by_key(
-    query: web::Query<ng_gateway_models::domain::control_request::ControlIdentityQuery>,
-    context: RequestContext,
+    query: ValidatedQuery<ControlIdentityQuery>,
+    request: HttpRequest,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<Option<ControlOperationDetails>>> {
-    Ok(WebResponse::ok(
-        state
-            .gateway
-            .find_control_operation(principal(context)?, query.into_inner().idempotency_key)
-            .await?,
-    ))
+) -> RequestInput<WebResult<WebResponse<Option<ControlOperationDetails>>>> {
+    let input = query.into_inner();
+    let principal = match ControlReadPrincipal::try_from(&request) {
+        Ok(value) => value,
+        Err(error) => return input.map(|_| Err(error)),
+    };
+    let owner = match principal.owner(input.storage_credit()).and_then(|owner| {
+        owner
+            .transfer(input.storage_credit())
+            .map_err(|_| WebError::TooManyRequests)
+    }) {
+        Ok(value) => value,
+        Err(error) => return input.map(|_| Err(error)),
+    };
+    state
+        .gateway
+        .find_control_operation(input.map(|query| (owner, query.idempotency_key)))
+        .await
+        .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
+
+#[cfg(test)]
+mod ingress_time_tests {
+    use super::*;
+    use ng_gateway_models::{authentication::AuthenticatedPrincipal, domain::auth::Claims};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn control_caller_keeps_original_time_after_body_and_authentication(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let received_at = Instant::now() - Duration::from_secs(2);
+        let context = RequestContext {
+            received_at,
+            principal: Some(AuthenticatedPrincipal {
+                user_id: 7,
+                credential_generation: 3,
+                bootstrap_required: false,
+                claims: Claims {
+                    jti: "test-intent".into(),
+                    sub: "test-user".into(),
+                    iss: "test".into(),
+                    aud: None,
+                    exp: 100,
+                    nbf: 0,
+                    iat: 0,
+                    user_id: "7".into(),
+                    username: "test-user".into(),
+                    access_token_expire: 100,
+                },
+            }),
+        };
+        let caller = caller(
+            context,
+            "control",
+            "test-key".into(),
+            Some(1000),
+            None,
+            ng_gateway_models::domain::control_request::ControlTargetExpectation {
+                channel_id: None,
+                device_id: None,
+            },
+        )?;
+        assert_eq!(caller.received_at, received_at);
+        assert!(caller.received_at.elapsed() > Duration::from_millis(1000));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "control/list_tests.rs"]
+mod list_tests;
+
+#[cfg(test)]
+#[path = "control/status_tests.rs"]
+mod status_tests;
+
+#[cfg(test)]
+#[path = "control/read_tests.rs"]
+mod read_tests;
+
+#[cfg(test)]
+#[path = "control/authority_route_tests.rs"]
+mod authority_route_tests;
+
+#[cfg(test)]
+#[path = "control/submit_response_tests.rs"]
+mod submit_response_tests;

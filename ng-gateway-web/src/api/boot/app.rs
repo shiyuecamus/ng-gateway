@@ -1,44 +1,93 @@
+mod policy;
+pub(super) mod receiver;
+
+use crate::extractors::{ValidatedJson, ValidatedPath, ValidatedQuery};
+use crate::ingress::{ApiJsonLimits, RequestArrival, RequestJson};
 use crate::{
-    rbac::{has_any_role, has_resource_operation, has_scope},
+    middleware::RequestContext,
+    rbac::{has_any_role, has_permission, has_resource_operation, has_scope},
     AppState,
 };
 use actix_web::{http::Method, web};
-use actix_web_validator::{Json, Path, Query};
 use ng_gateway_common::{
     log::control::{self as log_control, LogOverrideScope},
     permission::NGPermChecker,
 };
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
+use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
+    authentication::Permission,
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{
-        AppInfo, AppLogLevelView, AppLogOverrideView, AppPageParams, ChangeAppStatus,
-        DeleteAppRequest, NewApp, PageResult, PathId, SetAppLogLevelRequest, TtlRange, UpdateApp,
+    domain::{
+        app::{AppInfo, AppPageParams, ChangeAppStatus, DeleteAppRequest, NewApp, UpdateApp},
+        common::{PageResult, PathId},
+        system_settings::{AppLogLevelView, AppLogOverrideView, SetAppLogLevelRequest, TtlRange},
     },
+    entities::app::ActiveModel,
     enums::common::{EntityType, Operation},
     rbac::PermRule,
     web::WebResponse,
     PermChecker,
 };
-use ng_gateway_repository::AppRepository;
-use sea_orm::IntoActiveModel;
+use ng_gateway_repository::app::AppRepository;
+use ng_gateway_sdk::northward::model::QueuePolicy;
 use std::sync::Arc;
 use tracing::{info, instrument};
 
 pub(super) const ROUTER_PREFIX: &str = "/northward-app";
 
+/// The original app list, detail, and scoped observation authority.
+pub(super) fn read_permission() -> Permission {
+    Permission::Any(vec![
+        Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
+        Permission::Resource {
+            resource: EntityType::App.to_string(),
+            operation: Operation::Read.to_string(),
+        },
+        Permission::Scope("northward-app:read".into()),
+    ])
+}
+
+/// The original app update and activation authority, also used by scoped queue edits.
+pub(super) fn write_permission() -> Permission {
+    Permission::Any(vec![
+        Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
+        Permission::Resource {
+            resource: EntityType::App.to_string(),
+            operation: Operation::Write.to_string(),
+        },
+        Permission::Scope("northward-app:write".into()),
+    ])
+}
+
+/// Original authority for adding a new application.
+pub(super) fn create_permission() -> Permission {
+    Permission::Any(vec![
+        Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
+        Permission::Resource {
+            resource: EntityType::App.to_string(),
+            operation: Operation::Create.to_string(),
+        },
+        Permission::Scope("northward-app:create".into()),
+    ])
+}
+
 /// Configure northward app routes
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("", web::post().to(create))
-        .route("", web::put().to(update))
-        .route("/list", web::get().to(list))
-        .route("/page", web::get().to(page))
-        .route("/detail/{id}", web::get().to(get_by_id))
-        .route("/change-status", web::put().to(change_status))
-        .route("/{id}", web::delete().to(delete))
-        .route("/{id}/log-level", web::get().to(get_app_log_level))
-        .route("/{id}/log-level", web::put().to(set_app_log_level))
-        .route("/{id}/log-level", web::delete().to(clear_app_log_level));
+pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
+    cfg.service(
+        web::resource("")
+            .app_data(limits.app_configuration)
+            .route(web::post().to(create))
+            .route(web::put().to(update)),
+    )
+    .route("/list", web::get().to(list))
+    .route("/page", web::get().to(page))
+    .route("/detail/{id}", web::get().to(get_by_id))
+    .route("/change-status", web::put().to(change_status))
+    .route("/{id}", web::delete().to(delete))
+    .route("/{id}/log-level", web::get().to(get_app_log_level))
+    .route("/{id}/log-level", web::put().to(set_app_log_level))
+    .route("/{id}/log-level", web::delete().to(clear_app_log_level));
 }
 
 /// Initialize RBAC rules for northward app module
@@ -50,41 +99,31 @@ pub(crate) async fn init_rbac_rules(
 ) -> WebResult<(), RBACError> {
     info!("Initializing northward app module RBAC rules...");
 
-    let rules = vec![
+    let rules: Vec<(Method, String, Box<dyn PermRule>)> = vec![
         (
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/list"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(EntityType::App, Operation::Read)?)
-                .or(has_scope("northward-app:read")?),
+            Box::new(has_permission(read_permission())),
         ),
         (
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/page"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(EntityType::App, Operation::Read)?)
-                .or(has_scope("northward-app:read")?),
+            Box::new(has_permission(read_permission())),
         ),
         (
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/detail/{{id}}"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(EntityType::App, Operation::Read)?)
-                .or(has_scope("northward-app:read")?),
+            Box::new(has_permission(read_permission())),
         ),
         (
             Method::POST,
             format!("{router_prefix}{ROUTER_PREFIX}"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(EntityType::App, Operation::Create)?)
-                .or(has_scope("northward-app:create")?),
+            Box::new(has_permission(create_permission())),
         ),
         (
             Method::PUT,
             format!("{router_prefix}{ROUTER_PREFIX}"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(EntityType::App, Operation::Write)?)
-                .or(has_scope("northward-app:write")?),
+            Box::new(has_permission(write_permission())),
         ),
         (
             Method::DELETE,
@@ -96,9 +135,7 @@ pub(crate) async fn init_rbac_rules(
         (
             Method::PUT,
             format!("{router_prefix}{ROUTER_PREFIX}/change-status"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_resource_operation(EntityType::App, Operation::Write)?)
-                .or(has_scope("northward-app:write")?),
+            Box::new(has_permission(write_permission())),
         ),
         (
             Method::GET,
@@ -131,124 +168,146 @@ pub(crate) async fn init_rbac_rules(
     Ok(())
 }
 
-/// Retrieve a list of all northward apps
-pub async fn list(state: web::Data<Arc<AppState>>) -> WebResult<WebResponse<Vec<AppInfo>>> {
-    let mut apps = AppRepository::find_all().await?;
-
-    // Enrich with connection states from runtime manager
-    // Use trait method to get connection state without depending on concrete type
-    let northward_manager = state.gateway.northward_manager();
-    for app in apps.iter_mut() {
-        app.connection_state = northward_manager
-            .get_app_connection_state(app.id)
-            .map(|s| s.as_ref().clone());
-    }
-
-    Ok(WebResponse::ok(apps))
+/// Receive the complete list before querying any runtime connection state.
+pub async fn list(
+    state: web::Data<Arc<AppState>>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<AppInfo>>>>> {
+    let input = arrival.fixed(())?;
+    let selected = match AppRepository::list(input.storage_credit()).await {
+        Ok(value) => value,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    let manager = state.gateway.northward_manager();
+    Ok(receiver::receive_list(selected, input, manager.as_ref()))
 }
 
-/// Retrieve paginated list of northward apps
+/// Receive joined page rows before preserving the original runtime enrichment order.
 pub async fn page(
-    params: Query<AppPageParams>,
+    params: ValidatedQuery<AppPageParams>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<PageResult<AppInfo>>> {
-    let mut result = AppRepository::page(params.into_inner()).await?;
-
-    // Enrich with connection states from runtime manager
-    // Use trait method to get connection state without depending on concrete type
-    let northward_manager = state.gateway.northward_manager();
-    for app in result.records.iter_mut() {
-        app.connection_state = northward_manager
-            .get_app_connection_state(app.id)
-            .map(|s| s.as_ref().clone());
+) -> RequestInput<WebResult<WebResponse<PageResult<AppInfo>>>> {
+    let input = params.into_inner();
+    let receiving = input.context();
+    let selected = input
+        .then(|params| async { AppRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    match selected.transpose() {
+        Ok(selected) => {
+            let parts = selected.into_parts();
+            let manager = state.gateway.northward_manager();
+            receiver::receive_page(parts.value, parts.retention.wrap(()), manager.as_ref())
+        }
+        Err(error) => error.map(|error| Err(receiver::failure(error))),
     }
-
-    Ok(WebResponse::ok(result))
 }
 
-/// Retrieve northward app details by ID
+/// Preserve NORTHWARD_APP absence while retaining all native receiving errors.
 pub async fn get_by_id(
-    req: Path<PathId>,
+    req: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<AppInfo>> {
-    let mut app = AppRepository::find_info_by_id(req.id)
-        .await?
-        .ok_or(WebError::NotFound(EntityType::App.to_string()))?;
-
-    // Enrich with connection state from runtime manager
-    // Use trait method to get connection state without depending on concrete type
-    let northward_manager = state.gateway.northward_manager();
-    app.connection_state = northward_manager
-        .get_app_connection_state(app.id)
-        .map(|s| s.as_ref().clone());
-
-    Ok(WebResponse::ok(app))
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<AppInfo>>>> {
+    let input = arrival.fixed(())?;
+    let selected = match AppRepository::detail(req.id, input.storage_credit()).await {
+        Ok(Some(value)) => value,
+        Ok(None) => return Ok(input.map(|()| Err(WebError::NotFound(EntityType::App.to_string())))),
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    let manager = state.gateway.northward_manager();
+    Ok(receiver::receive_detail(selected, input, manager.as_ref()))
 }
 
 /// Create a new northward app
 pub async fn create(
-    app: Json<NewApp>,
+    app: ValidatedJson<NewApp>,
+    context: RequestContext,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let model = app.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = app.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&model.clone().into_active_model(), Operation::Create)
-        .await?;
-
-    state
-        .gateway
-        .create_app(model)
+        .validate_input(&input, Operation::Create, |value| {
+            ActiveModel::try_from(value).map_err(|error| WebError::BadRequest(error.to_string()))
+        })
         .await
-        .map_err(WebError::from)?;
-    Ok(WebResponse::ok(true))
+    {
+        return input.map(|_| Err(error));
+    }
+    let Some(principal) = context.principal else {
+        return input.map(|_| Err(WebError::Unauthorized));
+    };
+    let grant = if input.queue_policy == QueuePolicy::default() {
+        None
+    } else {
+        match crate::api::boot::system::resource_quotas::app_queue::initial_policy_grant(
+            &state, &principal,
+        )
+        .await
+        {
+            Ok(grant) => Some(grant),
+            Err(error) => return input.map(|_| Err(error)),
+        }
+    };
+    state.gateway.create_app(input, grant).await.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    })
 }
 
 /// Update northward app information
 pub async fn update(
-    app: Json<UpdateApp>,
+    app: ValidatedJson<UpdateApp>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let payload = app.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = app.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&payload.clone().into_active_model(), Operation::Write)
-        .await?;
-
-    state
-        .gateway
-        .update_app(payload)
+        .validate_input(&input, Operation::Write, |value| {
+            ActiveModel::try_from(value).map_err(|error| WebError::BadRequest(error.to_string()))
+        })
         .await
-        .map_err(WebError::from)?;
-    Ok(WebResponse::ok(true))
+    {
+        return input.map(|_| Err(error));
+    }
+    state.gateway.update_app(input).await.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    })
 }
 
 /// Delete northward app
 pub async fn delete(
-    params: Path<PathId>,
-    request: Query<DeleteAppRequest>,
+    params: ValidatedPath<PathId>,
+    request: ValidatedQuery<DeleteAppRequest>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    state
-        .gateway
-        .delete_app(params.id, request.expected_revision.clone())
-        .await
-        .map_err(WebError::from)?;
-    Ok(WebResponse::ok(true))
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let input = request
+        .into_inner()
+        .map(|request| (params.id, request.expected_revision));
+    Ok(state.gateway.delete_app(input).await.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    }))
 }
 
 /// Change northward app status
 pub async fn change_status(
-    payload: Json<ChangeAppStatus>,
+    payload: ValidatedJson<ChangeAppStatus>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let change = payload.into_inner();
+) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
         .gateway
-        .change_app_status(change)
+        .change_app_status(payload.into_inner())
         .await
-        .map_err(WebError::from)?;
-    Ok(WebResponse::ok(true))
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 #[inline]
@@ -283,15 +342,17 @@ async fn build_app_log_level_view(id: i32) -> Result<AppLogLevelView, WebError> 
 }
 
 #[instrument(name = "get-app-log-level", skip_all)]
-pub async fn get_app_log_level(params: Path<PathId>) -> WebResult<WebResponse<AppLogLevelView>> {
+pub async fn get_app_log_level(
+    params: ValidatedPath<PathId>,
+) -> WebResult<WebResponse<AppLogLevelView>> {
     let id = params.id;
     Ok(WebResponse::ok(build_app_log_level_view(id).await?))
 }
 
 #[instrument(name = "set-app-log-level", skip_all)]
 pub async fn set_app_log_level(
-    params: Path<PathId>,
-    req: web::Json<SetAppLogLevelRequest>,
+    params: ValidatedPath<PathId>,
+    req: RequestJson<SetAppLogLevelRequest>,
 ) -> WebResult<WebResponse<AppLogLevelView>> {
     let id = params.id;
     let req = req.into_inner();
@@ -316,7 +377,9 @@ pub async fn set_app_log_level(
 }
 
 #[instrument(name = "clear-app-log-level", skip_all)]
-pub async fn clear_app_log_level(params: Path<PathId>) -> WebResult<WebResponse<AppLogLevelView>> {
+pub async fn clear_app_log_level(
+    params: ValidatedPath<PathId>,
+) -> WebResult<WebResponse<AppLogLevelView>> {
     let id = params.id;
 
     AppRepository::find_by_id(id)
@@ -330,3 +393,7 @@ pub async fn clear_app_log_level(params: Path<PathId>) -> WebResult<WebResponse<
 
     Ok(WebResponse::ok(build_app_log_level_view(id).await?))
 }
+
+#[cfg(test)]
+#[path = "app/app_tests.rs"]
+mod receiving_tests;

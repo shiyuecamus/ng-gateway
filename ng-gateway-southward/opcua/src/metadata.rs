@@ -40,7 +40,7 @@ fn build_channel_nodes() -> Vec<Node> {
             path: "maxPendingPublishRequests".into(),
             label: ui_text!(en = "Publish Window", zh = "未完成Publish请求数"),
             data_type: UiDataType::Integer,
-            default_value: Some(json!(opcua::client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS.get())),
+            default_value: Some(json!(opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS.get())),
             order: Some(14),
             ui: None,
             rules: Some(Rules {
@@ -235,7 +235,7 @@ fn build_channel_nodes() -> Vec<Node> {
                     case_value: json!("certificate"),
                     children: vec![
                         Node::Field(Box::new(Field {
-                            path: "auth.privateKey".into(),
+                            path: "auth.private_key".into(),
                             label: ui_text!(en = "Private Key", zh = "私钥"),
                             data_type: UiDataType::String,
                             default_value: None,

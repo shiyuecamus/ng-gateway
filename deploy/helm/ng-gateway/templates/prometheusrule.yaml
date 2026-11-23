@@ -75,6 +75,76 @@ spec:
           annotations:
             summary: "Northward publish success rate low"
             description: 'App {{ "{{" }} $labels.app_id {{ "}}" }}/{{ "{{" }} $labels.plugin_id {{ "}}" }} uplink success rate is below threshold.'
+
+        - alert: NGGatewayExtensionStoreAlarmSamplingStale
+          expr: |
+            timestamp(ng_gateway_extension_store_alarm_observation_timestamp_seconds{kind="journal"})
+            - ng_gateway_extension_store_alarm_observation_timestamp_seconds{kind="journal"} > 10
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ExtensionStore alarm sampling is stale"
+            description: "The last successful sampler transaction was already stale when scraped. Business alarm outcomes are recorded separately by the gateway."
+
+        - alert: NGGatewayExtensionStoreAlarmPersistenceUnavailable
+          expr: ng_gateway_extension_store_alarm_storage_fault == 1
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ExtensionStore alarm persistence is unavailable"
+            description: "The original alarm sampler is unable to persist its observations."
+
+        {{- if .Values.observability.alerts.extensionStoreQuotaNotifications.enabled }}
+        - alert: NGGatewayExtensionStoreQuotaAlarm
+          expr: ng_gateway_extension_store_alarm_firing == 1
+          keep_firing_for: 15s
+          annotations:
+            summary: "Gateway quota alarm"
+            description: 'ExtensionStore rule {{ "{{" }} $labels.rule {{ "}}" }} is firing or acknowledged. Open the gateway alarm history for its measured signal and terminal outcome.'
+
+        - alert: NGGatewayExtensionStoreQuotaAlarmSilenced
+          expr: ng_gateway_extension_store_alarm_silenced == 1
+          labels:
+            notification_control: silence
+          annotations:
+            summary: "Gateway quota alarm silence"
+            description: 'ExtensionStore rule {{ "{{" }} $labels.rule {{ "}}" }} has an active silence interval.'
+        {{- end }}
+
+        {{- if eq .Values.observability.alerts.quotaManagementNotifications.enabled true }}
+        - alert: NGGatewayQuotaManagementAlarm
+          expr: ng_gateway_quota_management_alarm_firing == 1
+          keep_firing_for: 15s
+          annotations:
+            summary: "Gateway quota management alarm"
+            description: 'Quota management rule {{ "{{" }} $labels.rule {{ "}}" }} is firing or acknowledged. Open the gateway alarm history for its measured signal and terminal outcome.'
+
+        - alert: NGGatewayQuotaManagementAlarmSilenced
+          expr: ng_gateway_quota_management_alarm_silenced == 1
+          labels:
+            notification_control: silence
+          annotations:
+            summary: "Gateway quota management alarm silence"
+            description: 'Quota management rule {{ "{{" }} $labels.rule {{ "}}" }} has an active silence interval.'
+        {{- end }}
+
+        {{- if .Values.observability.alerts.northwardAppQueueNotifications.enabled }}
+        - alert: NGGatewayNorthwardAppQueueQuotaAlarm
+          expr: ng_gateway_northward_app_queue_alarm_firing == 1
+          annotations:
+            summary: "Northward application queue quota alarm"
+            description: 'An alarm for {{ "{{" }} $labels.metric {{ "}}" }} is firing. Open the application queue alarm history for the affected instances.'
+
+        - alert: NGGatewayNorthwardAppQueueQuotaAlarmSilenced
+          expr: ng_gateway_northward_app_queue_alarm_silenced == 1
+          labels:
+            notification_control: silence
+          annotations:
+            summary: "Northward application queue quota alarm silence"
+            description: 'Every firing application alarm for {{ "{{" }} $labels.metric {{ "}}" }} in this group has an active silence.'
+        {{- end }}
 {{- end }}
 {{- end }}
 

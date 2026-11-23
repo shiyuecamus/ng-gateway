@@ -8,6 +8,7 @@ services:
         HTTPS_PROXY: ${HTTPS_PROXY:-}
         NO_PROXY: ${NO_PROXY:-}
     image: ${GATEWAY_IMAGE:-shiyuecamus/ng-gateway}:${GATEWAY_TAG:-latest}
+    stop_grace_period: 5m1s
     ports:
       - "${GATEWAY_HTTP_PORT:-8978}:5678"
       - "${GATEWAY_WS_PORT:-8979}:5679"

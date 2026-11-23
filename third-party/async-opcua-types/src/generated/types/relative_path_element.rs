@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.31
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RelativePathElement {
-    pub reference_type_id: opcua::types::node_id::NodeId,
+    pub reference_type_id: crate::node_id::NodeId,
     pub is_inverse: bool,
     pub include_subtypes: bool,
-    pub target_name: opcua::types::qualified_name::QualifiedName,
+    pub target_name: crate::qualified_name::QualifiedName,
 }
-impl opcua::types::MessageInfo for RelativePathElement {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RelativePathElement_Encoding_DefaultBinary
+impl crate::MessageInfo for RelativePathElement {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RelativePathElementEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RelativePathElement_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RelativePathElementEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RelativePathElement_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RelativePathElementEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::RelativePathElement
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::RelativePathElement
     }
 }

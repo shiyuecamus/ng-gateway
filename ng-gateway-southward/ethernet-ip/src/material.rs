@@ -11,7 +11,7 @@ use ng_gateway_sdk::{
         RuntimeChannel,
     },
 };
-use rust_ethernet_ip::EipClient;
+use rust_ethernet_ip::{client::schema::SchemaLimits, EipClient};
 use std::{
     mem::size_of,
     sync::{
@@ -32,8 +32,9 @@ fn invalid(message: &str) -> DriverError {
 }
 
 impl CatalogCapacity {
-    /// Reserve the full possible cache and fixed pool/client owners before IO.
-    /// Native scope/template builders share the same remaining catalog allowance.
+    /// Reserve cache, resize peaks and fixed pool/client owners before IO.
+    /// Native scope/template builders share the remaining catalog allowance;
+    /// the native storage bound also admits an old buffer during replacement.
     /// Frame, value and control working buffers retain their separate admissions.
     pub(crate) fn new(channel: &EthernetIpChannel) -> DriverResult<Self> {
         channel.validate()?;
@@ -84,12 +85,17 @@ impl EthernetIpChannelConfig {
     /// Borrow policy for admission; do not clone its strings before host reservation.
     pub(crate) fn catalog_capacity_bytes(&self) -> DriverResult<usize> {
         self.validate()?;
+        let metadata_bytes = SchemaLimits::from(self)
+            .storage_bytes()
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+        let operation_bytes = crate::operation::capacity_bytes()?;
         let per_client = size_of::<EipClient>()
             .checked_add(size_of::<SessionSlot>())
             .and_then(|bytes| {
                 bytes.checked_add(size_of::<Arc<SessionSlot>>() + 2 * size_of::<usize>())
             })
-            .and_then(|bytes| bytes.checked_add(self.max_metadata_bytes))
+            .and_then(|bytes| bytes.checked_add(metadata_bytes))
+            .and_then(|bytes| bytes.checked_add(operation_bytes))
             .ok_or_else(|| invalid("CIP catalog reservation overflow"))?;
         usize::from(self.pool_size)
             .checked_mul(per_client)

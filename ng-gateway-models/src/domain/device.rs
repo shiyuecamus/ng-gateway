@@ -4,7 +4,7 @@ use ng_gateway_sdk::{
     error::DriverError,
     ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
 };
-use sea_orm::{DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, ModelTrait};
+use sea_orm::DeriveIntoActiveModel;
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::*;
 use serde_json::Value as Json;
@@ -16,7 +16,7 @@ use validator::Validate;
 pub struct DevicePageParams {
     /// Optional fuzzy search by device name
     pub device_name: Option<String>,
-    /// Optional exact filter by device type
+    /// Optional fuzzy search by device type
     pub device_type: Option<String>,
     /// Optional filter by channel id
     #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
@@ -39,9 +39,8 @@ pub struct DevicePageParams {
 }
 
 /// Device information used for read-only responses
-#[derive(Debug, Serialize, Clone, Deserialize, FromQueryResult, DerivePartialModel)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[sea_orm(entity = "<crate::entities::prelude::DeviceModel as ModelTrait>::Entity")]
 pub struct DeviceInfo {
     /// Device id
     pub id: i32,

@@ -21,13 +21,15 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use clap::Parser;
-use ng_gateway_common::{event::NGEventBus, permission::NGPermChecker, NGAppContext};
-use ng_gateway_core::NGGateway;
+use ng_gateway_common::{permission::NGPermChecker, NGAppContext};
+use ng_gateway_core::gateway::NGGateway;
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{constants::DEFAULT_CONFIG_FILE_NAME, event::ApplicationReady, EventBus};
+use ng_gateway_models::{constants::DEFAULT_CONFIG_FILE_NAME, settings::Settings};
+use ng_gateway_runtime::{admission::ByteBudget, execution::RuntimeOwner};
 use ng_gateway_storage::{NGCacheProvider, NGDbManager};
 use ng_gateway_web::NGWebServer;
 use std::{env::current_dir, path::PathBuf};
+use tokio::runtime::Builder;
 
 /// NG Gateway - High-performance IoT gateway platform
 ///
@@ -47,7 +49,7 @@ struct Cli {
     config: Option<PathBuf>,
 }
 
-/// Asynchronous main function for the NG Gateway application.
+/// Load the original process policy before constructing its asynchronous runtime.
 ///
 /// Initializes the application context, loads configuration, and starts
 /// all gateway services including web server, data collection, and
@@ -56,8 +58,7 @@ struct Cli {
 /// # Returns
 /// * `NGResult<()>` - Returns `Ok(())` on successful execution, or an error
 ///   if initialization or runtime fails.
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> NGResult<()> {
+fn main() -> NGResult<()> {
     let cli = Cli::parse();
 
     // Determine the configuration file path
@@ -71,30 +72,62 @@ async fn main() -> NGResult<()> {
         }
     };
 
-    // Convert PathBuf to String for NGAppContext::init
-    let config_path_str = config_path.to_string_lossy().to_string();
+    let settings = Settings::new(config_path.to_string_lossy().into_owned())?;
+    let runtime_storage = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
+    let owner = RuntimeOwner::build(Builder::new_multi_thread().enable_all(), runtime_storage)?;
+    let execution = owner.context().clone();
+    owner.runtime().block_on(async {
+        NGAppContext::init::<NGDbManager, NGCacheProvider, NGWebServer, NGGateway, NGPermChecker>(
+            settings, execution,
+        )
+        .await?;
+        NGAppContext::wait_for_exit().await
+    })
+}
 
-    // Initialize the application context with all required components
-    NGAppContext::init::<
-        NGEventBus,
-        NGDbManager,
-        NGCacheProvider,
-        NGWebServer,
-        NGGateway,
-        NGPermChecker,
-    >(config_path_str)
-    .await?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Get the application context instance
-    let ctx = NGAppContext::instance().await;
-
-    // Publish ApplicationReady event to notify all subscribers
-    let event_bus = ctx.event_bus()?;
-    let bus = event_bus.downcast_ref::<NGEventBus>().ok_or(NGError::from(
-        "Failed to downcast event bus to NGEventBus (unexpected context wiring)",
-    ))?;
-    bus.publish::<ApplicationReady>(ApplicationReady).await?;
-
-    // Run the application until shutdown signal is received
-    ctx.run().await
+    /// The wrong execution context is refused before process claim or filesystem effects.
+    #[test]
+    fn process_startup_rejects_ordinary_and_foreign_runtime_contexts() -> NGResult<()> {
+        let path =
+            std::env::temp_dir().join(format!("ng-process-domain-{}.toml", uuid::Uuid::new_v4()));
+        let settings = Settings::new(path.to_string_lossy().into_owned())?;
+        let original = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
+        let owner = RuntimeOwner::build(&mut Builder::new_current_thread(), original.clone())?;
+        let ordinary = Builder::new_current_thread().build()?;
+        let refused = ordinary.block_on(NGAppContext::init::<
+            NGDbManager,
+            NGCacheProvider,
+            NGWebServer,
+            NGGateway,
+            NGPermChecker,
+        >(settings.clone(), owner.context().clone()));
+        assert!(matches!(
+            refused,
+            Err(NGError::ProcessState(
+                ng_gateway_error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
+            ))
+        ));
+        let foreign = ByteBudget::try_new(original.limit())?;
+        let other = RuntimeOwner::build(&mut Builder::new_current_thread(), foreign)?;
+        let refused = owner.runtime().block_on(NGAppContext::init::<
+            NGDbManager,
+            NGCacheProvider,
+            NGWebServer,
+            NGGateway,
+            NGPermChecker,
+        >(settings, other.context().clone()));
+        assert!(matches!(
+            refused,
+            Err(NGError::ProcessState(
+                ng_gateway_error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
+            ))
+        ));
+        drop((ordinary, other, owner));
+        assert_eq!(original.used_bytes(), ByteBudget::control_bytes()?);
+        Ok(())
+    }
 }

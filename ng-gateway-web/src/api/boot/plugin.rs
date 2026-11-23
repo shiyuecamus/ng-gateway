@@ -1,30 +1,33 @@
+pub(super) mod receiver;
+
+use crate::{
+    extractors::{ValidatedPath, ValidatedQuery},
+    ingress::RequestArrival,
+};
 use crate::{
     rbac::{has_any_role, has_resource_operation, has_scope},
     AppState,
 };
 use actix_multipart::Multipart;
 use actix_web::{http::Method, web};
-use actix_web_validator::Path;
-use futures::StreamExt;
 use ng_gateway_common::permission::NGPermChecker;
-use ng_gateway_error::{rbac::RBACError, web::WebError, NGError, WebResult};
+use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     constants::{CUSTOM_DIR, PLUGIN_DIR, SYSTEM_ADMIN_ROLE_CODE},
-    domain::prelude::{NewPlugin, PageResult, PathId, PluginInfo, PluginPageParams},
+    domain::{
+        common::{PageResult, PathId},
+        plugin::{NewPlugin, PluginInfo, PluginPageParams},
+    },
     enums::common::{EntityType, Operation, SourceType},
     rbac::PermRule,
-    web::WebResponse,
+    web::{input::RequestInput, WebResponse},
     PermChecker,
 };
-use ng_gateway_repository::{AppRepository, PluginRepository};
-use ng_gateway_sdk::{bin_inspect::BinaryOsType, northward::probe::NorthwardProbeInfo};
+use ng_gateway_repository::{app::AppRepository, plugin::PluginRepository};
+use ng_gateway_sdk::{northward::probe::NorthwardProbeInfo, plugin_identity::PluginKind};
 use sea_orm::{DatabaseConnection, IntoActiveModel};
-use std::{
-    path::{Path as StdPath, PathBuf},
-    sync::Arc,
-};
-use tempfile::{Builder, NamedTempFile};
-use tokio::{fs::File, io::AsyncWriteExt};
+use std::{path::PathBuf, sync::Arc};
+use tokio::fs::File;
 use tracing::{info, instrument};
 
 pub(super) const ROUTER_PREFIX: &str = "/plugin";
@@ -136,43 +139,66 @@ pub(crate) async fn init_rbac_rules(
     Ok(())
 }
 
-/// Retrieve a list of all northward plugins
-pub async fn list() -> WebResult<WebResponse<Vec<PluginInfo>>> {
-    Ok(WebResponse::ok(PluginRepository::find_all().await?))
+/// Receive the complete plugin list in its original request domain.
+pub async fn list(
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<PluginInfo>>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match PluginRepository::list(input.storage_credit()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_list(snapshot, input))
 }
 
-/// Retrieve paginated list of northward plugins
+/// Receive a page after the native query surface has admitted its actual input text.
 pub async fn page(
-    params: web::Query<PluginPageParams>,
-) -> WebResult<WebResponse<PageResult<PluginInfo>>> {
-    Ok(WebResponse::ok(
-        PluginRepository::page(params.into_inner()).await?,
-    ))
+    params: ValidatedQuery<PluginPageParams>,
+) -> RequestInput<WebResult<WebResponse<PageResult<PluginInfo>>>> {
+    let input = params.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|params| async { PluginRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    match result.transpose() {
+        Ok(snapshot) => {
+            let parts = snapshot.into_parts();
+            receiver::receive_page(parts.value, parts.retention.wrap(()))
+        }
+        Err(error) => error.map(|error| Err(receiver::failure(error))),
+    }
 }
 
-/// Retrieve northward plugin details by ID
-pub async fn get_by_id(req: Path<PathId>) -> WebResult<WebResponse<PluginInfo>> {
-    Ok(WebResponse::ok(
-        PluginRepository::find_info_by_id(req.id)
-            .await?
-            .ok_or(WebError::NotFound(EntityType::Plugin.to_string()))?,
-    ))
+/// Preserve the original NORTHWARD_PLUGIN missing-row response after full lookup.
+pub async fn get_by_id(
+    req: ValidatedPath<PathId>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<PluginInfo>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match PluginRepository::detail(req.id, input.storage_credit()).await {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return Ok(input.map(|()| Err(WebError::NotFound(EntityType::Plugin.to_string()))))
+        }
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_detail(snapshot, input))
 }
 
-/// Upload and install a new northward plugin
+/// Upload and install a new northward plugin.
+/// An incompatible platform or plugin identity returns HTTP 422 before registration.
 pub async fn install(
     mut multipart: Multipart,
     state: web::Data<Arc<AppState>>,
+    arrival: RequestArrival,
 ) -> WebResult<WebResponse<bool>> {
     // Save upload to target directory as temporary file
-    let upload_permit = Arc::clone(&state.native_uploads)
-        .try_acquire_owned()
-        .map_err(|_| WebError::ServiceUnavailable)?;
-    let temp_file = save_to_target_dir(
+    let (temp_file, upload_permit) = super::native_upload::receive(
         &mut multipart,
-        PLUGIN_DIR,
-        CUSTOM_DIR,
-        state.native_max_image_bytes,
+        &arrival,
+        &state,
+        PluginKind::Northward,
+        Some(PathBuf::from(PLUGIN_DIR).join(CUSTOM_DIR)),
     )
     .await?;
     let temp_path = temp_file.path().to_path_buf();
@@ -232,7 +258,7 @@ pub async fn install(
 
 /// Uninstall a northward plugin
 pub async fn uninstall(
-    req: Path<PathId>,
+    req: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
 ) -> WebResult<WebResponse<bool>> {
     let existing_plugin = PluginRepository::find_by_id(req.id)
@@ -260,12 +286,17 @@ pub async fn uninstall(
 pub async fn probe(
     mut multipart: Multipart,
     state: web::Data<Arc<AppState>>,
+    arrival: RequestArrival,
 ) -> WebResult<WebResponse<NorthwardProbeInfo>> {
     // Save to system temp directory
-    let upload_permit = Arc::clone(&state.native_uploads)
-        .try_acquire_owned()
-        .map_err(|_| WebError::ServiceUnavailable)?;
-    let temp_file = save_to_system_temp(&mut multipart, state.native_max_image_bytes).await?;
+    let (temp_file, upload_permit) = super::native_upload::receive(
+        &mut multipart,
+        &arrival,
+        &state,
+        PluginKind::Northward,
+        None,
+    )
+    .await?;
     let temp_path = temp_file.path();
     let meta = state.gateway.probe_plugin(temp_path).await?;
     drop(temp_file);
@@ -274,152 +305,22 @@ pub async fn probe(
 }
 
 /// Check if plugin is referenced by any app
-pub async fn is_referenced(req: Path<PathId>) -> WebResult<WebResponse<bool>> {
+pub async fn is_referenced(req: ValidatedPath<PathId>) -> WebResult<WebResponse<bool>> {
     Ok(WebResponse::ok(
         AppRepository::exists_by_plugin_id(req.id).await?,
     ))
 }
 
 /// Get UI metadata (schema) for a given plugin
-pub async fn get_metadata_by_id(req: Path<PathId>) -> WebResult<WebResponse<serde_json::Value>> {
+pub async fn get_metadata_by_id(
+    req: ValidatedPath<PathId>,
+) -> WebResult<WebResponse<serde_json::Value>> {
     let model = PluginRepository::find_by_id(req.id)
         .await?
         .ok_or(WebError::NotFound(EntityType::Plugin.to_string()))?;
     Ok(WebResponse::ok(model.metadata))
 }
 
-/// Save uploaded file to system temporary directory (for probe operations)
-async fn save_to_system_temp(
-    multipart: &mut Multipart,
-    maximum_bytes: u64,
-) -> WebResult<NamedTempFile> {
-    let mut field = multipart
-        .next()
-        .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-
-    let content_disposition = field.content_disposition();
-    let uploaded_name = content_disposition.and_then(|cd| cd.get_filename().map(String::from));
-    let ext = uploaded_name
-        .and_then(|n| {
-            let path = StdPath::new(&n);
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_string())
-        })
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))?;
-
-    // Basic extension check
-    let current_os = BinaryOsType::current();
-    let expected_ext = current_os.expected_driver_ext();
-    if !expected_ext.is_empty() && ext != expected_ext {
-        return Err(WebError::BadRequest(format!(
-            "Invalid plugin file extension: .{} (expected .{} for {:?})",
-            ext, expected_ext, current_os
-        )));
-    }
-
-    // Create temp file in system temp directory
-    let temp_file = Builder::new()
-        .prefix("ng-plugin-probe-")
-        .suffix(&format!(".{}", ext))
-        .tempfile()
-        .map_err(|e| WebError::InternalError(format!("Failed to create temp file: {}", e)))?;
-
-    // Write uploaded data to temp file
-    let mut f = File::from_std(
-        temp_file
-            .reopen()
-            .map_err(|e| WebError::InternalError(format!("Failed to reopen temp file: {}", e)))?,
-    );
-
-    let mut received_bytes = 0_u64;
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        received_bytes = received_bytes
-            .checked_add(data.len() as u64)
-            .filter(|size| *size <= maximum_bytes)
-            .ok_or_else(|| {
-                WebError::from(NGError::ResourceExhausted(
-                    "Native artifact upload byte budget exceeded".into(),
-                ))
-            })?;
-        f.write_all(&data).await?;
-    }
-    f.sync_all().await?;
-
-    Ok(temp_file)
-}
-
-/// Save uploaded file to target directory as temporary file (for install operations)
-async fn save_to_target_dir(
-    multipart: &mut Multipart,
-    base_dir: &str,
-    sub_dir: &str,
-    maximum_bytes: u64,
-) -> WebResult<NamedTempFile> {
-    let target_dir = PathBuf::from(base_dir).join(sub_dir);
-    if !target_dir.exists() || !target_dir.is_dir() {
-        return Err(WebError::InternalError(format!(
-            "Directory {} does not exist",
-            target_dir.display()
-        )));
-    }
-
-    let mut field = multipart
-        .next()
-        .await
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))??;
-
-    let content_disposition = field.content_disposition();
-    let uploaded_name = content_disposition.and_then(|cd| cd.get_filename().map(String::from));
-    let ext = uploaded_name
-        .and_then(|n| {
-            let path = StdPath::new(&n);
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_string())
-        })
-        .ok_or(WebError::BadRequest("No file uploaded".to_string()))?;
-
-    // Basic extension check
-    let current_os = BinaryOsType::current();
-    let expected_ext = current_os.expected_driver_ext();
-    if !expected_ext.is_empty() && ext != expected_ext {
-        return Err(WebError::BadRequest(format!(
-            "Invalid plugin file extension: .{} (expected .{} for {:?})",
-            ext, expected_ext, current_os
-        )));
-    }
-
-    // Create temp file in target directory
-    let temp_file = Builder::new()
-        .prefix("ng-plugin-")
-        .suffix(&format!(".{}", ext))
-        .tempfile_in(&target_dir)
-        .map_err(|e| WebError::InternalError(format!("Failed to create temp file: {}", e)))?;
-
-    // Write uploaded data to temp file
-    let mut f = File::from_std(
-        temp_file
-            .reopen()
-            .map_err(|e| WebError::InternalError(format!("Failed to reopen temp file: {}", e)))?,
-    );
-
-    let mut received_bytes = 0_u64;
-    while let Some(chunk) = field.next().await {
-        let data = chunk?;
-        received_bytes = received_bytes
-            .checked_add(data.len() as u64)
-            .filter(|size| *size <= maximum_bytes)
-            .ok_or_else(|| {
-                WebError::from(NGError::ResourceExhausted(
-                    "Native artifact upload byte budget exceeded".into(),
-                ))
-            })?;
-        f.write_all(&data).await?;
-    }
-    f.sync_all().await?;
-
-    Ok(temp_file)
-}
+#[cfg(test)]
+#[path = "plugin/plugin_tests.rs"]
+mod receiving_tests;

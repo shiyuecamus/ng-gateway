@@ -5,33 +5,31 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.30
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReferenceDescription {
-    pub reference_type_id: opcua::types::node_id::NodeId,
+    pub reference_type_id: crate::node_id::NodeId,
     pub is_forward: bool,
-    pub node_id: opcua::types::expanded_node_id::ExpandedNodeId,
-    pub browse_name: opcua::types::qualified_name::QualifiedName,
-    pub display_name: opcua::types::localized_text::LocalizedText,
+    pub node_id: crate::expanded_node_id::ExpandedNodeId,
+    pub browse_name: crate::qualified_name::QualifiedName,
+    pub display_name: crate::localized_text::LocalizedText,
     pub node_class: super::enums::NodeClass,
-    pub type_definition: opcua::types::expanded_node_id::ExpandedNodeId,
+    pub type_definition: crate::expanded_node_id::ExpandedNodeId,
 }
-impl opcua::types::MessageInfo for ReferenceDescription {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReferenceDescription_Encoding_DefaultBinary
+impl crate::MessageInfo for ReferenceDescription {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReferenceDescriptionEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReferenceDescription_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReferenceDescriptionEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReferenceDescription_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReferenceDescriptionEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ReferenceDescription
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ReferenceDescription
     }
 }

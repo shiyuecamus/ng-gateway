@@ -5,34 +5,32 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.3/#6.2.3.7.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PublishedVariableDataType {
-    pub published_variable: opcua::types::node_id::NodeId,
-    pub attribute_id: opcua::types::IntegerId,
-    pub sampling_interval_hint: opcua::types::data_types::Duration,
+    pub published_variable: crate::node_id::NodeId,
+    pub attribute_id: crate::IntegerId,
+    pub sampling_interval_hint: crate::data_types::Duration,
     pub deadband_type: u32,
     pub deadband_value: f64,
-    pub index_range: opcua::types::UAString,
-    pub substitute_value: opcua::types::variant::Variant,
-    pub meta_data_properties: Option<Vec<opcua::types::qualified_name::QualifiedName>>,
+    pub index_range: crate::UAString,
+    pub substitute_value: crate::variant::Variant,
+    pub meta_data_properties: Option<Vec<crate::qualified_name::QualifiedName>>,
 }
-impl opcua::types::MessageInfo for PublishedVariableDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedVariableDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for PublishedVariableDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedVariableDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedVariableDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedVariableDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedVariableDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedVariableDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::PublishedVariableDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::PublishedVariableDataType
     }
 }

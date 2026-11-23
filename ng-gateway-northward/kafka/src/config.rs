@@ -6,15 +6,12 @@
 
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
-    northward::{template::validate_stream_routing_template, PluginConfig},
+    northward::{
+        downlink::EventDownlink, payload::UplinkPayloadConfig,
+        template::validate_stream_routing_template, PluginConfig,
+    },
 };
 use serde::{Deserialize, Serialize};
-
-// Re-export SDK types used in configuration
-pub use ng_gateway_sdk::northward::{
-    downlink::{AckPolicy, DownlinkPayloadConfig, EventDownlink, FailurePolicy},
-    payload::UplinkPayloadConfig,
-};
 
 /// Kafka plugin configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +33,7 @@ impl KafkaPluginConfig {
     /// Validate ordering invariants before any native producer is created.
     pub(crate) fn validate(&self) -> NorthwardResult<()> {
         self.uplink.producer.validate()?;
+        self.downlink.header_limits.validate()?;
         for mapping in [
             &self.uplink.device_connected,
             &self.uplink.device_disconnected,
@@ -43,6 +41,18 @@ impl KafkaPluginConfig {
             &self.uplink.attributes,
         ] {
             if mapping.enabled {
+                if let UplinkPayloadConfig::MappedJson { config, limits } = &mapping.payload {
+                    limits
+                        .validate()
+                        .map_err(|error| NorthwardError::ConfigurationError {
+                            message: error.to_string(),
+                        })?;
+                    if config.len() > limits.max_rules {
+                        return Err(NorthwardError::ConfigurationError {
+                            message: "mapped rule count exceeds configured limit".into(),
+                        });
+                    }
+                }
                 validate_stream_routing_template(&mapping.topic)
                     .map_err(|message| NorthwardError::ConfigurationError { message })?;
                 validate_stream_routing_template(&mapping.key)
@@ -443,6 +453,9 @@ pub struct DownlinkConfig {
     /// Master switch for downlink subscription and mappings.
     #[serde(default = "default_enabled_true")]
     pub enabled: bool,
+    /// Cumulative native header limits before any SDK routing work.
+    #[serde(default)]
+    pub header_limits: KafkaHeaderLimits,
     /// Downlink mappings (Kafka -> Gateway), by `NorthwardEvent` kind.
     #[serde(default = "DownlinkConfig::default_write_point")]
     pub write_point: EventDownlink,
@@ -456,9 +469,51 @@ impl Default for DownlinkConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            header_limits: KafkaHeaderLimits::default(),
             write_point: DownlinkConfig::default_write_point(),
             command_received: DownlinkConfig::default_command_received(),
             rpc_response_received: DownlinkConfig::default_rpc_response_received(),
+        }
+    }
+}
+
+/// Bound the work of inspecting original native Kafka headers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct KafkaHeaderLimits {
+    /// Maximum native header count, including headers without values.
+    pub max_count: usize,
+    /// Maximum sum of UTF-8 key bytes and original optional value bytes.
+    pub max_bytes: usize,
+}
+
+impl KafkaHeaderLimits {
+    /// Absolute inspection count ceiling for one native record.
+    pub(crate) const MAX_COUNT: usize = 4096;
+    /// Absolute inspection byte ceiling for one native record.
+    pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    fn validate(self) -> NorthwardResult<()> {
+        if !(1..=Self::MAX_COUNT).contains(&self.max_count)
+            || !(1..=Self::MAX_BYTES).contains(&self.max_bytes)
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message: format!(
+                    "Kafka downlink header limits must be within 1..={} headers and 1..={} bytes",
+                    Self::MAX_COUNT,
+                    Self::MAX_BYTES
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for KafkaHeaderLimits {
+    fn default() -> Self {
+        Self {
+            max_count: 128,
+            max_bytes: 64 * 1024,
         }
     }
 }

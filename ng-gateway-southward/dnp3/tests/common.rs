@@ -55,8 +55,8 @@ impl CapturingIngress {
     }
 
     #[allow(unused)]
-    pub fn get_data(&self) -> Vec<NorthwardData> {
-        lock_unpoisoned(&self.received_data).clone()
+    pub fn get_data(&self) -> MutexGuard<'_, Vec<NorthwardData>> {
+        lock_unpoisoned(&self.received_data)
     }
 
     #[allow(unused)]
@@ -82,7 +82,14 @@ impl SampleIngress for CapturingIngress {
         _: IngressGeneration,
         data: &[NorthwardData],
     ) -> Result<IngressReceipt, IngressError> {
-        lock_unpoisoned(&self.received_data).extend(data.iter().cloned());
+        let mut recorded = lock_unpoisoned(&self.received_data);
+        for envelope in data {
+            recorded.push(match envelope {
+                NorthwardData::Telemetry(value) => NorthwardData::Telemetry(value.clone()),
+                NorthwardData::Attributes(value) => NorthwardData::Attributes(value.clone()),
+                _ => return Err(IngressError::UnsupportedEnvelope),
+            });
+        }
         Ok(IngressReceipt {
             accepted_samples: 0,
             changed_samples: 0,
@@ -99,7 +106,13 @@ impl SampleIngress for CapturingIngress {
         if admitted_at >= deadline {
             return Err(IngressError::AdmissionExpired);
         }
-        recorded.extend_from_slice(data);
+        for envelope in data {
+            recorded.push(match envelope {
+                NorthwardData::Telemetry(value) => NorthwardData::Telemetry(value.clone()),
+                NorthwardData::Attributes(value) => NorthwardData::Attributes(value.clone()),
+                _ => return Err(IngressError::UnsupportedEnvelope),
+            });
+        }
         Ok(ng_gateway_sdk::ingress::TimedIngressReceipt {
             receipt: IngressReceipt {
                 accepted_samples: data
@@ -114,6 +127,26 @@ impl SampleIngress for CapturingIngress {
             admitted_at,
         })
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -324,9 +357,24 @@ pub fn build_init_context(
     points_by_device.insert(device_id, runtime_points_vec);
 
     let ctx = SouthwardInitContext {
-        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            64 * 1024 * 1024,
-        )),
+        allocation_budget: {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        },
+        pending_ingress: {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(64 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        },
         prepared: None,
         revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
         ethernet_captures:

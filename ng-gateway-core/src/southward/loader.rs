@@ -5,7 +5,9 @@ use ng_gateway_common::log::{
     control as log_control,
     driver::{create_sink, ensure_ingest_started},
 };
-use ng_gateway_models::domain::{driver::DriverArtifactIdentity, prelude::LogLevel};
+use ng_gateway_models::domain::{driver::DriverArtifactIdentity, system_settings::LogLevel};
+use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_sdk::ffi::runtime::Bootstrap;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     log::LogSink,
@@ -15,19 +17,19 @@ use ng_gateway_sdk::{
     },
     southward::{probe::DriverProbeInfo, DriverFactory},
 };
-use std::{path::Path, sync::Arc};
+use std::{ffi::c_void, io, path::Path, sync::Arc};
 
 type SetMaxLevel = unsafe extern "C" fn(u8) -> u32;
 
 /// One factory paired with the verified immutable artifact that created it.
 pub struct SouthwardRegistration {
-    factory: Arc<dyn DriverFactory + Send + Sync>,
+    factory: Shared<dyn DriverFactory>,
     identity: DriverArtifactIdentity,
     set_max_level: SetMaxLevel,
 }
 impl SouthwardRegistration {
     /// Borrow the factory retained by the process-owned image runtime.
-    pub fn factory(&self) -> &Arc<dyn DriverFactory + Send + Sync> {
+    pub fn factory(&self) -> &Shared<dyn DriverFactory> {
         &self.factory
     }
     /// Return the actual loaded identity, rather than mutable registry metadata.
@@ -37,7 +39,7 @@ impl SouthwardRegistration {
 
     #[cfg(test)]
     pub(crate) fn fixture(
-        factory: Arc<dyn DriverFactory + Send + Sync>,
+        factory: Shared<dyn DriverFactory>,
         identity: DriverArtifactIdentity,
     ) -> Arc<Self> {
         unsafe extern "C" fn fixture_level(_: u8) -> u32 {
@@ -143,9 +145,8 @@ impl SouthwardLoader {
                     |image, resources| {
                         image.verify_exports(&[
                             b"ng_driver_set_log_sink",
-                            b"ng_driver_init_tracing",
+                            b"ng_driver_initialize_factory",
                             b"ng_driver_set_max_level",
-                            b"create_driver_factory",
                         ])?;
                         let library = image.library();
                         // Read every required symbol before installing a callback or starting a runtime.
@@ -153,35 +154,47 @@ impl SouthwardLoader {
                             library.get::<unsafe extern "C" fn(LogSink)>(b"ng_driver_set_log_sink")
                         }
                         .map_err(symbol_error)?;
-                        let init = *unsafe {
-                            library.get::<unsafe extern "C" fn(bool)>(b"ng_driver_init_tracing")
+                        let initialize = *unsafe {
+                            library.get::<unsafe extern "C" fn(*const c_void, bool, *mut c_void)>(
+                                b"ng_driver_initialize_factory",
+                            )
                         }
                         .map_err(symbol_error)?;
                         let set_max_level =
                             *unsafe { library.get::<SetMaxLevel>(b"ng_driver_set_max_level") }
                                 .map_err(symbol_error)?;
-                        let create = *unsafe {
-                            library.get::<unsafe extern "C" fn() -> *mut dyn DriverFactory>(
-                                b"create_driver_factory",
-                            )
-                        }
-                        .map_err(symbol_error)?;
                         ensure_ingest_started();
                         let context = create_sink(driver_id, probe.driver_type.clone());
                         let sink = context.sink();
                         resources.retain_callback(context)?;
                         unsafe { set_sink(sink) };
+                        let original = Bootstrap::new(
+                            images.allocation_budget().clone(),
+                            images.worker_threads(),
+                        );
+                        let mut result: Option<io::Result<Shared<dyn DriverFactory>>> = None;
+                        // SAFETY: Every symbol, complete image identity and exact SDK cohort
+                        // were verified before these live typed stack values cross the seam.
                         unsafe {
-                            init(cfg!(debug_assertions));
+                            initialize(
+                                (&original as *const Bootstrap).cast(),
+                                cfg!(debug_assertions),
+                                (&mut result as *mut Option<io::Result<Shared<dyn DriverFactory>>>)
+                                    .cast(),
+                            );
                         }
-                        let pointer = unsafe { create() };
-                        if pointer.is_null() {
-                            return Err(NativeImageError::Initialization(
-                                "driver factory pointer was null".into(),
-                            ));
-                        }
-                        let boxed = unsafe { Box::from_raw(pointer) };
-                        let factory: Arc<dyn DriverFactory> = Arc::from(boxed);
+                        let factory = result
+                            .ok_or_else(|| {
+                                NativeImageError::Initialization(
+                                    "driver initialization did not return a typed result".into(),
+                                )
+                            })?
+                            .map_err(|error| {
+                                NativeImageError::Initialization(format!(
+                                    "driver original-domain initialization failed ({:?}): {error}",
+                                    error.kind()
+                                ))
+                            })?;
                         let desired = log_control::global()
                             .map_or(u8::from(LogLevel::Info), |runtime| {
                                 runtime.overrides().effective_global_level().into()

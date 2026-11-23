@@ -145,7 +145,22 @@ pub(crate) fn outcome(report: WriteReport) -> DriverResult<ControlOutcome> {
     let mut rejected = 0usize;
     let mut uncertain = 0usize;
     let mut not_attempted = 0usize;
+    let mut original_items = 0usize;
     for batch in &report.batches {
+        let items = match batch {
+            WriteBatchResult::Acknowledged { return_codes } => return_codes.len(),
+            WriteBatchResult::Rejected { item_count, .. }
+            | WriteBatchResult::Indeterminate { item_count, .. }
+            | WriteBatchResult::NotAttempted { item_count } => *item_count,
+        };
+        if items == 0 {
+            return Err(DriverError::InvalidStateError(
+                "S7 native write report contains an empty batch".into(),
+            ));
+        }
+        original_items = original_items.checked_add(items).ok_or_else(|| {
+            DriverError::InvalidStateError("S7 native write report item count overflow".into())
+        })?;
         match batch {
             WriteBatchResult::Acknowledged { return_codes } => {
                 accepted += return_codes.iter().filter(|code| **code == 0xff).count();
@@ -155,6 +170,11 @@ pub(crate) fn outcome(report: WriteReport) -> DriverResult<ControlOutcome> {
             WriteBatchResult::Indeterminate { item_count, .. } => uncertain += item_count,
             WriteBatchResult::NotAttempted { item_count } => not_attempted += item_count,
         }
+    }
+    if original_items == 0 {
+        return Err(DriverError::InvalidStateError(
+            "S7 native write report contains no original items".into(),
+        ));
     }
     let evidence = serde_json::json!({"protocol":"s7", "acceptedItems":accepted, "rejectedItems":rejected,
         "indeterminateItems":uncertain, "notAttemptedItems":not_attempted, "batches":report.batches});
@@ -172,7 +192,10 @@ pub(crate) fn outcome(report: WriteReport) -> DriverResult<ControlOutcome> {
             response: Some(evidence),
         })
     } else {
-        Err(DriverError::Timeout(std::time::Duration::ZERO))
+        Ok(ControlOutcome::NotSent {
+            reason: "S7 native owner proved no write item was dispatched".into(),
+            evidence,
+        })
     }
 }
 
@@ -232,5 +255,65 @@ mod tests {
             ControlOutcome::PartialServiceAcceptance { .. }
         ));
         Ok(())
+    }
+
+    #[test]
+    fn entirely_unsent_native_report_is_not_timeout_or_unknown() -> DriverResult<()> {
+        for counts in [vec![1usize], vec![3usize, 2]] {
+            let total: usize = counts.iter().sum();
+            let report = WriteReport {
+                batches: counts
+                    .into_iter()
+                    .map(|item_count| WriteBatchResult::NotAttempted { item_count })
+                    .collect(),
+            };
+            let ControlOutcome::NotSent { reason, evidence } = outcome(report)? else {
+                return Err(DriverError::InvalidStateError(
+                    "native zero-send proof lost its SDK outcome".into(),
+                ));
+            };
+            assert!(!reason.is_empty());
+            assert_eq!(evidence["acceptedItems"], 0);
+            assert_eq!(evidence["rejectedItems"], 0);
+            assert_eq!(evidence["indeterminateItems"], 0);
+            assert_eq!(evidence["notAttemptedItems"], total);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_native_reports_cannot_fabricate_a_zero_send_proof() {
+        for batches in [
+            vec![],
+            vec![WriteBatchResult::Acknowledged {
+                return_codes: vec![],
+            }],
+            vec![WriteBatchResult::Rejected {
+                header_code: 1,
+                item_count: 0,
+            }],
+            vec![WriteBatchResult::Indeterminate {
+                item_count: 0,
+                reason: "invalid fixture".into(),
+            }],
+            vec![WriteBatchResult::NotAttempted { item_count: 0 }],
+            vec![
+                WriteBatchResult::NotAttempted { item_count: 1 },
+                WriteBatchResult::Acknowledged {
+                    return_codes: vec![],
+                },
+            ],
+            vec![
+                WriteBatchResult::NotAttempted {
+                    item_count: usize::MAX,
+                },
+                WriteBatchResult::NotAttempted { item_count: 1 },
+            ],
+        ] {
+            assert!(matches!(
+                outcome(WriteReport { batches }),
+                Err(DriverError::InvalidStateError(_))
+            ));
+        }
     }
 }

@@ -19,9 +19,15 @@ EnvironmentFile=-/etc/ng-gateway/env
 # SQLite database (drivers/plugins) work as-is.
 WorkingDirectory=/var/lib/ng-gateway
 
+# An interrupted package configuration must not start a mixed module set.
+ExecStartPre=/bin/bash /opt/ng-gateway/scripts/verify-builtin.sh
 ExecStart=/opt/ng-gateway/bin/ng-gateway-bin --config /etc/ng-gateway/gateway.toml
 Restart=always
 RestartSec=2
+
+# Let the gateway drain its child work before systemd cleans up the service group.
+KillMode=mixed
+TimeoutStopSec=301s
 
 # Hardening defaults (must keep writable paths explicitly)
 NoNewPrivileges=true

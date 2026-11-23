@@ -71,6 +71,13 @@ impl<TFieldAttr: Parse + ItemAttr + Default, TAttr: Parse + ItemAttr + Default>
 
 impl<T: Parse + ItemAttr + Default> StructField<T> {
     pub(crate) fn from_field(field: Field) -> syn::Result<Self> {
+        field.modifiers.require_empty()?;
+        if let Some((_, expression)) = &field.default {
+            return Err(syn::Error::new_spanned(
+                expression,
+                "OPC UA derives do not accept Rust field default expressions",
+            ));
+        }
         let Some(ident) = field.ident else {
             return Err(syn::Error::new_spanned(
                 field,
@@ -105,5 +112,40 @@ pub(crate) fn expect_struct(input: Data) -> syn::Result<DataStruct> {
             Span::call_site(),
             "Derive macro input must be a struct",
         )),
+    }
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::{EmptyAttribute, StructField};
+    use quote::quote;
+    use syn::parse::Parser;
+
+    #[test]
+    fn syn3_field_default_expression_is_rejected_with_a_deliberate_diagnostic() -> syn::Result<()> {
+        let field = syn::Field::parse_named.parse2(quote! { value: u32 = 37 })?;
+        let error = StructField::<EmptyAttribute>::from_field(field)
+            .err()
+            .ok_or_else(|| {
+                syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    "default expression was silently accepted",
+                )
+            })?;
+        assert_eq!(
+            error.to_string(),
+            "OPC UA derives do not accept Rust field default expressions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn syn3_concrete_named_field_preserves_its_real_type() -> syn::Result<()> {
+        let field = syn::Field::parse_named.parse2(quote! { value: Option<u32> })?;
+        let parsed = StructField::<EmptyAttribute>::from_field(field)?;
+        assert_eq!(parsed.ident, "value");
+        let typ = parsed.typ;
+        assert_eq!(quote!(#typ).to_string(), "Option < u32 >");
+        Ok(())
     }
 }

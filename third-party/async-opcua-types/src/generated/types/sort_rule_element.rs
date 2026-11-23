@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.5.7
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SortRuleElement {
     pub sort_order: super::enums::SortOrderType,
     pub event_field: super::simple_attribute_operand::SimpleAttributeOperand,
 }
-impl opcua::types::MessageInfo for SortRuleElement {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SortRuleElement_Encoding_DefaultBinary
+impl crate::MessageInfo for SortRuleElement {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SortRuleElementEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SortRuleElement_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SortRuleElementEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SortRuleElement_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SortRuleElementEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::SortRuleElement
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::SortRuleElement
     }
 }

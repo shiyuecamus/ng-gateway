@@ -1,18 +1,27 @@
-use std::{io::ErrorKind, sync::Arc, time::Instant};
-
-use futures::channel::mpsc::{self, UnboundedReceiver};
-
-use crate::{
-    connection::Connection,
-    error::{ConnectionError, ConsumerError},
-    message::Message,
-    proto, BrokerAddress, ConsumerOptions, Error, Executor, ProducerOptions, Pulsar, SubType,
+use std::{
+    io::ErrorKind,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
 };
 
-pub async fn handle_retry_error<Exe: Executor>(
+use bytes::Bytes;
+use futures::channel::mpsc;
+
+use crate::{
+    connection::{Connection, ProducerSuccess},
+    connection_manager::BrokerRoute,
+    error::{ConnectionError, ConsumerError},
+    message::InboundFrame,
+    proto, ConsumerOptions, Error, Executor, ProducerOptions, Pulsar, SubType,
+};
+
+pub(crate) async fn handle_retry_error<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
-    addr: &mut BrokerAddress,
+    addr: &mut Arc<BrokerRoute>,
     topic: &str,
     operation_name: &str,
     current_retries: u32,
@@ -26,6 +35,8 @@ pub async fn handle_retry_error<Exe: Executor>(
                 proto::ServerError::ServiceNotReady
                     | proto::ServerError::ConsumerBusy
                     | proto::ServerError::ProducerBusy
+                    | proto::ServerError::ProducerBlockedQuotaExceededError
+                    | proto::ServerError::ProducerBlockedQuotaExceededException
             ) =>
         {
             (
@@ -68,15 +79,15 @@ pub async fn handle_retry_error<Exe: Executor>(
         .delay(operation_retry_options.retry_delay)
         .await;
 
-    *addr = client.lookup_topic(topic).await?;
+    *addr = client.lookup_topic_route(topic).await?;
     *connection = client.manager.get_connection(addr).await?;
     Ok(())
 }
 
-pub async fn retry_subscribe_consumer<Exe: Executor>(
+pub(crate) async fn retry_subscribe_consumer<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
-    mut addr: BrokerAddress,
+    mut addr: Arc<BrokerRoute>,
     topic: &str,
     subscription: &str,
     sub_type: SubType,
@@ -84,9 +95,12 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
     consumer_name: &Option<String>,
     options: &ConsumerOptions,
     batch_size: u32,
-) -> Result<UnboundedReceiver<Message>, Error> {
+    proof: Option<&Arc<AtomicBool>>,
+) -> Result<mpsc::Receiver<InboundFrame>, Error> {
     *connection = client.manager.get_connection(&addr).await?;
-    let (resolver, messages) = mpsc::unbounded();
+    // A healthy peer can burst the already granted flow window before the engine polls.
+    let ingress_capacity = options.receiver_queue_size.unwrap_or(1000).max(batch_size) as usize;
+    let (resolver, messages) = mpsc::channel(ingress_capacity);
     let mut current_retries = 0u32;
     let start = Instant::now();
 
@@ -94,7 +108,7 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
         warn!(
             "Retry #{current_retries} -> connecting consumer {consumer_id} using connection {:#} to broker {:#} to topic {topic}",
             connection.id(),
-            addr.url,
+            addr.address.url,
         );
         match connection
             .sender()
@@ -106,6 +120,7 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
                 consumer_id,
                 consumer_name.clone(),
                 options.clone(),
+                proof.map(Arc::clone),
             )
             .await
         {
@@ -120,6 +135,9 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
                 break;
             }
             Err(err) => {
+                if proof.is_some_and(|proof| !proof.load(Ordering::Acquire)) {
+                    return Err(err.into());
+                }
                 handle_retry_error(
                     client,
                     connection,
@@ -146,15 +164,26 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
     Ok(messages)
 }
 
-pub async fn retry_create_producer<Exe: Executor>(
+/// The original command capacity retires after its stored business value.
+pub(crate) struct ProducerValue<T> {
+    pub(crate) value: T,
+    _owner: Option<Bytes>,
+}
+
+pub(crate) struct CreatedProducer {
+    pub(crate) name: ProducerValue<String>,
+    pub(crate) schema_version: Option<ProducerValue<Vec<u8>>>,
+}
+
+pub(crate) async fn retry_create_producer<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
-    mut addr: BrokerAddress,
+    mut addr: Arc<BrokerRoute>,
     topic: &String,
     producer_id: u64,
     producer_name: Option<String>,
     options: &ProducerOptions,
-) -> Result<String, Error> {
+) -> Result<CreatedProducer, Error> {
     *connection = client.manager.get_connection(&addr).await?;
     let mut current_retries = 0u32;
     let start = Instant::now();
@@ -163,7 +192,7 @@ pub async fn retry_create_producer<Exe: Executor>(
         warn!(
             "Retry #{current_retries} -> connecting producer {producer_id} using connection {:#} to broker {:#} to topic {topic}",
             connection.id(),
-            addr.url,
+            addr.address.url,
         );
         match connection
             .sender()
@@ -175,7 +204,15 @@ pub async fn retry_create_producer<Exe: Executor>(
             )
             .await
         {
-            Ok(partial_success) => {
+            Ok(ProducerSuccess {
+                owner,
+                response: partial_success,
+            }) => {
+                let mut schema_version =
+                    partial_success.schema_version.map(|value| ProducerValue {
+                        value,
+                        _owner: owner.clone(),
+                    });
                 // If producer is not "ready", the client will avoid to timeout the request
                 // for creating the producer. Instead it will wait indefinitely until it gets
                 // a subsequent  `CommandProducerSuccess` with `producer_ready==true`.
@@ -187,7 +224,39 @@ pub async fn retry_create_producer<Exe: Executor>(
                             .sender()
                             .wait_for_exclusive_access(partial_success.request_id)
                             .await;
-                        trace!("TopicProducer::create({topic}) received: {result:?}");
+                        match result {
+                            Ok(ProducerSuccess {
+                                owner,
+                                response: success,
+                            }) => {
+                                if let Some(new_sv) = success.schema_version {
+                                    if schema_version.as_ref().map(|version| &version.value)
+                                        != Some(&new_sv)
+                                    {
+                                        debug!(
+                                            "TopicProducer::create({topic}) schema_version \
+                                             updated after exclusive access wait"
+                                        );
+                                        schema_version = Some(ProducerValue {
+                                            value: new_sv,
+                                            _owner: owner,
+                                        });
+                                    }
+                                } else if schema_version.is_some() {
+                                    warn!(
+                                        "TopicProducer::create({topic}) final \
+                                         CommandProducerSuccess has no schema_version, \
+                                         keeping initial value"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                error!(
+                                    "TopicProducer::create({topic}) wait_for_exclusive_access \
+                                     failed: {e:?}, proceeding with initial schema_version"
+                                );
+                            }
+                        }
                     }
                 }
                 if current_retries > 0 {
@@ -197,7 +266,13 @@ pub async fn retry_create_producer<Exe: Executor>(
                         current_retries + 1,
                     );
                 }
-                return Ok(partial_success.producer_name);
+                return Ok(CreatedProducer {
+                    name: ProducerValue {
+                        value: partial_success.producer_name,
+                        _owner: owner,
+                    },
+                    schema_version,
+                });
             }
             Err(err) => {
                 handle_retry_error(

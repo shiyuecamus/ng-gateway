@@ -5,31 +5,29 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.3/#6.2.3.5
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PublishedDataSetDataType {
-    pub name: opcua::types::string::UAString,
-    pub data_set_folder: Option<Vec<opcua::types::string::UAString>>,
+    pub name: crate::string::UAString,
+    pub data_set_folder: Option<Vec<crate::string::UAString>>,
     pub data_set_meta_data: super::data_set_meta_data_type::DataSetMetaDataType,
     pub extension_fields: Option<Vec<super::key_value_pair::KeyValuePair>>,
-    pub data_set_source: opcua::types::extension_object::ExtensionObject,
+    pub data_set_source: crate::extension_object::ExtensionObject,
 }
-impl opcua::types::MessageInfo for PublishedDataSetDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedDataSetDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for PublishedDataSetDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedDataSetDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedDataSetDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedDataSetDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PublishedDataSetDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PublishedDataSetDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::PublishedDataSetDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::PublishedDataSetDataType
     }
 }

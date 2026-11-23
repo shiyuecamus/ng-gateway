@@ -4,16 +4,16 @@ use std::{io::Cursor, str::FromStr};
 
 #[cfg(feature = "xml")]
 use crate::write_u8;
-#[cfg(feature = "xml")]
-use opcua_xml::XmlStreamWriter;
 
+use crate::extension_object::ExtensionObject;
+use crate::namespaces::NamespaceMap;
 use crate::{
     encoding::{BinaryDecodable, DecodingOptions},
     string::UAString,
     tests::*,
     Array, ByteString, ContextOwned, DataValue, DateTime, DepthGauge, DiagnosticInfo,
-    EUInformation, EncodingMask, ExpandedNodeId, ExtensionObject, Guid, LocalizedText,
-    NamespaceMap, NodeId, ObjectId, QualifiedName, Variant, XmlElement,
+    EUInformation, EncodingMask, ExpandedNodeId, Guid, LocalizedText, NodeId, ObjectId,
+    QualifiedName, Variant, XmlElement,
 };
 
 #[test]
@@ -116,7 +116,10 @@ fn decode_string_malformed_utf8() {
     // Bytes below are a mangled 水Boy, missing a byte
     let bytes = [0x06, 0x00, 0x00, 0xE6, 0xB0, 0xB4, 0x42, 0x6F, 0x79];
     let mut stream = Cursor::new(bytes);
-    let ctx = ContextOwned::default();
+    let ctx = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     assert_eq!(
         <UAString as BinaryDecodable>::decode(&mut stream, &ctx.context())
             .unwrap_err()
@@ -149,7 +152,7 @@ fn encoding_datetime() {
 fn encoding_guid() {
     let guid = Guid::from_str("F0001234-FACE-BEEF-0102-030405060708").unwrap();
     assert_eq!("f0001234-face-beef-0102-030405060708", format!("{guid:?}"));
-    let new_guid = serialize_test_and_return(guid.clone());
+    let new_guid = serialize_test_and_return(guid);
     assert_eq!(
         "f0001234-face-beef-0102-030405060708",
         format!("{new_guid:?}")
@@ -175,7 +178,10 @@ fn decode_guid_5226() -> crate::EncodingResult<()> {
         0x91, 0x2b, 0x96, 0x72, 0x75, 0xfa, 0xe6, 0x4a, 0x8d, 0x28, 0xb4, 0x04, 0xdc, 0x7d, 0xaf,
         0x63,
     ];
-    let context = ContextOwned::default();
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let decoded = Guid::decode(&mut wire.as_slice(), &context.context())?;
     assert_eq!(decoded.to_string(), "72962b91-fa75-4ae6-8d28-b404dc7daf63");
     Ok(())
@@ -252,7 +258,10 @@ fn node_id_guid() -> crate::EncodingResult<()> {
         0xdc, 0x7d, 0xaf, 0x63,
     ];
     serialize_and_compare(node_id.clone(), &expected);
-    let context = ContextOwned::default();
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let decoded = NodeId::decode(&mut expected.as_slice(), &context.context())?;
     assert_eq!(decoded, node_id);
     serialize_test(node_id);
@@ -377,13 +386,13 @@ fn variant() {
     let v = Variant::from(XmlElement::from("The world wonders"));
     serialize_test(v);
     // NodeId(NodeId),
-    let v: NodeId = ObjectId::AddNodesItem_Encoding_DefaultBinary.into();
+    let v: NodeId = ObjectId::AddNodesItemEncodingDefaultBinary.into();
     let v = Variant::from(v);
     serialize_test(v);
     let v = Variant::from(NodeId::new(99, "hello everyone"));
     serialize_test(v);
     // ExpandedNodeId
-    let v: ExpandedNodeId = ObjectId::AddNodesItem_Encoding_DefaultBinary.into();
+    let v: ExpandedNodeId = ObjectId::AddNodesItemEncodingDefaultBinary.into();
     let v = Variant::from(v);
     serialize_test(v);
     // StatusCode
@@ -502,13 +511,25 @@ fn diagnostic_info() {
 
 #[test]
 fn argument() {
-    serialize_test(Argument {
+    let argument = Argument {
         name: UAString::from("arg"),
         data_type: NodeId::null(),
         value_rank: 1,
         array_dimensions: Some(vec![10]),
         description: LocalizedText::new("foo", "bar"),
-    });
+    };
+    let mut stream = serialize_as_stream(argument.clone());
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let scope = crate::admission::DecodeScope::new(context.allocation_budget());
+    let ctx = context.context();
+    let ctx = ctx.with_decode_scope(&scope);
+    let decoded = <Argument as BinaryDecodable>::decode(&mut stream, &ctx)
+        .expect("valid admitted Argument fixture");
+    let decoded = scope.finish(decoded);
+    assert_eq!(&argument, decoded.as_ref());
 }
 
 // Null and empty arrays are equivalent and do not acquire matrix dimensions.
@@ -516,7 +537,10 @@ fn argument() {
 fn null_array() {
     // @FIXME currently creating an null array via Array or Variant is not possible so do it by hand
     let vec = Vec::new();
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     let mut stream = Cursor::new(vec);
     let mask = EncodingMask::BOOLEAN | EncodingMask::ARRAY_VALUES_BIT;
@@ -532,7 +556,7 @@ fn null_array() {
 #[test]
 fn deep_encoding() {
     let decoding_options = DecodingOptions {
-        decoding_depth_gauge: DepthGauge::new(2),
+        decoding_depth_gauge: std::borrow::Cow::Owned(DepthGauge::new(2)),
         ..Default::default()
     };
 
@@ -542,7 +566,10 @@ fn deep_encoding() {
     let d3 = Variant::from(DataValue::value_only(d4));
     let d2 = Variant::from(DataValue::value_only(d3));
 
-    let ctx_f = ContextOwned::new_default(NamespaceMap::new(), decoding_options);
+    let ctx_f = ContextOwned::new_default(
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        decoding_options,
+    );
     let ctx = ctx_f.context();
 
     // This should decode
@@ -558,11 +585,10 @@ fn deep_encoding() {
 
 #[test]
 fn test_custom_struct_with_optional() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, BinaryDecodable, BinaryEncodable)]
+    #[derive(
+        Debug, PartialEq, Clone, ::opcua_macros::BinaryDecodable, ::opcua_macros::BinaryEncodable,
+    )]
+    #[opcua(types = crate)]
     struct MyStructWithOptionalFields {
         foo: i32,
         #[opcua(optional)]
@@ -576,7 +602,10 @@ fn test_custom_struct_with_optional() {
         my_opt: None,
         my_opt_2: None,
     };
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     // Byte length reflects that optional fields are left out.
     assert_eq!(st.byte_len(&ctx), 4 + 4);
@@ -605,18 +634,20 @@ fn test_custom_struct_with_optional() {
 
 #[test]
 fn test_custom_union() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, BinaryDecodable, BinaryEncodable)]
+    #[derive(
+        Debug, PartialEq, Clone, ::opcua_macros::BinaryDecodable, ::opcua_macros::BinaryEncodable,
+    )]
+    #[opcua(types = crate)]
     enum MyUnion {
         Var1(i32),
         Var2(EUInformation),
         Var3(f64),
     }
 
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     let st = MyUnion::Var1(123);
     // Byte length depends on variant contents.
@@ -640,17 +671,19 @@ fn test_custom_union() {
 
 #[test]
 fn test_custom_union_nullable() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, BinaryDecodable, BinaryEncodable)]
+    #[derive(
+        Debug, PartialEq, Clone, ::opcua_macros::BinaryDecodable, ::opcua_macros::BinaryEncodable,
+    )]
+    #[opcua(types = crate)]
     enum MyUnion {
         Var1(i32),
         Null,
     }
 
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     let st = MyUnion::Var1(123);
     // Byte length depends on variant contents.
@@ -671,7 +704,10 @@ fn test_xml_in_binary() {
     // we'll use for decoding fallback.
     let mut buf = Vec::new();
     let mut stream = Cursor::new(&mut buf);
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     let rf = EUInformation {
         namespace_uri: "https://my.namespace.uri".into(),
@@ -679,15 +715,16 @@ fn test_xml_in_binary() {
         display_name: LocalizedText::new("en", "MyUnit"),
         description: LocalizedText::new("en", "MyDesc"),
     };
-    let id: NodeId = ObjectId::EUInformation_Encoding_DefaultXml.into();
+    let id: NodeId = ObjectId::EuInformationEncodingDefaultXml.into();
     id.encode(&mut stream, &ctx).unwrap();
 
     write_u8(&mut stream, 0x2).unwrap();
     let mut xml_buf = Vec::new();
     let mut xml_stream = Cursor::new(&mut xml_buf);
     let _ = xml_stream.write(b"<EUInformation>").unwrap();
-    let mut xml_writer = XmlStreamWriter::new(&mut xml_stream as &mut dyn Write);
-    crate::xml::XmlEncodable::encode(&rf, &mut xml_writer, &ctx).unwrap();
+    let mut xml_writer =
+        opcua_xml::encoding::writer::XmlStreamWriter::new(&mut xml_stream as &mut dyn Write);
+    crate::xml::encoding::XmlEncodable::encode(&rf, &mut xml_writer, &ctx).unwrap();
     let _ = xml_stream.write(b"</EUInformation>").unwrap();
     let str = UAString::from(String::from_utf8(xml_buf).unwrap());
     str.encode(&mut stream, &ctx).unwrap();
@@ -695,4 +732,76 @@ fn test_xml_in_binary() {
     stream.set_position(0);
     let decoded = ExtensionObject::decode(&mut stream, &ctx).unwrap();
     assert_eq!(decoded.inner_as::<EUInformation>().unwrap(), &rf);
+}
+
+#[test]
+fn guid_cast_to_bytestring_uses_ua_binary_field_order() -> crate::EncodingResult<()> {
+    let guid =
+        Guid::from_str("72962b91-fa75-4ae6-8d28-b404dc7daf63").map_err(crate::Error::decoding)?;
+    let expected = [
+        0x91, 0x2b, 0x96, 0x72, 0x75, 0xfa, 0xe6, 0x4a, 0x8d, 0x28, 0xb4, 0x04, 0xdc, 0x7d, 0xaf,
+        0x63,
+    ];
+    let bytes = ByteString::from(guid);
+    assert_eq!(bytes.as_ref(), expected);
+    Ok(())
+}
+
+/// Binary DataValue picoseconds follow Part6 bounds without shifting optional field ownership.
+#[test]
+fn binary_data_value_picoseconds_follow_part6_bounds_and_timestamp_presence(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owned = ContextOwned::new_default(NamespaceMap::try_default()?, DecodingOptions::default());
+    let context = owned.context();
+    for source_pico in [0u16, 1, 9_999, 10_000, u16::MAX] {
+        for server_pico in [0u16, 1, 9_999, 10_000, u16::MAX] {
+            for mask in 0u8..64 {
+                let mut wire = vec![mask];
+                if mask & 1 != 0 {
+                    wire.push(6);
+                    wire.extend_from_slice(&42i32.to_le_bytes());
+                }
+                if mask & 2 != 0 {
+                    wire.extend_from_slice(&0x4000_0008u32.to_le_bytes());
+                }
+                if mask & 4 != 0 {
+                    wire.extend_from_slice(&10_000_123i64.to_le_bytes());
+                }
+                if mask & 16 != 0 {
+                    wire.extend_from_slice(&source_pico.to_le_bytes());
+                }
+                if mask & 8 != 0 {
+                    wire.extend_from_slice(&20_000_456i64.to_le_bytes());
+                }
+                if mask & 32 != 0 {
+                    wire.extend_from_slice(&server_pico.to_le_bytes());
+                }
+                let mut stream = Cursor::new(&wire);
+                let value = DataValue::decode(&mut stream, &context)?;
+                assert_eq!(stream.position(), wire.len() as u64);
+                assert_eq!(value.value, (mask & 1 != 0).then_some(Variant::Int32(42)));
+                assert_eq!(
+                    value.status.map(|status| status.bits()),
+                    (mask & 2 != 0).then_some(0x4000_0008)
+                );
+                assert_eq!(
+                    value.source_timestamp.map(|time| time.ticks()),
+                    (mask & 4 != 0).then_some(10_000_123)
+                );
+                assert_eq!(
+                    value.server_timestamp.map(|time| time.ticks()),
+                    (mask & 8 != 0).then_some(20_000_456)
+                );
+                assert_eq!(
+                    value.source_picoseconds,
+                    (mask & 20 == 20).then_some(source_pico.min(9_999))
+                );
+                assert_eq!(
+                    value.server_picoseconds,
+                    (mask & 40 == 40).then_some(server_pico.min(9_999))
+                );
+            }
+        }
+    }
+    Ok(())
 }

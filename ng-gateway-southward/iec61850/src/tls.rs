@@ -5,16 +5,17 @@ mod signature;
 
 use crate::config::{config_error, TlsConfig, TlsFile, TlsVersion};
 use base64::Engine;
+use ng_gateway_pki::pem::{Document, Kind, Limits, Role};
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use nix::fcntl::OFlag;
 use rustls::{
     client::{ResolvesClientCert, Resumption, WebPkiServerVerifier},
     pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName},
-    sign::CertifiedKey,
+    sign::{CertifiedKey, SigningKey, SingleCertAndKey},
     ClientConfig, RootCertStore, SignatureScheme,
 };
-use rustls_pemfile::Item;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
@@ -24,7 +25,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeSet,
     future::Future,
-    io::Cursor,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -106,7 +106,7 @@ impl<T: Clone + Send + 'static> Work<T> {
         &mut self,
         operation: impl FnOnce(Instant) -> F,
         timeout: Duration,
-        cancel: &CancellationToken,
+        cancel: &Cancellation,
         caller_deadline: Instant,
     ) -> DriverResult<T> {
         if cancel.is_cancelled() {
@@ -219,7 +219,7 @@ impl Material {
     /// Inspect the compiled public generation without publishing revocation knowledge.
     pub(super) async fn inspect(
         &self,
-        cancel: &CancellationToken,
+        cancel: &Cancellation,
         deadline: Instant,
     ) -> DriverResult<Arc<Prepared>> {
         let mut work = tokio::select! {
@@ -251,7 +251,8 @@ impl Material {
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> DriverResult<Arc<Prepared>> {
-        let prepared = self.inspect(cancel, deadline).await?;
+        let observation = Cancellation::from(cancel);
+        let prepared = self.inspect(&observation, deadline).await?;
         let security = Security {
             prepared: Arc::clone(&prepared),
             validity: prepared.validity,
@@ -561,7 +562,7 @@ impl Prepared {
         }
         validate_local_chain(&chain, deadline)?;
         let public_certificate = leaf.clone();
-        let key = parse_key(&key_input)?;
+        let key = compile_signing_key(&key_input, policy)?;
         let mut roots = RootCertStore::empty();
         for _ in &policy.trust_anchors {
             let input = inputs
@@ -597,18 +598,27 @@ impl Prepared {
             let input = inputs
                 .next()
                 .ok_or_else(|| config_error("TLS compiler CRL original is absent"))?;
-            validate_pem_roles(&input, &["X509 CRL"], policy.limits.max_revocation_lists)?;
-            for item in rustls_pemfile::read_all(&mut Cursor::new(&input)) {
-                let Item::Crl(crl) = item.map_err(|_| config_error("TLS CRL PEM is invalid"))?
-                else {
-                    return Err(config_error(
-                        "TLS revocation files accept only X509 CRL blocks",
-                    ));
-                };
+            let document = Document::parse(
+                &input,
+                Role::RevocationLists,
+                pem_limits(
+                    policy,
+                    policy
+                        .limits
+                        .max_revocation_lists
+                        .saturating_sub(crls.len()),
+                ),
+            )
+            .map_err(|_| {
+                config_error("TLS CRL document exceeds its complete role or byte admission")
+            })?;
+            for block in document.blocks() {
+                let crl =
+                    decode_public(block.map_err(|_| config_error("TLS CRL framing is invalid"))?)?;
                 if crls.len() >= policy.limits.max_revocation_lists {
                     return Err(config_error("TLS CRL count exceeds its admission"));
                 }
-                let (remaining, parsed) = CertificateRevocationList::from_der(crl.as_ref())
+                let (remaining, parsed) = CertificateRevocationList::from_der(&crl)
                     .map_err(|_| config_error("TLS CRL DER is invalid"))?;
                 if !remaining.is_empty() {
                     return Err(config_error("TLS CRL has trailing DER content"));
@@ -617,8 +627,7 @@ impl Prepared {
                     .next_update()
                     .ok_or_else(|| config_error("TLS CRL requires nextUpdate"))?;
                 validity.include(parsed.last_update().timestamp(), next.timestamp())?;
-                let generation =
-                    revocation::authenticate(&parsed, crl.as_ref(), &issuers, deadline)?;
+                let generation = revocation::authenticate(&parsed, &crl, &issuers, deadline)?;
                 reject_revoked_local_chain(&chain, &parsed, &issuers, deadline)?;
                 if generations
                     .iter()
@@ -629,7 +638,7 @@ impl Prepared {
                     return Err(config_error("complete CRL policy repeats an issuer scope"));
                 }
                 generations.push(generation);
-                crls.push(CertificateRevocationListDer::from(crl.as_ref().to_vec()));
+                crls.push(CertificateRevocationListDer::from(crl));
             }
         }
         if inputs.next().is_some() {
@@ -655,12 +664,15 @@ impl Prepared {
                 TlsVersion::Tls13 => &rustls::version::TLS13,
             })
             .collect::<Vec<_>>();
+        let certified = CertifiedKey::new(chain, key);
+        certified
+            .keys_match()
+            .map_err(|_| config_error("MMS client private key and certificate do not match"))?;
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&versions)
             .map_err(|_| config_error("TLS versions are unsupported by the selected provider"))?
             .with_webpki_verifier(verifier)
-            .with_client_auth_cert(chain, key)
-            .map_err(|_| config_error("MMS client private key and certificate do not match"))?;
+            .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
         config.resumption = Resumption::disabled();
         config.enable_early_data = false;
         config.enable_secret_extraction = false;
@@ -773,7 +785,7 @@ impl Security {
                     .await
             },
             timeout,
-            cancel,
+            &Cancellation::from(cancel),
             deadline,
         )
         .await?;
@@ -923,91 +935,89 @@ async fn private_acl(source: &TlsFile, opened: &std::fs::Metadata) -> DriverResu
     .map_err(|_| config_error("TLS private-file ACL owner failed"))?
 }
 
-/// Parse only complete public CERTIFICATE blocks; unknown PEM roles are rejected.
+/// Count/length admission is complete before any DER destination is allocated.
+fn pem_limits(policy: &TlsConfig, blocks: usize) -> Limits {
+    Limits {
+        encoded_bytes: policy.limits.max_file_bytes,
+        decoded_block_bytes: policy.limits.max_file_bytes,
+        decoded_total_bytes: policy.limits.max_material_bytes,
+        blocks,
+    }
+}
+
+fn decode_public(block: ng_gateway_pki::pem::Block<'_>) -> DriverResult<Vec<u8>> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(block.decoded_len())
+        .map_err(|_| config_error("TLS DER allocation failed"))?;
+    output.resize(block.decoded_len(), 0);
+    block
+        .decode_into(&mut output)
+        .map_err(|_| config_error("TLS PEM encoding is invalid"))?;
+    Ok(output)
+}
+
+/// Public certificates preserve exact DER octets and the original complete count bound.
 fn parse_certificates(
     input: &[u8],
     policy: &TlsConfig,
     count: &mut usize,
 ) -> DriverResult<Vec<CertificateDer<'static>>> {
-    validate_pem_roles(input, &["CERTIFICATE"], policy.limits.max_certificates)?;
+    let document = Document::parse(
+        input,
+        Role::Certificates,
+        pem_limits(
+            policy,
+            policy.limits.max_certificates.saturating_sub(*count),
+        ),
+    )
+    .map_err(|_| {
+        config_error("TLS certificate document exceeds its complete role or byte admission")
+    })?;
     let mut certificates = Vec::new();
-    for item in rustls_pemfile::read_all(&mut Cursor::new(input)) {
-        let Item::X509Certificate(certificate) =
-            item.map_err(|_| config_error("TLS certificate PEM is invalid"))?
-        else {
-            return Err(config_error(
-                "TLS certificate files accept only CERTIFICATE blocks",
-            ));
-        };
-        *count = count
-            .checked_add(1)
-            .filter(|count| *count <= policy.limits.max_certificates)
-            .ok_or_else(|| config_error("TLS certificate count exceeds complete admission"))?;
-        certificates.push(certificate);
+    certificates
+        .try_reserve_exact(document.block_count())
+        .map_err(|_| config_error("TLS certificate table allocation failed"))?;
+    for block in document.blocks() {
+        let block = block.map_err(|_| config_error("TLS certificate framing is invalid"))?;
+        certificates.push(CertificateDer::from(decode_public(block)?));
     }
-    if certificates.is_empty() {
-        return Err(config_error("TLS certificate file is empty"));
-    }
+    *count = count
+        .checked_add(certificates.len())
+        .ok_or_else(|| config_error("TLS certificate count overflow"))?;
     Ok(certificates)
 }
 
-/// Exactly one supported key is admitted; no key bytes enter errors or public metadata.
-fn parse_key(input: &[u8]) -> DriverResult<PrivateKeyDer<'static>> {
-    validate_pem_roles(
-        input,
-        &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"],
-        1,
-    )?;
-    let mut items = rustls_pemfile::read_all(&mut Cursor::new(input))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| config_error("TLS private key PEM is invalid"))?;
-    if items.len() != 1 {
-        return Err(config_error(
-            "TLS private key file must contain exactly one key",
-        ));
-    }
-    match items.pop() {
-        Some(Item::Pkcs1Key(key)) => Ok(PrivateKeyDer::Pkcs1(key)),
-        Some(Item::Pkcs8Key(key)) => Ok(PrivateKeyDer::Pkcs8(key)),
-        Some(Item::Sec1Key(key)) => Ok(PrivateKeyDer::Sec1(key)),
-        _ => Err(config_error("TLS private key encoding is unsupported")),
-    }
-}
-
-/// PEM readers may skip unknown labels or surrounding text; this boundary accepts neither.
-fn validate_pem_roles(input: &[u8], roles: &[&str], maximum: usize) -> DriverResult<()> {
-    let mut remaining = input;
-    let mut count = 0usize;
-    loop {
-        let offset = remaining
-            .iter()
-            .position(|byte| !byte.is_ascii_whitespace())
-            .unwrap_or(remaining.len());
-        remaining = &remaining[offset..];
-        if remaining.is_empty() {
-            break;
-        }
-        if !remaining.starts_with(b"-----BEGIN ") {
-            return Err(config_error(
-                "TLS PEM contains unexpected surrounding content",
-            ));
-        }
-        let (rest, block) = x509_parser::pem::parse_x509_pem(remaining)
-            .map_err(|_| config_error("TLS PEM block is malformed"))?;
-        let _decoded = Zeroizing::new(block.contents);
-        count = count
-            .checked_add(1)
-            .filter(|count| *count <= maximum)
-            .ok_or_else(|| config_error("TLS PEM block count exceeds admission"))?;
-        if rest.len() >= remaining.len() || !roles.contains(&block.label.as_str()) {
-            return Err(config_error("TLS PEM block role is unexpected"));
-        }
-        remaining = rest;
-    }
-    if count == 0 {
-        return Err(config_error("TLS PEM has no required objects"));
-    }
-    Ok(())
+/// Decode once into an owned zeroizing destination and borrow it during native key loading.
+fn compile_signing_key(input: &[u8], policy: &TlsConfig) -> DriverResult<Arc<dyn SigningKey>> {
+    let document =
+        Document::parse(input, Role::PrivateKey, pem_limits(policy, 1)).map_err(|_| {
+            config_error(
+                "TLS private key file must contain exactly one supported key within admission",
+            )
+        })?;
+    let block = document
+        .blocks()
+        .next()
+        .ok_or_else(|| config_error("TLS private key is absent"))?
+        .map_err(|_| config_error("TLS private key framing is invalid"))?;
+    let kind = block.kind();
+    let mut output = Zeroizing::new(Vec::new());
+    output
+        .try_reserve_exact(block.decoded_len())
+        .map_err(|_| config_error("TLS key DER allocation failed"))?;
+    output.resize(block.decoded_len(), 0);
+    block
+        .decode_into(&mut output)
+        .map_err(|_| config_error("TLS private key encoding is invalid"))?;
+    let key = match kind {
+        Kind::Pkcs8PrivateKey => PrivateKeyDer::Pkcs8(output.as_slice().into()),
+        Kind::Pkcs1PrivateKey => PrivateKeyDer::Pkcs1(output.as_slice().into()),
+        Kind::Sec1PrivateKey => PrivateKeyDer::Sec1(output.as_slice().into()),
+        _ => return Err(config_error("TLS private key role is invalid")),
+    };
+    rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+        .map_err(|_| config_error("TLS private key is not supported by the explicit provider"))
 }
 
 /// Every queued compiler and crypto loop shares the caller's original absolute authority.

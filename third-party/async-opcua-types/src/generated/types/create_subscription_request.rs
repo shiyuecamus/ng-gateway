@@ -5,33 +5,31 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.14.2/#5.14.2.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CreateSubscriptionRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
-    pub requested_publishing_interval: opcua::types::data_types::Duration,
-    pub requested_lifetime_count: opcua::types::Counter,
-    pub requested_max_keep_alive_count: opcua::types::Counter,
-    pub max_notifications_per_publish: opcua::types::Counter,
+    pub request_header: crate::request_header::RequestHeader,
+    pub requested_publishing_interval: crate::data_types::Duration,
+    pub requested_lifetime_count: crate::Counter,
+    pub requested_max_keep_alive_count: crate::Counter,
+    pub max_notifications_per_publish: crate::Counter,
     pub publishing_enabled: bool,
     pub priority: u8,
 }
-impl opcua::types::MessageInfo for CreateSubscriptionRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CreateSubscriptionRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for CreateSubscriptionRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CreateSubscriptionRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CreateSubscriptionRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CreateSubscriptionRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CreateSubscriptionRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CreateSubscriptionRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::CreateSubscriptionRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::CreateSubscriptionRequest
     }
 }

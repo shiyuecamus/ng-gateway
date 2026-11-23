@@ -9,30 +9,34 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ng-gateway-runtime = { workspace = true }
 ng-gateway-sdk = "=0.0.0-boot"
-bytes = { version = "1.10" }
-tokio = { version = "1.47", features = ["full", "tracing"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_repr = { version = "0.1" }
-serde_json = { version = "1.0" }
-async-trait = { version = "0.1" }
-chrono = { version = "0.4" }
-async-opcua = { version = "0.18", features = ["client"] }
+bytes = { version = "=1.12.1" }
+tokio = { version = "1.53.3", features = ["full", "tracing"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_repr = { version = "0.1.21" }
+serde_json = { version = "1.0.154" }
+async-trait = { version = "0.1.92" }
+chrono = { version = "0.4.45" }
 # This exact native version provides the audited absolute-deadline control API.
-async-opcua-client = "=0.18.0"
-arc-swap = { version = "1.7" }
-dashmap = { version = "6.1" }
-backoff = { version = "0.4" }
-futures = { version = "0.3" }
-tokio-util = { version = "0.7", features = ["rt", "io"] }
-tracing = { version = "0.1" }
-url = { version = "2.5" }
-tempfile = "3"
-base64 = "0.22"
-sha2 = "0.11"
-hex = "0.4"
+async-opcua-client = { workspace = true }
+async-opcua-core = { workspace = true }
+async-opcua-crypto = { workspace = true }
+async-opcua-types = { workspace = true }
+futures = { version = "0.3.34" }
+tokio-util = { version = "0.7.20", features = ["rt", "io"] }
+tracing = { version = "0.1.44" }
+url = { version = "2.5.8" }
+tempfile = "3.27.0"
+base64 = "0.23.1"
+sha2 = "0.11.1"
+hex = "0.4.3"
+zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-async-opcua-server = "=0.18.0"
-anyhow = "1"
-tempfile = "3"
+async-opcua-nodes = "=0.19.0"
+async-opcua-macros = "=0.19.0"
+async-opcua-server = "=0.19.0"
+anyhow = "1.0.104"
+pem-rfc7468 = { workspace = true, features = ["alloc"] }
+tempfile = "3.27.0"

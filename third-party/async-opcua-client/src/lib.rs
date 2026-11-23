@@ -38,17 +38,18 @@
 //! ```no_run
 //! use std::sync::Arc;
 //! use std::time::Duration;
-//! // You can also refer to these through aliases `opcua::client` and `opcua::types`.
+//! // Import the canonical client and types crates directly.
 //! use opcua_client::{ClientBuilder, IdentityToken, Session, DataChangeCallback, MonitoredItem};
 //! use opcua_client::services::{CreateSubscription, CreateMonitoredItems};
 //! use opcua_types::{
-//!     EndpointDescription, MessageSecurityMode, UserTokenPolicy, StatusCode,
+//!     EndpointDescription, MessageSecurityMode, UserTokenPolicy, Error,
 //!     NodeId, TimestampsToReturn, MonitoredItemCreateRequest, DataValue
 //! };
 //!
 //! #[tokio::main]
 //! async fn main() {
-//!     let mut client = ClientBuilder::new()
+//!     let budget = ng_gateway_runtime::admission::ByteBudget::try_new(ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout").checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES).expect("test quota total")).expect("test budget admission");
+//!     let mut client = ClientBuilder::new("pki", budget)
 //!         .application_name("My First Client")
 //!         .application_uri("urn:MyFirstClient")
 //!         .create_sample_keypair(true)
@@ -62,7 +63,7 @@
 //!
 //!     // Create the session and event loop
 //!     let (session, event_loop) = client.connect_to_matching_endpoint(endpoint, IdentityToken::Anonymous).await.unwrap();
-//!     let handle = event_loop.spawn();
+//!     let handle = tokio::spawn(event_loop.run());
 //!
 //!     session.wait_for_connection().await;
 //!
@@ -74,23 +75,30 @@
 //!     }
 //! }
 //!
-//! async fn subscribe_to_values(session: &Session) -> Result<(), StatusCode> {
+//! async fn subscribe_to_values(session: &Session) -> Result<(), Error> {
 //!     // Create a subscription polling every 2s with a callback
 //!     let subscription_id = session.create_subscription(
 //!         CreateSubscription::new(session)
 //!             .publishing_interval(Duration::from_secs(2))
 //!             .max_lifetime_count(30)
 //!             .max_keep_alive_count(10),
-//!         Box::new(DataChangeCallback::new(
+//!         {let callback_budget=session.encoding_context().read().allocation_budget().clone();opcua_client::callback::SubscriptionCallback::build(opcua_types::admission::DecodeScope::new(&callback_budget),|scope|DataChangeCallback::new(scope,
 //!             |value, monitored_item| {
 //!                 println!("Data change from server:");
 //!                 print_value(value, monitored_item);
 //!             }
-//!         ))
+//!         ))?}
 //!     ).await?;
 //!     // Create some monitored items
-//!     let items_to_create: Vec<MonitoredItemCreateRequest> = ["v1", "v2", "v3", "v4"].iter()
-//!         .map(|v| NodeId::new(2, *v).into()).collect();
+//!     let budget=session.encoding_context().read().allocation_budget().clone();
+//!     let scope=opcua_types::admission::DecodeScope::new(&budget);
+//!     let items=scope.vector::<MonitoredItemCreateRequest>(4)?;
+//!     let mut items_to_create=scope.finish(items);
+//!     for name in ["v1","v2","v3","v4"] {
+//!         let node=opcua_types::admission::Decoded::<NodeId>::try_from((
+//!             2,format_args!("{name}"),opcua_types::admission::DecodeScope::new(&budget)))?;
+//!         items_to_create.append(node,|items,node|items.push(node.into()))?;
+//!     }
 //!     let _ = session.create_monitored_items(
 //!         CreateMonitoredItems::new(subscription_id, session)
 //!             .timestamps_to_return(TimestampsToReturn::Both)
@@ -99,14 +107,14 @@
 //!     Ok(())
 //! }
 //!
-//! fn print_value(data_value: DataValue, item: &MonitoredItem) {
+//! fn print_value(data_value: &DataValue, item: &MonitoredItem) {
 //!    let node_id = &item.item_to_monitor().node_id;
 //!    if let Some(ref value) = data_value.value {
 //!        println!("Item \"{}\", Value = {:?}", node_id, value);
 //!    } else {
-//!        println!("Item \"{}\", Value not found, error: {}", node_id, data_value.status.as_ref().unwrap());
+//!        println!("Item \"{}\", Value not supplied, status: {}", node_id, data_value.status());
 //!    }
-//!}
+//! }
 //! ```
 //!
 //! [`Client`]: ./client/struct.Client.html
@@ -115,13 +123,24 @@
 //! [`Session`]: ./session/struct.Session.html
 
 pub mod browser;
+/// Original-domain shared subscription callback ownership.
+pub mod callback;
+pub mod lifecycle;
+pub mod publication;
+
 mod builder;
 mod config;
 pub mod custom_types;
 mod identity_token;
 mod retry;
 mod session;
+pub mod session_identity;
 pub mod transport;
+
+/// Serialize healthy peer scenarios sharing the process-wide certificate verifier.
+#[cfg(test)]
+pub(crate) static CERTIFICATE_PEER_TEST_CPU: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 pub use builder::ClientBuilder;
 pub use config::{ClientConfig, ClientEndpoint, ClientUserToken, ANONYMOUS_USER_TOKEN_ID};

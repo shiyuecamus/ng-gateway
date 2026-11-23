@@ -5,27 +5,25 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DecimalDataType {
     pub scale: i16,
-    pub value: opcua::types::byte_string::ByteString,
+    pub value: crate::byte_string::ByteString,
 }
-impl opcua::types::MessageInfo for DecimalDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DecimalDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for DecimalDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DecimalDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DecimalDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DecimalDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DecimalDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DecimalDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DecimalDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DecimalDataType
     }
 }

@@ -13,7 +13,6 @@ use std::{
 };
 
 use chrono::{Duration, SecondsFormat, TimeDelta, TimeZone, Timelike, Utc};
-use tracing::error;
 
 use crate::{encoding::*, Context};
 
@@ -71,8 +70,8 @@ mod json {
 
 #[cfg(feature = "xml")]
 mod xml {
-    use crate::xml::*;
     use std::io::{Read, Write};
+    use {crate::xml::encoding::*, crate::Context, crate::EncodingResult, crate::Error};
 
     use super::DateTime;
 
@@ -83,7 +82,7 @@ mod xml {
     impl XmlEncodable for DateTime {
         fn encode(
             &self,
-            writer: &mut XmlStreamWriter<&mut dyn Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
             context: &Context<'_>,
         ) -> EncodingResult<()> {
             self.to_rfc3339().encode(writer, context)
@@ -92,11 +91,11 @@ mod xml {
 
     impl XmlDecodable for DateTime {
         fn decode(
-            read: &mut XmlStreamReader<&mut dyn Read>,
+            read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
             _context: &Context<'_>,
         ) -> Result<Self, Error> {
-            let v = read.consume_as_text()?;
-            let dt = DateTime::parse_from_rfc3339(&v)
+            let v = read.read_scalar_text()?;
+            let dt = DateTime::parse_from_rfc3339(v.trim_matches([' ', '\t', '\r', '\n']))
                 .map_err(|e| Error::decoding(format!("Cannot parse date time \"{v}\": {e}")))?;
             Ok(dt)
         }
@@ -250,7 +249,13 @@ impl From<DateTime> for DateTimeUtc {
 
 impl fmt::Display for DateTime {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.date_time.to_rfc3339())
+        // chrono's DateTime/DelayedFormat Display paths allocate temporary strings.
+        // A naive UTC formatter writes directly and retains the existing RFC3339 representation.
+        self.date_time
+            .naive_utc()
+            .format("%Y-%m-%dT%H:%M:%S%.f")
+            .write_to(f)?;
+        f.write_str("+00:00")
     }
 }
 
@@ -258,11 +263,7 @@ impl FromStr for DateTime {
     type Err = chrono::ParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        DateTimeUtc::from_str(s)
-            .map(DateTime::from)
-            .inspect_err(|e| {
-                error!("Cannot parse date {}, error = {}", s, e);
-            })
+        DateTimeUtc::from_str(s).map(DateTime::from)
     }
 }
 

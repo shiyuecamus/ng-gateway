@@ -1,3 +1,4 @@
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_client::{Client, ClientBuilder};
 use opcua_types::RegisteredServer;
 use std::{path::PathBuf, time::Duration};
@@ -68,34 +69,20 @@ the discovery server and vice versa. The default discovery server PKI directory 
     }
 }
 
-#[cfg(not(feature = "discovery-server-registration"))]
-fn periodic_discovery_server_registration(
-    discovery_server_url: &str,
-    _registered_server: RegisteredServer,
-    _pki_dir: PathBuf,
-    _interval: Duration,
-) -> Never {
-    info!(
-        "Discovery server registration is disabled, registration with {} will not happen",
-        discovery_server_url
-    );
-    futures::future::pending().await;
-}
-
 #[cfg(feature = "discovery-server-registration")]
 pub(crate) async fn periodic_discovery_server_registration(
     discovery_server_url: &str,
     registered_server: RegisteredServer,
     pki_dir: PathBuf,
     interval: Duration,
+    allocation_budget: ByteBudget,
 ) -> Never {
     let mut interval = tokio::time::interval(interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let client = ClientBuilder::new()
+    let client = ClientBuilder::new(pki_dir, allocation_budget)
         .application_name("DiscoveryClient")
         .application_uri("urn:DiscoveryClient")
-        .pki_dir(pki_dir)
         .session_retry_limit(1)
         .client();
 

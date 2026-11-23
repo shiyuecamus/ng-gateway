@@ -2,7 +2,7 @@ use crate::tests::*;
 
 fn request_header() -> RequestHeader {
     RequestHeader {
-        authentication_token: NodeId::null(),
+        authentication_token: Default::default(),
         timestamp: DateTime::now(),
         request_handle: 77,
         return_diagnostics: DiagnosticBits::empty(),

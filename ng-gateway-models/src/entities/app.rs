@@ -5,7 +5,6 @@ use crate::{
     entities::NGEntity,
     enums::common::{EntityType, Status},
 };
-use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +17,8 @@ pub struct Model {
     pub name: String,
     pub description: Option<String>,
     pub config: serde_json::Value,
-    pub retry_policy: RetryPolicy,
-    pub queue_policy: QueuePolicy,
+    pub retry_policy: serde_json::Value,
+    pub queue_policy: serde_json::Value,
     pub status: Status,
     pub created_at: Option<DateTimeUtc>,
     pub updated_at: Option<DateTimeUtc>,

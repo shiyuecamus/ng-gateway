@@ -1,38 +1,36 @@
 //! Original collection planning, complete alias projection and owned native reads.
-use crate::{
-    handle::EthernetIpHandle,
-    pool::EipSessionPool,
-    types::{EthernetIpDevice, EthernetIpPoint},
-    value_codec,
-};
+mod plan;
+
+use self::plan::Plan;
+use crate::{handle::EthernetIpHandle, pool::EipSessionPool, value_codec};
 use chrono::{DateTime, Utc};
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::future::{poll_fn, BoxFuture};
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     error::{DriverError, DriverResult},
-    northward::buffer::DeviceBuffers,
     sample::PointSample,
     southward::{CollectItem, RuntimePoint},
 };
-use rust_ethernet_ip::{
-    request::{RequestOptions, ScalarRead},
-    scalar::read::{
-        types::{ReadTarget, ReadTypes},
-        ReadBatch, ReadPlan,
-    },
-};
+use rust_ethernet_ip::client::{ReadObservation, ReadTarget};
 use std::{
-    collections::{HashMap, HashSet},
+    alloc::Layout,
     ops::Range,
     sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 
-struct Group<'a> {
-    first: &'a EthernetIpPoint,
-    storage: ReadTypes,
-    aliases: Vec<&'a EthernetIpPoint>,
+/// Completed native values stay under the enclosing collection work owner.
+struct ReadResult {
+    range: Range<usize>,
+    values: Vec<ReadObservation>,
 }
+
+/// A fixed bounded slot owns an explicitly measured boxed future.
+struct ReadSlot<'a> {
+    future: Option<BoxFuture<'a, DriverResult<ReadResult>>>,
+}
+
 impl EthernetIpHandle {
     pub(crate) async fn collect(
         &self,
@@ -51,8 +49,10 @@ impl EthernetIpHandle {
         &self,
         pool: Arc<EipSessionPool>,
         context: &CollectionContext,
-        batch: ReadBatch<'_>,
-    ) -> DriverResult<(Range<usize>, Vec<ScalarRead>)> {
+        planning: &Plan<'_>,
+        batch: Range<usize>,
+        value_bytes: usize,
+    ) -> DriverResult<ReadResult> {
         let slot = pool.pick()?;
         let mut lease = tokio::select! {
             biased;
@@ -62,30 +62,73 @@ impl EthernetIpHandle {
         };
         context.remaining()?;
         pool.check()?;
-        let client = lease.take().ok_or_else(|| {
+        let operation = crate::operation::Input {
+            deadline: context.deadline(),
+            response_bytes: self.inner.config.max_response_bytes,
+            request: context.cancellation().clone(),
+            session: pool.cancellation.clone(),
+        }
+        .try_into()?;
+        let mut targets = Vec::new();
+        targets
+            .try_reserve_exact(batch.len())
+            .map_err(|_| invalid("native target descriptor capacity unavailable"))?;
+        for index in batch.clone() {
+            targets.push(planning.target(index, value_bytes)?);
+        }
+        let mut client = lease.take().ok_or_else(|| {
             pool.retire();
             DriverError::ServiceUnavailable
         })?;
+        if let Err(error) = client.set_operation(operation) {
+            // No new I/O was entered; retain the original usable slot on local refusal.
+            if client.is_quiescent() && pool.check().is_ok() {
+                *lease = Some(client);
+            } else {
+                pool.retire();
+            }
+            return Err(invalid(&error.to_string()));
+        }
         let retirement = pool.cancellation.clone().drop_guard();
-        let options = RequestOptions::new(
-            context.deadline(),
-            context.cancellation().clone(),
-            pool.cancellation.clone(),
-            self.inner.config.message_mode.into(),
-            self.inner.config.max_response_bytes,
-            self.inner.config.scalar_profile()?,
-            (&self.inner.config).into(),
-        )
-        .map_err(|error| invalid(&error.to_string()))?;
-        match client.read_scalar_batch(&batch, options).await {
-            Ok(completion) => {
+        client.configure_batch_operations(rust_ethernet_ip::BatchConfig {
+            max_operations_per_packet: usize::from(self.inner.config.batch_size),
+            max_packet_size: 504,
+            packet_timeout_ms: self.inner.config.timeout,
+            continue_on_error: false,
+            optimize_packet_packing: false,
+        });
+        match client.read_typed_batch(&targets).await {
+            Ok(values) => {
+                context.remaining()?;
                 if pool.check().is_ok() {
-                    *lease = Some(completion.client);
+                    client
+                        .finish_operation()
+                        .map_err(|error| invalid(&error.to_string()))?;
+                    *lease = Some(client);
                     drop(retirement.disarm());
                 }
-                Ok((batch.input_range(), completion.values))
+                Ok(ReadResult {
+                    range: batch,
+                    values,
+                })
             }
             Err(error) => {
+                if matches!(
+                    &error,
+                    rust_ethernet_ip::error::EtherNetIpError::MetadataCapacity { .. }
+                ) && client.is_quiescent()
+                    && pool.check().is_ok()
+                    && context.remaining().is_ok()
+                {
+                    client
+                        .finish_operation()
+                        .map_err(|error| invalid(&error.to_string()))?;
+                    *lease = Some(client);
+                    drop(retirement.disarm());
+                    return Err(DriverError::ResourceExhausted {
+                        resource: error.to_string(),
+                    });
+                }
                 pool.retire();
                 Err(DriverError::SessionError(error.to_string()))
             }
@@ -98,214 +141,237 @@ impl EthernetIpHandle {
         items: &[CollectItem],
         context: &CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let mut output = CollectionOutput::new(
+            context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
         let pool = self.load_pool()?;
-        let profile = self.inner.config.scalar_profile()?;
-        let mut count = 0usize;
-        let mut metadata_bytes = 0usize;
-        let mut string_projections = 0usize;
-        // Count borrowed immutable metadata before allocating plans or native results.
-        for (device, points) in items {
-            context.remaining()?;
-            if points.is_empty() {
-                continue;
-            }
-            metadata_bytes = metadata_bytes
-                .checked_add(device.device_name().len())
-                .ok_or_else(|| invalid("device metadata byte capacity overflow"))?;
-            for point in points.iter() {
-                count = count
-                    .checked_add(1)
-                    .filter(|count| *count <= self.inner.config.max_points)
-                    .ok_or_else(|| DriverError::ResourceExhausted {
-                        resource: "CIP collection points".into(),
-                    })?;
-                let point = point
-                    .downcast_ref::<EthernetIpPoint>()
-                    .ok_or_else(|| invalid("foreign point type"))?;
-                metadata_bytes = metadata_bytes
-                    .checked_add(point.target.name.len())
-                    .and_then(|size| size.checked_add(point.key.len()))
-                    .ok_or_else(|| invalid("metadata byte capacity overflow"))?;
-                if point.wire_data_type() == ng_gateway_sdk::southward::types::DataType::String
-                    || point.logical_data_type()
-                        == ng_gateway_sdk::southward::types::DataType::String
-                {
-                    string_projections += 1;
-                }
-            }
+        let profile = self.inner.config.value_codec()?;
+        let planning = Plan::new(
+            items,
+            context,
+            self.inner.id,
+            self.inner.config.max_points,
+            self.inner.config.max_pending_bytes,
+            &self.staging,
+        )?;
+        let count = planning.groups.len();
+        let batch_size = usize::from(self.inner.config.batch_size);
+        let batch_count = count.div_ceil(batch_size);
+        let parallel = pool.len().min(batch_count);
+        let value_bytes = self.inner.config.max_variable_bytes;
+        let first_range = 0..count.min(batch_size);
+        let first = self.read_batch(
+            Arc::clone(&pool),
+            context,
+            &planning,
+            first_range,
+            value_bytes,
+        );
+        let future_bytes = Layout::for_value(&first)
+            .size()
+            .checked_mul(parallel)
+            .ok_or_else(|| invalid("native futures overflow"))?;
+        let result_bytes = rust_ethernet_ip::EipClient::typed_read_storage_bytes(count)
+            .map_err(|error| invalid(&error.to_string()))?;
+        let target_bytes = Layout::array::<ReadTarget<'_>>(count)
+            .map_err(|_| invalid("native target descriptors overflow"))?
+            .size();
+        let payload_bytes = (0..count).try_fold(0usize, |sum, index| {
+            let target = planning.target(index, value_bytes)?;
+            let bytes = (if target.binary { target.value_bytes } else { 0 })
+                .checked_add(if target.text {
+                    profile.max_decoded_bytes()
+                } else {
+                    0
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(2 * usize::from(u8::MAX) * std::mem::size_of::<u16>() + 512)
+                })
+                .ok_or_else(|| invalid("native payload bound overflow"))?;
+            sum.checked_add(bytes)
+                .ok_or_else(|| invalid("native result payload overflow"))
+        })?;
+        let active_payload =
+            (0..count).try_fold(0usize, |maximum, index| -> DriverResult<usize> {
+                Ok(maximum.max(planning.target(index, value_bytes)?.value_bytes))
+            })?;
+        // Typed receive borrows the native CPF frame. Only one fragment accumulator per slot
+        // can resize; its old and replacement buffers coexist with that one response frame.
+        let exchange_bytes = active_payload
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(self.inner.config.max_response_bytes))
+            .and_then(|bytes| bytes.checked_add(504 * 4))
+            .and_then(|bytes| bytes.checked_mul(parallel))
+            .ok_or_else(|| invalid("native exchange capacity overflow"))?;
+        let slots = Layout::array::<ReadSlot<'_>>(parallel)
+            .map_err(|_| invalid("native slots overflow"))?
+            .size();
+        let working = [
+            result_bytes,
+            target_bytes,
+            payload_bytes,
+            exchange_bytes,
+            future_bytes,
+            slots,
+        ]
+        .into_iter()
+        .try_fold(0usize, |sum, bytes| {
+            sum.checked_add(bytes)
+                .ok_or_else(|| invalid("native work overflow"))
+        })?;
+        if planning
+            .bytes()
+            .checked_add(working)
+            .is_none_or(|bytes| bytes > self.inner.config.max_pending_bytes)
+        {
+            return Err(DriverError::ResourceExhausted {
+                resource: "CIP physical native work".into(),
+            });
         }
-        if count == 0 {
-            return Err(invalid("empty collection"));
-        }
-        let fixed =
-            std::mem::size_of::<PointSample>() * 2 + std::mem::size_of::<Group<'_>>() * 2 + 1024;
-        let staging_bytes = count
-            .checked_mul(fixed)
-            .and_then(|bytes| {
-                string_projections
-                    .checked_mul(profile.max_decoded_bytes().max(512) * 2)
-                    .and_then(|strings| bytes.checked_add(strings))
-            })
-            .and_then(|bytes| {
-                metadata_bytes
-                    .checked_mul(3)
-                    .and_then(|metadata| bytes.checked_add(metadata))
-            })
-            .and_then(|bytes| {
-                self.inner
-                    .config
-                    .max_response_bytes
-                    .checked_mul(pool.len())
-                    .and_then(|responses| responses.checked_mul(3))
-                    .and_then(|responses| bytes.checked_add(responses))
-            })
-            .filter(|bytes| *bytes <= self.inner.config.max_pending_bytes)
-            .ok_or_else(|| invalid("collection exceeds original staging capacity"))?;
-        let staging =
+        let _native =
             self.staging
-                .reserve(staging_bytes)
+                .reserve(working)
                 .ok_or_else(|| DriverError::ResourceExhausted {
                     resource: "shared CIP pending ingress".into(),
                 })?;
-        let mut groups: Vec<Group<'_>> = Vec::with_capacity(count);
-        let mut by_path: HashMap<&[u8], usize> = HashMap::with_capacity(count);
-        let mut identities = HashSet::with_capacity(count);
-        let mut buffers = HashMap::new();
-        for (device, points) in items {
-            if points.is_empty() {
-                continue;
-            }
-            let device = device
-                .downcast_ref::<EthernetIpDevice>()
-                .ok_or_else(|| invalid("foreign device type"))?;
-            if device.channel_id != self.inner.id {
-                return Err(invalid("foreign device channel"));
-            }
-            buffers
-                .entry(device.id)
-                .or_insert_with(|| DeviceBuffers::new(device.device_name.clone()));
-            for point in points.iter() {
-                let point = point
-                    .downcast_ref::<EthernetIpPoint>()
-                    .ok_or_else(|| invalid("foreign point type"))?;
-                if point.device_id != device.id || !point.readable() || !identities.insert(point.id)
-                {
-                    return Err(invalid("invalid point identity/access"));
-                }
-                if identities.len() > self.inner.config.max_points {
-                    return Err(DriverError::ResourceExhausted {
-                        resource: "CIP collection points".into(),
-                    });
-                }
-                let path = &point.target.address;
-                if let Some(&index) = by_path.get(path.read_path()) {
-                    groups[index].storage = groups[index].storage | point.target.read_types;
-                    groups[index].aliases.push(point);
-                } else {
-                    by_path.insert(path.read_path(), groups.len());
-                    groups.push(Group {
-                        first: point,
-                        storage: point.target.read_types,
-                        aliases: Vec::new(),
-                    });
+        let mut batches = (0..count)
+            .step_by(batch_size)
+            .map(|start| start..count.min(start + batch_size));
+        let _first_consumed = batches.next();
+        let mut reads = Vec::new();
+        reads
+            .try_reserve_exact(parallel)
+            .map_err(|_| invalid("native slot allocation failed"))?;
+        if reads.capacity() != parallel {
+            return Err(invalid("native slot capacity contract changed"));
+        }
+        reads.push(ReadSlot {
+            future: Some(Box::pin(first)),
+        });
+        for batch in batches.by_ref().take(parallel - 1) {
+            reads.push(ReadSlot {
+                future: Some(Box::pin(self.read_batch(
+                    Arc::clone(&pool),
+                    context,
+                    &planning,
+                    batch,
+                    value_bytes,
+                ))),
+            });
+        }
+        let mut cursor = 0usize;
+        while let Some((slot, result)) = poll_fn(|cx| {
+            let mut active = false;
+            for offset in 0..reads.len() {
+                let index = (cursor + offset) % reads.len();
+                let Some(future) = reads[index].future.as_mut() else {
+                    continue;
+                };
+                active = true;
+                if let Poll::Ready(result) = future.as_mut().poll(cx) {
+                    reads[index].future = None;
+                    cursor = (index + 1) % reads.len();
+                    return Poll::Ready(Some((index, result)));
                 }
             }
-        }
-        if groups.is_empty() {
-            return Err(invalid("empty collection"));
-        }
-        let targets = groups
-            .iter()
-            .map(|group| ReadTarget::new(&group.first.target.address, group.storage))
-            .collect::<rust_ethernet_ip::Result<Vec<_>>>()
-            .map_err(|error| invalid(&error.to_string()))?;
-        let plan = ReadPlan::new(&targets, self.inner.config.batch_size)
-            .map_err(|error| invalid(&error.to_string()))?;
-        let mut batches = plan.into_iter();
-        let mut reads = FuturesUnordered::new();
-        for batch in batches.by_ref().take(pool.len()) {
-            reads.push(self.read_batch(Arc::clone(&pool), context, batch));
-        }
-        while let Some(result) = reads.next().await {
-            let (batch, values) = result?;
+            if active {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        })
+        .await
+        {
+            let ReadResult {
+                range: batch,
+                values,
+            } = result?;
             if let Some(next) = batches.next() {
-                reads.push(self.read_batch(Arc::clone(&pool), context, next));
+                reads[slot].future = Some(Box::pin(self.read_batch(
+                    Arc::clone(&pool),
+                    context,
+                    &planning,
+                    next,
+                    value_bytes,
+                )));
             }
             if values.len() != batch.len() {
                 pool.retire();
                 return Err(invalid("native read coverage mismatch"));
             }
             for (index, result) in batch.zip(values) {
-                let group = &groups[index];
-                let value = match result.value {
-                    Ok(value) => value,
+                let group = &planning.groups[index];
+                let primary = match result.value {
+                    Ok(value) => Some((value, false)),
                     Err(error) => {
-                        tracing::warn!(tag=group.first.target.address.read_name(),%error,"Native scalar leaf unavailable; host coverage records missing points");
-                        continue;
+                        tracing::warn!(tag=group.first.target.address.name(),%error,"Native scalar leaf unavailable; host coverage records missing points");
+                        None
                     }
                 };
-                let received = DateTime::<Utc>::from(result.received_at);
-                let raw = match value_codec::NativeValue::try_from(&value) {
-                    Ok(raw) => raw,
-                    Err(error) => {
-                        tracing::warn!(tag=group.first.target.address.read_name(),%error,"Native scalar is not an admitted host value");
-                        continue;
-                    }
-                };
-                for point in std::iter::once(group.first).chain(group.aliases.iter().copied()) {
-                    context.remaining()?;
-                    let projected = match point.target.address.project(&value, result.source_type) {
-                        Ok(std::borrow::Cow::Borrowed(_)) => raw.project(
-                            point.wire_data_type(),
-                            point.logical_data_type(),
-                            &point.transform,
-                        ),
-                        Ok(std::borrow::Cow::Owned(selected)) => {
-                            value_codec::NativeValue::try_from(&selected).and_then(|selected| {
-                                selected.project(
-                                    point.wire_data_type(),
-                                    point.logical_data_type(),
-                                    &point.transform,
-                                )
-                            })
+                let secondary = result.binary.map(|value| (value, true));
+                let separate_binary = secondary.is_some();
+                for (value, binary_only) in [primary, secondary].into_iter().flatten() {
+                    let received = DateTime::<Utc>::from(
+                        result
+                            .received_at
+                            .ok_or_else(|| invalid("native value has no actual receive time"))?,
+                    );
+                    let raw = match value_codec::NativeValue::try_from(&value) {
+                        Ok(raw) => raw,
+                        Err(error) => {
+                            tracing::warn!(tag=group.first.target.address.name(),%error,"Native scalar is not an admitted host value");
+                            continue;
                         }
-                        Err(error) => Err(invalid(&error.to_string())),
                     };
-                    match projected {
-                        Ok(value) => buffers
-                            .get_mut(&point.device_id)
-                            .ok_or_else(|| invalid("missing admitted device"))?
-                            .push(
-                                point.r#type,
-                                PointSample::observed(
-                                    point.id,
-                                    Arc::from(point.key.as_str()),
-                                    value,
-                                    received,
-                                ),
-                            ),
+                    let heap_bytes = raw.heap_bytes()?;
+                    output.with_shared_value(heap_bytes, || Ok(ng_gateway_sdk::value::NGValue::from(raw)), |output, wire| {
+                for point in planning.points[group.aliases.clone()].iter().copied() {
+                    if (point.wire_data_type() == ng_gateway_sdk::southward::types::DataType::Binary) != binary_only && separate_binary { continue; }
+                    context.remaining()?;
+                    match point.target.address.project(&value, result.wire_type) {
+                        Ok(std::borrow::Cow::Borrowed(_)) => output.project(point.id, 0, |expected| {
+                            let value = match ng_gateway_sdk::value::NGValue::try_from(value_codec::ScalarProjection {
+                                value: wire, wire: point.wire_data_type(), logical: point.logical_data_type(), transform: &point.transform,
+                            }) {
+                                Ok(value) => value,
+                                Err(error) => { tracing::warn!(point_id=point.id,%error,"CIP scalar projection rejected; host coverage records missing point"); return Ok(None); }
+                            };
+                            Ok(Some(PointSample::observed(point.id, Arc::clone(&expected.point_key), value, received)))
+                        })?,
+                        Ok(std::borrow::Cow::Owned(selected)) => {
+                            let prepared = match value_codec::NativeValue::try_from(&selected) {
+                                Ok(prepared) => prepared,
+                                Err(error) => { tracing::warn!(point_id=point.id,%error,"CIP selected value rejected"); continue; }
+                            };
+                            let heap_bytes = prepared.heap_bytes()?;
+                            output.project(point.id, heap_bytes, |expected| {
+                                let material = ng_gateway_sdk::value::NGValue::from(prepared);
+                                let value = match ng_gateway_sdk::value::NGValue::try_from(value_codec::ScalarProjection {
+                                    value: &material, wire: point.wire_data_type(), logical: point.logical_data_type(), transform: &point.transform,
+                                }) {
+                                    Ok(value) => value,
+                                    Err(error) => { tracing::warn!(point_id=point.id,%error,"CIP selected projection rejected"); return Ok(None); }
+                                };
+                                Ok(Some(PointSample::observed(point.id, Arc::clone(&expected.point_key), value, received)))
+                            })?;
+                        }
                         Err(error) => {
                             tracing::warn!(point_id=point.id,%error,"CIP scalar projection rejected; host coverage records missing point")
                         }
                     }
                 }
+                Ok(())
+                })?;
+                }
             }
         }
         context.remaining()?;
         pool.check()?;
-        let now = Utc::now();
-        let mut ids: Vec<_> = buffers.keys().copied().collect();
-        ids.sort_unstable();
-        let mut data = Vec::new();
-        for id in ids {
-            if let Some(buffer) = buffers.remove(&id) {
-                data.extend(buffer.into_northward(id, now));
-            }
-        }
-        // The host result obtains its retained lease while temporary staging is still charged.
-        let outcome = CollectionOutcome::from_data(context, data)?;
-        drop(staging);
-        Ok(outcome)
+        output.finish(Utc::now())
     }
 }
 fn invalid(reason: &str) -> DriverError {

@@ -187,11 +187,16 @@ fn collection_context(
             },
             attempt: 1,
         },
-        ng_gateway_sdk::collection::CollectionPoint::from_items(items)?,
+        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         std::time::Instant::now() + std::time::Duration::from_secs(30),
         tokio_util::sync::CancellationToken::new(),
-        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            16 * 1024 * 1024,
-        )),
     )
 }

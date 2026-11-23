@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.5.3/#5.5.3.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ServerOnNetwork {
     pub record_id: u32,
-    pub server_name: opcua::types::string::UAString,
-    pub discovery_url: opcua::types::string::UAString,
-    pub server_capabilities: Option<Vec<opcua::types::string::UAString>>,
+    pub server_name: crate::string::UAString,
+    pub discovery_url: crate::string::UAString,
+    pub server_capabilities: Option<Vec<crate::string::UAString>>,
 }
-impl opcua::types::MessageInfo for ServerOnNetwork {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerOnNetwork_Encoding_DefaultBinary
+impl crate::MessageInfo for ServerOnNetwork {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerOnNetworkEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerOnNetwork_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerOnNetworkEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ServerOnNetwork_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ServerOnNetworkEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ServerOnNetwork
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ServerOnNetwork
     }
 }

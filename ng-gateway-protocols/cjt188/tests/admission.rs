@@ -20,6 +20,82 @@ fn water() -> Vec<u8> {
     ]
 }
 
+/// The two standards list the identifier in different notation while the frame starts with DI0.
+#[test]
+fn standard_editions_use_their_own_printed_di_and_exact_request() -> Result<(), Box<dyn StdError>> {
+    let now = Instant::now();
+    let address = "00000000000001".parse()?;
+    for (profile, bytes) in [
+        (Profile::Standard2004, [0x90, 0x1f]),
+        (Profile::Standard2018, [0x1f, 0x90]),
+    ] {
+        let read = Read::new(profile, MeterType::COLD_WATER, address, Di(0x901f))?;
+        let mut bus = Bus::new(now, Duration::from_millis(30))?;
+        let request = bus.begin(read, now + Duration::from_secs(1), now)?;
+        assert_eq!(
+            request.as_ref(),
+            [0x68, 0x10, 1, 0, 0, 0, 0, 0, 0, 1, 3, bytes[0], bytes[1], 1, 0x2d, 0x16,]
+        );
+        bus.sent(now)?;
+        let mut data = vec![bytes[0], bytes[1], 1];
+        data.extend(water());
+        let response = Frame {
+            meter_type: MeterType::COLD_WATER,
+            address,
+            control: Control(0x81),
+            data: Bytes::from(data),
+        };
+        assert_eq!(response.data.len(), 0x16);
+        assert_eq!(bus.complete(&response, now)?.schema().profile(), profile);
+    }
+    assert_eq!(
+        Profile::YiduWaterV12.identifier_bytes(Di(0x901f)),
+        [0x90, 0x1f]
+    );
+    Ok(())
+}
+
+/// Table 13 admits the listed native unit codes without losing raw status or decimal scale.
+#[test]
+fn standard2004_rejects_other_edition_unit_codes_and_bcd_markers() -> Result<(), Box<dyn StdError>>
+{
+    let old = Schema::select(Profile::Standard2004, MeterType::COLD_WATER, Di(0x901f))?;
+    let new = Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0x901f))?;
+    let valid = old.decode(Bytes::from(water()))?;
+    assert!(matches!(
+        valid.field("current_flow").ok_or("missing 2004 current flow")?.state,
+        State::Present(Value::Decimal { number: Decimal { mantissa: 1234, decimals: 2 }, unit: Some(unit) })
+        if u8::from(unit) == 0x2c
+    ));
+    let mut only_new = water();
+    only_new[4] = 0x2d;
+    assert!(matches!(
+        old.decode(Bytes::from(only_new.clone())),
+        Err(Error::Field {
+            field: "CJ/T188-2004 Table 13 unit code",
+            value: 0x2d
+        })
+    ));
+    new.decode(Bytes::from(only_new))?;
+    for bytes in [[0xff; 5], [0xee; 5], [0, 0, 0, 0xf1, 0x2c]] {
+        let mut record = water();
+        record[..5].copy_from_slice(&bytes);
+        assert!(old.decode(Bytes::from(record.clone())).is_err());
+        new.decode(Bytes::from(record))?;
+    }
+    let mut raw_status = water();
+    raw_status[17..].fill(0xff);
+    let record = old.decode(Bytes::from(raw_status))?;
+    assert!(matches!(
+        record
+            .field("status")
+            .ok_or("missing 2004 raw status")?
+            .state,
+        State::Present(Value::Status(_))
+    ));
+    Ok(())
+}
+
 #[test]
 fn every_complete_field_is_validated_before_projection_and_trailing_bytes_are_rejected(
 ) -> Result<(), Box<dyn StdError>> {
@@ -229,6 +305,8 @@ fn complete_original_2018_record_matrix_is_not_the_legacy_shared_length_guess(
         (MeterType::HEAT, 0xd120, 5),
         (MeterType::HEAT, 0xd200, 15),
         (MeterType::COLD_WATER, 0xd2ff, 5),
+        (MeterType::COLD_WATER, 0xd300, 23),
+        (MeterType::GAS, 0xd3ff, 23),
         (MeterType::COLD_WATER, 0xd400, 23),
         (MeterType::HEAT, 0xd300, 44),
         (MeterType::HEAT, 0xd4ff, 44),
@@ -244,10 +322,6 @@ fn complete_original_2018_record_matrix_is_not_the_legacy_shared_length_guess(
         assert!(schema.decode(Bytes::from(vec![0xff; size + 1])).is_err());
     }
     assert!(Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0xd12c)).is_err());
-    assert!(
-        Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0xd300)).is_err(),
-        "contradictory original timed-freeze row requires additional qualification"
-    );
     assert!(
         Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0x907f)).is_err(),
         "legacy fabricated clock-only schema must not escape admission"
@@ -340,5 +414,102 @@ fn manufacturer_reserved_quantity_requires_its_original_unit_even_when_value_is_
         schema.decode(Bytes::from(payload)).is_err(),
         "a reserved zero must not hide an unqualified unit byte"
     );
+    Ok(())
+}
+
+#[test]
+fn table10_timed_freeze_1a_includes_di_ser_and_complete_23_byte_fields(
+) -> Result<(), Box<dyn StdError>> {
+    // Printed page 11, table 10; field widths and fixed units are table 19 on page 15.
+    let payload = vec![
+        0x05, 0x04, 0x03, 0x02, 0x01, 0x26, 0x20, 0x34, 0x12, 0, 0, 0x2c, 0x78, 0x56, 0, 0, 0x35,
+        0, 0x25, 0, 0x32, 0x01, 0x01,
+    ];
+    let address = "00000000000001".parse::<Address>()?;
+    let now = Instant::now();
+    for meter in [0x10, 0x19, 0x30, 0x39, 0x40, 0x49] {
+        let meter = MeterType::try_from(meter)?;
+        for di in [0xd300, 0xd3ff, 0xd400, 0xd4ff] {
+            let read = Read::new(Profile::Standard2018, meter, address, Di(di))?;
+            assert_eq!(read.schema().payload_bytes(), 23);
+            let mut owner = Bus::new(now, Duration::from_millis(30))?;
+            let request = owner.begin(read, now + Duration::from_secs(1), now)?;
+            owner.sent(now)?;
+            let request = Frame::decode(request)?;
+            let mut data = vec![di as u8, (di >> 8) as u8, request.data[2]];
+            data.extend_from_slice(&payload);
+            let frame = Frame {
+                meter_type: meter,
+                address,
+                control: Control(0x81),
+                data: Bytes::from(data),
+            };
+            assert_eq!(frame.data.len(), 0x1a);
+            assert_eq!(frame.encode()?[10], 0x1a);
+            let record = owner.complete(&frame, now)?;
+            assert_eq!(record.fields().len(), 5);
+            assert!(matches!(
+                record
+                    .field("cumulative_flow")
+                    .ok_or("missing cumulative flow")?
+                    .state,
+                State::Present(Value::Decimal {
+                    number: Decimal {
+                        mantissa: 1234,
+                        decimals: 2
+                    },
+                    ..
+                })
+            ));
+            assert!(matches!(
+                record.field("flow_rate").ok_or("missing flow rate")?.state,
+                State::Present(Value::Decimal {
+                    number: Decimal {
+                        mantissa: 5678,
+                        decimals: 4
+                    },
+                    ..
+                })
+            ));
+            assert!(matches!(
+                record
+                    .field("temperature")
+                    .ok_or("missing temperature")?
+                    .state,
+                State::Present(Value::Decimal {
+                    number: Decimal {
+                        mantissa: 2500,
+                        decimals: 2
+                    },
+                    unit: None
+                })
+            ));
+            assert!(matches!(
+                record.field("pressure").ok_or("missing pressure")?.state,
+                State::Present(Value::Decimal {
+                    number: Decimal {
+                        mantissa: 10132,
+                        decimals: 2
+                    },
+                    unit: None
+                })
+            ));
+            for bad in [
+                payload[..17].to_vec(),
+                payload[..22].to_vec(),
+                [payload.as_slice(), &[0]].concat(),
+            ] {
+                assert!(read.schema().decode(Bytes::from(bad)).is_err());
+            }
+            let mut malformed = payload.clone();
+            malformed[7] = 0xfa;
+            assert!(read.schema().decode(Bytes::from(malformed)).is_err());
+            let mut bad_date = payload.clone();
+            bad_date[4] = 0x13;
+            assert!(read.schema().decode(Bytes::from(bad_date)).is_err());
+        }
+    }
+    assert!(Schema::select(Profile::Standard2004, MeterType::COLD_WATER, Di(0xd300)).is_err());
+    assert!(Schema::select(Profile::YiduWaterV12, MeterType::COLD_WATER, Di(0xd300)).is_err());
     Ok(())
 }

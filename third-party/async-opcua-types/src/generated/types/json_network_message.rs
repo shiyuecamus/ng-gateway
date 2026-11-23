@@ -5,17 +5,15 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct JsonNetworkMessage {
-    pub message_id: opcua::types::string::UAString,
-    pub message_type: opcua::types::string::UAString,
-    pub publisher_id: opcua::types::string::UAString,
-    pub writer_group_name: opcua::types::string::UAString,
-    pub data_set_class_id: opcua::types::string::UAString,
-    pub messages: opcua::types::extension_object::ExtensionObject,
+    pub message_id: crate::string::UAString,
+    pub message_type: crate::string::UAString,
+    pub publisher_id: crate::string::UAString,
+    pub writer_group_name: crate::string::UAString,
+    pub data_set_class_id: crate::string::UAString,
+    pub messages: crate::extension_object::ExtensionObject,
 }

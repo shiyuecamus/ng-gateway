@@ -7,8 +7,12 @@
 
 pub mod buffer;
 pub mod chunker;
+pub mod frame_buffer;
+pub mod frame_reader;
 pub mod message_chunk;
 pub mod message_chunk_info;
+pub mod received_chunk;
+pub mod received_chunks;
 pub mod secure_channel;
 pub mod security_header;
 pub mod sequence_number;

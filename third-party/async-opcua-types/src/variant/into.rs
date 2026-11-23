@@ -1,8 +1,9 @@
 use uuid::Uuid;
 
+use crate::extension_object::{body::ExtensionBody, ExtensionObject};
 use crate::{
-    ByteString, DataValue, DateTime, DateTimeUtc, DiagnosticInfo, DynEncodable, ExpandedNodeId,
-    ExtensionObject, Guid, LocalizedText, NodeId, QualifiedName, StatusCode, UAString,
+    ByteString, DataValue, DateTime, DateTimeUtc, DiagnosticInfo, ExpandedNodeId, Guid,
+    LocalizedText, NodeId, QualifiedName, StatusCode, UAString,
 };
 
 use super::{Array, Variant, XmlElement};
@@ -102,12 +103,9 @@ impl IntoVariant for DateTimeUtc {
     }
 }
 
-impl<T> IntoVariant for T
-where
-    T: DynEncodable,
-{
+impl<T> IntoVariant for ExtensionBody<T> {
     fn into_variant(self) -> Variant {
-        Variant::ExtensionObject(ExtensionObject::new(self))
+        Variant::ExtensionObject(self.into())
     }
 }
 

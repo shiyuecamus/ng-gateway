@@ -4,8 +4,8 @@ use super::{Connection, ConnectionConfig};
 use ng_proto_s7::{address::Address, planner::ReadStatus, scalar::ReturnCode, value::Value};
 use std::{
     error::Error,
-    io::{BufRead, BufReader, Read},
-    net::TcpListener,
+    io::{BufRead, BufReader, Read, Write},
+    net::{IpAddr, Ipv4Addr, TcpListener},
     process::{Child, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -19,6 +19,7 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 struct Peer {
     child: Child,
     port: u16,
+    host: IpAddr,
     stdout: BufReader<std::process::ChildStdout>,
     stopped: bool,
 }
@@ -26,15 +27,27 @@ struct Peer {
 impl Peer {
     fn start() -> Result<Self, Box<dyn Error + Send + Sync>> {
         let executable = std::env::var("NG_S7_REFERENCE_PEER")?;
+        let host = match std::env::var("NG_S7_PEER_HOST") {
+            Ok(host) => host.parse()?,
+            Err(std::env::VarError::NotPresent) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Err(error) => return Err(error.into()),
+        };
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         drop(listener);
         let mut child = Command::new(executable)
             .arg(port.to_string())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
         let mut stdout = BufReader::new(child.stdout.take().ok_or("missing peer output")?);
+        let mut identity = String::new();
+        stdout.read_line(&mut identity)?;
+        if !identity.starts_with("NATIVE_IDENTITY ") {
+            return Err(format!("missing independent Snap7 identity: {identity}").into());
+        }
+        print!("{identity}");
         let mut ready = String::new();
         stdout.read_line(&mut ready)?;
         if ready.trim() != format!("READY {port}") {
@@ -43,37 +56,33 @@ impl Peer {
         Ok(Self {
             child,
             port,
+            host,
             stdout,
             stopped: false,
         })
     }
 
     fn stop(&mut self) -> Result<String, Box<dyn Error + Send + Sync>> {
-        let signal = if cfg!(target_os = "linux") {
-            Command::new("kill")
-                .args(["-TERM", &self.child.id().to_string()])
-                .status()?
-        } else {
-            Command::new("docker")
-                .args([
-                    "stop",
-                    "--time",
-                    "5",
-                    &format!("ng-s7-d2-peer-{}", self.port),
-                ])
-                .stdout(Stdio::null())
-                .status()?
-        };
-        if !signal.success() {
-            return Err("peer shutdown signal failed".into());
-        }
+        self.child
+            .stdin
+            .take()
+            .ok_or("missing Snap7 supervisor input")?
+            .write_all(b"stop\n")?;
+        let mut output = String::new();
+        self.stdout.read_to_string(&mut output)?;
         let status = self.child.wait()?;
         self.stopped = true;
         if !status.success() {
             return Err(format!("peer failed owned shutdown: {status}").into());
         }
-        let mut output = String::new();
-        self.stdout.read_to_string(&mut output)?;
+        if let Some(terminal) = output
+            .lines()
+            .find(|line| line.starts_with("NATIVE_TERMINAL "))
+        {
+            println!("{terminal}");
+        } else {
+            return Err("missing independent Snap7 terminal observation".into());
+        }
         Ok(output)
     }
 }
@@ -90,13 +99,20 @@ impl Drop for Peer {
 
 /// Requires the SHA-pinned independently compiled peer and fails if it is absent.
 #[tokio::test]
-#[ignore = "requires NG_S7_REFERENCE_PEER pointing at a freshly built independent Snap7 peer"]
+#[ignore = "requires NG_S7_REFERENCE_PEER pointing at a supervised independent Snap7 peer"]
 async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection() -> TestResult {
+    let diagnostics = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::WARN);
+    let _diagnostics = tracing::subscriber::set_default(diagnostics.finish());
     let mut peer = Peer::start()?;
-    let stream = TcpStream::connect(("127.0.0.1", peer.port)).await?;
+    let stream = TcpStream::connect((peer.host, peer.port)).await?;
     let config = Arc::new(ConnectionConfig {
         preferred_pdu_size: Some(240),
+        preferred_amq_caller: Some(2),
         tsap_dst: 0x0301,
+        // The pinned ResourceLess Snap7 fixture supports one item per request.
+        maximum_items_per_request: 1,
         ..ConnectionConfig::default()
     });
     let (session, owner) = Connection::with_stream(config, stream);
@@ -119,13 +135,14 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
     .map(str::parse)
     .collect::<Result<_, _>>()?;
     let references: Vec<_> = addresses.iter().collect();
-    let results = session
+    let observed = session
         .read_addresses_typed(
             &references,
             Instant::now() + Duration::from_secs(5),
             CancellationToken::new(),
         )
         .await?;
+    let results: Vec<_> = observed.iter().collect();
     assert_eq!(results.len(), addresses.len());
     assert_eq!(results[0].item.value, Some(Value::Word(0x1234)));
     assert_eq!(results[1].item.value, Some(Value::Real(12.5)));
@@ -145,6 +162,21 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
         )
     ));
     assert!(results[7].item.value.is_none());
+    let aliases = session
+        .read_addresses_typed(
+            &[&addresses[0]; 21],
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await?;
+    let first = aliases
+        .iter()
+        .next()
+        .ok_or("missing Snap7 alias observation")?;
+    assert_eq!(aliases.iter().len(), 21);
+    assert_eq!(first.item.value, Some(Value::Word(0x1234)));
+    assert!(first.received_at.is_some());
+    assert!(aliases.iter().all(|alias| std::ptr::eq(first, alias)));
     let writes = session.prepare_write_addresses_typed(&[
         (&addresses[0], Value::Word(0xabcd)),
         (&addresses[2], Value::Bit(false)),
@@ -160,13 +192,14 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
         crate::control::outcome(report)?,
         ng_gateway_sdk::control::ControlOutcome::ServiceAccepted { .. }
     ));
-    let updated = session
+    let readback = session
         .read_addresses_typed(
             &[&addresses[0], &addresses[2]],
             Instant::now() + Duration::from_secs(3),
             CancellationToken::new(),
         )
         .await?;
+    let updated: Vec<_> = readback.iter().collect();
     assert_eq!(updated[0].item.value, Some(Value::Word(0xabcd)));
     assert_eq!(updated[1].item.value, Some(Value::Bit(false)));
     let rejected = session.prepare_write_addresses_typed(&[(&addresses[7], Value::Word(1))])?;

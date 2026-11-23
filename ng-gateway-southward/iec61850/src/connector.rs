@@ -9,9 +9,9 @@ use crate::{
     tls::Material,
 };
 use ng_gateway_sdk::{
+    capability::{Context as CapabilityContext, Definition, Reply},
     error::{DriverError, DriverResult},
     southward::{
-        capability::{Context as CapabilityContext, Definition, Reply},
         model::SouthwardInitContext,
         transport::{stream::MeteredStream, SouthwardTransportMeter},
     },
@@ -115,9 +115,11 @@ impl Connector for MmsConnector {
                     let tls = material
                         .inspect(context.cancellation(), context.deadline())
                         .await?;
-                    context.respond(&tls.identity())
+                    context.respond(&tls.identity()).map_err(Into::into)
                 }
-                None => context.respond(&crate::tls::Identity::Tcp),
+                None => context
+                    .respond(&crate::tls::Identity::Tcp)
+                    .map_err(Into::into),
             };
         }
         self.handle.query(capability_id, payload, context).await
@@ -139,7 +141,12 @@ impl Connector for MmsConnector {
                 &channel,
             )?)),
         };
-        let handle = Arc::new(MmsHandle::new(Arc::clone(&channel), catalog, ctx.ingress));
+        let handle = Arc::new(MmsHandle::new(
+            Arc::clone(&channel),
+            catalog,
+            ctx.ingress,
+            ctx.pending_ingress.clone(),
+        ));
         Ok(Self {
             channel,
             handle,

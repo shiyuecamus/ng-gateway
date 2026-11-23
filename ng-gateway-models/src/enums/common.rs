@@ -1,14 +1,13 @@
 use ng_gateway_error::NGError;
-use ng_gateway_macros::IntoActiveValue;
 use ng_gateway_sdk::bin_inspect::{BinaryArch, BinaryOsType};
-use once_cell::sync::Lazy;
-use sea_orm::{ActiveValue, DeriveActiveEnum, EnumIter, IntoActiveValue};
+use sea_orm::{DeriveActiveEnum, EnumIter};
 use sea_query::StringLen;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
     collections::HashMap,
     fmt::{Display, Error, Formatter},
+    sync::LazyLock,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, EnumIter)]
@@ -18,16 +17,7 @@ pub enum ToFromType {
 }
 
 #[derive(
-    Debug,
-    Copy,
-    Clone,
-    PartialEq,
-    Eq,
-    EnumIter,
-    DeriveActiveEnum,
-    Serialize_repr,
-    Deserialize_repr,
-    IntoActiveValue,
+    Debug, Copy, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize_repr, Deserialize_repr,
 )]
 #[sea_orm(rs_type = "i16", db_type = "SmallInteger")]
 #[repr(i16)]
@@ -55,17 +45,7 @@ impl From<ng_gateway_sdk::southward::types::Status> for Status {
 }
 
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    EnumIter,
-    DeriveActiveEnum,
-    Serialize,
-    Deserialize,
-    IntoActiveValue,
+    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, Serialize, Deserialize,
 )]
 #[sea_orm(
     rs_type = "String",
@@ -198,129 +178,130 @@ impl Display for Operation {
 }
 
 /// Global resource operations map defining which operations are allowed on each resource type
-pub static RESOURCE_OPERATIONS: Lazy<HashMap<EntityType, Vec<Operation>>> = Lazy::new(|| {
-    let mut map = HashMap::new();
+pub static RESOURCE_OPERATIONS: LazyLock<HashMap<EntityType, Vec<Operation>>> =
+    LazyLock::new(|| {
+        let mut map = HashMap::new();
 
-    // User operations
-    map.insert(
-        EntityType::User,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-            Operation::ResetPassword,
-        ],
-    );
+        // User operations
+        map.insert(
+            EntityType::User,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+                Operation::ResetPassword,
+            ],
+        );
 
-    // Role operations
-    map.insert(
-        EntityType::Role,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-            Operation::Assign,
-        ],
-    );
+        // Role operations
+        map.insert(
+            EntityType::Role,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+                Operation::Assign,
+            ],
+        );
 
-    // Northward plugin operations
-    map.insert(
-        EntityType::Plugin,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-        ],
-    );
+        // Northward plugin operations
+        map.insert(
+            EntityType::Plugin,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+            ],
+        );
 
-    // Northward operations
-    map.insert(
-        EntityType::App,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-        ],
-    );
+        // Northward operations
+        map.insert(
+            EntityType::App,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+            ],
+        );
 
-    // Channel operations
-    map.insert(
-        EntityType::Channel,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-        ],
-    );
+        // Channel operations
+        map.insert(
+            EntityType::Channel,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+            ],
+        );
 
-    // Menu operations
-    map.insert(
-        EntityType::Menu,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-            Operation::Assign,
-        ],
-    );
+        // Menu operations
+        map.insert(
+            EntityType::Menu,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+                Operation::Assign,
+            ],
+        );
 
-    // Point operations
-    map.insert(
-        EntityType::Point,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-        ],
-    );
+        // Point operations
+        map.insert(
+            EntityType::Point,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+            ],
+        );
 
-    // Action operations
-    map.insert(
-        EntityType::Action,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-            Operation::DoAction,
-        ],
-    );
+        // Action operations
+        map.insert(
+            EntityType::Action,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+                Operation::DoAction,
+            ],
+        );
 
-    // Device operations
-    map.insert(
-        EntityType::Device,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-            Operation::DoAction,
-            Operation::Assign,
-            Operation::ReadPoint,
-            Operation::WritePoint,
-        ],
-    );
+        // Device operations
+        map.insert(
+            EntityType::Device,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+                Operation::DoAction,
+                Operation::Assign,
+                Operation::ReadPoint,
+                Operation::WritePoint,
+            ],
+        );
 
-    // Driver operations
-    map.insert(
-        EntityType::Driver,
-        vec![
-            Operation::Create,
-            Operation::Read,
-            Operation::Write,
-            Operation::Delete,
-        ],
-    );
+        // Driver operations
+        map.insert(
+            EntityType::Driver,
+            vec![
+                Operation::Create,
+                Operation::Read,
+                Operation::Write,
+                Operation::Delete,
+            ],
+        );
 
-    map
-});
+        map
+    });
 
 #[derive(
     Debug, Copy, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize_repr, Deserialize_repr,
@@ -332,12 +313,6 @@ pub enum CollectionType {
     Report = 0,
     /// Gateway actively collects data from device
     Collection = 1,
-}
-
-impl IntoActiveValue<CollectionType> for CollectionType {
-    fn into_active_value(self) -> ActiveValue<CollectionType> {
-        ActiveValue::Set(self)
-    }
 }
 
 impl From<CollectionType> for ng_gateway_sdk::southward::types::CollectionType {
@@ -361,12 +336,6 @@ pub enum ReportType {
     Change = 0,
     /// Always report data
     Always = 1,
-}
-
-impl IntoActiveValue<ReportType> for ReportType {
-    fn into_active_value(self) -> ActiveValue<ReportType> {
-        ActiveValue::Set(self)
-    }
 }
 
 impl From<ReportType> for ng_gateway_sdk::southward::types::ReportType {
@@ -424,12 +393,6 @@ impl TryFrom<i16> for DataType {
             13 => Ok(DataType::Timestamp),
             _ => Err(NGError::Error(format!("Unsupported data type: {}", value))),
         }
-    }
-}
-
-impl IntoActiveValue<DataType> for DataType {
-    fn into_active_value(self) -> ActiveValue<DataType> {
-        ActiveValue::Set(self)
     }
 }
 
@@ -499,11 +462,6 @@ impl TryFrom<i16> for AccessMode {
         }
     }
 }
-impl IntoActiveValue<AccessMode> for AccessMode {
-    fn into_active_value(self) -> ActiveValue<AccessMode> {
-        ActiveValue::Set(self)
-    }
-}
 
 impl From<AccessMode> for ng_gateway_sdk::southward::types::AccessMode {
     fn from(value: AccessMode) -> Self {
@@ -548,12 +506,6 @@ impl TryFrom<i16> for DataPointType {
     }
 }
 
-impl IntoActiveValue<DataPointType> for DataPointType {
-    fn into_active_value(self) -> ActiveValue<DataPointType> {
-        ActiveValue::Set(self)
-    }
-}
-
 impl From<DataPointType> for ng_gateway_sdk::southward::types::DataPointType {
     fn from(value: DataPointType) -> Self {
         match value {
@@ -573,16 +525,7 @@ impl From<ng_gateway_sdk::southward::types::DataPointType> for DataPointType {
 }
 
 #[derive(
-    Debug,
-    Copy,
-    Clone,
-    PartialEq,
-    Eq,
-    EnumIter,
-    DeriveActiveEnum,
-    Serialize_repr,
-    Deserialize_repr,
-    IntoActiveValue,
+    Debug, Copy, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize_repr, Deserialize_repr,
 )]
 #[sea_orm(rs_type = "i16", db_type = "SmallInteger")]
 #[repr(i16)]
@@ -592,16 +535,7 @@ pub enum SourceType {
 }
 
 #[derive(
-    Debug,
-    Copy,
-    Clone,
-    PartialEq,
-    Eq,
-    EnumIter,
-    DeriveActiveEnum,
-    Serialize_repr,
-    Deserialize_repr,
-    IntoActiveValue,
+    Debug, Copy, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize_repr, Deserialize_repr,
 )]
 #[sea_orm(rs_type = "i16", db_type = "SmallInteger")]
 #[repr(i16)]
@@ -613,16 +547,7 @@ pub enum OsType {
 }
 
 #[derive(
-    Debug,
-    Copy,
-    Clone,
-    PartialEq,
-    Eq,
-    EnumIter,
-    DeriveActiveEnum,
-    Serialize_repr,
-    Deserialize_repr,
-    IntoActiveValue,
+    Debug, Copy, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize_repr, Deserialize_repr,
 )]
 #[sea_orm(rs_type = "i16", db_type = "SmallInteger")]
 #[repr(i16)]

@@ -1,19 +1,15 @@
+pub mod read;
+
 use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::MenuInfo,
-    entities::prelude::{Menu, MenuActiveModel, MenuColumn, MenuModel, Relation, RelationColumn},
-    enums::{
-        common::{EntityType, Status},
-        relation::RelationType,
+    entities::menu::{
+        ActiveModel as MenuActiveModel, Column as MenuColumn, Entity as Menu, Model as MenuModel,
     },
+    enums::common::Status,
 };
-use sea_orm::{
-    prelude::Expr,
-    sea_query::{ExprTrait, Query},
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder,
-};
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryOrder};
 
 pub struct MenuRepository;
 
@@ -71,43 +67,21 @@ impl MenuRepository {
         Ok(Menu::find().order_by_asc(MenuColumn::Sort).all(&db).await?)
     }
 
-    pub async fn find_all_with_status(status: Status) -> StorageResult<Vec<MenuInfo>> {
-        let db = get_db_connection().await?;
-        Ok(Menu::find()
-            .filter(MenuColumn::Status.eq(status))
-            .order_by_asc(MenuColumn::Sort)
-            .into_partial_model::<MenuInfo>()
-            .all(&db)
-            .await?)
+    /// Capture the original status-selected menu projection in sort order.
+    pub async fn with_status(
+        status: Status,
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::MenuSnapshot, read::ReadError> {
+        read::MenuSnapshot::with_status(get_db_connection().await?, status, receiving).await
     }
 
-    pub async fn find_all_with_roles_and_status(
-        roles: Vec<i32>,
+    /// Capture the original assigned-menu IN query without adding ordering or role filters.
+    pub async fn assigned(
+        roles: &[i32],
         status: Status,
-    ) -> StorageResult<Vec<MenuInfo>> {
-        let db = get_db_connection().await?;
-        let menus = Menu::find()
-            .filter(
-                Condition::any().add(
-                    MenuColumn::Id.in_subquery(
-                        Query::select()
-                            .column(RelationColumn::ToId)
-                            .and_where(Expr::column(RelationColumn::FromId).is_in(roles))
-                            .and_where(Expr::column(RelationColumn::FromType).eq(EntityType::Role))
-                            .and_where(Expr::column(RelationColumn::ToType).eq(EntityType::Menu))
-                            .and_where(
-                                Expr::column(RelationColumn::Type).eq(RelationType::Contains),
-                            )
-                            .from(Relation)
-                            .to_owned(),
-                    ),
-                ),
-            )
-            .filter(MenuColumn::Status.eq(status))
-            .into_partial_model::<MenuInfo>()
-            .all(&db)
-            .await?;
-        Ok(menus)
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::MenuSnapshot, read::ReadError> {
+        read::MenuSnapshot::assigned(get_db_connection().await?, roles, status, receiving).await
     }
 
     pub async fn find_by_id(id: i32) -> StorageResult<Option<MenuModel>> {

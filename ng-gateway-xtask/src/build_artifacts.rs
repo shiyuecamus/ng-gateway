@@ -1,0 +1,847 @@
+//! Authenticate one complete Cargo build after its process and event stream terminate.
+
+use crate::build_inputs::BuildInputs;
+use anyhow::{bail, Context, Result};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt;
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, File, OpenOptions},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    io::{BufRead, BufReader, Read, Seek, Write},
+    path::{Component, Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
+
+/// Exact payload selected from the successful invocation, without directory discovery.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ArtifactReceipt {
+    /// Single filename relative to the gateway output directory.
+    pub(super) filename: String,
+    /// SHA-256 of the completed artifact.
+    pub(super) sha256: String,
+}
+
+impl ArtifactReceipt {
+    /// Capture a completed artifact and keep the opened image for publication.
+    pub(super) fn capture(dir: &Dir, name: &OsStr) -> Result<(Self, File)> {
+        let filename = name
+            .to_str()
+            .context("Invalid artifact filename")?
+            .to_owned();
+        let mut file = open_regular(dir, name, &read_options())?;
+        let sha256 = checksum(&mut file, None)?;
+        Ok((Self { filename, sha256 }, file))
+    }
+
+    /// Copy the same opened image, checking for a write after capture.
+    pub(super) fn copy(&self, mut file: File, destination: &mut fs::File) -> Result<()> {
+        file.rewind()?;
+        if checksum(&mut file, Some(destination))? != self.sha256 {
+            bail!(
+                "Captured build artifact changed before publication: {}",
+                self.filename
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Match Cargo's lowercase SHA-256 text representation.
+pub(super) fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Open a file name without following aliases or blocking on a substituted FIFO.
+pub(super) fn read_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    options
+}
+
+/// Check the opened descriptor rather than a path-based file type observation.
+pub(super) fn open_regular(
+    dir: &Dir,
+    name: impl AsRef<Path>,
+    options: &OpenOptions,
+) -> Result<File> {
+    let name = name.as_ref();
+    let file = dir
+        .open_with(name, options)
+        .with_context(|| format!("Cannot open build file {}", name.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("Not a regular build file: {}", name.display());
+    }
+    Ok(file)
+}
+
+/// Stream an image through the digest and the optional private publication file.
+fn checksum(file: &mut File, mut destination: Option<&mut fs::File>) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        if let Some(output) = destination.as_deref_mut() {
+            output.write_all(&buffer[..count])?;
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Existing shared SDK manifest format for host and module payloads.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct BuildManifest {
+    /// One SDK identity emitted by this exact Cargo invocation.
+    pub(super) build_id: String,
+    /// Completed and verified host/module images.
+    pub(super) artifacts: Vec<ArtifactReceipt>,
+}
+
+impl BuildManifest {
+    /// One fixed publication name belongs to the authenticated cohort manifest.
+    pub(super) const FILENAME: &str = "ng-plugin-build-manifest.json";
+
+    /// Return the selected gateway executable, including its platform suffix.
+    pub(super) fn host_filename(&self) -> Result<&str> {
+        let mut hosts = self
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.filename.as_str())
+            .filter(|name| matches!(*name, "ng-gateway-bin" | "ng-gateway-bin.exe"));
+        let host = hosts
+            .next()
+            .context("Shared build manifest has no gateway host binary")?;
+        if hosts.next().is_some() {
+            bail!("Shared build manifest has multiple gateway host binaries");
+        }
+        Ok(host)
+    }
+
+    /// Validate identity and keys before any manifest-supplied file names are opened.
+    pub(super) fn validate(&self) -> Result<()> {
+        if !is_sha256(&self.build_id) {
+            bail!("Invalid SDK identity in shared build manifest");
+        }
+        self.host_filename()?;
+        let mut names = BTreeSet::new();
+        for artifact in &self.artifacts {
+            let mut parts = Path::new(&artifact.filename).components();
+            if !matches!((parts.next(), parts.next()), (Some(Component::Normal(name)), None) if name == artifact.filename.as_str())
+                || artifact.filename == Self::FILENAME
+                || !names.insert(&artifact.filename)
+                || !is_sha256(&artifact.sha256)
+            {
+                bail!("Invalid or duplicate artifact in shared build manifest");
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify payload bytes against the already checked manifest.
+    pub(super) fn verify_payloads(&self, directory: &Dir) -> Result<()> {
+        for artifact in &self.artifacts {
+            let mut file = open_regular(directory, &artifact.filename, &read_options())?;
+            if checksum(&mut file, None)? != artifact.sha256 {
+                bail!("Artifact {} differs from the shared build manifest; rebuild the complete cohort", artifact.filename);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Successful build output whose images are all from the same selected invocation.
+pub(super) struct BuildOutput {
+    /// Authenticated shared SDK manifest.
+    pub(super) manifest: BuildManifest,
+    /// Canonical host directory containing every receipted payload.
+    pub(super) directory: PathBuf,
+    /// Open Cargo image descriptors in the same order as the manifest.
+    pub(super) images: Vec<File>,
+}
+
+impl BuildOutput {
+    /// Drain all events and reap Cargo before opening or certifying artifact payloads.
+    pub(super) fn run(
+        command: &mut Command,
+        inputs: &BuildInputs,
+        packages: &[String],
+        cross: bool,
+    ) -> Result<Self> {
+        let mut expected = BTreeMap::new();
+        for name in packages {
+            let id = inputs.package_ids.get(name).with_context(|| {
+                format!("Selected build package is absent from Cargo metadata: {name}")
+            })?;
+            if expected
+                .insert(id.clone(), name == "ng-gateway-bin")
+                .is_some()
+            {
+                bail!("Duplicate selected build package {name}");
+            }
+        }
+        let mut process = BuildProcess(
+            command
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("Failed to execute Cargo build")?,
+        );
+        let stdout = process
+            .0
+            .stdout
+            .take()
+            .context("Cargo stdout was not piped")?;
+        let mut events = BuildEvents::default();
+        let mut first_error = None;
+        for line in BufReader::new(stdout).lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    first_error.get_or_insert_with(|| anyhow::Error::from(error));
+                    if let Err(error) = process.0.kill() {
+                        eprintln!("Failed to stop unreadable Cargo process: {error}");
+                    }
+                    break;
+                }
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                println!("{line}");
+                continue;
+            };
+            if let Err(error) = events.observe(&message, &expected) {
+                // A receipt error must not close Cross stdout while native compilation is alive.
+                first_error.get_or_insert(error);
+            }
+        }
+        let status = match process.0.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                return Err(first_error.unwrap_or_else(|| error.into()))
+                    .context("Failed to reap Cargo build")
+            }
+        };
+        if let Some(error) = first_error {
+            return Err(error).with_context(|| {
+                format!("Cargo event stream failed; process exited with {status}")
+            });
+        }
+        if !status.success() {
+            bail!("Cargo build failed with {status}");
+        }
+        events.complete(inputs, &expected, cross)
+    }
+}
+
+/// Parsed event state retains provenance only; payload reads happen after the real exit.
+#[derive(Default)]
+struct BuildEvents {
+    build_ids: BTreeSet<String>,
+    paths: BTreeMap<String, PathBuf>,
+    finished: Option<bool>,
+}
+
+impl BuildEvents {
+    /// Bind host and cdylib events to the exact selected Cargo package identities.
+    fn observe(&mut self, message: &Value, expected: &BTreeMap<String, bool>) -> Result<()> {
+        match message["reason"].as_str() {
+            Some("build-script-executed") => {
+                if let Some(environment) = message["env"].as_array() {
+                    for entry in environment {
+                        if entry[0].as_str() == Some("NG_SDK_BUILD_ID") {
+                            self.build_ids.insert(
+                                entry[1]
+                                    .as_str()
+                                    .context("Invalid SDK build identity output")?
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+            Some("compiler-artifact") => {
+                let Some(id) = message["package_id"].as_str() else {
+                    return Ok(());
+                };
+                let Some(host) = expected.get(id) else {
+                    return Ok(());
+                };
+                let path = if *host {
+                    if message["target"]["name"].as_str() != Some("ng-gateway-bin") {
+                        return Ok(());
+                    }
+                    PathBuf::from(
+                        message["executable"]
+                            .as_str()
+                            .context("Cargo omitted selected gateway executable")?,
+                    )
+                } else {
+                    if !message["target"]["crate_types"]
+                        .as_array()
+                        .is_some_and(|types| {
+                            types.iter().any(|kind| kind.as_str() == Some("cdylib"))
+                        })
+                    {
+                        return Ok(());
+                    }
+                    let files = message["filenames"]
+                        .as_array()
+                        .context("Cargo omitted selected module filenames")?;
+                    let mut libraries = files
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(Path::new)
+                        .filter(|path| {
+                            matches!(
+                                path.extension().and_then(|ext| ext.to_str()),
+                                Some("so" | "dylib" | "dll")
+                            )
+                        });
+                    let library = libraries
+                        .next()
+                        .context("Cargo omitted selected module image")?;
+                    if libraries.next().is_some() {
+                        bail!("Cargo reported multiple images for selected package {id}");
+                    }
+                    library.to_path_buf()
+                };
+                if let Some(previous) = self.paths.insert(id.to_owned(), path.clone()) {
+                    if previous != path {
+                        bail!("Cargo reported conflicting images for selected package {id}");
+                    }
+                }
+            }
+            Some("compiler-message") => {
+                if let Some(rendered) = message["message"]["rendered"].as_str() {
+                    eprint!("{rendered}");
+                }
+            }
+            Some("build-finished") => {
+                let success = message["success"]
+                    .as_bool()
+                    .context("Invalid Cargo build-finished event")?;
+                if self.finished.replace(success).is_some() {
+                    bail!("Cargo reported multiple build-finished events");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Certify the complete selected package set and exactly one SDK identity.
+    fn complete(
+        self,
+        inputs: &BuildInputs,
+        expected: &BTreeMap<String, bool>,
+        cross: bool,
+    ) -> Result<BuildOutput> {
+        if self.finished != Some(true) {
+            bail!("Cargo omitted a successful build-finished event");
+        }
+        if self.build_ids.len() != 1 {
+            bail!(
+                "Shared build must produce exactly one SDK identity, observed {}",
+                self.build_ids.len()
+            );
+        }
+        if !self.paths.keys().eq(expected.keys()) {
+            bail!("Cargo did not report every selected host/module image");
+        }
+        let mut paths = BTreeMap::new();
+        let mut directory = None;
+        for (id, reported) in self.paths {
+            let path = inputs.resolve_artifact(&reported, cross)?;
+            if expected.get(&id) == Some(&true) {
+                directory = path.parent().map(Path::to_path_buf);
+            }
+            paths.insert(id, path);
+        }
+        let directory = directory.context("Cargo did not report the selected gateway directory")?;
+        let outputs = Dir::open_ambient_dir(&directory, ambient_authority())?;
+        let mut artifacts = BTreeMap::new();
+        for path in paths.into_values() {
+            if path.parent() != Some(directory.as_path()) {
+                bail!("Selected build images use different output directories");
+            }
+            let name = path
+                .file_name()
+                .context("Missing Cargo artifact filename")?;
+            let (receipt, image) = ArtifactReceipt::capture(&outputs, name)
+                .with_context(|| format!("Cannot capture build artifact {}", path.display()))?;
+            if artifacts
+                .insert(receipt.filename.clone(), (receipt, image))
+                .is_some()
+            {
+                bail!("Selected build images have duplicate filenames");
+            }
+        }
+        let (artifacts, images) = artifacts.into_values().unzip();
+        let manifest = BuildManifest {
+            build_id: self
+                .build_ids
+                .into_iter()
+                .next()
+                .context("Missing SDK build identity")?,
+            artifacts,
+        };
+        manifest.validate()?;
+        Ok(BuildOutput {
+            manifest,
+            directory,
+            images,
+        })
+    }
+}
+
+/// Last-resort ownership guard for Cargo after a pipe or process failure.
+struct BuildProcess(Child);
+
+impl Drop for BuildProcess {
+    fn drop(&mut self) {
+        match self.0.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => eprintln!("Failed to inspect build process during cleanup: {error}"),
+        }
+        if let Err(error) = self.0.kill() {
+            eprintln!("Failed to stop build process during cleanup: {error}");
+        }
+        if let Err(error) = self.0.wait() {
+            eprintln!("Failed to reap build process during cleanup: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_cohort::{BuildPublication, PublishedBuild};
+    use std::{
+        env,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+    /// Isolated artifact files and exact selected package identities for event regressions.
+    struct Fixture {
+        inputs: BuildInputs,
+        expected: BTreeMap<String, bool>,
+    }
+
+    impl Fixture {
+        /// Create one owned target without changing process-wide Cargo environment.
+        fn create() -> Result<Self> {
+            let root = env::temp_dir().join(format!(
+                "ng-xtask-build-events-{}-{}",
+                std::process::id(),
+                NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root)?;
+            fs::create_dir_all(root.join("aarch64-unknown-linux-gnu/release"))?;
+            Ok(Self {
+                inputs: BuildInputs {
+                    target_directory: root.canonicalize()?,
+                    package_ids: BTreeMap::from([
+                        ("ng-gateway-bin".to_owned(), "host-id".to_owned()),
+                        ("ng-driver-test".to_owned(), "module-id".to_owned()),
+                    ]),
+                },
+                expected: BTreeMap::from([
+                    ("host-id".to_owned(), true),
+                    ("module-id".to_owned(), false),
+                ]),
+            })
+        }
+
+        /// The real shared output directory, distinct from the container's /target mount.
+        fn directory(&self) -> PathBuf {
+            self.inputs
+                .target_directory
+                .join("aarch64-unknown-linux-gnu/release")
+        }
+
+        /// Write current payloads; stale unrelated files must never enter the receipt.
+        fn write_images(&self) -> Result<()> {
+            for name in [
+                "ng-gateway-bin",
+                "libng_driver_test.so",
+                "libng_driver_stale.so",
+            ] {
+                fs::write(self.directory().join(name), format!("current {name}"))?;
+            }
+            Ok(())
+        }
+
+        /// Emit genuine Cargo-shaped provenance, SDK identity and completion events.
+        fn messages(&self, cross: bool) -> Vec<Value> {
+            let directory = if cross {
+                PathBuf::from("/target/aarch64-unknown-linux-gnu/release")
+            } else {
+                self.directory()
+            };
+            vec![
+                serde_json::json!({"reason":"build-script-executed","env":[["NG_SDK_BUILD_ID","a".repeat(64)]]}),
+                serde_json::json!({"reason":"compiler-artifact","package_id":"host-id",
+                    "target":{"name":"ng-gateway-bin","crate_types":["bin"]},
+                    "executable":directory.join("ng-gateway-bin"),"filenames":[]}),
+                serde_json::json!({"reason":"compiler-artifact","package_id":"module-id",
+                    "target":{"name":"ng_driver_test","crate_types":["cdylib","rlib"]},
+                    "executable":null,"filenames":[directory.join("libng_driver_test.so"),directory.join("libng_driver_test.rlib")]}),
+                serde_json::json!({"reason":"build-finished","success":true}),
+            ]
+        }
+
+        /// Capture the successful event sequence in this fixture.
+        fn output(&self) -> Result<BuildOutput> {
+            self.events(&self.messages(false))?
+                .complete(&self.inputs, &self.expected, false)
+        }
+
+        /// Run publication while holding the same lock as the build command.
+        fn publish(&self) -> Result<PublishedBuild> {
+            BuildPublication::begin(&self.inputs.target_directory)?.publish(self.output()?, false)
+        }
+
+        /// Read the selected full cohort through the production resolver.
+        fn selected(&self) -> Result<PublishedBuild> {
+            PublishedBuild::current(
+                &self.inputs.target_directory,
+                "release",
+                Some("aarch64-unknown-linux-gnu"),
+                false,
+            )
+        }
+
+        /// Parse events without opening their still-pending payload paths.
+        fn events(&self, messages: &[Value]) -> Result<BuildEvents> {
+            let mut events = BuildEvents::default();
+            for message in messages {
+                events.observe(message, &self.expected)?;
+            }
+            Ok(events)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.inputs.target_directory) {
+                eprintln!("Failed to remove artifact test directory: {error}");
+            }
+        }
+    }
+
+    /// No-op capture preserves the object, selector and their directories.
+    #[test]
+    fn unchanged_cohort_preserves_file_and_parent_metadata() -> Result<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let initial = fixture.publish()?;
+        let parent = initial
+            .directory
+            .parent()
+            .context("Missing objects directory")?;
+        let slot = parent.parent().context("Missing selection directory")?;
+        let observed = [
+            slot.to_path_buf(),
+            slot.join("CURRENT"),
+            parent.to_path_buf(),
+            initial.directory.clone(),
+            initial.directory.join(BuildManifest::FILENAME),
+            initial.directory.join("ng-gateway-bin"),
+        ];
+        let before = observed
+            .iter()
+            .map(|path| fs::metadata(path)?.modified())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        // The next Cargo invocation may replace its output with identical bytes.
+        let gateway = fixture.directory().join("ng-gateway-bin");
+        let replacement = gateway.with_extension("next");
+        fs::copy(&gateway, &replacement)?;
+        fs::rename(replacement, gateway)?;
+        let repeat = fixture.publish()?;
+        assert_eq!(repeat.directory, initial.directory);
+        assert_eq!(fixture.selected()?.directory, repeat.directory);
+        for (path, stamp) in observed.iter().zip(before) {
+            assert_eq!(fs::metadata(path)?.modified()?, stamp, "{}", path.display());
+        }
+        assert!(!fixture.directory().join(BuildManifest::FILENAME).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |name| {
+                fs::metadata(initial.directory.join(name))
+                    .map(|meta| meta.permissions().mode() & 0o7777)
+            };
+            assert_eq!(mode(BuildManifest::FILENAME)?, 0o644);
+            assert_eq!(mode("ng-gateway-bin")?, 0o755);
+        }
+        Ok(())
+    }
+
+    /// A payload change selects a new object while the first result stays usable.
+    #[test]
+    fn changed_payload_preserves_the_previous_cohort() -> Result<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let first = fixture.publish()?;
+        let handoff = fixture.inputs.target_directory.join("first");
+        first.write_path(&handoff)?;
+        let first_path = fs::read(&handoff)?;
+        assert_eq!(
+            String::from_utf8(first_path.clone())?.trim_end(),
+            first.directory.to_str().context("Fixture path")?
+        );
+        fs::write(fixture.directory().join("ng-gateway-bin"), b"changed")?;
+        let second = fixture.publish()?;
+        assert_ne!(second.directory, first.directory);
+        assert_eq!(second.manifest.build_id, first.manifest.build_id);
+        assert_eq!(fixture.selected()?.directory, second.directory);
+        assert!(second.write_path(&handoff).is_err());
+        assert_eq!(fs::read(&handoff)?, first_path);
+        assert_eq!(
+            fs::read(first.directory.join("ng-gateway-bin"))?,
+            b"current ng-gateway-bin"
+        );
+        assert_eq!(
+            fs::read(second.directory.join("ng-gateway-bin"))?,
+            b"changed"
+        );
+        Ok(())
+    }
+
+    /// A host-only build cannot replace the full cohort for the same Cargo profile.
+    #[test]
+    fn host_only_selection_keeps_full_cohort() -> Result<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let full = fixture.publish()?;
+        let publisher = BuildPublication::begin(&fixture.inputs.target_directory)?;
+        let expected = BTreeMap::from([("host-id".to_owned(), true)]);
+        let mut events = BuildEvents::default();
+        for message in fixture.messages(false) {
+            events.observe(&message, &expected)?;
+        }
+        let host = publisher.publish(events.complete(&fixture.inputs, &expected, false)?, true)?;
+        let selected = PublishedBuild::current(
+            &fixture.inputs.target_directory,
+            "release",
+            Some("aarch64-unknown-linux-gnu"),
+            true,
+        )?;
+        assert_eq!(selected.directory, host.directory);
+        assert_eq!(selected.manifest.artifacts.len(), 1);
+        assert_eq!(fixture.selected()?.directory, full.directory);
+        Ok(())
+    }
+
+    /// An image modified after its capture cannot move the current selection.
+    #[test]
+    fn changed_open_image_cannot_commit_a_cohort() -> Result<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let initial = fixture.publish()?;
+        let publisher = BuildPublication::begin(&fixture.inputs.target_directory)?;
+        fs::write(fixture.directory().join("ng-gateway-bin"), b"captured")?;
+        let output = fixture.output()?;
+        fs::write(
+            fixture.directory().join("ng-gateway-bin"),
+            b"changed while open",
+        )?;
+        let error = publisher
+            .publish(output, false)
+            .err()
+            .context("Changed payload was published")?;
+        assert!(error
+            .to_string()
+            .contains("Captured build artifact changed"));
+        assert_eq!(fixture.selected()?.directory, initial.directory);
+        let objects = initial
+            .directory
+            .parent()
+            .context("Missing objects directory")?;
+        assert_eq!(fs::read_dir(objects)?.count(), 1);
+        Ok(())
+    }
+
+    /// An invalid selected manifest and a competing producer both fail closed.
+    #[test]
+    fn selected_cohort_and_writer_reject_invalid_state() -> Result<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let initial = fixture.publish()?;
+        let publisher = BuildPublication::begin(&fixture.inputs.target_directory)?;
+        let conflict = BuildPublication::begin(&fixture.inputs.target_directory)
+            .err()
+            .context("Second build acquired the target")?;
+        assert!(conflict.to_string().contains("Another xtask build"));
+        drop(publisher);
+        assert_eq!(fixture.publish()?.directory, initial.directory);
+        let path = initial.directory.join(BuildManifest::FILENAME);
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("keep"), b"preserve")?;
+        assert!(fixture.selected().is_err());
+        assert!(fixture.publish().is_err());
+        assert_eq!(fs::read(path.join("keep"))?, b"preserve");
+        Ok(())
+    }
+
+    /// Container and native filenames resolve to the same exact completed cohort.
+    #[test]
+    fn native_and_cross_receipts_include_every_selected_package_and_no_stale_file() -> Result<()> {
+        let fixture = Fixture::create()?;
+        // Receiving events is valid before any payload has been created.
+        let pending = fixture.events(&fixture.messages(true))?;
+        fixture.write_images()?;
+        for events in [pending, fixture.events(&fixture.messages(false))?] {
+            let output = events.complete(&fixture.inputs, &fixture.expected, true)?;
+            assert_eq!(output.directory, fixture.directory());
+            assert_eq!(
+                output
+                    .manifest
+                    .artifacts
+                    .iter()
+                    .map(|item| item.filename.as_str())
+                    .collect::<Vec<_>>(),
+                ["libng_driver_test.so", "ng-gateway-bin"]
+            );
+            output.manifest.validate()?;
+            let directory = Dir::open_ambient_dir(&output.directory, ambient_authority())?;
+            output.manifest.verify_payloads(&directory)?;
+        }
+        Ok(())
+    }
+
+    /// A successful process alone cannot certify a partial, mixed or unfinished event stream.
+    #[test]
+    fn incomplete_events_missing_images_and_mixed_sdk_never_produce_manifest() -> Result<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let original = fixture.messages(true);
+        for index in [0, 1, 2, 3] {
+            let mut messages = original.clone();
+            messages.remove(index);
+            assert!(fixture
+                .events(&messages)?
+                .complete(&fixture.inputs, &fixture.expected, true)
+                .is_err());
+        }
+        let mut failed = original.clone();
+        failed[3]["success"] = Value::Bool(false);
+        assert!(fixture
+            .events(&failed)?
+            .complete(&fixture.inputs, &fixture.expected, true)
+            .is_err());
+        let mut mixed = original.clone();
+        mixed.insert(1, serde_json::json!({"reason":"build-script-executed","env":[["NG_SDK_BUILD_ID","b".repeat(64)]]}));
+        assert!(fixture
+            .events(&mixed)?
+            .complete(&fixture.inputs, &fixture.expected, true)
+            .is_err());
+        let mut conflicting = original.clone();
+        let mut other = original[2].clone();
+        other["filenames"] =
+            serde_json::json!(["/target/aarch64-unknown-linux-gnu/release/libng_driver_other.so"]);
+        conflicting.insert(3, other);
+        assert!(fixture.events(&conflicting).is_err());
+        fs::remove_file(fixture.directory().join("libng_driver_test.so"))?;
+        assert!(fixture
+            .events(&original)?
+            .complete(&fixture.inputs, &fixture.expected, true)
+            .is_err());
+        Ok(())
+    }
+
+    /// Container mount prefixes and canonical containment cannot select external payloads.
+    #[test]
+    fn artifact_paths_reject_escape_wrong_mount_and_native_container_paths() -> Result<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        for (reported, cross) in [
+            ("/target/../outside.so", true),
+            (
+                "/target-other/aarch64-unknown-linux-gnu/release/libng_driver_test.so",
+                true,
+            ),
+            (
+                "/target/aarch64-unknown-linux-gnu/release/libng_driver_test.so",
+                false,
+            ),
+            ("relative/libng_driver_test.so", false),
+        ] {
+            assert!(fixture
+                .inputs
+                .resolve_artifact(Path::new(reported), cross)
+                .is_err());
+        }
+        #[cfg(unix)]
+        {
+            let outside = Fixture::create()?;
+            outside.write_images()?;
+            let escape = fixture.directory().join("escape.so");
+            std::os::unix::fs::symlink(outside.directory().join("libng_driver_test.so"), &escape)?;
+            assert!(fixture.inputs.resolve_artifact(&escape, false).is_err());
+        }
+        Ok(())
+    }
+
+    /// Failed compilation and malformed receipts still drain and reap the actual child.
+    #[cfg(unix)]
+    #[test]
+    fn process_failure_and_receipt_error_preserve_first_error_after_real_exit() -> Result<()> {
+        let fixture = Fixture::create()?;
+        let packages = ["ng-gateway-bin".to_owned(), "ng-driver-test".to_owned()];
+        for invalid_receipt in [false, true] {
+            let mut messages = fixture.messages(true);
+            if invalid_receipt {
+                messages[0]["env"] = serde_json::json!([["NG_SDK_BUILD_ID", 17]]);
+            }
+            let encoded = messages
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .join("\n");
+            let marker = fixture.inputs.target_directory.join(if invalid_receipt {
+                "receipt-exited"
+            } else {
+                "failed-exited"
+            });
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "printf '%s\n' \"$BUILD_EVENTS\"; printf done > \"$EXIT_MARKER\"; exit \"$EXIT_CODE\""])
+                .env("BUILD_EVENTS", encoded).env("EXIT_MARKER", &marker)
+                .env("EXIT_CODE", if invalid_receipt { "0" } else { "23" });
+            let error = match BuildOutput::run(&mut command, &fixture.inputs, &packages, true) {
+                Ok(_) => bail!("Incomplete child unexpectedly produced a build receipt"),
+                Err(error) => error,
+            };
+            assert_eq!(fs::read_to_string(marker)?, "done");
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains(if invalid_receipt {
+                    "Invalid SDK build identity"
+                } else {
+                    "Cargo build failed"
+                }),
+                "{rendered}"
+            );
+        }
+        Ok(())
+    }
+}

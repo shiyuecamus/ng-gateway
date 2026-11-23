@@ -4,7 +4,7 @@
 
 use super::pk_auto;
 use crate::{
-    domain::prelude::NewBrandingWithId,
+    domain::branding::NewBrandingWithId,
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,
     },

@@ -54,12 +54,28 @@ In order to make a custom OPC-UA structure, it must implement a number of traits
 
  - `BinaryEncodable` and `BinaryDecodable`, implementing encoding using the OPC-UA Binary protocol.
  - `JsonEncodable` and `JsonDecodable`, implementing encoding using OPC-UA JSON, if the `"json"` feature is enabled.
- - `FromXml`, loading the type from a NodeSet2 XML file, if the `"xml"` feature is enabled.
+ - `xml::encoding::XmlEncodable` and `xml::encoding::XmlDecodable`, encoding and decoding XML bodies, if the `"xml"` feature is enabled.
  - `Clone`, `Send`, `Sync`, `Debug`, `PartialEq` are all required.
  - `ExpandedMessageInfo`, which provides full encoding IDs.
 
 A type that satisfies these requirements can be stored in an `ExtensionObject` and sent to OPC-UA. In order to _receive_ the type, it must be added to a `TypeLoader`.
 
-`BinaryEncodable`, `BinaryDecodable`, `JsonEncodable`, `JsonDecodable`, and `FromXml` all have derive macros.
+`BinaryEncodable`, `BinaryDecodable`, `JsonEncodable`, `JsonDecodable`, and the XML codec traits have derive macros.
 
 Enums are simpler, the easiest way to make a custom OPC-UA enum (not a union) is to derive the `UaEnum` trait, which also implements a few other traits needed for numeric OPC-UA enums.
+
+
+### XML owner migration
+
+The runtime selects `async-opcua-xml 0.19.0` and quick-xml0.42. XML codec traits belong to
+`opcua_types::xml::encoding`; stream/error implementations belong directly to
+`opcua_xml::encoding::reader` and `opcua_xml::encoding::writer`. Custom XML macro callers
+must declare the actual `async-opcua-xml` dependency under its canonical `opcua_xml` crate name.
+The removed root exports and previous stream helper names have no aliases.
+
+Decoders consume the body of an already entered element. `read_scalar_text` preserves XML
+String whitespace, combines text/CDATA/references and rejects child elements; `parse_scalar`
+applies XML lexical whitespace before parsing. `read_inner_xml` reads encoded inner content.
+EOF never substitutes for the current closing element. A runtime context must retain its
+original decode scope and allocation domain through the decoded owner. Complete input/DOM/
+stream workspace admission, QName binding and the wider XML qualification remain in progress.

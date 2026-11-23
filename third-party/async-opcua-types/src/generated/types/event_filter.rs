@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.22.3
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EventFilter {
     pub select_clauses: Option<Vec<super::simple_attribute_operand::SimpleAttributeOperand>>,
     pub where_clause: super::content_filter::ContentFilter,
 }
-impl opcua::types::MessageInfo for EventFilter {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EventFilter_Encoding_DefaultBinary
+impl crate::MessageInfo for EventFilter {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EventFilterEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EventFilter_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EventFilterEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EventFilter_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EventFilterEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::EventFilter
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::EventFilter
     }
 }

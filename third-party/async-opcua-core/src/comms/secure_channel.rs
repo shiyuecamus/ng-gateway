@@ -4,34 +4,105 @@
 
 //! The secure channel handles security on an OPC-UA connection.
 
+pub(super) mod incarnation;
+pub(super) mod keys;
+mod tokens;
+
+use super::received_chunk::ReceivedChunk;
+use incarnation::{ChannelIncarnation, INCARNATIONS};
+#[cfg(test)]
+use keys::ChannelKeys;
+use opcua_types::admission::{DecodeScope, Decoded};
+#[cfg(test)]
+use opcua_types::DateTime;
 use std::{
-    collections::HashMap,
-    io::{Cursor, Write},
+    fmt,
+    io::Cursor,
     ops::{Deref, Range},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
+use tokens::ChannelTokens;
+#[cfg(test)]
+use tokens::{ChannelToken, TokenTiming};
 
 use bytes::Buf;
+#[cfg(test)]
 use chrono::Duration;
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use tracing::{error, trace};
+use zeroize::{Zeroize, Zeroizing};
 
-use opcua_crypto::{
-    random, AesDerivedKeys, CertificateStore, KeySize, PrivateKey, PublicKey, SecurityPolicy, X509,
-};
+use opcua_crypto::rsa_key::{PrivateKey, PublicKey};
+use opcua_crypto::{random, AesDerivedKeys, CertificateStore, SecurityPolicy, X509};
+use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
-    status_code::StatusCode, write_bytes, write_u32, write_u8, ByteString, ChannelSecurityToken,
-    ContextOwned, DateTime, DecodingOptions, Error, MessageSecurityMode, NamespaceMap,
-    SimpleBinaryDecodable,
+    status_code::StatusCode, write_u32, ByteString, ChannelSecurityToken, ContextOwned,
+    DecodingOptions, Error, MessageSecurityMode, SimpleBinaryDecodable, SimpleBinaryEncodable,
 };
 use parking_lot::RwLock;
 
 use super::{
     message_chunk::{MessageChunk, MessageChunkHeader, MessageChunkType, MESSAGE_SIZE_OFFSET},
-    security_header::{AsymmetricSecurityHeader, SecurityHeader, SymmetricSecurityHeader},
+    security_header::{
+        AsymmetricSecurityHeader, PreparedSecurityHeader, SecurityHeader, SymmetricSecurityHeader,
+    },
 };
 
-#[derive(Debug, PartialEq)]
+/// Original-domain, reusable security workspace; plaintext never escapes its owner.
+/// Backing is destroyed before its capacity charge, and idle backing contains no keys.
+pub struct SecurityWork {
+    data: Vec<u8>,
+    lease: ByteLease,
+}
+
+impl SecurityWork {
+    /// Capture an existing channel's original domain without allocating backing.
+    pub fn new(budget: &ByteBudget) -> Self {
+        Self {
+            data: Vec::new(),
+            lease: ByteLease::new(budget.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
+    fn clear(&mut self) {
+        // A previous full erase cleared len; do not rewrite that idle capacity on entry.
+        if !self.data.is_empty() {
+            self.data.zeroize();
+        }
+    }
+
+    fn reserve(&mut self, size: usize) -> Result<(), StatusCode> {
+        if size > self.data.capacity() {
+            let old = self.lease.bytes();
+            if !self.lease.grow(size) {
+                return Err(StatusCode::BadEncodingLimitsExceeded);
+            }
+            if self.data.try_reserve_exact(size - self.data.len()).is_err() {
+                let _ = self.lease.shrink_to(old);
+                return Err(StatusCode::BadOutOfMemory);
+            }
+            let actual = self.data.capacity();
+            if actual > size || !self.lease.shrink_to(actual) {
+                return Err(StatusCode::BadInternalError);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SecurityWork {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Role of an application in OPC-UA communication.
 pub enum Role {
     /// Role is unknown.
@@ -42,15 +113,36 @@ pub enum Role {
     Server,
 }
 
-#[derive(Debug)]
-struct RemoteKeys {
-    keys: AesDerivedKeys,
-    expires_at: DateTime,
+/// A channel policy nonce is at most32 octets; None carries no nonce.
+#[derive(Default)]
+struct ChannelNonce {
+    bytes: Zeroizing<[u8; 32]>,
+    length: u8,
+}
+impl ChannelNonce {
+    fn from_slice(value: &[u8], required: usize) -> Result<Self, StatusCode> {
+        if required == 0 {
+            return Ok(Self::default());
+        }
+        if value.len() != required || !matches!(required, 16 | 32) {
+            return Err(StatusCode::BadNonceInvalid);
+        }
+        let mut nonce = Self {
+            bytes: Zeroizing::new([0; 32]),
+            length: required as u8,
+        };
+        nonce.bytes[..required].copy_from_slice(value);
+        Ok(nonce)
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.length)]
+    }
 }
 
 /// Holds all of the security information related to this session
-#[derive(Debug)]
 pub struct SecureChannel {
+    /// Binding creates an identity once; reconnect retires it before any new IO is authorized.
+    incarnation: OnceLock<Result<ChannelIncarnation, StatusCode>>,
     // The side of the secure channel that this role belongs to, client or server
     role: Role,
     /// The security policy for the connection, None or Encryption/Signing settings
@@ -59,12 +151,8 @@ pub struct SecureChannel {
     security_mode: MessageSecurityMode,
     /// Secure channel id
     secure_channel_id: u32,
-    /// Token creation time.
-    token_created_at: DateTime,
-    /// Token lifetime
-    token_lifetime: u32,
-    /// Token identifier
-    token_id: u32,
+    /// Issued material, receive eligibility and outbound selection have one admitted owner.
+    tokens: ChannelTokens,
     /// Our certificate
     cert: Option<X509>,
     /// Our private key
@@ -72,44 +160,63 @@ pub struct SecureChannel {
     /// Their certificate
     remote_cert: Option<X509>,
     /// Their nonce provided by open secure channel
-    remote_nonce: Vec<u8>,
+    remote_nonce: ChannelNonce,
     /// Our nonce generated while handling open secure channel
-    local_nonce: Vec<u8>,
-    /// Client (i.e. other end's set of keys) Symmetric Signing Key, Encrypt Key, IV
-    ///
-    /// This is a map of channel token ids and their respective keys. We need to keep
-    /// the old keys around as the client should accept messages secured by an expired
-    /// SecurityToken for up to 25 % of the token lifetime.
-    ///
-    /// See the "OpenSecureChannel" section in the spec for more info:
-    /// [Part 4, 5.5.2](https://reference.opcfoundation.org/Core/Part4/v105/docs/5.5.2)
-    remote_keys: HashMap<u32, RemoteKeys>,
-    /// Server (i.e. our end's set of keys) Symmetric Signing Key, Decrypt Key, IV
-    local_keys: Option<AesDerivedKeys>,
+    local_nonce: ChannelNonce,
     /// Decoding options
     encoding_context: Arc<RwLock<ContextOwned>>,
 }
 
+impl fmt::Debug for SecureChannel {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("SecureChannel")
+            .field("role", &self.role)
+            .field("policy", &self.security_policy)
+            .field("mode", &self.security_mode)
+            .field("channel_id", &self.secure_channel_id)
+            .field("token_id", &self.token_id())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SecureChannel {
+    /// Reject inconsistent channel settings before message allocation or crypto work.
+    pub(crate) fn validate_security(&self) -> Result<(), StatusCode> {
+        if self.security_policy == SecurityPolicy::Unknown {
+            return Err(StatusCode::BadSecurityPolicyRejected);
+        }
+        if self.security_mode == MessageSecurityMode::Invalid
+            || ((self.security_policy == SecurityPolicy::None)
+                != (self.security_mode == MessageSecurityMode::None))
+        {
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+        Ok(())
+    }
+
     /// For testing purposes only
     #[cfg(test)]
-    pub fn new_no_certificate_store() -> SecureChannel {
+    pub fn new_no_certificate_store(role: Role) -> SecureChannel {
+        let encoding_context = Arc::new(RwLock::new(ContextOwned::new_default(
+            opcua_types::namespaces::NamespaceMap::try_default()
+                .expect("test namespace root admission"),
+            opcua_types::DecodingOptions::default(),
+        )));
+        let budget = encoding_context.read().allocation_budget().clone();
         SecureChannel {
-            role: Role::Unknown,
+            incarnation: OnceLock::new(),
+            role,
             security_policy: SecurityPolicy::None,
             security_mode: MessageSecurityMode::None,
             secure_channel_id: 0,
-            token_id: 0,
-            token_created_at: DateTime::now(),
-            token_lifetime: 0,
-            local_nonce: Vec::new(),
-            remote_nonce: Vec::new(),
+            tokens: ChannelTokens::new(&budget),
+            local_nonce: ChannelNonce::default(),
+            remote_nonce: ChannelNonce::default(),
             cert: None,
             private_key: None,
             remote_cert: None,
-            local_keys: None,
-            encoding_context: Default::default(),
-            remote_keys: HashMap::new(),
+            encoding_context,
         }
     }
 
@@ -120,6 +227,7 @@ impl SecureChannel {
         role: Role,
         encoding_context: Arc<RwLock<ContextOwned>>,
     ) -> SecureChannel {
+        let budget = encoding_context.read().allocation_budget().clone();
         let (cert, private_key) = {
             let certificate_store = certificate_store.read();
             let cert = match certificate_store.read_own_cert() {
@@ -129,7 +237,7 @@ impl SecureChannel {
                 }
                 Ok(r) => Some(r),
             };
-            let pkey = match certificate_store.read_own_pkey() {
+            let pkey = match certificate_store.read_own_private_key() {
                 Err(e) => {
                     error!("Failed to read own private key: {e}. Check paths, crypto won't work");
                     None
@@ -139,21 +247,18 @@ impl SecureChannel {
             (cert, pkey)
         };
         SecureChannel {
+            incarnation: OnceLock::new(),
             role,
             security_mode: MessageSecurityMode::None,
             security_policy: SecurityPolicy::None,
             secure_channel_id: 0,
-            token_id: 0,
-            token_created_at: DateTime::now(),
-            token_lifetime: 0,
-            local_nonce: Vec::new(),
-            remote_nonce: Vec::new(),
+            tokens: ChannelTokens::new(&budget),
+            local_nonce: ChannelNonce::default(),
+            remote_nonce: ChannelNonce::default(),
             cert,
             private_key,
             remote_cert: None,
-            local_keys: None,
             encoding_context,
-            remote_keys: HashMap::new(),
         }
     }
 
@@ -209,18 +314,51 @@ impl SecureChannel {
 
     /// Clear the configured security token.
     pub fn clear_security_token(&mut self) {
+        self.incarnation = OnceLock::new();
         self.secure_channel_id = 0;
-        self.token_id = 0;
-        self.token_created_at = DateTime::now();
-        self.token_lifetime = 0;
+        self.tokens.clear();
+        self.local_nonce = ChannelNonce::default();
+        self.remote_nonce = ChannelNonce::default();
     }
 
-    /// Set the channel security token.
-    pub fn set_security_token(&mut self, channel_token: ChannelSecurityToken) {
-        self.secure_channel_id = channel_token.channel_id;
-        self.token_id = channel_token.token_id;
-        self.token_created_at = channel_token.created_at;
-        self.token_lifetime = channel_token.revised_lifetime;
+    pub(crate) fn incarnation(&self) -> Result<ChannelIncarnation, StatusCode> {
+        *self.incarnation.get_or_init(|| INCARNATIONS.issue())
+    }
+
+    /// Admit and prepare a complete token/key transition before publishing any new active fields.
+    pub fn install_security_token(
+        &mut self,
+        token: ChannelSecurityToken,
+        remote_nonce: &ByteString,
+    ) -> Result<(), StatusCode> {
+        self.incarnation()?;
+        self.validate_security()?;
+        if token.channel_id == 0 || token.token_id == 0 || token.revised_lifetime == 0 {
+            return Err(StatusCode::BadSecureChannelTokenUnknown);
+        }
+        if self.secure_channel_id != 0 && self.secure_channel_id != token.channel_id {
+            return Err(StatusCode::BadSecureChannelIdInvalid);
+        }
+        if !self
+            .tokens
+            .is_admitted_by(self.context().allocation_budget())
+        {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        let nonce = ChannelNonce::from_slice(
+            remote_nonce.as_ref(),
+            self.security_policy.secure_channel_nonce_length(),
+        )?;
+        self.tokens.install(
+            &token,
+            nonce.as_slice(),
+            self.local_nonce.as_slice(),
+            self.security_policy,
+            &self.role,
+        )?;
+        self.remote_nonce = nonce;
+        self.secure_channel_id = token.channel_id;
+        Ok(())
     }
 
     /// Set the ID of the secure channel, this is chosen by the server.
@@ -233,24 +371,9 @@ impl SecureChannel {
         self.secure_channel_id
     }
 
-    /// Get the time the currently active token was created.
-    pub fn token_created_at(&self) -> DateTime {
-        self.token_created_at
-    }
-
-    /// Get the lifetime of the active token.
-    pub fn token_lifetime(&self) -> u32 {
-        self.token_lifetime
-    }
-
-    /// Set the ID of the active token.
-    pub fn set_token_id(&mut self, token_id: u32) {
-        self.token_id = token_id;
-    }
-
-    /// Get the ID of the active token.
+    /// Return the latest issued token identity, independent of Server outbound selection.
     pub fn token_id(&self) -> u32 {
-        self.token_id
+        self.tokens.latest_id()
     }
 
     /// Set the offset in time between the clock of the server and client.
@@ -259,7 +382,7 @@ impl SecureChannel {
     }
 
     /// Set the decoding options, will not change the client offset.
-    pub fn set_decoding_options(&mut self, decoding_options: DecodingOptions) {
+    pub fn set_decoding_options(&mut self, decoding_options: DecodingOptions<'static>) {
         let mut context = self.encoding_context.write();
         let offset = context.options().client_offset;
         (*context.options_mut()) = DecodingOptions {
@@ -279,57 +402,246 @@ impl SecureChannel {
     }
 
     /// Set the namespace map.
-    pub fn set_namespaces(&self, namespaces: NamespaceMap) {
-        *self.encoding_context.write().namespaces_mut() = namespaces;
+    pub fn set_namespaces(&self, namespaces: NamespaceMap) -> Result<(), Error> {
+        self.encoding_context.write().set_namespaces(namespaces)
     }
 
     /// Get the decoding options.
-    pub fn decoding_options(&self) -> DecodingOptions {
+    pub fn decoding_options(&self) -> DecodingOptions<'static> {
         self.context().options().clone()
     }
 
     /// Test if the secure channel token needs to be renewed. The algorithm determines it needs
     /// to be renewed if the issue period has elapsed by 75% or more.
     pub fn should_renew_security_token(&self) -> bool {
-        if self.token_id() == 0 {
-            false
+        self.tokens
+            .latest()
+            .is_some_and(|token| Instant::now() >= token.timing.renew_at)
+    }
+
+    /// Admit exact variable security metadata before creating DER/URI buffers.
+    pub fn make_security_header(
+        &self,
+        message_type: MessageChunkType,
+        budget: &ByteBudget,
+    ) -> Result<PreparedSecurityHeader, Error> {
+        let incarnation = self
+            .incarnation()
+            .map_err(|status| Error::new(status, "Native association identity is unavailable"))?;
+        if !message_type.is_open_secure_channel() {
+            let (token_id, token) = self.tokens.outbound(&self.role, Instant::now())?;
+            let lease = budget.reserve(0).ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "security metadata quota",
+                )
+            })?;
+            let outbound_key = if self.security_policy == SecurityPolicy::None {
+                None
+            } else {
+                Some(
+                    token
+                        .local
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Error::new(
+                                StatusCode::BadSecurityChecksFailed,
+                                "Missing original outbound key",
+                            )
+                        })?
+                        .clone(),
+                )
+            };
+            return Ok(PreparedSecurityHeader {
+                value: SecurityHeader::Symmetric(SymmetricSecurityHeader { token_id }),
+                outbound_key,
+                expires_at: Some(token.timing.send_until),
+                token_generation: Some(token.generation),
+                policy: self.security_policy,
+                mode: self.security_mode,
+                channel_id: self.secure_channel_id,
+                incarnation,
+                _lease: lease,
+            });
+        }
+        let uri = self.security_policy.to_uri();
+        let cert = if self.security_policy == SecurityPolicy::None {
+            None
         } else {
-            // Check if secure channel 75% close to expiration in which case send a renew
-            let renew_lifetime = Duration::milliseconds(i64::from(self.token_lifetime) * 3 / 4);
-            // Renew the token?
-            DateTime::now() - self.token_created_at > renew_lifetime
+            Some(self.cert.as_ref().ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadCertificateInvalid,
+                    "missing local certificate",
+                )
+            })?)
+        };
+        let sender_size = cert.map_or(0, |cert| cert.as_der().len());
+        let thumbprint_size = if cert.is_some() && self.remote_cert.is_some() {
+            20
+        } else {
+            0
+        };
+        let peak = uri
+            .len()
+            .checked_add(sender_size)
+            .and_then(|n| n.checked_add(thumbprint_size))
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "security metadata length overflow",
+                )
+            })?;
+        let mut lease = budget.reserve(peak).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "security metadata quota",
+            )
+        })?;
+        let receiver_certificate_thumbprint = if thumbprint_size > 0 {
+            let digest = self
+                .remote_cert
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadCertificateInvalid,
+                        "missing remote certificate",
+                    )
+                })?
+                .thumbprint()
+                .map_err(|_| {
+                    Error::new(
+                        StatusCode::BadCertificateInvalid,
+                        "remote certificate digest",
+                    )
+                })?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(thumbprint_size).map_err(|_| {
+                Error::new(
+                    StatusCode::BadOutOfMemory,
+                    "certificate digest allocation failed",
+                )
+            })?;
+            bytes.extend_from_slice(digest.value());
+            ByteString::from(bytes)
+        } else {
+            ByteString::null()
+        };
+        let sender_certificate = if let Some(cert) = cert {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(sender_size).map_err(|_| {
+                Error::new(
+                    StatusCode::BadOutOfMemory,
+                    "Certificate output allocation failed",
+                )
+            })?;
+            if bytes.capacity() != sender_size {
+                return Err(Error::new(
+                    StatusCode::BadInternalError,
+                    "Certificate output backing differs from admission",
+                ));
+            }
+            bytes.extend_from_slice(cert.as_der());
+            ByteString::from(bytes)
+        } else {
+            ByteString::null()
+        };
+        let mut security_policy_uri = String::new();
+        security_policy_uri
+            .try_reserve_exact(uri.len())
+            .map_err(|_| {
+                Error::new(
+                    StatusCode::BadOutOfMemory,
+                    "security policy URI allocation failed",
+                )
+            })?;
+        security_policy_uri.push_str(uri);
+        let value = SecurityHeader::Asymmetric(AsymmetricSecurityHeader {
+            security_policy_uri: security_policy_uri.into(),
+            sender_certificate,
+            receiver_certificate_thumbprint,
+        });
+        let retained = uri
+            .len()
+            .checked_add(sender_size)
+            .and_then(|n| n.checked_add(thumbprint_size))
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "security metadata length overflow",
+                )
+            })?;
+        if !lease.shrink_to(retained) {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "security metadata ownership mismatch",
+            ));
+        }
+        Ok(PreparedSecurityHeader {
+            value,
+            outbound_key: None,
+            expires_at: None,
+            token_generation: None,
+            policy: self.security_policy,
+            mode: self.security_mode,
+            channel_id: self.secure_channel_id,
+            incarnation,
+            _lease: lease,
+        })
+    }
+
+    /// Exact local signature width without reparsing a certificate allocation.
+    pub(crate) fn outgoing_signature_size(
+        &self,
+        message_type: MessageChunkType,
+    ) -> Result<usize, Error> {
+        if self.security_policy == SecurityPolicy::None
+            || self.security_mode == MessageSecurityMode::None
+        {
+            return Ok(0);
+        }
+        if message_type.is_open_secure_channel() {
+            self.private_key
+                .as_ref()
+                .map(PrivateKey::size)
+                .ok_or_else(|| Error::new(StatusCode::BadCertificateInvalid, "missing signing key"))
+        } else {
+            Ok(self.security_policy.symmetric_signature_size())
         }
     }
 
-    /// Makes a security header according to the type of message being sent, symmetric or asymmetric
-    pub fn make_security_header(&self, message_type: MessageChunkType) -> SecurityHeader {
-        match message_type {
-            MessageChunkType::OpenSecureChannel => {
-                let asymmetric_security_header = if self.security_policy == SecurityPolicy::None {
-                    trace!("AsymmetricSecurityHeader security policy none");
-                    AsymmetricSecurityHeader::none()
-                } else {
-                    let receiver_certificate_thumbprint =
-                        if let Some(ref remote_cert) = self.remote_cert {
-                            remote_cert.thumbprint().as_byte_string()
-                        } else {
-                            ByteString::null()
-                        };
-                    AsymmetricSecurityHeader::new(
-                        self.security_policy,
-                        self.cert.as_ref().unwrap(),
-                        receiver_certificate_thumbprint,
+    /// Encryption payload/cipher widths for an outbound chunk, without creating a public key.
+    pub(crate) fn outgoing_padding_info(
+        &self,
+        message_type: MessageChunkType,
+    ) -> Result<(usize, usize, usize), Error> {
+        if self.security_policy == SecurityPolicy::None {
+            return Ok((0, 0, 0));
+        }
+        if message_type.is_open_secure_channel() {
+            let key_size = self
+                .remote_cert
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadCertificateInvalid,
+                        "missing encryption certificate",
                     )
-                };
-                trace!(
-                    "AsymmetricSecurityHeader = {:?}",
-                    asymmetric_security_header
-                );
-                SecurityHeader::Asymmetric(asymmetric_security_header)
-            }
-            _ => SecurityHeader::Symmetric(SymmetricSecurityHeader {
-                token_id: self.token_id,
-            }),
+                })?
+                .public_key_size()
+                .map_err(|_| {
+                    Error::new(StatusCode::BadCertificateInvalid, "invalid encryption key")
+                })?;
+            let padding = self.security_policy.asymmetric_padding_info(key_size)?;
+            Ok((padding.block_size, key_size, padding.minimum_padding))
+        } else if self.security_mode == MessageSecurityMode::SignAndEncrypt {
+            let padding = self.security_policy.symmetric_padding_info();
+            Ok((
+                padding.block_size,
+                padding.block_size,
+                padding.minimum_padding,
+            ))
+        } else {
+            Ok((0, 0, 0))
         }
     }
 
@@ -340,46 +652,36 @@ impl SecureChannel {
     /// fields should be set to null. Keep the in-memory nonce empty in that
     /// case so `local_nonce_as_byte_string()` serializes a protocol-compliant
     /// null `ByteString` for strict clients such as KepServerEX.
-    pub fn create_random_nonce(&mut self) {
-        if self.security_policy == SecurityPolicy::None
-            || self.security_mode == MessageSecurityMode::None
-        {
-            self.local_nonce.clear();
-            return;
+    pub fn create_random_nonce(&mut self) -> Result<(), StatusCode> {
+        self.validate_security()?;
+        let length = self.security_policy.secure_channel_nonce_length();
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        if length > bytes.len() {
+            return Err(StatusCode::BadSecurityPolicyRejected);
         }
-
-        self.local_nonce
-            .resize(self.security_policy.secure_channel_nonce_length(), 0);
-        random::bytes(&mut self.local_nonce);
+        random::bytes(&mut bytes[..length]);
+        self.local_nonce = ChannelNonce::from_slice(&bytes[..length], length)?;
+        Ok(())
     }
 
     /// Sets the remote certificate
     pub fn set_remote_cert_from_byte_string(
         &mut self,
         remote_cert: &ByteString,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), Error> {
         self.remote_cert = if remote_cert.is_null_or_empty() {
             None
         } else {
-            Some(X509::from_byte_string(remote_cert)?)
+            Some(X509::from_byte_string(
+                remote_cert,
+                DecodeScope::new(self.context().allocation_budget()),
+            )?)
         };
         Ok(())
     }
 
-    /// Obtains the remote certificate as a byte string
-    pub fn remote_cert_as_byte_string(&self) -> ByteString {
-        if let Some(ref remote_cert) = self.remote_cert {
-            remote_cert.as_byte_string()
-        } else {
-            ByteString::null()
-        }
-    }
-
     /// For secure channel requests, validate that the nonce has the correct length.
-    pub fn validate_secure_channel_nonce_length(
-        &self,
-        nonce: &ByteString,
-    ) -> Result<(), StatusCode> {
+    pub fn validate_secure_channel_nonce_length(&self, nonce: &ByteString) -> Result<(), Error> {
         if self.security_policy != SecurityPolicy::None
             && nonce.len() != self.security_policy.secure_channel_nonce_length()
         {
@@ -387,28 +689,24 @@ impl SecureChannel {
                 "Nonce is invalid length {}, expecting {}. {:?}",
                 nonce.len(),
                 self.security_policy.secure_channel_nonce_length(),
-                nonce
+                nonce.len()
             );
-            Err(StatusCode::BadNonceInvalid)
+            Err(Error::new(
+                StatusCode::BadNonceInvalid,
+                "SecureChannel nonce has invalid length",
+            ))
         } else {
             Ok(())
         }
     }
 
     /// Set their nonce which should be the same as the symmetric key
-    pub fn set_remote_nonce_from_byte_string(
-        &mut self,
-        remote_nonce: &ByteString,
-    ) -> Result<(), StatusCode> {
-        if let Some(ref remote_nonce) = remote_nonce.value {
-            self.remote_nonce = remote_nonce.to_vec();
-            Ok(())
-        } else if self.security_policy != SecurityPolicy::None {
-            error!("Remote nonce is invalid {:?}", remote_nonce);
-            Err(StatusCode::BadNonceInvalid)
-        } else {
-            Ok(())
-        }
+    pub fn set_remote_nonce_from_byte_string(&mut self, value: &ByteString) -> Result<(), Error> {
+        self.remote_nonce = ChannelNonce::from_slice(
+            value.as_ref(),
+            self.security_policy.secure_channel_nonce_length(),
+        )?;
+        Ok(())
     }
 
     /// Part 6
@@ -444,66 +742,27 @@ impl SecureChannel {
     /// The Client keys are used to secure Messages sent by the Client. The Server keys
     /// are used to secure Messages sent by the Server.
     ///
-    pub fn derive_keys(&mut self) {
-        self.insert_remote_keys(
-            self.security_policy
-                .make_secure_channel_keys(&self.local_nonce, &self.remote_nonce),
-        );
-        self.local_keys = Some(
-            self.security_policy
-                .make_secure_channel_keys(&self.remote_nonce, &self.local_nonce),
-        );
-        trace!("Remote nonce = {:?}", self.remote_nonce);
-        trace!("Local nonce = {:?}", self.local_nonce);
-        trace!(
-            "Derived remote keys = {:?}",
-            self.get_remote_keys(self.token_id)
-        );
-        trace!("Derived local keys = {:?}", self.local_keys);
-    }
-
     /// Get the deadline as an [`Instant`] for token renewal, used
     /// for timeouts on the server.
     pub fn token_renewal_deadline(&self) -> Instant {
-        self.token_renewal_deadline_at(DateTime::now(), Instant::now())
-    }
-
-    fn token_renewal_deadline_at(&self, wall_now: DateTime, monotonic_now: Instant) -> Instant {
-        // Part 6 section 6.7.4 defines RevisedLifetime in milliseconds. Part 4
-        // section 5.6.2.1 permits a 25% overlap, not one third of the lifetime.
-        let deadline = self.token_created_at + self.token_acceptance_lifetime();
-        let remaining_ms = (deadline - wall_now).num_milliseconds();
-        let Ok(remaining_ms) = u64::try_from(remaining_ms) else {
-            return monotonic_now;
-        };
-        monotonic_now
-            .checked_add(std::time::Duration::from_millis(remaining_ms))
-            .unwrap_or(monotonic_now)
-    }
-
-    fn token_acceptance_lifetime(&self) -> Duration {
-        Duration::milliseconds((i64::from(self.token_lifetime) * 5 + 3) / 4)
+        self.tokens
+            .latest()
+            .map_or_else(Instant::now, |token| token.timing.accept_until)
     }
 
     /// Calculates the signature size for a message depending on the supplied security header
-    pub fn signature_size(&self, security_header: &SecurityHeader) -> usize {
-        // Signature size in bytes
+    pub fn signature_size(&self, security_header: &SecurityHeader) -> Result<usize, Error> {
         match security_header {
-            SecurityHeader::Asymmetric(security_header) => {
-                if !security_header.sender_certificate.is_null() {
-                    let x509 = X509::from_byte_string(&security_header.sender_certificate).unwrap();
-                    x509.public_key().unwrap().size()
-                } else {
-                    trace!(
-                        "No certificate / public key was supplied in the asymmetric security header"
-                    );
-                    0
-                }
+            SecurityHeader::Asymmetric(header) if !header.sender_certificate.is_null() => {
+                X509::from_byte_string(
+                    &header.sender_certificate,
+                    DecodeScope::new(self.context().allocation_budget()),
+                )?
+                .public_key_size()
+                .map_err(|_| Error::new(StatusCode::BadCertificateInvalid, "invalid signing key"))
             }
-            SecurityHeader::Symmetric(_) => {
-                // Signature size comes from policy
-                self.security_policy.symmetric_signature_size()
-            }
+            SecurityHeader::Asymmetric(_) => Ok(0),
+            SecurityHeader::Symmetric(_) => Ok(self.security_policy.symmetric_signature_size()),
         }
     }
 
@@ -537,8 +796,9 @@ impl SecureChannel {
                             "Missing server certificate, this is required for asymmetric encryption"
                         )
                     })?;
-                    let pk = x509.public_key()?;
-                    let padding = self.security_policy.asymmetric_padding_info(&pk);
+                    let pk =
+                        x509.public_key(DecodeScope::new(self.context().allocation_budget()))?;
+                    let padding = self.security_policy.asymmetric_padding_info(pk.size())?;
                     Ok((padding.block_size, padding.minimum_padding))
                 }
             }
@@ -550,106 +810,107 @@ impl SecureChannel {
         }
     }
 
-    /// Calculate the padding size
-    ///
-    /// Padding adds bytes to the body to make it a multiple of the block size so it can be encrypted.
-    fn padding_size(
-        &self,
-        security_header: &SecurityHeader,
-        body_size: usize,
-        signature_size: usize,
-        message_type: MessageChunkType,
-    ) -> Result<(usize, usize), Error> {
-        let (plain_text_block_size, minimum_padding) =
-            self.get_padding_block_sizes(security_header, message_type)?;
-
-        if plain_text_block_size == 0 {
-            return Ok((0, 0));
-        }
-
-        // PaddingSize = PlainTextBlockSize – ((BytesToWrite + SignatureSize + 1) % PlainTextBlockSize);
-        let encrypt_size = 8 + body_size + signature_size + minimum_padding;
-        let padding_size = if !encrypt_size.is_multiple_of(plain_text_block_size) {
-            plain_text_block_size - (encrypt_size % plain_text_block_size)
-        } else {
-            0
-        };
-        trace!(
-            "sequence_header(8) + body({}) + signature ({}) = plain text size = {} / with padding {} = {}, plain_text_block_size = {}",
-            body_size,
-            signature_size,
-            encrypt_size,
-            padding_size,
-            encrypt_size + padding_size,
-            plain_text_block_size
-        );
-        Ok((minimum_padding + padding_size, minimum_padding))
-    }
-
     // Takes an unpadded message chunk and adds padding as well as space to the end to accomodate a signature.
     // Also modifies the message size to include the new padding/signature
     fn add_space_for_padding_and_signature(
         &self,
         message_chunk: &MessageChunk,
-    ) -> Result<Vec<u8>, Error> {
-        let chunk_info = message_chunk.chunk_info(self)?;
-        let data = &message_chunk.data[..];
-
-        let security_header = chunk_info.security_header;
-
-        // Signature size (if required)
-        let signature_size = self.signature_size(&security_header);
-
-        // Write padding
-        let body_size = chunk_info.body_length;
-
-        let (padding_size, minimum_padding) = self.padding_size(
-            &security_header,
-            body_size,
-            signature_size,
-            chunk_info.message_header.message_type,
-        )?;
-
-        let buffer = Vec::with_capacity(message_chunk.data.len() + padding_size + signature_size);
-        let mut stream = Cursor::new(buffer);
-
-        // First off just write out the src to the buffer. The message header, security header, sequence header and payload
-        stream.write_all(data)?;
-
+        security_header: &SecurityHeader,
+        work: &mut SecurityWork,
+    ) -> Result<(), Error> {
+        let message_type = message_chunk
+            .message_header(&self.decoding_options())?
+            .message_type;
+        let prefix = super::message_chunk::MESSAGE_CHUNK_HEADER_SIZE
+            .checked_add(security_header.byte_len())
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "security prefix overflow",
+                )
+            })?;
+        let body = message_chunk
+            .data
+            .len()
+            .checked_sub(prefix)
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "invalid plaintext chunk",
+                )
+            })?;
+        let signature_size = self.outgoing_signature_size(message_type)?;
+        let (block, _, minimum_padding) = self.outgoing_padding_info(message_type)?;
+        let bytes_to_encrypt = 8usize
+            .checked_add(body)
+            .and_then(|n| n.checked_add(signature_size))
+            .and_then(|n| n.checked_add(minimum_padding))
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "security padding overflow",
+                )
+            })?;
+        let extra = if block == 0 {
+            0
+        } else {
+            (block - bytes_to_encrypt % block) % block
+        };
+        let padding_size = minimum_padding.checked_add(extra).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "security padding overflow",
+            )
+        })?;
+        let size = message_chunk
+            .data
+            .len()
+            .checked_add(padding_size)
+            .and_then(|n| n.checked_add(signature_size))
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "security workspace overflow",
+                )
+            })?;
+        work.reserve(size)?;
+        let data = &mut work.data;
+        data.extend_from_slice(&message_chunk.data);
         if padding_size > 0 {
-            // A number of bytes are written out equal to the padding size.
-            // Each byte is the padding size. So if padding size is 15 then
-            // there will be 15 bytes all with the value 15
-            if minimum_padding == 1 {
-                let padding_byte = ((padding_size - 1) & 0xff) as u8;
-                let _ = write_bytes(&mut stream, padding_byte, padding_size)?;
-            } else if minimum_padding == 2 {
-                // Padding and then extra padding
-                let padding_byte = ((padding_size - 2) & 0xff) as u8;
-                let extra_padding_byte = ((padding_size - 2) >> 8) as u8;
-                trace!(
-                    "adding extra padding - padding_byte = {}, extra_padding_byte = {}",
-                    padding_byte,
-                    extra_padding_byte
-                );
-                let _ = write_bytes(&mut stream, padding_byte, padding_size - 1)?;
-                write_u8(&mut stream, extra_padding_byte)?;
+            match minimum_padding {
+                1 => data.resize(data.len() + padding_size, ((padding_size - 1) & 0xff) as u8),
+                2 => {
+                    data.resize(
+                        data.len() + padding_size - 1,
+                        ((padding_size - 2) & 0xff) as u8,
+                    );
+                    data.push(((padding_size - 2) >> 8) as u8);
+                }
+                _ => {
+                    return Err(Error::new(
+                        StatusCode::BadSecurityChecksFailed,
+                        "unsupported padding width",
+                    ))
+                }
             }
         }
-
-        // Write zeros for the signature
-        let _ = write_bytes(&mut stream, 0u8, signature_size)?;
-
-        // Update message header to reflect size with padding + signature
-        let message_size = data.len() + padding_size + signature_size;
-        Self::update_message_size_and_truncate(stream.into_inner(), message_size)
+        data.resize(size, 0);
+        Self::update_message_size(data, size)?;
+        Ok(())
     }
 
     fn update_message_size(data: &mut [u8], message_size: usize) -> Result<(), Error> {
         // Read and rewrite the message_size in the header
         let mut stream = Cursor::new(data);
         stream.advance(MESSAGE_SIZE_OFFSET);
-        write_u32(&mut stream, message_size as u32)
+        let message_size = u32::try_from(message_size).map_err(|_| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "wire chunk size overflow",
+            )
+        })?;
+        write_u32(&mut stream, message_size)
     }
 
     /// Writes message size and truncates the message to fit.
@@ -667,72 +928,177 @@ impl SecureChannel {
         crate::debug::log_buffer(message, data);
     }
 
+    /// Exact destination length for one already planned plaintext chunk.
+    pub fn encoded_chunk_size(
+        &self,
+        chunk: &MessageChunk,
+        header: &PreparedSecurityHeader,
+    ) -> Result<usize, StatusCode> {
+        self.validate_security()?;
+        if header.incarnation != self.incarnation()?
+            || header.policy != self.security_policy
+            || header.mode != self.security_mode
+            || header.channel_id != self.secure_channel_id
+        {
+            return Err(StatusCode::BadInvalidState);
+        }
+        if header
+            .expires_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(StatusCode::BadSecureChannelTokenUnknown);
+        }
+        if header
+            .outbound_key
+            .as_ref()
+            .is_some_and(|key| !key.is_admitted_by(self.context().allocation_budget()))
+        {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        if self.security_policy == SecurityPolicy::None
+            || self.security_mode == MessageSecurityMode::None
+        {
+            return Ok(chunk.data.len());
+        }
+        let kind = chunk.message_header(&self.decoding_options())?.message_type;
+        let prefix = super::message_chunk::MESSAGE_CHUNK_HEADER_SIZE
+            .checked_add(header.byte_len())
+            .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+        let plain_body = chunk
+            .data
+            .len()
+            .checked_sub(prefix)
+            .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+        let signature = self.outgoing_signature_size(kind)?;
+        let (plain_block, cipher_block, minimum) = self.outgoing_padding_info(kind)?;
+        let padded = plain_body
+            .checked_add(signature)
+            .and_then(|n| n.checked_add(minimum))
+            .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+        let size = if plain_block > 0 {
+            padded
+                .div_ceil(plain_block)
+                .checked_mul(cipher_block)
+                .and_then(|n| prefix.checked_add(n))
+        } else {
+            prefix.checked_add(padded)
+        };
+        size.ok_or(StatusCode::BadEncodingLimitsExceeded)
+    }
+
     /// Applies security to a message chunk and yields a encrypted/signed block to be streamed
     pub fn apply_security(
         &self,
         message_chunk: &MessageChunk,
+        security_header: &PreparedSecurityHeader,
+        work: &mut SecurityWork,
         dst: &mut [u8],
     ) -> Result<usize, StatusCode> {
-        let size = if self.security_policy != SecurityPolicy::None
-            && (self.security_mode == MessageSecurityMode::Sign
-                || self.security_mode == MessageSecurityMode::SignAndEncrypt)
+        if !work
+            .lease
+            .is_admitted_by(self.context().allocation_budget())
         {
-            let encrypted_data_offset =
-                message_chunk.encrypted_data_offset(&self.decoding_options())?;
+            return Err(StatusCode::BadInvalidState);
+        }
+        work.clear();
+        let result = (|| {
+            let expected = self.encoded_chunk_size(message_chunk, security_header)?;
+            if dst.len() < expected {
+                return Err(StatusCode::BadEncodingLimitsExceeded);
+            }
+            if !message_chunk.is_open_secure_channel(&self.decoding_options())
+                && self.security_mode != MessageSecurityMode::None
+                && security_header.outbound_key.is_none()
+            {
+                return Err(StatusCode::BadSecurityChecksFailed);
+            }
+            let size = if self.security_policy != SecurityPolicy::None
+                && (self.security_mode == MessageSecurityMode::Sign
+                    || self.security_mode == MessageSecurityMode::SignAndEncrypt)
+            {
+                let encrypted_data_offset = super::message_chunk::MESSAGE_CHUNK_HEADER_SIZE
+                    .checked_add(security_header.byte_len())
+                    .ok_or(StatusCode::BadEncodingLimitsExceeded)?;
+                if encrypted_data_offset
+                    .checked_add(8)
+                    .is_none_or(|size| size > message_chunk.data.len())
+                {
+                    return Err(StatusCode::BadEncodingLimitsExceeded);
+                }
 
-            // S - Message Header
-            // S - Security Header
-            // S - Sequence Header - E
-            // S - Body            - E
-            // S - Padding         - E
-            //     Signature       - E
+                // S - Message Header
+                // S - Security Header
+                // S - Sequence Header - E
+                // S - Body            - E
+                // S - Padding         - E
+                //     Signature       - E
 
-            let mut data = self.add_space_for_padding_and_signature(message_chunk)?;
-            Self::log_crypto_data("Chunk before padding", &message_chunk.data[..]);
-            Self::log_crypto_data("Chunk after padding", &data[..]);
+                self.add_space_for_padding_and_signature(message_chunk, security_header, work)?;
+                let data = &mut work.data;
+                Self::log_crypto_data("Chunk before padding", &message_chunk.data[..]);
+                Self::log_crypto_data("Chunk after padding", &data[..]);
 
-            // Encrypted range is from the sequence header to the end
-            let encrypted_range = encrypted_data_offset..data.len();
+                // Encrypted range is from the sequence header to the end
+                let encrypted_range = encrypted_data_offset..data.len();
 
-            // Encrypt and sign - open secure channel
-            let encrypted_size = if message_chunk.is_open_secure_channel(&self.decoding_options()) {
-                self.asymmetric_sign_and_encrypt(
-                    self.security_policy,
-                    &mut data,
-                    encrypted_range,
-                    dst,
-                )?
+                // Encrypt and sign - open secure channel
+                let encrypted_size =
+                    if message_chunk.is_open_secure_channel(&self.decoding_options()) {
+                        self.asymmetric_sign_and_encrypt(
+                            self.security_policy,
+                            data,
+                            encrypted_range,
+                            dst,
+                        )?
+                    } else {
+                        // Symmetric encrypt and sign
+                        let signed_range =
+                            0..(data.len() - self.security_policy.symmetric_signature_size());
+                        self.seal_symmetric(
+                            security_header
+                                .outbound_key
+                                .as_ref()
+                                .ok_or(StatusCode::BadSecurityChecksFailed)?,
+                            data,
+                            signed_range,
+                            encrypted_range,
+                            dst,
+                        )?
+                    };
+
+                Self::log_crypto_data("Chunk after encryption", &dst[..encrypted_size]);
+
+                encrypted_size
             } else {
-                // Symmetric encrypt and sign
-                let signed_range =
-                    0..(data.len() - self.security_policy.symmetric_signature_size());
-                self.symmetric_sign_and_encrypt(&mut data, signed_range, encrypted_range, dst)?
-            };
-
-            Self::log_crypto_data("Chunk after encryption", &dst[..encrypted_size]);
-
-            encrypted_size
-        } else {
-            let size = message_chunk.data.len();
-            if size > dst.len() {
-                error!(
+                let size = message_chunk.data.len();
+                if size > dst.len() {
+                    error!(
                     "The size of the message chunk {} exceeds the size of the destination buffer {}",
                     size,
                     dst.len()
                 );
-                return Err(StatusCode::BadEncodingLimitsExceeded);
-            }
-            dst[..size].copy_from_slice(&message_chunk.data[..]);
-            size
-        };
-        Ok(size)
+                    return Err(StatusCode::BadEncodingLimitsExceeded);
+                }
+                dst[..size].copy_from_slice(&message_chunk.data[..]);
+                size
+            };
+            Ok(size)
+        })();
+        // Every return path retires plaintext, including crypto and allocation failures.
+        work.clear();
+        result
     }
 
     fn decode_message_header(
         &self,
         src: &[u8],
-    ) -> Result<(MessageChunkHeader, SecurityHeader, usize), Error> {
-        let decoding_options = self.decoding_options();
+    ) -> Result<(MessageChunkHeader, Decoded<SecurityHeader>, usize), Error> {
+        let context = self.context();
+        let scope = DecodeScope::new(context.allocation_budget());
+        let decoding_options = DecodingOptions {
+            allocation: Some(&scope),
+            ..context.options().clone()
+        };
         let mut stream = Cursor::new(&src);
         let message_header = MessageChunkHeader::decode(&mut stream, &decoding_options)?;
         let security_header = SecurityHeader::decode_from_stream(
@@ -752,13 +1118,17 @@ impl SecureChannel {
             ));
         }
 
-        Ok((message_header, security_header, encrypted_data_offset))
+        Ok((
+            message_header,
+            scope.finish(security_header),
+            encrypted_data_offset,
+        ))
     }
 
     fn decrypt_open_secure_channel(
         &self,
         src: Vec<u8>,
-        security_header: SecurityHeader,
+        security_header: &SecurityHeader,
         encrypted_range: Range<usize>,
     ) -> Result<(MessageChunk, SecurityPolicy), Error> {
         // The OpenSecureChannel is the first thing we receive so we must examine
@@ -813,23 +1183,31 @@ impl SecureChannel {
             ));
         }
 
-        let sender_certificate_len = security_header
-            .sender_certificate
-            .value
-            .as_ref()
-            .unwrap()
-            .len();
+        let sender_certificate_len = security_header.sender_certificate.len();
         trace!(
             "Sender certificate byte length = {}",
             sender_certificate_len
         );
-        let sender_certificate = X509::from_byte_string(&security_header.sender_certificate)?;
+        let sender_certificate = X509::from_byte_string(
+            &security_header.sender_certificate,
+            DecodeScope::new(self.context().allocation_budget()),
+        )?;
 
-        let verification_key = sender_certificate.public_key()?;
-        let receiver_thumbprint = security_header.receiver_certificate_thumbprint;
+        let verification_key =
+            sender_certificate.public_key(DecodeScope::new(self.context().allocation_budget()))?;
+        let receiver_thumbprint = &security_header.receiver_certificate_thumbprint;
         trace!("Receiver thumbprint = {:?}", receiver_thumbprint);
 
-        let mut decrypted_data = vec![0u8; encrypted_range.end];
+        let mut decrypted_data = Vec::new();
+        decrypted_data
+            .try_reserve_exact(encrypted_range.end)
+            .map_err(|_| {
+                Error::new(
+                    StatusCode::BadOutOfMemory,
+                    "incoming crypto workspace allocation failed",
+                )
+            })?;
+        decrypted_data.resize(encrypted_range.end, 0);
         let decrypted_size = self.asymmetric_decrypt_and_verify(
             security_policy,
             &verification_key,
@@ -847,17 +1225,9 @@ impl SecureChannel {
     fn decrypt_chunk(
         &self,
         src: Vec<u8>,
-        security_header: SecurityHeader,
-        signed_range: Range<usize>,
-        encrypted_range: Range<usize>,
+        security_header: &SecurityHeader,
+        encrypted_start: usize,
     ) -> Result<MessageChunk, Error> {
-        // Symmetric decrypt and verify
-        trace!(
-            "Decrypting block with signature info {:?} and encrypt info {:?}",
-            signed_range,
-            encrypted_range
-        );
-
         let SecurityHeader::Symmetric(security_header) = security_header else {
             return Err(Error::new(
                 StatusCode::BadUnexpectedError,
@@ -865,16 +1235,22 @@ impl SecureChannel {
             ));
         };
 
-        let mut decrypted_data = vec![0u8; encrypted_range.end];
-        let decrypted_size = self.symmetric_decrypt_and_verify(
+        let mut decrypted_data = Vec::new();
+        decrypted_data.try_reserve_exact(src.len()).map_err(|_| {
+            Error::new(
+                StatusCode::BadOutOfMemory,
+                "incoming crypto workspace allocation failed",
+            )
+        })?;
+        decrypted_data.resize(src.len(), 0);
+        let decrypted_size = self.decrypt_symmetric(
             &src,
-            signed_range,
-            encrypted_range,
+            encrypted_start,
             security_header.token_id,
             &mut decrypted_data,
         )?;
 
-        // Value returned from symmetric_decrypt_and_verify is the end of the actual decrypted data.
+        // Value returned from decrypt_symmetric is the end of the actual decrypted data.
         Ok(MessageChunk {
             data: Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?,
         })
@@ -888,68 +1264,133 @@ impl SecureChannel {
             )
     }
 
-    /// Decrypts and verifies the body data if the mode / policy requires it
-    pub fn verify_and_remove_security(&self, src: Vec<u8>) -> Result<MessageChunk, Error> {
-        // Get message & security header from data
-        let (message_header, security_header, encrypted_data_offset) =
-            self.decode_message_header(&src)?;
-        let message_size = message_header.message_size as usize;
-        let encrypted_range = encrypted_data_offset..message_size;
-
-        // S - Message Header
-        // S - Security Header
-        // S - Sequence Header - E
-        // S - Body            - E
-        // S - Padding         - E
-        //     Signature       - E
-        if message_header.message_type.is_open_secure_channel() {
-            let (decrypted_chunk, _) =
-                self.decrypt_open_secure_channel(src, security_header, encrypted_range)?;
-            Ok(decrypted_chunk)
-        } else if self.is_secure_connection() {
-            let signature_size = self.security_policy.symmetric_signature_size();
-            let signed_range = 0..(message_size - signature_size);
-            self.decrypt_chunk(src, security_header, signed_range, encrypted_range)
-        } else {
-            Ok(MessageChunk { data: src })
+    /// Authenticate, validate association/sequence, then commit token observation atomically.
+    pub fn receive_chunk(
+        &mut self,
+        received: ReceivedChunk,
+        sequence: &mut Option<super::sequence_number::SequenceNumberHandle>,
+    ) -> Result<(ReceivedChunk, Decoded<super::message_chunk_info::ChunkInfo>), Error> {
+        let (chunk, policy) = self.verify_received(received)?;
+        let info = chunk.chunk_info(self)?;
+        if self.secure_channel_id != 0
+            && info.message_header.secure_channel_id != self.secure_channel_id
+        {
+            return Err(Error::new(
+                StatusCode::BadSecureChannelIdInvalid,
+                "Incoming chunk has a different secure channel",
+            ));
         }
+        if self.secure_channel_id == 0 && !info.message_header.message_type.is_open_secure_channel()
+        {
+            return Err(Error::new(
+                StatusCode::BadSecureChannelIdInvalid,
+                "Data requires an established secure channel",
+            ));
+        }
+        let effective_policy = policy.unwrap_or(self.security_policy);
+        if policy.is_some()
+            && (self.role != Role::Server || self.secure_channel_id != 0)
+            && effective_policy != self.security_policy
+        {
+            return Err(Error::new(
+                StatusCode::BadSecurityPolicyRejected,
+                "An established channel cannot change security policy",
+            ));
+        }
+        let mut next_sequence = sequence.clone().unwrap_or_else(|| {
+            super::sequence_number::SequenceNumberHandle::new(
+                effective_policy.legacy_sequence_numbers(),
+            )
+        });
+        next_sequence.validate_and_increment(info.sequence_header.sequence_number)?;
+        if let SecurityHeader::Symmetric(header) = &info.security_header {
+            self.tokens.observe(header.token_id, &self.role);
+        }
+        if self.role == Role::Server && policy.is_some() {
+            self.security_policy = effective_policy;
+        }
+        *sequence = Some(next_sequence);
+        Ok((chunk, info))
     }
 
-    /// Decrypts and verifies the body data if the mode / policy requires it.
-    ///
-    /// This is called on the server, and will also set the security policy of the channel
-    /// if the message is an OpenSecureChannel request.
-    pub fn verify_and_remove_security_server(
-        &mut self,
-        src: Vec<u8>,
-    ) -> Result<MessageChunk, Error> {
-        // Get message & security header from data
-        let (message_header, security_header, encrypted_data_offset) =
-            self.decode_message_header(&src)?;
-        let message_size = message_header.message_size as usize;
-        let encrypted_range = encrypted_data_offset..message_size;
+    /// Validate role selection at actual I/O without mutating prepared material.
+    pub(crate) fn validate_send_token(&self, generation: u64) -> Result<(), StatusCode> {
+        self.validate_security()?;
+        self.tokens.validate_send(generation, &self.role)
+    }
 
-        // S - Message Header
-        // S - Security Header
-        // S - Sequence Header - E
-        // S - Body            - E
-        // S - Padding         - E
-        //     Signature       - E
-        if message_header.message_type.is_open_secure_channel() {
-            // The OpenSecureChannel is the first thing we receive so we must examine
-            // the security policy and use it to determine if the packet must be decrypted.
-
-            let (decrypted_chunk, security_policy) =
-                self.decrypt_open_secure_channel(src, security_header, encrypted_range)?;
-            self.security_policy = security_policy;
-            Ok(decrypted_chunk)
-        } else if self.is_secure_connection() {
-            let signature_size = self.security_policy.symmetric_signature_size();
-            let signed_range = 0..(message_size - signature_size);
-            self.decrypt_chunk(src, security_header, signed_range, encrypted_range)
-        } else {
-            Ok(MessageChunk { data: src })
+    /// Admit the actual alternate plaintext buffer before any crypto destination is allocated.
+    pub(crate) fn verify_received(
+        &self,
+        mut received: ReceivedChunk,
+    ) -> Result<(ReceivedChunk, Option<SecurityPolicy>), Error> {
+        self.incarnation()
+            .map_err(|status| Error::new(status, "Native association identity is unavailable"))?;
+        if !received
+            .lease
+            .is_admitted_by(self.context().allocation_budget())
+        {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "incoming chunk belongs to another aggregate domain",
+            ));
         }
+        let (header, security, offset) = self.decode_message_header(&received.chunk.data)?;
+        let policy = if header.message_type.is_open_secure_channel() {
+            match security.as_ref() {
+                SecurityHeader::Asymmetric(header) => Some(SecurityPolicy::from_uri(
+                    header.security_policy_uri.as_ref(),
+                )),
+                _ => {
+                    return Err(Error::new(
+                        StatusCode::BadSecurityChecksFailed,
+                        "OPN has no asymmetric security header",
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+        if policy == Some(SecurityPolicy::Unknown) {
+            return Err(Error::new(
+                StatusCode::BadSecurityPolicyRejected,
+                "unrecognized incoming security policy",
+            ));
+        }
+        if policy.is_none() {
+            self.validate_security()
+                .map_err(|status| Error::new(status, "Invalid incoming channel configuration"))?;
+        }
+        if let SecurityHeader::Symmetric(header) = security.as_ref() {
+            self.tokens
+                .receive(header.token_id, &self.role, Instant::now())?;
+        }
+        let encrypted = policy.is_some_and(|policy| policy != SecurityPolicy::None)
+            || (policy.is_none() && self.is_secure_connection());
+        if encrypted && !received.lease.grow(received.chunk.data.len()) {
+            return Err(Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "aggregate incoming crypto workspace bytes exhausted",
+            ));
+        }
+        let data = std::mem::take(&mut received.chunk.data);
+        let size = header.message_size as usize;
+        let chunk = if header.message_type.is_open_secure_channel() {
+            self.decrypt_open_secure_channel(data, security.as_ref(), offset..size)?
+                .0
+        } else if self.is_secure_connection() {
+            self.decrypt_chunk(data, security.as_ref(), offset)?
+        } else {
+            MessageChunk { data }
+        };
+        received.chunk = chunk;
+        if !received.lease.shrink_to(received.chunk.data.capacity()) {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "incoming crypto backing exceeds admitted peak",
+            ));
+        }
+        Ok((received, policy))
     }
 
     /// Use the security policy to asymmetric encrypt and sign the specified chunk of data.
@@ -963,7 +1404,10 @@ impl SecureChannel {
     ) -> Result<usize, StatusCode> {
         let header_size = encrypted_range.start;
 
-        let signing_key = self.private_key.as_ref().unwrap();
+        let signing_key = self
+            .private_key
+            .as_ref()
+            .ok_or(StatusCode::BadCertificateInvalid)?;
         let signing_key_size = signing_key.size();
 
         let signed_range = 0..(encrypted_range.end - signing_key_size);
@@ -974,14 +1418,18 @@ impl SecureChannel {
             header_size, encrypted_range, signed_range, signature_range, signing_key_size
         );
 
-        let encryption_key = self.remote_cert.as_ref().unwrap().public_key()?;
+        let encryption_key = self
+            .remote_cert
+            .as_ref()
+            .ok_or(StatusCode::BadCertificateInvalid)?
+            .public_key(DecodeScope::new(self.context().allocation_budget()))?;
 
         // Encryption will change the size of the chunk. Since we sign before encrypting, we need to
         // compute that size and change the message header to be that new size
         let cipher_text_size = {
             let plain_text_size = encrypted_range.end - encrypted_range.start;
             let cipher_text_size =
-                security_policy.calculate_cipher_text_size(plain_text_size, &encryption_key);
+                security_policy.calculate_cipher_text_size(plain_text_size, &encryption_key)?;
             trace!(
                 "plain_text_size = {}, encrypted_text_size = {}",
                 plain_text_size,
@@ -999,7 +1447,7 @@ impl SecureChannel {
         // tmp[signature_range.clone()].copy_from_slice(&signature);
         assert_eq!(encrypted_range.end, signature_range.end);
 
-        Self::log_crypto_data("Chunk after signing", &dst[..signature_range.end]);
+        Self::log_crypto_data("Chunk after signing", &src[..signature_range.end]);
 
         // Encrypt the sequence header, payload, signature portion into dst
         let encrypted_size = security_policy.asymmetric_encrypt(
@@ -1010,9 +1458,11 @@ impl SecureChannel {
 
         // Validate encrypted size is right
         if encrypted_size != cipher_text_size {
-            panic!(
-                "Encrypted block size {encrypted_size} is not the same as calculated cipher text size {cipher_text_size}"
+            error!(
+                encrypted_size,
+                cipher_text_size, "Asymmetric cipher produced an unexpected length"
             );
+            return Err(StatusCode::BadSecurityChecksFailed);
         }
 
         //{
@@ -1054,46 +1504,28 @@ impl SecureChannel {
         key_size: usize,
         padding_end: usize,
     ) -> Result<Range<usize>, Error> {
-        let padding_range = if key_size > 256 {
-            let padding_byte = src[padding_end - 2];
-            let extra_padding_byte = src[padding_end - 1];
-            let padding_size = ((extra_padding_byte as usize) << 8) + (padding_byte as usize);
-            let padding_range = (padding_end - padding_size - 2)..padding_end;
-
-            trace!(
-                "Extra padding - extra_padding_byte = {}, padding_byte = {}, padding_end = {}, padding_size = {}",
-                extra_padding_byte, padding_byte, padding_end, padding_size
-            );
-
-            // Check padding bytes and extra padding byte
-            Self::check_padding_bytes(
-                &src[padding_range.start..(padding_range.end - 1)],
-                padding_byte,
-                padding_range.start,
-            )?;
-            if src[padding_range.end - 1] != extra_padding_byte {
-                return Err(Error::new(
-                    StatusCode::BadSecurityChecksFailed,
-                    format!(
-                        "Expected extra padding byte {}, at index {}",
-                        extra_padding_byte, padding_range.start
-                    ),
-                ));
-            }
-            padding_range
-        } else {
-            let padding_byte = src[padding_end - 1];
-            let padding_size = padding_byte as usize;
-            let padding_range = (padding_end - padding_size - 1)..padding_end;
-            // Check padding bytes
-            Self::check_padding_bytes(
-                &src[padding_range.clone()],
-                padding_byte,
-                padding_range.start,
-            )?;
-            padding_range
+        let malformed = || {
+            Error::new(
+                StatusCode::BadSecurityChecksFailed,
+                "Invalid message padding",
+            )
         };
-        trace!("padding_range = {:?}", padding_range);
+        let width = if key_size > 256 { 2 } else { 1 };
+        let metadata_start = padding_end.checked_sub(width).ok_or_else(malformed)?;
+        let metadata = src.get(metadata_start..padding_end).ok_or_else(malformed)?;
+        let low = metadata[0];
+        let size = usize::from(low)
+            + if width == 2 {
+                usize::from(metadata[1]) << 8
+            } else {
+                0
+            };
+        let start = padding_end
+            .checked_sub(size + width)
+            .ok_or_else(malformed)?;
+        let padding_range = start..padding_end;
+        let repeated = src.get(start..metadata_start + 1).ok_or_else(malformed)?;
+        Self::check_padding_bytes(repeated, low, start)?;
         Ok(padding_range)
     }
 
@@ -1102,7 +1534,7 @@ impl SecureChannel {
         &self,
         security_policy: SecurityPolicy,
         verification_key: &PublicKey,
-        receiver_thumbprint: ByteString,
+        receiver_thumbprint: &ByteString,
         src: &[u8],
         encrypted_range: Range<usize>,
         dst: &mut [u8],
@@ -1117,7 +1549,7 @@ impl SecureChannel {
             ));
         }
 
-        // Unlike the symmetric_decrypt_and_verify, this code will ALWAYS decrypt and verify regardless
+        // Unlike decrypt_symmetric, this code always decrypts and verifies regardless
         // of security mode. This is part of the OpenSecureChannel request on a sign / signencrypt
         // mode connection.
 
@@ -1126,8 +1558,18 @@ impl SecureChannel {
         // The receiver certificate thumbprint identifies which of our certs was used by the client
         // to encrypt the message. We have to work out from the thumbprint which cert to use
 
-        let our_cert = self.cert.as_ref().unwrap();
-        let our_thumbprint = our_cert.thumbprint();
+        let our_cert = self.cert.as_ref().ok_or_else(|| {
+            Error::new(
+                StatusCode::BadCertificateInvalid,
+                "missing application certificate",
+            )
+        })?;
+        let our_thumbprint = our_cert.thumbprint().map_err(|_| {
+            Error::new(
+                StatusCode::BadCertificateInvalid,
+                "application certificate digest",
+            )
+        })?;
         if our_thumbprint.value() != receiver_thumbprint.as_ref() {
             Err(Error::new(
                 StatusCode::BadNoValidCertificates,
@@ -1140,36 +1582,34 @@ impl SecureChannel {
             // Decrypt and copy encrypted block
             // Note that the unencrypted size can be less than the encrypted size due to removal
             // of padding, so the ranges that were supplied to this function must be offset to compensate.
-            let encrypted_size = encrypted_range.end - encrypted_range.start;
             trace!("Decrypting message range {:?}", encrypted_range);
-            let mut decrypted_tmp = vec![0u8; encrypted_size];
-
-            let private_key = self.private_key.as_ref().unwrap();
+            let private_key = self.private_key.as_ref().ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadCertificateInvalid,
+                    "Missing application private key",
+                )
+            })?;
             let decrypted_size = security_policy.asymmetric_decrypt(
                 private_key,
                 &src[encrypted_range.clone()],
-                &mut decrypted_tmp,
+                &mut dst[encrypted_range.start..encrypted_range.end],
             )?;
-            trace!(
-                "Decrypted bytes = {} compared to encrypted range {}",
-                decrypted_size,
-                encrypted_size
-            );
-            // Self::log_crypto_data("Decrypted Bytes = ", &decrypted_tmp[..decrypted_size]);
-
             let verification_key_signature_size = verification_key.size();
-            trace!(
-                "Verification key size = {}",
-                verification_key_signature_size
-            );
-
-            // Copy the bytes to dst
-            dst[encrypted_range.start..(encrypted_range.start + decrypted_size)]
-                .copy_from_slice(&decrypted_tmp[0..decrypted_size]);
-
-            // The signature range is at the end of the decrypted block for the verification key's signature
-            let signature_dst_offset =
-                encrypted_range.start + decrypted_size - verification_key_signature_size;
+            let malformed = || {
+                Error::new(
+                    StatusCode::BadSecurityChecksFailed,
+                    "Invalid asymmetric message layout",
+                )
+            };
+            let decrypted_end = encrypted_range
+                .start
+                .checked_add(decrypted_size)
+                .filter(|end| *end <= encrypted_range.end)
+                .ok_or_else(malformed)?;
+            let signature_dst_offset = decrypted_end
+                .checked_sub(verification_key_signature_size)
+                .filter(|end| *end >= encrypted_range.start + 8)
+                .ok_or_else(malformed)?;
             let signature_range_dst =
                 signature_dst_offset..(signature_dst_offset + verification_key_signature_size);
 
@@ -1184,16 +1624,8 @@ impl SecureChannel {
                 signed_range_dst,
                 signature_range_dst
             );
-            // Keysize for padding is publickey length if avaiable
-            let key_size = if let Some(rem) = &self.cert {
-                if let Ok(cert) = rem.public_key() {
-                    cert.size()
-                } else {
-                    verification_key.size()
-                }
-            } else {
-                verification_key.size()
-            };
+            // Padding width follows the receiver's encryption key; borrow its original width.
+            let key_size = private_key.size();
             security_policy.asymmetric_verify_signature(
                 verification_key,
                 &dst[signed_range_dst],
@@ -1202,76 +1634,63 @@ impl SecureChannel {
 
             // Verify that the padding is correct
             let padding_range = self.verify_padding(dst, key_size, signature_range_dst.start)?;
+            if padding_range.start < encrypted_range.start + 8 {
+                return Err(malformed());
+            }
 
             // Decrypted and verified into dst
             Ok(padding_range.start)
         }
     }
 
-    /// Get the local nonce.
-    pub fn local_nonce(&self) -> &[u8] {
-        &self.local_nonce
-    }
-
     /// Set the local nonce.
-    pub fn set_local_nonce(&mut self, local_nonce: &[u8]) {
-        self.local_nonce.clear();
-        self.local_nonce.extend_from_slice(local_nonce);
+    pub fn set_local_nonce(&mut self, value: &[u8]) -> Result<(), StatusCode> {
+        self.local_nonce =
+            ChannelNonce::from_slice(value, self.security_policy.secure_channel_nonce_length())?;
+        Ok(())
     }
 
-    /// Get the local nonce as a byte string.
+    /// Borrow the original inline local nonce.
+    pub fn local_nonce(&self) -> &[u8] {
+        self.local_nonce.as_slice()
+    }
+
+    /// The outgoing wire DTO retains its own request admission.
     pub fn local_nonce_as_byte_string(&self) -> ByteString {
-        if self.local_nonce.is_empty() {
+        if self.local_nonce.as_slice().is_empty() {
             ByteString::null()
         } else {
-            ByteString::from(&self.local_nonce)
+            ByteString::from(self.local_nonce.as_slice())
         }
     }
 
-    /// Set the remote nonce.
-    pub fn set_remote_nonce(&mut self, remote_nonce: &[u8]) {
-        self.remote_nonce.clear();
-        self.remote_nonce.extend_from_slice(remote_nonce);
+    /// Replace an inline policy-exact peer nonce.
+    pub fn set_remote_nonce(&mut self, value: &[u8]) -> Result<(), StatusCode> {
+        self.remote_nonce =
+            ChannelNonce::from_slice(value, self.security_policy.secure_channel_nonce_length())?;
+        Ok(())
     }
 
-    /// Get the remote nonce.
+    /// Borrow the original inline remote nonce.
     pub fn remote_nonce(&self) -> &[u8] {
-        &self.remote_nonce
+        self.remote_nonce.as_slice()
     }
 
-    /// Get the remote nonce as a byte string.
+    /// The outgoing wire DTO retains its own request admission.
     pub fn remote_nonce_as_byte_string(&self) -> ByteString {
-        if self.remote_nonce.is_empty() {
+        if self.remote_nonce.as_slice().is_empty() {
             ByteString::null()
         } else {
-            ByteString::from(&self.remote_nonce)
+            ByteString::from(self.remote_nonce.as_slice())
         }
-    }
-
-    fn local_keys(&self) -> &AesDerivedKeys {
-        self.local_keys.as_ref().unwrap()
-    }
-
-    fn insert_remote_keys(&mut self, keys: AesDerivedKeys) {
-        // First remove any expired keys.
-        self.remote_keys
-            .retain(|_, v| DateTime::now() < v.expires_at);
-
-        let expires_at = self.token_acceptance_lifetime();
-
-        // Then insert the new keys to ensure there is
-        // always at least one set of keys available.
-        self.remote_keys.insert(
-            self.token_id,
-            RemoteKeys {
-                keys,
-                expires_at: self.token_created_at + expires_at,
-            },
-        );
     }
 
     fn get_remote_keys(&self, token_id: u32) -> Option<&AesDerivedKeys> {
-        self.remote_keys.get(&token_id).map(|k| &k.keys)
+        self.tokens
+            .receive(token_id, &self.role, Instant::now())
+            .ok()?
+            .remote
+            .as_deref()
     }
 
     /// Encode data using security. Destination buffer is expected to be same size as src and expected
@@ -1285,25 +1704,20 @@ impl SecureChannel {
     /// S - Body            - E
     /// S - Padding         - E
     ///     Signature       - E
-    pub fn symmetric_sign_and_encrypt(
+    pub(crate) fn seal_symmetric(
         &self,
+        keys: &AesDerivedKeys,
         src: &mut [u8],
         signed_range: Range<usize>,
         encrypted_range: Range<usize>,
         dst: &mut [u8],
     ) -> Result<usize, StatusCode> {
+        self.validate_security()?;
         let encrypted_size = match self.security_mode {
-            MessageSecurityMode::None => {
-                trace!("encrypt_and_sign is doing nothing because security mode == None");
-                // Just copy data to out
-                dst.copy_from_slice(src);
-
-                src.len()
-            }
+            MessageSecurityMode::None => return Err(StatusCode::BadSecurityModeRejected),
             MessageSecurityMode::Sign => {
                 trace!("encrypt_and_sign security mode == Sign");
-                self.expect_supported_security_policy();
-                let size = self.symmetric_sign_in_place(src, signed_range)?;
+                let size = self.symmetric_sign_in_place(keys, src, signed_range)?;
                 dst[0..size].copy_from_slice(&src[0..size]);
                 size
             }
@@ -1312,13 +1726,11 @@ impl SecureChannel {
                     "encrypt_and_sign security mode == SignAndEncrypt, signed_range = {:?}, encrypted_range = {:?}",
                     signed_range, encrypted_range
                 );
-                self.expect_supported_security_policy();
 
                 // Sign the block
-                self.symmetric_sign_in_place(src, signed_range)?;
+                self.symmetric_sign_in_place(keys, src, signed_range)?;
 
                 // Encrypt the sequence header, payload, signature
-                let keys = self.local_keys();
                 let encrypted_size = self.security_policy.symmetric_encrypt(
                     keys,
                     &src[encrypted_range.clone()],
@@ -1330,7 +1742,7 @@ impl SecureChannel {
                 encrypted_range.start + encrypted_size
             }
             MessageSecurityMode::Invalid => {
-                panic!("Message security mode is invalid");
+                return Err(StatusCode::BadSecurityModeRejected);
             }
         };
         Ok(encrypted_size)
@@ -1338,6 +1750,7 @@ impl SecureChannel {
 
     fn symmetric_sign_in_place(
         &self,
+        keys: &AesDerivedKeys,
         buf: &mut [u8],
         signed_range: Range<usize>,
     ) -> Result<usize, StatusCode> {
@@ -1351,145 +1764,93 @@ impl SecureChannel {
         // Sign the message header, security header, sequence header, body, padding
         let (l, r) = buf.split_at_mut(signed_range.end);
         self.security_policy
-            .symmetric_sign(self.local_keys(), l, &mut r[0..signature_size])?;
+            .symmetric_sign(keys, l, &mut r[0..signature_size])?;
 
         Ok(signed_range.end + signature_size)
     }
 
-    /// Decrypts and verifies data.
-    ///
-    /// Returns the size of the decrypted data
-    ///
-    /// S - Message Header
-    /// S - Security Header
-    /// S - Sequence Header - E
-    /// S - Body            - E
-    /// S - Padding         - E
-    ///     Signature       - E
-    pub fn symmetric_decrypt_and_verify(
+    /// Authenticate into the original admitted plaintext destination before publication.
+    pub(crate) fn decrypt_symmetric(
         &self,
         src: &[u8],
-        signed_range: Range<usize>,
-        encrypted_range: Range<usize>,
+        encrypted_start: usize,
         token_id: u32,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        match self.security_mode {
-            MessageSecurityMode::None => {
-                // Just copy everything from src to dst
-                dst[..].copy_from_slice(src);
-                Ok(src.len())
-            }
-            MessageSecurityMode::Sign => {
-                self.expect_supported_security_policy();
-                dst.copy_from_slice(src);
-                // Copy everything
-                let signature_range = signed_range.end..src.len();
-                trace!(
-                    "signed range = {:?}, signature range = {:?}",
-                    signed_range,
-                    signature_range
-                );
-                let verification_key = self.get_remote_keys(token_id).ok_or_else(|| {
-                    Error::new(
-                        StatusCode::BadSecureChannelClosed,
-                        "Missing verification key",
-                    )
-                })?;
-                self.security_policy.symmetric_verify_signature(
-                    verification_key,
-                    &dst[signed_range.clone()],
-                    &dst[signature_range],
-                )?;
-
-                Ok(signed_range.end)
-            }
-            MessageSecurityMode::SignAndEncrypt => {
-                self.expect_supported_security_policy();
-
-                // There is an expectation that the block is padded so, this is a quick test
-                let ciphertext_size = encrypted_range.end - encrypted_range.start;
-                //                if ciphertext_size % 16 != 0 {
-                //                    error!("The cipher text size is not padded properly, size = {}", ciphertext_size);
-                //                    return Err(StatusCode::BadUnexpectedError);
-                //                }
-
-                // Copy security header
-                dst[..encrypted_range.start].copy_from_slice(&src[..encrypted_range.start]);
-
-                // Decrypt encrypted portion
-                let mut decrypted_tmp = vec![0u8; ciphertext_size + 16]; // tmp includes +16 for blocksize
-                let keys = self.get_remote_keys(token_id).ok_or_else(|| {
-                    Error::new(
-                        StatusCode::BadSecureChannelClosed,
-                        "Missing decryption keys",
-                    )
-                })?;
-
-                trace!(
-                    "Secure decrypt called with encrypted range {:?}",
-                    encrypted_range
-                );
-                let decrypted_size = self.security_policy.symmetric_decrypt(
-                    keys,
-                    &src[encrypted_range.clone()],
-                    &mut decrypted_tmp[..],
-                )?;
-
-                // Self::log_crypto_data("Encrypted buffer", &src[..encrypted_range.end]);
-                let encrypted_range =
-                    encrypted_range.start..(encrypted_range.start + decrypted_size);
-                dst[encrypted_range.clone()].copy_from_slice(&decrypted_tmp[..decrypted_size]);
-                Self::log_crypto_data("Decrypted buffer", &dst[..encrypted_range.end]);
-
-                // Verify signature (after encrypted portion)
-                let signature_range = (encrypted_range.end
-                    - self.security_policy.symmetric_signature_size())
-                    ..encrypted_range.end;
-                trace!(
-                    "signed range = {:?}, signature range = {:?}",
-                    signed_range,
-                    signature_range
-                );
-                let signature_start = signature_range.start;
-                self.security_policy.symmetric_verify_signature(
-                    keys,
-                    &dst[signed_range],
-                    &dst[signature_range],
-                )?;
-
-                let key_size = self.security_policy.encrypting_key_length();
-
-                // Verify that the padding is correct and get the padded range.
-                let padding_range = self.verify_padding(dst, key_size, signature_start)?;
-
-                // Decrypted range minus padding and signature.
-                Ok(padding_range.start)
-            }
-            MessageSecurityMode::Invalid => {
-                // Use the security policy to decrypt the block using the token
-                panic!("Message security mode is invalid");
-            }
+        self.validate_security()
+            .map_err(|status| Error::new(status, "Invalid incoming channel configuration"))?;
+        let dst = dst.get_mut(..src.len()).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadInvalidArgument,
+                "Plaintext destination is too short",
+            )
+        })?;
+        if self.security_mode == MessageSecurityMode::None {
+            dst.copy_from_slice(src);
+            return Ok(src.len());
         }
-    }
-
-    // Panic code which requires a policy
-    fn expect_supported_security_policy(&self) {
-        match self.security_policy {
-            SecurityPolicy::Basic128Rsa15
-            | SecurityPolicy::Basic256
-            | SecurityPolicy::Basic256Sha256
-            | SecurityPolicy::Aes128Sha256RsaOaep
-            | SecurityPolicy::Aes256Sha256RsaPss => {}
-            _ => {
-                panic!("Unsupported security policy");
-            }
+        let malformed = || {
+            Error::new(
+                StatusCode::BadSecurityChecksFailed,
+                "Invalid symmetric message layout",
+            )
+        };
+        let signature_start = src
+            .len()
+            .checked_sub(self.security_policy.symmetric_signature_size())
+            .ok_or_else(malformed)?;
+        if encrypted_start
+            .checked_add(8)
+            .is_none_or(|minimum| minimum > signature_start)
+        {
+            return Err(malformed());
         }
-    }
-
-    /// Set the token lifetime.
-    pub fn set_token_lifetime(&mut self, token_lifetime: u32) {
-        self.token_lifetime = token_lifetime;
+        let keys = self.get_remote_keys(token_id).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadSecureChannelTokenUnknown,
+                "Missing or expired channel token",
+            )
+        })?;
+        if self.security_mode == MessageSecurityMode::Sign {
+            self.security_policy.symmetric_verify_signature(
+                keys,
+                &src[..signature_start],
+                &src[signature_start..],
+            )?;
+            dst.copy_from_slice(src);
+            return Ok(signature_start);
+        }
+        let ciphertext = src.get(encrypted_start..).ok_or_else(malformed)?;
+        let block_size = self.security_policy.plain_block_size();
+        if block_size == 0 || ciphertext.is_empty() || !ciphertext.len().is_multiple_of(block_size)
+        {
+            return Err(malformed());
+        }
+        dst[..encrypted_start].copy_from_slice(&src[..encrypted_start]);
+        let decrypted_size = self.security_policy.symmetric_decrypt(
+            keys,
+            ciphertext,
+            &mut dst[encrypted_start..],
+        )?;
+        if decrypted_size != ciphertext.len() {
+            return Err(malformed());
+        }
+        self.security_policy.symmetric_verify_signature(
+            keys,
+            &dst[..signature_start],
+            &dst[signature_start..],
+        )?;
+        // Signature verification precedes reading attacker-controlled padding. No caller can
+        // interpret the destination until this function returns a successful body boundary.
+        let padding = self.verify_padding(
+            dst,
+            self.security_policy.encrypting_key_length(),
+            signature_start,
+        )?;
+        if padding.start < encrypted_start + 8 {
+            return Err(malformed());
+        }
+        Ok(padding.start)
     }
 }
 
@@ -1499,25 +1860,43 @@ mod renewal_deadline_tests {
 
     #[test]
     fn revised_lifetime_is_milliseconds_with_exact_bounded_overlap() {
-        let mut channel = SecureChannel::new_no_certificate_store();
-        let wall_now = DateTime::now();
-        let monotonic_now = Instant::now();
-        channel.token_created_at = wall_now;
-        channel.token_lifetime = 2000;
+        let wall = DateTime::now();
+        let now = Instant::now();
+        let mut token = ChannelSecurityToken {
+            channel_id: 1,
+            token_id: 1,
+            created_at: wall,
+            revised_lifetime: 2000,
+        };
+        let timing = TokenTiming::new(&token, wall, now).expect("Valid token timing");
         assert_eq!(
-            channel.token_renewal_deadline_at(wall_now, monotonic_now),
-            monotonic_now + std::time::Duration::from_millis(2500)
+            timing.renew_at,
+            now + std::time::Duration::from_millis(1500)
         );
         assert_eq!(
-            channel.token_renewal_deadline_at(wall_now + Duration::seconds(3), monotonic_now),
-            monotonic_now
+            timing.send_until,
+            now + std::time::Duration::from_millis(2000)
         );
-        channel.token_lifetime = u32::MAX;
         assert_eq!(
-            channel.token_acceptance_lifetime().num_milliseconds(),
+            timing.accept_until,
+            now + std::time::Duration::from_millis(2500)
+        );
+        assert!(TokenTiming::new(&token, wall + Duration::seconds(3), now).is_err());
+        token.revised_lifetime = u32::MAX;
+        assert_eq!(
+            TokenTiming::new(&token, wall, now)
+                .expect("Bounded UInt32 lifetime")
+                .accept_until
+                .duration_since(now)
+                .as_millis(),
             5_368_709_119
         );
-        channel.token_id = 1;
-        assert!(!channel.should_renew_security_token());
+        assert!(
+            !SecureChannel::new_no_certificate_store(Role::Client).should_renew_security_token()
+        );
     }
 }
+#[cfg(test)]
+mod key_ownership_tests;
+#[cfg(test)]
+mod token_lifecycle_tests;

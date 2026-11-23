@@ -14,6 +14,10 @@ pub struct CredentialSnapshot {
 /// One consistent database image of enabled authorization inputs.
 pub struct AuthorizationSnapshot {
     pub revision: i64,
+    /// Number of successfully charged source graph inputs.
+    pub charged_entries: usize,
+    /// Logical bytes successfully charged by the original source load.
+    pub charged_bytes: usize,
     pub users: Vec<AuthorizationUser>,
     pub roles: Vec<AuthorizationRole>,
     pub memberships: Vec<(i32, i32)>,
@@ -66,6 +70,23 @@ pub struct SessionRegistration {
     pub now: i64,
     /// Requested expiry in seconds.
     pub expires_at: i64,
+}
+
+/// The actual SQLite session issuance outcome, including authoritative capacity decisions.
+pub enum SessionIssue {
+    /// A newly committed session and the charged session count at its commit.
+    Created {
+        /// Actual identity written by the issuance transaction.
+        session: AuthenticatedSession,
+        /// Active sessions counted by the same write transaction after issuance.
+        active_sessions: usize,
+    },
+    /// The existing durable outcome of this request ID.
+    Replayed(AuthenticatedSession),
+    /// The gateway-wide bound refused a new session.
+    GlobalLimit,
+    /// The authenticated user's bound refused a new session.
+    UserLimit,
 }
 
 /// Persisted identity with current principal and policy evidence.

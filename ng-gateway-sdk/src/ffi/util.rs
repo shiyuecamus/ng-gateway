@@ -6,7 +6,6 @@
 //! - Centralize safety checks for raw pointer outputs.
 
 use std::{ffi::CString, vec::Vec};
-use tokio::runtime::Runtime;
 
 /// Convert a `&'static str` to a C string safely.
 ///
@@ -37,17 +36,4 @@ pub unsafe fn write_slice_ptr_len(out_ptr: *mut *const u8, out_len: *mut usize, 
     }
     *out_ptr = bytes.as_ptr();
     *out_len = bytes.len();
-}
-
-/// Build a Tokio runtime for a `cdylib` library.
-///
-/// # Notes
-/// - Returns `None` on failure instead of panicking.
-#[inline]
-pub fn build_runtime(thread_name: &'static str) -> Option<Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name(thread_name)
-        .build()
-        .ok()
 }

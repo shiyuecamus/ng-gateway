@@ -1,4 +1,4 @@
-use std::{ops::Deref, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     authenticator::{AuthManager, UserToken},
@@ -14,7 +14,7 @@ use tracing::debug_span;
 use tracing_futures::Instrument;
 
 use super::{
-    view::{ExternalReferenceRequest, NodeMetadata},
+    metadata::{ExternalReferenceRequest, NodeMetadata, OwnedMetadataInputs},
     DefaultTypeTree, NodeManagers,
 };
 
@@ -82,51 +82,51 @@ impl<R: RawRwLock, T: TypeTree> TypeTreeReadContext for RwLockReadGuard<'_, R, T
     }
 }
 
+/// Native request metadata is inline; cloning retains already admitted immutable owners.
+/// Principal/session authority is immutable outside native request constructors.
 #[derive(Clone)]
-/// Context object passed during requests, contains useful context the node
-/// managers can use to execute service calls.
 pub struct RequestContext {
-    /// Index of the current node manager.
+    /// Index of the current native node manager.
     pub current_node_manager_index: usize,
-    /// Inner request context object, shared between service calls.
-    pub(crate) inner: Arc<RequestContextInner>,
-}
-
-// This isn't ideal, but the breaking change from having every field on
-// RequestContext be private is too big for now.
-impl Deref for RequestContext {
-    type Target = RequestContextInner;
-
-    fn deref(&self) -> &RequestContextInner {
-        &self.inner
-    }
-}
-
-/// Inner request context object, shared between service calls.
-pub struct RequestContextInner {
+    /// Authenticated wire-index snapshot captured before this request starts asynchronous work.
+    pub(crate) namespaces: opcua_types::namespaces::NamespaceMap,
+    /// Original native receipt used to derive this operation's deadline, absent during cleanup.
+    pub(crate) operation_received_at: Option<std::time::Instant>,
+    /// Original absolute service deadline, absent only for explicit session-cleanup contexts.
+    pub(crate) operation_deadline: Option<std::time::Instant>,
     /// The full session object for the session responsible for this service call.
-    pub session: Arc<RwLock<Session>>,
+    pub(crate) session: Arc<RwLock<Session>>,
     /// The session ID for the session responsible for this service call.
-    pub session_id: u32,
+    pub(crate) session_id: u32,
     /// The global `AuthManager` object.
-    pub authenticator: Arc<dyn AuthManager>,
+    pub(crate) authenticator: Arc<dyn AuthManager>,
     /// The current user token.
-    pub token: UserToken,
+    pub(crate) token: UserToken,
     /// Global type tree object.
-    pub type_tree: Arc<RwLock<DefaultTypeTree>>,
+    pub(crate) type_tree: Arc<RwLock<DefaultTypeTree>>,
     /// Wrapper to get a type tree
-    pub type_tree_getter: Arc<dyn TypeTreeForUser>,
+    pub(crate) type_tree_getter: Arc<dyn TypeTreeForUser>,
     /// Subscription cache, containing all subscriptions on the server.
-    pub subscriptions: Arc<SubscriptionCache>,
+    pub(crate) subscriptions: Arc<SubscriptionCache>,
     /// Server info object, containing configuration and other shared server
     /// state.
-    pub info: Arc<ServerInfo>,
+    pub(crate) info: Arc<ServerInfo>,
 }
 
 impl RequestContext {
     /// Get the type tree for the current user.
     pub fn get_type_tree_for_user<'a>(&'a self) -> Box<dyn TypeTreeReadContext + 'a> {
         self.type_tree_getter.get_type_tree_for_user(self)
+    }
+
+    /// Original monotonic native receipt; cleanup contexts deliberately have no write authority.
+    pub fn operation_received_at(&self) -> Option<std::time::Instant> {
+        self.operation_received_at
+    }
+
+    /// Original absolute native service deadline, retained unchanged through every queue.
+    pub fn operation_deadline(&self) -> Option<std::time::Instant> {
+        self.operation_deadline
     }
 
     /// Get the session object responsible for this service call.
@@ -166,27 +166,72 @@ impl RequestContext {
     }
 }
 
-/// Resolve a list of references.
+/// Resolve ordered metadata through admitted inputs/results and real owned provider futures.
 pub(crate) async fn resolve_external_references(
     context: &RequestContext,
     node_managers: &NodeManagers,
     references: &[(&NodeId, BrowseDescriptionResultMask)],
-) -> Vec<Option<NodeMetadata>> {
-    let mut res: Vec<_> = references
-        .iter()
-        .map(|(n, mask)| ExternalReferenceRequest::new(n, *mask))
-        .collect();
-
-    for nm in node_managers.iter() {
-        let mut items: Vec<_> = res
-            .iter_mut()
-            .filter(|r| nm.owns_node(r.node_id()))
-            .collect();
-
-        nm.resolve_external_references(context, &mut items)
-            .instrument(debug_span!("resolve external references", node_manager = %nm.name()))
-            .await;
+) -> opcua_types::EncodingResult<
+    opcua_types::admission::buffer::StagedVec<
+        Option<opcua_types::admission::Decoded<NodeMetadata>>,
+    >,
+> {
+    if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+        context.namespaces.allocation_budget(),
+        &context.info.allocation_budget,
+    ) {
+        return Err(opcua_types::StatusCode::BadInvalidArgument.into());
     }
-
-    res.into_iter().map(|r| r.into_inner()).collect()
+    if context
+        .operation_deadline
+        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    {
+        return Err(opcua_types::StatusCode::BadTimeout.into());
+    }
+    let budget = context.namespaces.allocation_budget().clone();
+    let scope = opcua_types::admission::DecodeScope::new(&budget);
+    let mut requests = opcua_types::admission::buffer::StagedVec::new(&scope, references.len())?;
+    let mut results = opcua_types::admission::buffer::StagedVec::new(&scope, references.len())?;
+    requests.reserve(references.len())?;
+    results.reserve(references.len())?;
+    for (node_id, result_mask) in references {
+        requests.push_with(|| {
+            Ok(ExternalReferenceRequest::new(
+                opcua_types::admission::Decoded::cloned(
+                    *node_id,
+                    opcua_types::admission::DecodeScope::new(&budget),
+                )?,
+                *result_mask,
+            ))
+        })?;
+    }
+    for manager in node_managers.iter() {
+        if context
+            .operation_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(opcua_types::StatusCode::BadTimeout.into());
+        }
+        // This filtered borrowed iterator is part of the enclosing admitted future frame.
+        // It creates no reference Vec and never gives a manager another owner's input.
+        let mut owned = OwnedMetadataInputs::new(requests.as_mut(), manager.as_ref()).peekable();
+        if owned.peek().is_none() {
+            continue;
+        }
+        let result = manager
+            .resolve_external_references(context, &mut owned)?
+            .instrument(debug_span!("resolve external references", node_manager = %manager.name()))
+            .await;
+        if context
+            .operation_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(opcua_types::StatusCode::BadTimeout.into());
+        }
+        result?;
+    }
+    for request in requests {
+        results.push_with(|| Ok(request.into_inner()))?;
+    }
+    Ok(results)
 }

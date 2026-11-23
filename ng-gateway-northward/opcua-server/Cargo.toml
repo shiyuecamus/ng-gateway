@@ -10,22 +10,34 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ng-gateway-sdk = "=0.0.0-boot"
-tokio = { version = "1.47", features = ["full", "tracing"] }
-tokio-util = { version = "0.7", features = ["rt", "io"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0" }
-async-trait = { version = "0.1" }
-tracing = { version = "0.1" }
-tracing-subscriber = { version = "0.3" }
-dashmap = { version = "6.1" }
-bytes = { version = "1.7" }
-chrono = { version = "0.4" }
-thiserror = { version = "2.0" }
-async-opcua = { version = "0.18", features = ["server"] }
-base64 = { version = "0.22" }
-uuid = { version = "1.11", features = ["v4"] }
-url = { version = "2.5", features = ["serde"] }
-sha2 = { version = "0.11" }
-hex = { version = "0.4" }
-tempfile = "3"
-x509-parser = "0.18"
+tokio = { version = "1.53.3", features = ["full", "tracing"] }
+tokio-util = { version = "0.7.20", features = ["rt", "io"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154" }
+async-trait = { version = "0.1.92" }
+tracing = { version = "0.1.44" }
+parking_lot = { workspace = true }
+chrono = { version = "0.4.45" }
+async-opcua-core = { workspace = true }
+async-opcua-crypto = { workspace = true }
+async-opcua-server = { workspace = true }
+async-opcua-types = { workspace = true }
+base64 = { version = "0.23.1" }
+uuid = { version = "1.28.0", features = ["v4"] }
+url = { version = "2.5.8", features = ["serde"] }
+sha2 = { version = "0.11.1" }
+hex = { version = "0.4.3" }
+tempfile = "3.27.0"
+x509-parser = "0.18.1"
+
+[dependencies.async-opcua-nodes]
+workspace = true
+
+[dependencies.ng-gateway-runtime]
+workspace = true
+
+[dev-dependencies]
+dashmap = "6.2.1"
+
+[dependencies.bytes]
+workspace = true

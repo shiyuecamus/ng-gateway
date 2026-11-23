@@ -226,11 +226,15 @@ pub(super) fn compile(
                     },
                 })
                 .map_err(|error| {
-                    interruption.take().unwrap_or_else(|| match error {
-                        ng_gateway_sdk::error::DriverError::ResourceExhausted { .. } => {
-                            EngineeringError::Capacity("GOOSE mapping documentary applicability")
+                    interruption.take().unwrap_or_else(|| {
+                        match ng_gateway_sdk::error::DriverError::from(error) {
+                            ng_gateway_sdk::error::DriverError::ResourceExhausted { .. } => {
+                                EngineeringError::Capacity(
+                                    "GOOSE mapping documentary applicability",
+                                )
+                            }
+                            error => invalid(&error.to_string()),
                         }
-                        error => invalid(&error.to_string()),
                     })
                 })?;
                 budget.charge(applicability.reserved_bytes())?;

@@ -1,5 +1,6 @@
 use ng_proto_iec104::{
     asdu::{Address, Cause, Identifier, Transmission, TypeId, VariableStructure, IDENTIFIER_BYTES},
+    command,
     file::{self, Acknowledgement, Length, LogBoundary, ReadyQualifier, Status},
     information::{CounterReading, NormalizedValue},
     parameter::{self, Qualifier},
@@ -447,12 +448,17 @@ fn parameter_qualifier_and_float_payloads_survive_all_original_codes() -> Result
 {
     let id = identity(TypeId::P_ME_NC_1, false, 1)?;
     for qualifier in 0..=u8::MAX {
+        let qpm = Qualifier::from(qualifier);
+        assert_eq!(qpm.kind(), qualifier % 64);
+        assert_eq!(qpm.locally_changed(), qualifier / 64 % 2 == 1);
+        assert_eq!(qpm.in_operation(), qualifier < 128);
+        assert_eq!(u8::from(qpm), qualifier);
         for bits in [0x80000000, 0x7fa01234, 0xffcabcde, 0x7f800000, 0xff800000] {
             let object = parameter::Object {
                 address: Address::MAX,
                 value: parameter::Value::ShortFloat {
                     bits,
-                    qualifier: Qualifier::from(qualifier),
+                    qualifier: qpm,
                 },
             };
             let mut output = [0xab; 32];
@@ -468,6 +474,52 @@ fn parameter_qualifier_and_float_payloads_survive_all_original_codes() -> Result
                 vec![object]
             );
         }
+    }
+    Ok(())
+}
+
+/// File status and acknowledgement nibbles remain facts. Parameter activation cannot enter control.
+#[test]
+fn file_and_activation_qualifiers_preserve_the_complete_received_octet(
+) -> Result<(), Box<dyn Error>> {
+    let activation = identity(TypeId::P_AC_NA_1, false, 1)?;
+    for octet in 0..=u8::MAX {
+        let ready = ReadyQualifier::from(octet);
+        let acknowledgement = Acknowledgement::from(octet);
+        let status = Status::from(octet);
+        assert_eq!(u8::from(ready), octet);
+        assert_eq!(ready.ready(), octet < 128);
+        assert_eq!(u8::from(acknowledgement), octet);
+        assert_eq!(acknowledgement.kind(), octet % 16);
+        assert_eq!(acknowledgement.error(), octet / 16);
+        assert_eq!(u8::from(status), octet);
+        assert_eq!(status.status(), octet % 32);
+        assert_eq!(status.last_file(), octet / 32 % 2 == 1);
+        assert_eq!(status.subdirectory(), octet / 64 % 2 == 1);
+        assert_eq!(status.transfer_active(), octet >= 128);
+
+        let wire = [0xff, 0xff, 0xff, octet];
+        let values = parameter::Message::try_from((activation, wire.as_slice()))?
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [parameter::Object {
+                address: Address::MAX,
+                value: parameter::Value::Activation(octet),
+            }]
+        );
+        let mut reproduced = [0xa5; 16];
+        let length = parameter::Encoding {
+            identifier: activation,
+            objects: &values,
+        }
+        .write(&mut reproduced)?;
+        assert_eq!(&reproduced[IDENTIFIER_BYTES..length], &wire);
+        assert!(matches!(
+            command::Message::try_from((activation, wire.as_slice())),
+            Err(command::Error::Type(TypeId::P_AC_NA_1))
+        ));
     }
     Ok(())
 }

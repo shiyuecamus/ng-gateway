@@ -108,7 +108,7 @@ impl Source {
                     "UTF-16 source has an incomplete code unit".into(),
                 ));
             }
-            let units = encoded.chunks_exact(2).map(|bytes| {
+            let units = encoded.as_chunks::<2>().0.iter().map(|bytes| {
                 let pair = [bytes[0], bytes[1]];
                 if encoding == XmlEncoding::Utf16Le {
                     u16::from_le_bytes(pair)
@@ -173,16 +173,13 @@ impl Source {
         role: NsdRole,
         limits: nsd::Limits,
         checkpoint: &mut dyn FnMut() -> Result<(), nsd::Error>,
-    ) -> Result<(Self, nsd::Document), EngineeringError> {
+    ) -> Result<(Self, nsd::Document), nsd::Error> {
         let kernel_role = match role {
             NsdRole::Data => nsd::Role::Data,
             NsdRole::Service => nsd::Role::Service,
             NsdRole::Applicability => nsd::Role::Applicability,
         };
-        let namespace =
-            nsd::Document::parse(&original, kernel_role, limits, checkpoint).map_err(|error| {
-                EngineeringError::InvalidInput(diagnostic(&error.to_string(), 4096))
-            })?;
+        let namespace = nsd::Document::parse(&original, kernel_role, limits, checkpoint)?;
         let metadata = AssetSource::Nsd {
             schema: namespace.format().identifier().into(),
             identity: NsdIdentity::from(NamespaceFacts(namespace.identity())),
@@ -211,7 +208,7 @@ impl Source {
             AssetSource::Nsd { .. } => {
                 return Err(EngineeringError::InvalidInput(
                     "NSD originals require the namespace compiler".into(),
-                ))
+                ));
             }
         };
         if source.metadata() != *metadata {
@@ -291,7 +288,7 @@ fn canonical_declaration(
     encoding: XmlEncoding,
     explicit_endianness: bool,
 ) -> Result<String, EngineeringError> {
-    let mut reader = Reader::from_reader(text.as_bytes());
+    let mut reader = Reader::from_str(&text);
     let first = reader
         .read_event()
         .map_err(|_| EngineeringError::InvalidInput("invalid UTF-16 XML declaration".into()))?;
@@ -315,12 +312,12 @@ fn canonical_declaration(
         return Ok(text);
     };
     let expected = match encoding {
-        XmlEncoding::Utf16Le => b"UTF-16LE".as_slice(),
-        XmlEncoding::Utf16Be => b"UTF-16BE".as_slice(),
-        XmlEncoding::Utf8 => b"UTF-8".as_slice(),
+        XmlEncoding::Utf16Le => "UTF-16LE",
+        XmlEncoding::Utf16Be => "UTF-16BE",
+        XmlEncoding::Utf8 => "UTF-8",
     };
     if !(value.eq_ignore_ascii_case(expected)
-        || value.eq_ignore_ascii_case(b"UTF-16") && !explicit_endianness)
+        || value.eq_ignore_ascii_case("UTF-16") && !explicit_endianness)
     {
         return Err(EngineeringError::InvalidInput(
             "XML encoding declaration contradicts its UTF-16 byte order".into(),
@@ -343,8 +340,6 @@ fn canonical_declaration(
         .ok_or_else(|| {
             EngineeringError::InvalidInput("encoding declaration span overflow".into())
         })?;
-    str::from_utf8(&value)
-        .map_err(|_| EngineeringError::InvalidInput("encoding name is not ASCII".into()))?;
     drop(value);
     text.replace_range(begin..end, "UTF-8");
     Ok(text)

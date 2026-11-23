@@ -1,8 +1,10 @@
 //! Per-app event ordering and latest-state delivery with independently polled receipts.
 
 use super::{
-    bus::NorthwardEventsBus,
-    latest_delivery::{is_lifecycle, CompletionOutcome, DeliveryFailure, LatestDelivery},
+    bus::{NorthwardEventSubmission, NorthwardEventsBus},
+    latest_delivery::{
+        is_lifecycle, CompletionOutcome, DeliveryFailure, EventQueueRefusal, LatestDelivery,
+    },
     observer::ConnectionStateCell,
 };
 use crate::southward::snapshot_cache::{SnapshotDispatch, SnapshotScope};
@@ -15,21 +17,34 @@ use ng_gateway_common::metrics::{
     NGMetricsHub,
 };
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::core::metrics::{AppActorState, NorthwardAppMetricsSnapshot};
+use ng_gateway_models::{
+    core::metrics::{AppActorState, NorthwardAppMetricsSnapshot},
+    domain::resource_quota::{
+        northward_app_queue::{
+            AppQueueDeliveryPolicy, AppQueueMailboxUsage, NorthwardAppQueueSnapshot,
+        },
+        QuotaAmount, QuotaPolicyWitness,
+    },
+};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::{BackingOwner, Shared},
+};
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryError, DeliveryReceipt, DeliveryRequest},
     error::NorthwardError,
     northward::{
         model::{
-            ClientRpcResponse, QueuePolicy, WritePointError, WritePointErrorKind,
-            WritePointResponse,
+            ClientRpcResponse, QueuePolicy, WritePointError, WritePointResponse,
+            WritePointResponseTarget,
         },
         types::DropPolicy,
-        NorthwardData, NorthwardEvent, Plugin, PluginConfig,
+        NorthwardData, NorthwardEvent, NorthwardIngress, Plugin, PluginConfig,
     },
     supervision::state::{ConnectionState, Phase},
 };
 use std::{
+    alloc::Layout,
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU8, Ordering},
@@ -66,6 +81,7 @@ struct EventReservation {
     buffer: BufferQueue,
     data: Arc<NorthwardData>,
     committed: bool,
+    refusal: Option<EventQueueRefusal>,
 }
 
 impl Drop for EventReservation {
@@ -75,11 +91,14 @@ impl Drop for EventReservation {
         }
         match self.buffer.ledger.lock() {
             Ok(mut ledger) => {
+                if let (Some(reason), false) = (self.refusal.take(), self.data.is_reply()) {
+                    ledger.record_ordinary_queue_refusal(reason);
+                }
                 if let Err(error) = ledger.release_event(&self.data, false) {
-                    error!(%error, "Cancelled event admission reservation could not be released");
+                    error!(%error, "Unqueued event admission reservation could not be released");
                 }
             }
-            Err(_) => error!("Cancelled event admission found a poisoned delivery ledger"),
+            Err(_) => error!("Unqueued event admission found a poisoned delivery ledger"),
         }
         self.buffer.notify.notify_one();
     }
@@ -90,6 +109,10 @@ pub struct AppIo {
     pub prom: Arc<NorthwardAppMetricHandles>,
     pub data_tx: InstrumentedSender<Arc<NorthwardData>>,
     pub data_rx: InstrumentedReceiver<Arc<NorthwardData>>,
+    /// Independent reply mailbox; ordinary backlog cannot consume it.
+    pub reply_tx: InstrumentedSender<Arc<NorthwardData>>,
+    /// Sole worker receiver for the dedicated reply mailbox.
+    pub reply_rx: InstrumentedReceiver<Arc<NorthwardData>>,
     pub(crate) buffer_queue: BufferQueue,
     pub buffer_observer: QueueObserver,
     pub(crate) conn_state: ConnectionStateCell,
@@ -111,15 +134,27 @@ impl AppIo {
             format!("northward_app_{app_id}"),
             queue_policy.capacity as usize,
         )?;
+        let (reply_tx, reply_rx) = bounded(
+            metrics_hub,
+            format!("northward_app_reply_{app_id}"),
+            queue_policy.reply_capacity as usize,
+        )?;
+        let buffer_capacity = if queue_policy.buffer_enabled {
+            u64::from(queue_policy.buffer_capacity) + u64::from(queue_policy.reply_capacity)
+        } else {
+            0
+        };
         let buffer_observer = QueueObserver::new(
             metrics_hub,
             format!("northward_app_buffer_{app_id}"),
-            queue_policy.buffer_capacity as u64,
+            buffer_capacity,
         )?;
         Ok(Self {
             prom,
             data_tx,
             data_rx,
+            reply_tx,
+            reply_rx,
             buffer_observer,
             buffer_queue: Arc::new(BufferedEvents {
                 queue: Mutex::new(VecDeque::new()),
@@ -136,18 +171,27 @@ impl AppIo {
 
 /// A single app owns all submission and receipt tasks until shutdown joins them.
 pub struct AppActor {
+    /// Existing host allocation domain for real reply receiving and rejection ownership.
+    original: ByteBudget,
     host_runtime: tokio::runtime::Handle,
     app_id: i32,
     app_name: String,
     plugin_id: i32,
+    configuration_revision: u64,
+    quota_owner_id: Uuid,
+    capabilities: &'static [ng_gateway_sdk::capability::Definition],
     span: Span,
-    plugin: Arc<dyn Plugin>,
+    plugin: ng_gateway_runtime::allocation::Shared<dyn Plugin>,
     conn_state: ConnectionStateCell,
     config: Arc<dyn PluginConfig>,
     queue_policy: QueuePolicy,
     data_tx: InstrumentedSender<Arc<NorthwardData>>,
     data_rx: Mutex<Option<InstrumentedReceiver<Arc<NorthwardData>>>>,
-    events_rx: Mutex<Option<mpsc::Receiver<NorthwardEvent>>>,
+    /// Reply admission cannot queue behind ordinary work.
+    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
+    /// Start transfers this exact receiver to the worker; shutdown drains it.
+    reply_rx: Mutex<Option<InstrumentedReceiver<Arc<NorthwardData>>>>,
+    events_rx: Mutex<Option<mpsc::Receiver<NorthwardIngress>>>,
     shutdown_token: CancellationToken,
     state: Arc<AtomicU8>,
     shutdown_failure: Mutex<Option<String>>,
@@ -157,16 +201,23 @@ pub struct AppActor {
     tasks: AsyncMutex<JoinSet<()>>,
     lifecycle: AsyncMutex<()>,
     created_at: DateTime<Utc>,
+    created_at_monotonic: Instant,
 }
 
 /// Construction inputs supplied by the northward topology owner.
 pub struct AppActorParams {
+    /// The topology owner supplies its existing process domain, never a fresh quota.
+    pub original: ByteBudget,
     pub host_runtime: tokio::runtime::Handle,
     pub app_id: i32,
     pub app_name: String,
     pub plugin_id: i32,
-    pub plugin: Box<dyn Plugin>,
-    pub events_rx: mpsc::Receiver<NorthwardEvent>,
+    /// Exact validated configuration used to construct this installed instance.
+    pub configuration_revision: u64,
+    /// Immutable registry from the factory that created this exact plugin.
+    pub capabilities: &'static [ng_gateway_sdk::capability::Definition],
+    pub plugin: ng_gateway_runtime::allocation::Shared<dyn Plugin>,
+    pub events_rx: mpsc::Receiver<NorthwardIngress>,
     pub config: Arc<dyn PluginConfig>,
     pub queue_policy: QueuePolicy,
     pub shutdown_token: CancellationToken,
@@ -175,6 +226,11 @@ pub struct AppActorParams {
 
 impl AppActor {
     pub fn new(params: AppActorParams) -> NGResult<Self> {
+        if params.configuration_revision == 0 {
+            return Err(NGError::ConfigurationError(
+                "installed app revision must be positive".into(),
+            ));
+        }
         params
             .queue_policy
             .validate()
@@ -185,21 +241,27 @@ impl AppActor {
             ));
         }
         Ok(Self {
+            original: params.original,
             host_runtime: params.host_runtime,
             app_id: params.app_id,
             app_name: params.app_name,
             plugin_id: params.plugin_id,
+            configuration_revision: params.configuration_revision,
+            quota_owner_id: Uuid::new_v4(),
+            capabilities: params.capabilities,
             span: tracing::info_span!(
                 "northward-app",
                 app_id = params.app_id,
                 plugin_id = params.plugin_id
             ),
-            plugin: Arc::from(params.plugin),
+            plugin: params.plugin,
             conn_state: params.io.conn_state,
             config: params.config,
             queue_policy: params.queue_policy,
             data_tx: params.io.data_tx,
             data_rx: Mutex::new(Some(params.io.data_rx)),
+            reply_tx: params.io.reply_tx,
+            reply_rx: Mutex::new(Some(params.io.reply_rx)),
             events_rx: Mutex::new(Some(params.events_rx)),
             shutdown_token: params.shutdown_token,
             state: Arc::new(AtomicU8::new(AppActorState::Uninitialized as u8)),
@@ -210,12 +272,81 @@ impl AppActor {
             tasks: AsyncMutex::new(JoinSet::new()),
             lifecycle: AsyncMutex::new(()),
             created_at: Utc::now(),
+            created_at_monotonic: Instant::now(),
         })
     }
 
     pub fn metrics_snapshot(&self) -> NorthwardAppMetricsSnapshot {
         self.prom.snapshot()
     }
+    /// Read the original per-app queues without waiting behind publication or encoding.
+    pub(crate) fn queue_quota_snapshot(&self) -> Option<NorthwardAppQueueSnapshot> {
+        let ledger = self.buffer_queue.ledger.try_lock().ok()?;
+        let lifecycle = self.state();
+        if matches!(
+            lifecycle,
+            AppActorState::Uninitialized | AppActorState::Stopped
+        ) {
+            return None;
+        }
+        let policy = self.queue_policy;
+        let now = Instant::now();
+        let mailbox = |sender: &InstrumentedSender<Arc<NorthwardData>>| {
+            let (limit, available) = sender.mailbox_slots();
+            AppQueueMailboxUsage {
+                limit: limit.into(),
+                occupied: limit.saturating_sub(available).into(),
+                available: available.into(),
+            }
+        };
+        Some(NorthwardAppQueueSnapshot {
+            app_id: self.app_id,
+            owner_id: self.quota_owner_id,
+            configuration_revision: QuotaAmount(self.configuration_revision),
+            sampled_at: Utc::now(),
+            owner_uptime_ms: QuotaAmount(
+                now.saturating_duration_since(self.created_at_monotonic)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ),
+            accepting: lifecycle == AppActorState::Running
+                && !self.shutdown_token.is_cancelled()
+                && !self.data_tx.is_closed()
+                && !self.reply_tx.is_closed(),
+            connected: self.conn_state.load().phase == Phase::Connected,
+            ordinary_mailbox: mailbox(&self.data_tx),
+            reply_mailbox: mailbox(&self.reply_tx),
+            retention: ledger.quota_retention(),
+            delivery: AppQueueDeliveryPolicy {
+                ordinary_attempt_limit: QuotaAmount(u64::from(policy.delivery_max_in_flight)),
+                latest_attempt_limit: QuotaAmount(u64::from(policy.delivery_max_in_flight - 1)),
+                reply_attempt_limit: QuotaAmount(u64::from(policy.reply_max_in_flight)),
+                payload_limit_bytes: QuotaAmount(policy.delivery_max_payload_bytes),
+                timeout_ms: QuotaAmount(policy.delivery_timeout_ms),
+                retry_ms: QuotaAmount(policy.delivery_retry_ms),
+            },
+            progress: ledger.quota_progress(now),
+        })
+    }
+
+    /// Confirm the exact queue policy on the current original actor.
+    pub(crate) fn queue_policy_witness(
+        &self,
+        desired_revision: QuotaAmount,
+        desired: QueuePolicy,
+    ) -> Option<QuotaPolicyWitness> {
+        (self.configuration_revision == desired_revision.0
+            && self.queue_policy == desired
+            && self.state() == AppActorState::Running
+            && !self.shutdown_token.is_cancelled()
+            && !self.data_tx.is_closed()
+            && !self.reply_tx.is_closed())
+        .then_some(QuotaPolicyWitness {
+            owner_id: self.quota_owner_id,
+            policy_revision: desired_revision,
+        })
+    }
+
     /// Revoke accepted control operations when this exact application instance stops.
     pub(crate) fn control_cancellation(&self) -> CancellationToken {
         self.shutdown_token.child_token()
@@ -293,23 +424,34 @@ impl AppActor {
                             debug!(app_id, "Ignored command from an inactive app instance");
                             continue;
                         }
-                        tokio::select! {
+                        let mut submission = NorthwardEventSubmission::from(event);
+                        let result = tokio::select! {
                             biased;
                             _ = token.cancelled() => break,
-                            result = events_bus.submit(app_id, source.clone(), event) => {
-                                if let Err(rejected) = result {
-                                    warn!(app_id, reason = %rejected.reason, "Northward event admission rejected");
-                                    let Some(response) = rejected_event_response(rejected.event, rejected.reason) else { continue; };
-                                    let Some(actor) = source.upgrade() else { break; };
-                                    tokio::select! {
-                                        biased;
-                                        _ = token.cancelled() => break,
-                                        result = actor.send_data(Arc::new(response)) => match result {
-                                            Ok(true) => {},
-                                            Ok(false) => warn!(app_id, "Northward event rejection response could not be admitted"),
-                                            Err(error) => warn!(app_id, %error, "Northward event rejection response failed"),
-                                        }
-                                    }
+                            result = events_bus.submit(app_id, source.clone(), &mut submission) => result,
+                        };
+                        if let Err(reason) = result {
+                            warn!(app_id, %reason, "Northward event admission rejected");
+                            let event = match NorthwardEvent::try_from(submission) {
+                                Ok(event) => event,
+                                Err(error) => {
+                                    error!(app_id, %error, "Northward rejected event ownership was lost");
+                                    break;
+                                }
+                            };
+                            let Some(actor) = source.upgrade() else { break; };
+                            let response = match actor.rejected_event_response(event, reason) {
+                                Ok(Some(response)) => response,
+                                Ok(None) => continue,
+                                Err(error) => { warn!(app_id, %error, "Rejected write response receiving refused"); continue; }
+                            };
+                            tokio::select! {
+                                biased;
+                                _ = token.cancelled() => break,
+                                result = actor.send_data(Arc::new(response)) => match result {
+                                    Ok(true) => {},
+                                    Ok(false) => warn!(app_id, "Northward event rejection response could not be admitted"),
+                                    Err(error) => warn!(app_id, %error, "Northward event rejection response failed"),
                                 }
                             }
                         }
@@ -371,82 +513,163 @@ impl AppActor {
 
     /// Admit an independent RPC/lifecycle/alarm event without coalescing its meaning.
     pub async fn send_data(&self, data: Arc<NorthwardData>) -> NGResult<bool> {
-        self.ensure_running()?;
-        let connected = self.conn_state.load().is_connected();
-        if !connected && !self.queue_policy.buffer_enabled {
-            self.prom.record_uplink_dropped();
-            return Ok(false);
-        }
-        if !self
-            .buffer_queue
-            .ledger
-            .lock()
-            .map_err(|_| poisoned())?
-            .reserve_event(&data)?
-        {
-            self.prom.record_uplink_dropped();
-            return Ok(false);
-        }
-        let mut reservation = EventReservation {
-            buffer: Arc::clone(&self.buffer_queue),
-            data: Arc::clone(&data),
-            committed: false,
+        let receiving = match data.as_ref() {
+            NorthwardData::WritePointResponse(response) => {
+                if !response.is_admitted_by(&self.original) {
+                    return Err(NGError::DataAdmission);
+                }
+                Some(response.receiving().ok_or(NGError::DataAdmission)?.clone())
+            }
+            _ => None,
         };
-        let result = if !connected {
-            let mut queue = self.buffer_queue.queue.lock().map_err(|_| poisoned())?;
-            if self.shutdown_token.is_cancelled() {
-                Err(NGError::InvalidStateError("app is stopping".into()))
-            } else if queue.len() >= self.queue_policy.buffer_capacity as usize {
-                self.buffer_observer.dropped(DropReason::BufferFull);
-                Ok(false)
+        let mut working = receiving
+            .as_ref()
+            .map(|owner| self.response_error_work(owner))
+            .transpose()?;
+        let result = async {
+            self.ensure_running()?;
+            let connected = self.conn_state.load().is_connected();
+            if !connected && !self.queue_policy.buffer_enabled {
+                self.prom.record_uplink_dropped();
+                return Ok(false);
+            }
+            if !self
+                .buffer_queue
+                .ledger
+                .lock()
+                .map_err(|_| poisoned())?
+                .reserve_event(&data)?
+            {
+                self.prom.record_uplink_dropped();
+                return Ok(false);
+            }
+            let mut reservation = EventReservation {
+                buffer: Arc::clone(&self.buffer_queue),
+                data: Arc::clone(&data),
+                committed: false,
+                refusal: None,
+            };
+            let reply = data.is_reply();
+            let result = if !connected {
+                let mut queue = self.buffer_queue.queue.lock().map_err(|_| poisoned())?;
+                let capacity = if reply {
+                    self.queue_policy.reply_capacity
+                } else {
+                    self.queue_policy.buffer_capacity
+                } as usize;
+                if self.shutdown_token.is_cancelled() {
+                    Err(NGError::InvalidStateError("app is stopping".into()))
+                } else if queue.iter().filter(|(queued, _)| queued.is_reply() == reply).count() >= capacity {
+                    self.buffer_observer.dropped(DropReason::BufferFull);
+                    reservation.refusal = Some(EventQueueRefusal::DisconnectedBufferFull);
+                    Ok(false)
+                } else {
+                    queue.push_back((Arc::clone(&data), Instant::now()));
+                    self.buffer_observer.inc();
+                    Ok(true)
+                }
             } else {
-                queue.push_back((Arc::clone(&data), Instant::now()));
-                self.buffer_observer.inc();
-                Ok(true)
-            }
-        } else {
-            match self.queue_policy.drop_policy {
-                DropPolicy::Discard => match self.data_tx.try_send(Arc::clone(&data)) {
-                    Ok(()) => Ok(true),
-                    Err(TrySendError::Full(_)) => Ok(false),
-                    Err(TrySendError::Closed(_)) => {
-                        Err(NGError::Error("app event channel closed".into()))
-                    }
-                },
-                DropPolicy::Block => tokio::select! {
-                    biased;
-                    _ = self.shutdown_token.cancelled() => Err(NGError::InvalidStateError("app is stopping".into())),
-                    result = self.data_tx.send_timeout(Arc::clone(&data), Duration::from_millis(self.queue_policy.block_duration)) => match result {
+                let sender = if reply { &self.reply_tx } else { &self.data_tx };
+                match self.queue_policy.drop_policy {
+                    DropPolicy::Discard => match sender.try_send(Arc::clone(&data)) {
                         Ok(()) => Ok(true),
-                        Err(SendTimeoutError::Timeout(_)) => Ok(false),
-                        Err(SendTimeoutError::Closed(_)) => Err(NGError::Error("app event channel closed".into())),
+                        Err(TrySendError::Full(_)) => {
+                            reservation.refusal = Some(EventQueueRefusal::MailboxFull);
+                            Ok(false)
+                        }
+                        Err(TrySendError::Closed(_)) => {
+                            Err(NGError::Error("app event channel closed".into()))
+                        }
+                    },
+                    DropPolicy::Block => tokio::select! {
+                        biased;
+                        _ = self.shutdown_token.cancelled() => Err(NGError::InvalidStateError("app is stopping".into())),
+                        result = sender.send_timeout(Arc::clone(&data), Duration::from_millis(self.queue_policy.block_duration)) => match result {
+                            Ok(()) => Ok(true),
+                            Err(SendTimeoutError::Timeout(_)) => {
+                                reservation.refusal = Some(EventQueueRefusal::MailboxWaitElapsed);
+                                Ok(false)
+                            }
+                            Err(SendTimeoutError::Closed(_)) => Err(NGError::Error("app event channel closed".into())),
+                        }
                     }
-                },
+                }
+            };
+            if matches!(result, Ok(true)) {
+                reservation.committed = true;
+                self.buffer_queue.notify.notify_one();
+            } else {
+                self.prom.record_uplink_dropped();
             }
-        };
-        if matches!(result, Ok(true)) {
-            reservation.committed = true;
-        } else {
-            self.prom.record_uplink_dropped();
+            result
         }
-        self.buffer_queue.notify.notify_one();
-        result
+        .await;
+        match (result, receiving) {
+            (Err(error), Some(receiving)) => {
+                let Some(mut credit) = working.take() else {
+                    drop(error);
+                    return Err(NGError::DataAdmission);
+                };
+                if receiving.merge(&mut credit).is_err()
+                    || receiving
+                        .grow(Layout::new::<BackingOwner<NGError, Shared<DataLease>>>().size())
+                        .is_err()
+                {
+                    drop(error);
+                    return Err(NGError::DataAdmission);
+                }
+                Err(NGError::StdError(Box::new(BackingOwner::new(
+                    error, receiving,
+                ))))
+            }
+            (result, _) => result,
+        }
     }
 
-    /// Flush independent events without allowing later events to overtake a full head.
+    /// Pre-admit this closed reply path's fixed Actor/native JSON-counting diagnostics.
+    fn response_error_work(&self, receiving: &Shared<DataLease>) -> NGResult<ByteLease> {
+        // i32 app IDs need at most the signed decimal width shown here. The only
+        // writer failure for this closed serde Value graph is the fixed byte limit.
+        let maximum = [
+            "App -2147483648 is not running",
+            "app delivery state is unavailable",
+            "app is stopping",
+            "app event channel closed",
+            "delivery payload exceeds budget or cannot serialize: delivery payload exceeds byte limit",
+        ].into_iter().map(str::len).max().ok_or(NGError::DataAdmission)?;
+        let peak = maximum
+            .checked_mul(2)
+            .map(|n| n.max(8))
+            .and_then(|n| n.checked_add(maximum))
+            .and_then(|n| n.checked_add("delivery payload exceeds byte limit".len()))
+            .ok_or(NGError::DataAdmission)?;
+        receiving
+            .budget()
+            .reserve(peak)
+            .ok_or(NGError::DataAdmission)
+    }
+
+    /// Flush each bounded class without letting a full ordinary head block admitted replies.
     pub(crate) fn flush_buffer(
         buffer_queue: &BufferQueue,
         data_tx: &InstrumentedSender<Arc<NorthwardData>>,
+        reply_tx: &InstrumentedSender<Arc<NorthwardData>>,
         policy: QueuePolicy,
         app_id: i32,
         prom: &Arc<NorthwardAppMetricHandles>,
         observer: &QueueObserver,
     ) -> NGResult<usize> {
         let mut queue = buffer_queue.queue.lock().map_err(|_| poisoned())?;
+        let count = queue.len();
         let mut flushed = 0;
-        while let Some((data, received)) = queue.pop_front() {
+        let mut ordinary_blocked = false;
+        let mut reply_blocked = false;
+        let mut failure = None;
+        for _ in 0..count {
+            let Some((data, received)) = queue.pop_front() else {
+                break;
+            };
             observer.dec();
-            // Lifecycle barriers cannot expire while snapshots still depend on them.
             if !is_lifecycle(&data)
                 && policy.buffer_expire_ms > 0
                 && received.elapsed() > Duration::from_millis(policy.buffer_expire_ms)
@@ -460,37 +683,66 @@ impl AppActor {
                 prom.record_uplink_dropped();
                 continue;
             }
-            match data_tx.try_send(data) {
+            let reply = data.is_reply();
+            let blocked = if reply {
+                &mut reply_blocked
+            } else {
+                &mut ordinary_blocked
+            };
+            if *blocked {
+                queue.push_back((data, received));
+                observer.inc();
+                continue;
+            }
+            let sender = if reply { reply_tx } else { data_tx };
+            match sender.try_send(data) {
                 Ok(()) => flushed += 1,
                 Err(TrySendError::Full(data)) => {
-                    queue.push_front((data, received));
+                    *blocked = true;
+                    queue.push_back((data, received));
                     observer.inc();
-                    break;
                 }
                 Err(TrySendError::Closed(data)) => {
-                    queue.push_front((data, received));
+                    *blocked = true;
+                    queue.push_back((data, received));
                     observer.inc();
-                    return Err(NGError::Error(format!(
-                        "App {app_id} event channel closed during flush"
-                    )));
+                    if failure.is_none() {
+                        failure = Some(NGError::Error(format!(
+                            "App {app_id} event channel closed during flush"
+                        )));
+                    }
                 }
             }
         }
         if flushed > 0 {
             buffer_queue.notify.notify_one();
         }
-        Ok(flushed)
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(flushed),
+        }
     }
 
-    pub async fn invoke_capability(
+    /// Exact installed configuration, independent of later desired database state.
+    pub(crate) fn configuration_revision(&self) -> u64 {
+        self.configuration_revision
+    }
+
+    /// Static definitions from the installed plugin's factory.
+    pub(crate) fn capabilities(&self) -> &'static [ng_gateway_sdk::capability::Definition] {
+        self.capabilities
+    }
+
+    /// Forward only the host-admitted observation; no raw JSON object crosses this boundary.
+    pub(crate) async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: serde_json::Value,
-    ) -> NGResult<serde_json::Value> {
+        request: bytes::Bytes,
+        context: ng_gateway_sdk::capability::Context,
+    ) -> ng_gateway_sdk::error::NorthwardResult<ng_gateway_sdk::capability::Reply> {
         self.plugin
-            .invoke_capability(capability_id, request)
+            .invoke_capability(capability_id, request, context)
             .await
-            .map_err(|error| NGError::Error(error.to_string()))
     }
 
     pub async fn wait_for_connected(&self, timeout_ms: u64) -> NGResult<()> {
@@ -532,16 +784,26 @@ impl AppActor {
             .map_err(|_| poisoned())?
             .take()
             .ok_or_else(|| NGError::InvalidStateError("app receiver already consumed".into()))?;
+        let reply_receiver = self
+            .reply_rx
+            .lock()
+            .map_err(|_| poisoned())?
+            .take()
+            .ok_or_else(|| {
+                NGError::InvalidStateError("app reply receiver already consumed".into())
+            })?;
         self.state
             .store(AppActorState::Starting as u8, Ordering::Release);
         self.prom.set_state(AppActorState::Starting as u8 as i64);
         let worker = Worker {
             app_id: self.app_id,
-            plugin: Arc::clone(&self.plugin),
+            plugin: self.plugin.clone(),
             prom: Arc::clone(&self.prom),
             policy: self.queue_policy,
             receiver,
+            reply_receiver,
             data_tx: self.data_tx.clone(),
+            reply_tx: self.reply_tx.clone(),
             buffer: Arc::clone(&self.buffer_queue),
             buffer_observer: self.buffer_observer.clone(),
             connection: self.plugin.subscribe_connection_state(),
@@ -552,7 +814,7 @@ impl AppActor {
             worker.run().instrument(self.span.clone()),
             &self.host_runtime,
         );
-        let plugin = Arc::clone(&self.plugin);
+        let plugin = self.plugin.clone();
         let token = self.shutdown_token.clone();
         let app_id = self.app_id;
         tasks.spawn_on(async move {
@@ -650,36 +912,79 @@ fn incomplete_shutdown(reason: String) -> NGError {
     NGError::StdError(Box::new(NorthwardError::ShutdownIncomplete { reason }))
 }
 
-/// Reply to the producing instance without resolving or executing the rejected request.
-fn rejected_event_response(event: NorthwardEvent, reason: NGError) -> Option<NorthwardData> {
-    let kind = match &reason {
-        NGError::ResourceExhausted(_) => WritePointErrorKind::ResourceExhausted,
-        NGError::ConfigurationError(_) => WritePointErrorKind::InvalidRequest,
-        NGError::InvalidStateError(_) => WritePointErrorKind::NotConnected,
-        _ => WritePointErrorKind::DriverError,
-    };
-    match event {
-        NorthwardEvent::CommandReceived(command) => {
-            Some(NorthwardData::RpcResponse(ClientRpcResponse::error(
-                command.correlation_id,
-                command.target_type,
-                command.device_id.unwrap_or_default(),
-                command.device_name,
-                reason.to_string(),
-            )))
-        }
-        NorthwardEvent::WritePoint(request) => Some(NorthwardData::WritePointResponse(
-            WritePointResponse::rejected(
-                request.request_id,
-                request.point_id,
-                0,
-                Arc::from("unknown"),
-                Arc::from("unknown"),
-                WritePointError::new(kind, reason.to_string()),
-                Utc::now(),
-            ),
-        )),
-        NorthwardEvent::RpcResponseReceived(_) => None,
+impl AppActor {
+    /// Reply to this original instance without resolving or executing the refused request.
+    fn rejected_event_response(
+        &self,
+        event: NorthwardEvent,
+        reason: NGError,
+    ) -> NGResult<Option<NorthwardData>> {
+        let kind = reason.point_write_kind();
+        Ok(match event {
+            NorthwardEvent::CommandReceived(command) => {
+                let input = command.receiving.clone();
+                Some(NorthwardData::RpcResponse(
+                    ClientRpcResponse::error(
+                        command.correlation_id,
+                        command.target_type,
+                        command.device_id.unwrap_or_default(),
+                        command.device_name,
+                        reason.to_string(),
+                    )
+                    .with_receiving(input, None),
+                ))
+            }
+            NorthwardEvent::WritePoint(request) => {
+                let receiving = Shared::try_new(&self.original, || {
+                    DataLease::from(ByteLease::new(self.original.clone()))
+                })
+                .map_err(|_| NGError::DataAdmission)?;
+                let labels = Layout::new::<[usize; 2]>()
+                    .extend(
+                        Layout::array::<u8>("unknown".len()).map_err(|_| NGError::DataAdmission)?,
+                    )
+                    .map_err(|_| NGError::DataAdmission)?
+                    .0
+                    .pad_to_align()
+                    .size()
+                    .checked_mul(2)
+                    .ok_or(NGError::DataAdmission)?;
+                let envelope = Layout::new::<[usize; 2]>()
+                    .extend(Layout::new::<NorthwardData>())
+                    .map_err(|_| NGError::DataAdmission)?
+                    .0
+                    .pad_to_align()
+                    .size();
+                receiving
+                    .grow(
+                        request
+                            .request_id
+                            .capacity()
+                            .checked_add(labels)
+                            .and_then(|n| n.checked_add(envelope))
+                            .ok_or(NGError::DataAdmission)?,
+                    )
+                    .map_err(|_| NGError::DataAdmission)?;
+                let message = receiving
+                    .format(format_args!("{reason}"))
+                    .map_err(|_| NGError::DataAdmission)?;
+                Some(NorthwardData::WritePointResponse(
+                    WritePointResponse::rejected(
+                        WritePointResponseTarget {
+                            request_id: request.request_id,
+                            point_id: request.point_id,
+                            device_id: 0,
+                            device_name: Arc::from("unknown"),
+                            point_key: Arc::from("unknown"),
+                        },
+                        WritePointError::new(kind, message),
+                        Utc::now(),
+                        receiving,
+                    ),
+                ))
+            }
+            NorthwardEvent::RpcResponseReceived(_) => None,
+        })
     }
 }
 
@@ -707,6 +1012,8 @@ impl PendingEvent {
 enum AttemptKind {
     Latest,
     Event(Uuid),
+    /// Reply tickets use their own window and do not consume ordinary event/point slots.
+    Reply(Uuid),
 }
 
 #[derive(Clone, Copy)]
@@ -718,11 +1025,14 @@ struct AttemptOwner {
 
 struct Worker {
     app_id: i32,
-    plugin: Arc<dyn Plugin>,
+    plugin: ng_gateway_runtime::allocation::Shared<dyn Plugin>,
     prom: Arc<NorthwardAppMetricHandles>,
     policy: QueuePolicy,
     receiver: InstrumentedReceiver<Arc<NorthwardData>>,
+    /// Independent bounded receiver for already admitted replies.
+    reply_receiver: InstrumentedReceiver<Arc<NorthwardData>>,
     data_tx: InstrumentedSender<Arc<NorthwardData>>,
+    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
     buffer: BufferQueue,
     buffer_observer: QueueObserver,
     connection: watch::Receiver<Arc<ConnectionState>>,
@@ -764,6 +1074,7 @@ impl Worker {
                 if let Err(error) = AppActor::flush_buffer(
                     &self.buffer,
                     &self.data_tx,
+                    &self.reply_tx,
                     self.policy,
                     self.app_id,
                     &self.prom,
@@ -792,7 +1103,11 @@ impl Worker {
                     .values()
                     .filter(|owner| matches!(owner.kind, AttemptKind::Latest))
                     .count();
-                while tickets.len() < self.policy.delivery_max_in_flight as usize
+                let mut ordinary_count = owners
+                    .values()
+                    .filter(|owner| !matches!(owner.kind, AttemptKind::Reply(_)))
+                    .count();
+                while ordinary_count < self.policy.delivery_max_in_flight as usize
                     && latest_count < latest_limit
                 {
                     let request = match self.buffer.ledger.lock() {
@@ -806,12 +1121,13 @@ impl Worker {
                     spawn_attempt(
                         &mut tickets,
                         &mut owners,
-                        Arc::clone(&self.plugin),
+                        self.plugin.clone(),
                         request,
                         AttemptKind::Latest,
                         self.token.clone(),
                     );
                     latest_count += 1;
+                    ordinary_count += 1;
                 }
             }
             tokio::select! {
@@ -820,6 +1136,14 @@ impl Worker {
                 _ = self.buffer.notify.notified() => {},
                 _ = tick.tick() => {},
                 incoming = self.receiver.recv() => match incoming {
+                    Some(data) => {
+                        let result = self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.received_event(&data));
+                        if let Err(error) = result { error!(app_id = self.app_id, %error, "Event reservation transfer failed"); break; }
+                        events.push_back(PendingEvent::new(data));
+                    },
+                    None => break,
+                },
+                incoming = self.reply_receiver.recv() => match incoming {
                     Some(data) => {
                         let result = self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.received_event(&data));
                         if let Err(error) = result { error!(app_id = self.app_id, %error, "Event reservation transfer failed"); break; }
@@ -843,6 +1167,9 @@ impl Worker {
         // Admission observes cancellation before enqueueing, so draining the
         // bounded receiver also retires its queue-depth observations.
         while let Ok(Some(_)) = timeout(Duration::from_millis(1), self.receiver.recv()).await {}
+        while let Ok(Some(_)) = timeout(Duration::from_millis(1), self.reply_receiver.recv()).await
+        {
+        }
         match self.buffer.queue.lock() {
             Ok(mut queue) => {
                 for _ in queue.drain(..) {
@@ -873,42 +1200,67 @@ impl Worker {
         tickets: &mut JoinSet<Result<DeliveryReceipt, DeliveryFailure>>,
         owners: &mut HashMap<Id, AttemptOwner>,
     ) {
-        let mut seen_devices = HashSet::new();
         let now = Instant::now();
-        let mut event_count = owners
+        let mut replies = owners
+            .values()
+            .filter(|owner| matches!(owner.kind, AttemptKind::Reply(_)))
+            .count();
+        let mut ordinary = owners.len().saturating_sub(replies);
+        let mut ordinary_events = owners
             .values()
             .filter(|owner| matches!(owner.kind, AttemptKind::Event(_)))
             .count();
-        let event_limit = self.policy.delivery_max_in_flight.saturating_sub(1) as usize;
-        for event in events {
-            if !seen_devices.insert(event.data.device_id())
-                || event.in_flight.is_some()
-                || event.blocked
-                || event.retry_at > now
+        let mut seen_devices = HashSet::new();
+        // Replies bypass only the ordinary device barrier. Their own deadline,
+        // retry, identity and bounded retained/in-flight counts stay unchanged.
+        for reply in [true, false] {
+            for event in events
+                .iter_mut()
+                .filter(|event| event.data.is_reply() == reply)
             {
-                continue;
+                if !reply && !seen_devices.insert(event.data.device_id()) {
+                    continue;
+                }
+                if event.in_flight.is_some() || event.blocked || event.retry_at > now {
+                    continue;
+                }
+                if reply {
+                    if replies >= self.policy.reply_max_in_flight as usize {
+                        break;
+                    }
+                } else if ordinary >= self.policy.delivery_max_in_flight as usize
+                    || ordinary_events
+                        >= self.policy.delivery_max_in_flight.saturating_sub(1) as usize
+                {
+                    break;
+                }
+                let request = DeliveryRequest {
+                    delivery_id: Uuid::new_v4(),
+                    data: Arc::clone(&event.data),
+                    deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
+                    max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
+                };
+                event.in_flight = Some(request.delivery_id);
+                let kind = if reply {
+                    AttemptKind::Reply(event.id)
+                } else {
+                    AttemptKind::Event(event.id)
+                };
+                spawn_attempt(
+                    tickets,
+                    owners,
+                    self.plugin.clone(),
+                    request,
+                    kind,
+                    self.token.clone(),
+                );
+                if reply {
+                    replies += 1;
+                } else {
+                    ordinary += 1;
+                    ordinary_events += 1;
+                }
             }
-            if tickets.len() >= self.policy.delivery_max_in_flight as usize
-                || event_count >= event_limit
-            {
-                break;
-            }
-            let request = DeliveryRequest {
-                delivery_id: Uuid::new_v4(),
-                data: Arc::clone(&event.data),
-                deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
-                max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
-            };
-            event.in_flight = Some(request.delivery_id);
-            spawn_attempt(
-                tickets,
-                owners,
-                Arc::clone(&self.plugin),
-                request,
-                AttemptKind::Event(event.id),
-                self.token.clone(),
-            );
-            event_count += 1;
         }
     }
 
@@ -918,15 +1270,16 @@ impl Worker {
         result: Result<DeliveryReceipt, DeliveryFailure>,
         events: &mut VecDeque<PendingEvent>,
     ) {
+        let completed_at = Instant::now();
         let outcome = match owner.kind {
             AttemptKind::Latest => match self.buffer.ledger.lock() {
-                Ok(mut ledger) => ledger.complete(owner.id, &result, Instant::now()),
+                Ok(mut ledger) => ledger.complete(owner.id, &result, completed_at),
                 Err(_) => {
                     error!(app_id = self.app_id, "Delivery ledger poisoned");
                     return;
                 }
             },
-            AttemptKind::Event(event_id) => {
+            AttemptKind::Event(event_id) | AttemptKind::Reply(event_id) => {
                 let Some(index) = events
                     .iter()
                     .position(|event| event.id == event_id && event.in_flight == Some(owner.id))
@@ -941,6 +1294,7 @@ impl Worker {
                                     if let Err(error) = ledger.release_event(&event.data, true) {
                                         error!(%error, "Event reservation release failed");
                                     }
+                                    ledger.record_completion(receipt.confirmation, completed_at);
                                 }
                                 Err(_) => error!("Delivery ledger poisoned"),
                             }
@@ -954,11 +1308,11 @@ impl Worker {
                     Err(error) => {
                         if let Some(event) = events.get_mut(index) {
                             event.in_flight = None;
-                            event.blocked = matches!(&error.error, DeliveryError::Permanent(_));
-                            event.retry_at = Instant::now()
-                                + Duration::from_millis(self.policy.delivery_retry_ms);
+                            event.blocked = error.error.is_rejected();
+                            event.retry_at =
+                                completed_at + Duration::from_millis(self.policy.delivery_retry_ms);
                         }
-                        if matches!(&error.error, DeliveryError::Permanent(_)) {
+                        if error.error.is_rejected() {
                             CompletionOutcome::Blocked
                         } else {
                             CompletionOutcome::Retry
@@ -968,13 +1322,19 @@ impl Worker {
             }
         };
         match outcome {
-            CompletionOutcome::Confirmed => self.prom.record_uplink_success(
-                owner.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                owner.started.elapsed().as_secs_f64(),
-            ),
+            CompletionOutcome::Confirmed => {
+                let elapsed = completed_at.saturating_duration_since(owner.started);
+                self.prom.record_uplink_success(
+                    elapsed.as_nanos().min(u64::MAX as u128) as u64,
+                    elapsed.as_secs_f64(),
+                );
+            }
             CompletionOutcome::Retry | CompletionOutcome::Blocked => {
-                self.prom
-                    .record_uplink_fail(owner.started.elapsed().as_secs_f64());
+                self.prom.record_uplink_fail(
+                    completed_at
+                        .saturating_duration_since(owner.started)
+                        .as_secs_f64(),
+                );
                 warn!(app_id = self.app_id, delivery_id = %owner.id, ?outcome, ?result, "Delivery remains unconfirmed");
             }
             CompletionOutcome::NotApplicable | CompletionOutcome::Obsolete => {}
@@ -985,7 +1345,7 @@ impl Worker {
 fn spawn_attempt(
     tickets: &mut JoinSet<Result<DeliveryReceipt, DeliveryFailure>>,
     owners: &mut HashMap<Id, AttemptOwner>,
-    plugin: Arc<dyn Plugin>,
+    plugin: ng_gateway_runtime::allocation::Shared<dyn Plugin>,
     request: DeliveryRequest,
     kind: AttemptKind,
     token: CancellationToken,
@@ -1000,7 +1360,7 @@ fn spawn_attempt(
 }
 
 async fn await_delivery(
-    plugin: Arc<dyn Plugin>,
+    plugin: ng_gateway_runtime::allocation::Shared<dyn Plugin>,
     request: DeliveryRequest,
     token: CancellationToken,
 ) -> Result<DeliveryReceipt, DeliveryFailure> {
@@ -1010,9 +1370,9 @@ async fn await_delivery(
         _ = token.cancelled() => Err(DeliveryError::Cancelled.into()),
         result = timeout_at(deadline, async {
             let ticket = plugin.submit_delivery(request).await.map_err(classify_admission)?;
-            if ticket.delivery_id != id { return Err(DeliveryFailure::configuration(DeliveryError::Permanent("admission returned a different delivery identity".into()))); }
+            if ticket.delivery_id != id { return Err(DeliveryError::ConfigurationRejected("admission returned a different delivery identity".into()).into()); }
             let receipt = ticket.wait().await?;
-            if receipt.delivery_id != id { return Err(DeliveryFailure::configuration(DeliveryError::Permanent("receipt returned a different delivery identity".into()))); }
+            if receipt.delivery_id != id { return Err(DeliveryError::ConfigurationRejected("receipt returned a different delivery identity".into()).into()); }
             Ok(receipt)
         }) => result.map_err(|_| DeliveryFailure::from(DeliveryError::TimedOut))?,
     }
@@ -1020,16 +1380,27 @@ async fn await_delivery(
 
 fn classify_admission(error: NorthwardError) -> DeliveryFailure {
     match error {
+        NorthwardError::MemoryAdmission { kind } => {
+            DeliveryError::ReceivingCapacity { kind }.into()
+        }
+        NorthwardError::ReceivedGatewayError(message) => {
+            let receiving = message.retained().clone();
+            let error = match receiving.format(format_args!("Gateway error: {message}")) {
+                Ok(text) => DeliveryError::Transient(text),
+                Err(error) => DeliveryError::ReceivingCapacity { kind: error.kind() },
+            };
+            DeliveryFailure::received(error, receiving)
+        }
         NorthwardError::NotConnected => DeliveryError::Disconnected.into(),
         NorthwardError::ConfigurationError { .. }
         | NorthwardError::OperationNotSupported { .. }
         | NorthwardError::AuthenticationFailed { .. } => {
-            DeliveryFailure::configuration(DeliveryError::Permanent(error.to_string()))
+            DeliveryError::ConfigurationRejected(error.to_string()).into()
         }
         NorthwardError::SerializationError { .. }
         | NorthwardError::InvalidMessageFormat { .. }
         | NorthwardError::ValidationFailed { .. } => {
-            DeliveryError::Permanent(error.to_string()).into()
+            DeliveryError::PayloadRejected(error.to_string()).into()
         }
         _ => DeliveryError::Transient(error.to_string()).into(),
     }
@@ -1038,14 +1409,17 @@ fn classify_admission(error: NorthwardError) -> DeliveryFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod reply_capacity_tests;
+    mod reply_receiving_tests;
     use crate::southward::snapshot_cache::SnapshotRevision;
     use async_trait::async_trait;
     use ng_gateway_sdk::{
         delivery::{DeliveryCompletion, DeliveryTicket},
         error::NorthwardResult,
         northward::{
-            model::{DeviceConnectedData, TelemetryData},
-            types::TargetType,
+            model::{AlarmData, DeviceConnectedData, TelemetryData},
+            types::{AlarmSeverity, TargetType},
         },
         sample::PointSample,
         value::NGValue,
@@ -1164,7 +1538,9 @@ mod tests {
         }
     }
 
-    fn fixture() -> NGResult<(
+    fn fixture(
+        original: ng_gateway_runtime::admission::ByteBudget,
+    ) -> NGResult<(
         AppActor,
         mpsc::Receiver<Submitted>,
         watch::Sender<Arc<ConnectionState>>,
@@ -1173,11 +1549,23 @@ mod tests {
             latest_capacity: 64,
             latest_max_bytes: 256 * 1024,
             delivery_max_in_flight: 2,
+            reply_max_in_flight: 1,
             delivery_max_payload_bytes: 16 * 1024,
             delivery_timeout_ms: 2000,
             delivery_retry_ms: 20,
             ..QueuePolicy::default()
         };
+        fixture_with_policy(original, policy)
+    }
+
+    fn fixture_with_policy(
+        original: ng_gateway_runtime::admission::ByteBudget,
+        policy: QueuePolicy,
+    ) -> NGResult<(
+        AppActor,
+        mpsc::Receiver<Submitted>,
+        watch::Sender<Arc<ConnectionState>>,
+    )> {
         let connected = Arc::new(ConnectionState::now(Phase::Connected, 1));
         let (state, _) = watch::channel(Arc::clone(&connected));
         let (submitted, receiver) = mpsc::channel(16);
@@ -1186,14 +1574,18 @@ mod tests {
         io.conn_state.store(connected);
         let (_, events_rx) = mpsc::channel(8);
         let actor = AppActor::new(AppActorParams {
+            original: original.clone(),
             host_runtime: tokio::runtime::Handle::current(),
             app_id: 701,
             app_name: "ticket-test".into(),
             plugin_id: 71,
-            plugin: Box::new(TicketPlugin {
+            configuration_revision: 1,
+            capabilities: &[],
+            plugin: ng_gateway_runtime::allocation::Shared::try_new(&original, || TicketPlugin {
                 state: state.clone(),
                 submitted,
-            }),
+            })?
+            .map(|value| value as &dyn Plugin),
             events_rx,
             config: Arc::new(TestConfig),
             queue_policy: policy,
@@ -1219,7 +1611,17 @@ mod tests {
         let request_runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let (actor, mut submitted, _) = host.block_on(async { fixture() })?;
+        let (actor, mut submitted, _) = host.block_on(async {
+            fixture({
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(256 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            })
+        })?;
         request_runtime.block_on(actor.start())?;
         drop(request_runtime);
         host.block_on(async {
@@ -1245,7 +1647,15 @@ mod tests {
 
     #[tokio::test]
     async fn snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other() -> NGResult<()> {
-        let (actor, mut submitted, _) = fixture()?;
+        let (actor, mut submitted, _) = fixture({
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?;
         actor.start().await?;
         actor
             .send_data(Arc::new(NorthwardData::DeviceConnected(
@@ -1338,21 +1748,31 @@ mod tests {
 
     #[tokio::test]
     async fn session_repair_replays_latest_and_stop_joins_pending_receipts() -> NGResult<()> {
-        let (actor, mut submitted, state) = fixture()?;
+        let (actor, mut submitted, state) = fixture({
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?;
         actor.start().await?;
         actor.send_snapshot(snapshot(1, 1)).await?;
         let first = next(&mut submitted).await;
         first
             .completion
-            .complete(Err(DeliveryError::Permanent("schema needs repair".into())));
-        actor.send_snapshot(snapshot(1, 1)).await?;
+            .complete(Err(DeliveryError::ConfigurationRejected(
+                "schema needs repair".into(),
+            )));
+        actor.send_snapshot(snapshot(2, 2)).await?;
         assert!(timeout(Duration::from_millis(80), submitted.recv())
             .await
             .is_err());
         state.send_replace(Arc::new(ConnectionState::now(Phase::Connected, 2)));
         let replay = next(&mut submitted).await;
         assert!(
-            matches!(replay.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(1)))
+            matches!(replay.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(2)))
         );
         timeout(Duration::from_millis(500), actor.stop())
             .await
@@ -1367,7 +1787,15 @@ mod tests {
 
     #[tokio::test]
     async fn northward_reconnect_reannounces_device_before_full_snapshot() -> NGResult<()> {
-        let (actor, mut submitted, state) = fixture()?;
+        let (actor, mut submitted, state) = fixture({
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?;
         actor.start().await?;
         actor
             .send_data(Arc::new(NorthwardData::DeviceConnected(
@@ -1415,21 +1843,37 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_blocked_event_admission_releases_its_lifecycle_barrier() -> NGResult<()> {
-        let (mut actor, _, _) = fixture()?;
-        // Keep the real bounded receiver paused while filling its sender.
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let (mut actor, _, _) = fixture_with_policy(
+            original,
+            QueuePolicy {
+                capacity: 2,
+                ..QueuePolicy::default()
+            },
+        )?;
+        // Fill the ordinary event channel without touching the independent reply queue.
         actor
             .state
             .store(AppActorState::Running as u8, Ordering::Release);
-        let event = Arc::new(NorthwardData::RpcResponse(ClientRpcResponse::success(
-            "rpc".into(),
-            TargetType::SubDevice,
+        let event = Arc::new(NorthwardData::Alarm(AlarmData::new(
             8,
-            None,
-            serde_json::Value::Null,
+            "test-device".into(),
+            "fixture".into(),
+            AlarmSeverity::Info,
+            "queued event".into(),
         )));
         for _ in 0..actor.queue_policy.capacity {
             assert!(actor.send_data(Arc::clone(&event)).await?);
         }
+        assert_eq!(actor.data_tx.len(), actor.data_tx.capacity());
         actor.queue_policy.drop_policy = DropPolicy::Block;
         actor.queue_policy.block_duration = 10_000;
         let connected = Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
@@ -1460,12 +1904,28 @@ mod tests {
     #[tokio::test]
     async fn failed_stop_quarantines_actor_and_joins_its_exact_source_event_bridge() -> NGResult<()>
     {
-        let (mut actor, _, state) = fixture()?;
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let (mut actor, _, state) = fixture(original.clone())?;
         let stops = Arc::new(AtomicUsize::new(0));
-        actor.plugin = Arc::new(UnconfirmedStopPlugin {
-            state,
-            stops: Arc::clone(&stops),
-        });
+        actor.plugin =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || UnconfirmedStopPlugin {
+                state,
+                stops: Arc::clone(&stops),
+            })
+            .map_err(|error| {
+                NGError::Error(format!(
+                    "fixture replacement plugin admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Plugin);
         let (events, receiver) = mpsc::channel(4);
         *actor.events_rx.lock().map_err(|_| poisoned())? = Some(receiver);
         let actor = Arc::new(actor);
@@ -1487,7 +1947,7 @@ mod tests {
             timeout_ms: Some(100),
         };
         events
-            .send(NorthwardEvent::WritePoint(request.clone()))
+            .send(NorthwardEvent::WritePoint(request.clone()).into())
             .await
             .map_err(|error| NGError::Error(error.to_string()))?;
         let envelope = timeout(Duration::from_secs(1), bus_receiver.recv())
@@ -1511,7 +1971,7 @@ mod tests {
         assert!(actor.tasks.lock().await.is_empty());
         assert!(
             events
-                .send(NorthwardEvent::WritePoint(request))
+                .send(NorthwardEvent::WritePoint(request).into())
                 .await
                 .is_err(),
             "quarantined bridge retained its source receiver"
@@ -1527,12 +1987,28 @@ mod tests {
 
     #[tokio::test]
     async fn unstarted_actor_still_requires_confirmed_native_cleanup() -> NGResult<()> {
-        let (mut actor, _, state) = fixture()?;
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let (mut actor, _, state) = fixture(original.clone())?;
         let stops = Arc::new(AtomicUsize::new(0));
-        actor.plugin = Arc::new(UnconfirmedStopPlugin {
-            state,
-            stops: Arc::clone(&stops),
-        });
+        actor.plugin =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || UnconfirmedStopPlugin {
+                state,
+                stops: Arc::clone(&stops),
+            })
+            .map_err(|error| {
+                NGError::Error(format!(
+                    "fixture replacement plugin admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Plugin);
         assert_eq!(actor.state(), AppActorState::Uninitialized);
         assert!(actor.stop().await.is_err());
         assert_eq!(stops.load(Ordering::Acquire), 1);
@@ -1543,7 +2019,15 @@ mod tests {
     #[tokio::test]
     async fn saturated_gateway_returns_rejections_to_the_exact_source_without_execution(
     ) -> NGResult<()> {
-        let (actor, mut submitted, _) = fixture()?;
+        let (actor, mut submitted, _) = fixture({
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?;
         let (events, receiver) = mpsc::channel(4);
         *actor.events_rx.lock().map_err(|_| poisoned())? = Some(receiver);
         let actor = Arc::new(actor);
@@ -1566,7 +2050,7 @@ mod tests {
             timeout_ms: Some(100),
         };
         events
-            .send(NorthwardEvent::WritePoint(request.clone()))
+            .send(NorthwardEvent::WritePoint(request.clone()).into())
             .await
             .map_err(|error| NGError::Error(error.to_string()))?;
         let retained = timeout(Duration::from_secs(1), bus_receiver.recv())
@@ -1576,7 +2060,7 @@ mod tests {
         let mut rejected_request = request;
         rejected_request.request_id = "rejected-write".into();
         events
-            .send(NorthwardEvent::WritePoint(rejected_request))
+            .send(NorthwardEvent::WritePoint(rejected_request).into())
             .await
             .map_err(|error| NGError::Error(error.to_string()))?;
         let reply = next(&mut submitted).await;
@@ -1584,7 +2068,7 @@ mod tests {
             NorthwardData::WritePointResponse(response) => {
                 assert_eq!(response.request_id, "rejected-write");
                 assert!(matches!(&response.result,
-                    ng_gateway_sdk::northward::model::WritePointResult::Rejected { error } if error.kind == WritePointErrorKind::ResourceExhausted));
+                    ng_gateway_sdk::northward::model::WritePointResult::Rejected { error } if error.kind == ng_gateway_sdk::northward::model::WritePointErrorKind::ResourceExhausted));
             }
             other => panic!("unexpected rejection response: {other:?}"),
         }
@@ -1592,8 +2076,8 @@ mod tests {
             .completion
             .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
         events
-            .send(NorthwardEvent::CommandReceived(
-                ng_gateway_sdk::northward::model::Command::new(
+            .send(
+                NorthwardEvent::CommandReceived(ng_gateway_sdk::northward::model::Command::new(
                     "rejected-command".into(),
                     Some("rejected-command-intent".into()),
                     "operate".into(),
@@ -1601,8 +2085,9 @@ mod tests {
                     7,
                     "device".into(),
                     serde_json::Value::Null,
-                ),
-            ))
+                ))
+                .into(),
+            )
             .await
             .map_err(|error| NGError::Error(error.to_string()))?;
         let reply = next(&mut submitted).await;
@@ -1626,12 +2111,28 @@ mod tests {
 
     #[tokio::test]
     async fn native_stop_and_owned_task_join_share_one_configured_deadline() -> NGResult<()> {
-        let (mut actor, _, state) = fixture()?;
+        let original = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let (mut actor, _, state) = fixture(original.clone())?;
         actor.queue_policy.delivery_timeout_ms = 200;
-        actor.plugin = Arc::new(SlowStopPlugin {
-            state,
-            delay: Duration::from_millis(120),
-        });
+        actor.plugin =
+            ng_gateway_runtime::allocation::Shared::try_new(&original, || SlowStopPlugin {
+                state,
+                delay: Duration::from_millis(120),
+            })
+            .map_err(|error| {
+                NGError::Error(format!(
+                    "fixture replacement plugin admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn Plugin);
         actor.start().await?;
         actor.tasks.lock().await.spawn(async {
             tokio::time::sleep(Duration::from_millis(350)).await;

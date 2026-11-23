@@ -5,33 +5,31 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.7.3/#5.7.3.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ActivateSessionRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
+    pub request_header: crate::request_header::RequestHeader,
     pub client_signature: super::signature_data::SignatureData,
     pub client_software_certificates:
         Option<Vec<super::signed_software_certificate::SignedSoftwareCertificate>>,
-    pub locale_ids: Option<Vec<opcua::types::LocaleId>>,
-    pub user_identity_token: opcua::types::extension_object::ExtensionObject,
+    pub locale_ids: Option<Vec<crate::LocaleId>>,
+    pub user_identity_token: crate::extension_object::ExtensionObject,
     pub user_token_signature: super::signature_data::SignatureData,
 }
-impl opcua::types::MessageInfo for ActivateSessionRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ActivateSessionRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for ActivateSessionRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ActivateSessionRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ActivateSessionRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ActivateSessionRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ActivateSessionRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ActivateSessionRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ActivateSessionRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ActivateSessionRequest
     }
 }

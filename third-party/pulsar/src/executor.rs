@@ -14,8 +14,17 @@ pub enum ExecutorKind {
     AsyncStd,
 }
 
+/// Admission for an actual native payload backing before allocation.
+/// The returned opaque owner retains the caller's original data capacity.
+pub type PayloadAdmission = Arc<dyn Fn(usize) -> std::io::Result<bytes::Bytes> + Send + Sync>;
+
 /// Wrapper trait abstracting the Tokio and async-std executors
 pub trait Executor: Clone + Send + Sync + 'static {
+    /// Supply optional caller-owned payload admission. Default runtimes keep their existing policy.
+    fn payload_admission(&self) -> Option<PayloadAdmission> {
+        None
+    }
+
     /// spawns a new task
     #[allow(clippy::result_unit_err)]
     fn spawn(&self, f: Pin<Box<dyn Future<Output = ()> + Send>>) -> Result<(), ()>;
@@ -40,19 +49,11 @@ pub trait Executor: Clone + Send + Sync + 'static {
 }
 
 /// Wrapper for the Tokio executor
-#[cfg(any(
-    feature = "tokio-runtime",
-    feature = "tokio-rustls-runtime-aws-lc-rs",
-    feature = "tokio-rustls-runtime-ring"
-))]
+#[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
 #[derive(Clone, Debug)]
 pub struct TokioExecutor;
 
-#[cfg(any(
-    feature = "tokio-runtime",
-    feature = "tokio-rustls-runtime-aws-lc-rs",
-    feature = "tokio-rustls-runtime-ring"
-))]
+#[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
 impl Executor for TokioExecutor {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn spawn(&self, f: Pin<Box<dyn Future<Output = ()> + Send>>) -> Result<(), ()> {
@@ -89,7 +90,6 @@ impl Executor for TokioExecutor {
 #[cfg(any(
     feature = "async-std-runtime",
     feature = "async-std-rustls-runtime-aws-lc-rs",
-    feature = "async-std-rustls-runtime-ring"
 ))]
 #[derive(Clone, Debug)]
 pub struct AsyncStdExecutor;
@@ -97,7 +97,6 @@ pub struct AsyncStdExecutor;
 #[cfg(any(
     feature = "async-std-runtime",
     feature = "async-std-rustls-runtime-aws-lc-rs",
-    feature = "async-std-rustls-runtime-ring"
 ))]
 impl Executor for AsyncStdExecutor {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -133,6 +132,10 @@ impl Executor for AsyncStdExecutor {
 }
 
 impl<Exe: Executor> Executor for Arc<Exe> {
+    fn payload_admission(&self) -> Option<PayloadAdmission> {
+        self.deref().payload_admission()
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn spawn(&self, f: Pin<Box<dyn Future<Output = ()> + Send>>) -> Result<(), ()> {
         self.deref().spawn(f)
@@ -165,28 +168,24 @@ impl<Exe: Executor> Executor for Arc<Exe> {
 
 /// future returned by [Executor::spawn_blocking] to await on the task's result
 pub enum JoinHandle<T> {
+    /// A result observer whose executor independently retains and joins actual work.
+    /// Dropping this future is not evidence that the underlying work has retired.
+    External(Pin<Box<dyn Future<Output = Option<T>> + Send + Sync>>),
     /// wrapper for tokio's `JoinHandle`
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     Tokio(tokio::task::JoinHandle<T>),
     /// wrapper for async-std's `JoinHandle`
     #[cfg(any(
         feature = "async-std-runtime",
         feature = "async-std-rustls-runtime-aws-lc-rs",
-        feature = "async-std-rustls-runtime-ring"
     ))]
     AsyncStd(async_std::task::JoinHandle<T>),
     // here to avoid a compilation error since T is not used
     #[cfg(all(
         not(feature = "tokio-runtime"),
         not(feature = "tokio-rustls-runtime-aws-lc-rs"),
-        not(feature = "tokio-rustls-runtime-ring"),
         not(feature = "async-std-runtime"),
         not(feature = "async-std-rustls-runtime-aws-lc-rs"),
-        not(feature = "async-std-rustls-runtime-ring")
     ))]
     PlaceHolder(T),
 }
@@ -197,11 +196,8 @@ impl<T> Future for JoinHandle<T> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context) -> std::task::Poll<Self::Output> {
         match self.get_mut() {
-            #[cfg(any(
-                feature = "tokio-runtime",
-                feature = "tokio-rustls-runtime-aws-lc-rs",
-                feature = "tokio-rustls-runtime-ring"
-            ))]
+            JoinHandle::External(result) => result.as_mut().poll(cx),
+            #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
             JoinHandle::Tokio(j) => match Pin::new(j).poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(v) => Poll::Ready(v.ok()),
@@ -209,7 +205,6 @@ impl<T> Future for JoinHandle<T> {
             #[cfg(any(
                 feature = "async-std-runtime",
                 feature = "async-std-rustls-runtime-aws-lc-rs",
-                feature = "async-std-rustls-runtime-ring"
             ))]
             JoinHandle::AsyncStd(j) => match Pin::new(j).poll(cx) {
                 Poll::Pending => Poll::Pending,
@@ -218,10 +213,8 @@ impl<T> Future for JoinHandle<T> {
             #[cfg(all(
                 not(feature = "tokio-runtime"),
                 not(feature = "tokio-rustls-runtime-aws-lc-rs"),
-                not(feature = "tokio-rustls-runtime-ring"),
                 not(feature = "async-std-runtime"),
                 not(feature = "async-std-rustls-runtime-aws-lc-rs"),
-                not(feature = "async-std-rustls-runtime-ring")
             ))]
             JoinHandle::PlaceHolder(t) => {
                 unimplemented!("please activate one of the following cargo features: tokio-runtime, async-std-runtime")
@@ -233,26 +226,19 @@ impl<T> Future for JoinHandle<T> {
 /// a `Stream` producing a `()` at rgular time intervals
 pub enum Interval {
     /// wrapper for tokio's interval
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     Tokio(tokio::time::Interval),
     /// wrapper for async-std's interval
     #[cfg(any(
         feature = "async-std-runtime",
         feature = "async-std-rustls-runtime-aws-lc-rs",
-        feature = "async-std-rustls-runtime-ring"
     ))]
     AsyncStd(async_std::stream::Interval),
     #[cfg(all(
         not(feature = "tokio-runtime"),
         not(feature = "tokio-rustls-runtime-aws-lc-rs"),
-        not(feature = "tokio-rustls-runtime-ring"),
         not(feature = "async-std-runtime"),
         not(feature = "async-std-rustls-runtime-aws-lc-rs"),
-        not(feature = "async-std-rustls-runtime-ring")
     ))]
     PlaceHolder,
 }
@@ -267,11 +253,7 @@ impl Stream for Interval {
     ) -> std::task::Poll<Option<Self::Item>> {
         unsafe {
             match Pin::get_unchecked_mut(self) {
-                #[cfg(any(
-                    feature = "tokio-runtime",
-                    feature = "tokio-rustls-runtime-aws-lc-rs",
-                    feature = "tokio-rustls-runtime-ring"
-                ))]
+                #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
                 Interval::Tokio(j) => match Pin::new_unchecked(j).poll_tick(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(_) => Poll::Ready(Some(())),
@@ -279,7 +261,6 @@ impl Stream for Interval {
                 #[cfg(any(
                     feature = "async-std-runtime",
                     feature = "async-std-rustls-runtime-aws-lc-rs",
-                    feature = "async-std-rustls-runtime-ring"
                 ))]
                 Interval::AsyncStd(j) => match Pin::new_unchecked(j).poll_next(cx) {
                     Poll::Pending => Poll::Pending,
@@ -288,10 +269,8 @@ impl Stream for Interval {
                 #[cfg(all(
                     not(feature = "tokio-runtime"),
                     not(feature = "tokio-rustls-runtime-aws-lc-rs"),
-                    not(feature = "tokio-rustls-runtime-ring"),
                     not(feature = "async-std-runtime"),
                     not(feature = "async-std-rustls-runtime-aws-lc-rs"),
-                    not(feature = "async-std-rustls-runtime-ring")
                 ))]
                 Interval::PlaceHolder => {
                     unimplemented!("please activate one of the following cargo features: tokio-runtime, async-std-runtime")
@@ -304,17 +283,12 @@ impl Stream for Interval {
 /// a future producing a `()` after some time
 pub enum Delay {
     /// wrapper around tokio's `Sleep`
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
     Tokio(tokio::time::Sleep),
     /// wrapper around async-std's `Delay`
     #[cfg(any(
         feature = "async-std-runtime",
         feature = "async-std-rustls-runtime-aws-lc-rs",
-        feature = "async-std-rustls-runtime-ring"
     ))]
     AsyncStd(Pin<Box<dyn Future<Output = ()> + Send + Sync>>),
 }
@@ -326,11 +300,7 @@ impl Future for Delay {
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context) -> std::task::Poll<Self::Output> {
         unsafe {
             match Pin::get_unchecked_mut(self) {
-                #[cfg(any(
-                    feature = "tokio-runtime",
-                    feature = "tokio-rustls-runtime-aws-lc-rs",
-                    feature = "tokio-rustls-runtime-ring"
-                ))]
+                #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
                 Delay::Tokio(d) => match Pin::new_unchecked(d).poll(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(_) => Poll::Ready(()),
@@ -338,7 +308,6 @@ impl Future for Delay {
                 #[cfg(any(
                     feature = "async-std-runtime",
                     feature = "async-std-rustls-runtime-aws-lc-rs",
-                    feature = "async-std-rustls-runtime-ring"
                 ))]
                 Delay::AsyncStd(j) => match Pin::new_unchecked(j).poll(cx) {
                     Poll::Pending => Poll::Pending,

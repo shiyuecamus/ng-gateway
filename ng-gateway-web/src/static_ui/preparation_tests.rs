@@ -1,0 +1,1469 @@
+use super::*;
+use actix_web::{
+    body::{to_bytes, MessageBody},
+    http::header,
+    test,
+};
+use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
+use std::{error::Error, fs, path::Path, sync::mpsc};
+
+fn settings(directory: &Path, store: &Path, extra: &str) -> Result<Settings, Box<dyn Error>> {
+    let path = directory.join("gateway.toml");
+    fs::write(&path,format!("[web.ui]\nenabled=true\nmode='filesystem'\nfilesystem_root={:?}\n[web.ui.limits]\n{extra}\n",store.to_string_lossy()))?;
+    Ok(Settings::new(path.to_string_lossy().into_owned())?)
+}
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    store: UiArtifactStore,
+    source: std::path::PathBuf,
+    owner: UiPreparation,
+}
+impl Fixture {
+    fn new(payload: &[u8]) -> Result<Self, Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("dist");
+        fs::create_dir(&source)?;
+        fs::write(source.join("index.html"), b"<main>original UI</main>")?;
+        fs::write(source.join("asset.bin"), payload)?;
+        let root = directory.path().join("ui-store");
+        let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
+        store.publish(&source)?;
+        let owner = UiPreparation::new(&settings(directory.path(), &root, "")?, &startup()?)?;
+        Ok(Self {
+            _directory: directory,
+            store,
+            source,
+            owner,
+        })
+    }
+}
+
+#[actix_web::test]
+async fn actual_http1_head_keeps_selected_representation_length_and_sends_no_body(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(&[b'a'; 1024])?;
+    let service = fixture.owner.prepare().await?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    let server = actix_web::HttpServer::new(move || {
+        actix_web::App::new()
+            .app_data(service.clone())
+            .configure(crate::static_ui::configure_ui_routes)
+    })
+    .workers(1)
+    .disable_signals()
+    .listen(listener)?
+    .run();
+    let handle = server.handle();
+    let task = actix_web::rt::spawn(server);
+    let observe = |method: &'static str, coding: &'static str| async move {
+        let request = format!(
+            "{method} /asset.bin HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {coding}\r\nConnection: close\r\n\r\n"
+        );
+        let response = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut connection = tokio::net::TcpStream::connect(address).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut connection, request.as_bytes()).await?;
+            let mut response = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut connection, &mut response).await?;
+            Ok::<_, std::io::Error>(response)
+        })
+        .await??;
+        let end = response
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .ok_or("HTTP/1.1 response headers missing")?;
+        let headers = std::str::from_utf8(&response[..end])?;
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        let length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .ok_or("HTTP/1.1 Content-Length missing")?
+            .1
+            .trim()
+            .parse::<usize>()?;
+        Ok::<_, Box<dyn Error>>((length, response.len() - end - 4))
+    };
+    let observations = async {
+        let identity = (
+            observe("GET", "identity").await?,
+            observe("HEAD", "identity").await?,
+        );
+        let gzip = (
+            observe("GET", "gzip").await?,
+            observe("HEAD", "gzip").await?,
+        );
+        Ok::<_, Box<dyn Error>>([identity, gzip])
+    }
+    .await;
+    handle.stop(true).await;
+    task.await??;
+    fixture.owner.stop().await?;
+    for ((get_length, get_body_bytes), (head_length, head_body_bytes)) in observations? {
+        assert!(get_body_bytes > 0);
+        assert_eq!(get_length, get_body_bytes);
+        assert_eq!(head_length, get_length);
+        assert_eq!(head_body_bytes, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn original_fs_snapshot_survives_pointer_change_and_range_keeps_full_payload_credit(
+) -> Result<(), Box<dyn Error>> {
+    let payload = vec![b'x'; 1024 * 1024];
+    let fixture = Fixture::new(&payload)?;
+    let budget = fixture.owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    let service = fixture.owner.prepare().await?;
+    let original = fixture.store.current()?.ok_or("source missing")?.id;
+    assert_eq!(service.index.tree, original);
+    fs::write(fixture.source.join("asset.bin"), b"new generation bytes")?;
+    let next = fixture.store.publish(&fixture.source)?;
+    assert_ne!(next.id, original);
+    fs::remove_file(fixture.source.join("asset.bin"))?;
+    let request = test::TestRequest::get()
+        .uri("/asset.bin")
+        .insert_header((header::RANGE, "bytes=7-10"))
+        .to_http_request();
+    let mut response = super::super::response::serve(&request, &service);
+    assert_eq!(
+        response.status(),
+        actix_web::http::StatusCode::PARTIAL_CONTENT
+    );
+    // The generic to_bytes collector copies. Take the actual immutable chunk,
+    // and retire response-head holders so this assertion isolates body ownership.
+    response.headers_mut().clear();
+    let bytes = response
+        .into_body()
+        .try_into_bytes()
+        .map_err(|_| "expected direct immutable body")?;
+    assert_eq!(&bytes[..], b"xxxx");
+    let same = fixture.owner.prepare().await?;
+    assert_eq!(same.index.tree, original);
+    drop(same);
+    drop(service);
+    fixture.owner.stop().await?;
+    assert!(
+        budget.used_bytes() >= baseline + payload.len(),
+        "a four-byte visible slice released its original backing credit"
+    );
+    drop(bytes);
+    assert_eq!(budget.used_bytes(), baseline);
+    drop(fixture);
+    assert_eq!(
+        budget.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupted_declared_payload_is_never_published_and_failure_stays_typed(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let current = fixture.store.current()?.ok_or("source missing")?;
+    fs::write(current.directory.join("asset.bin"), b"different")?;
+    let first = fixture
+        .owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("corrupt snapshot published")?;
+    assert!(matches!(first.cause, UiError::Content { .. }));
+    let second = fixture
+        .owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("failed owner became ready")?;
+    assert!(Arc::ptr_eq(&first, &second));
+    let stopped = fixture
+        .owner
+        .stop()
+        .await
+        .err()
+        .ok_or("failure became green on stop")?;
+    assert!(Arc::ptr_eq(&first, &stopped));
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_store_or_manifest_has_no_raw_directory_fallback() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let raw = directory.path().join("raw-dist");
+    fs::create_dir(&raw)?;
+    fs::write(raw.join("index.html"), b"raw is not a sealed UI")?;
+    let owner = UiPreparation::new(&settings(directory.path(), &raw, "")?, &startup()?)?;
+    let failure = owner.prepare().await.err().ok_or("raw fallback accepted")?;
+    assert!(matches!(
+        failure.cause,
+        UiError::Io { .. } | UiError::Invalid(_)
+    ));
+    let fixture = Fixture::new(b"expected")?;
+    let id = fixture.store.current()?.ok_or("source missing")?.id;
+    let root = fixture._directory.path().join("ui-store");
+    fs::remove_file(root.join("manifests").join(format!("{id}.jsonl")))?;
+    let failure = fixture
+        .owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("missing manifest accepted")?;
+    assert!(matches!(failure.cause, UiError::Io { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_prepare_and_cancelled_stop_retain_real_worker_until_exit(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let owner = &fixture.owner;
+    let budget = owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    let (release, wait) = mpsc::sync_channel::<()>(1);
+    let control = Arc::clone(&owner.control);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let worker = owner.begin(deadline, move || {
+        wait.recv()
+            .map_err(|_| control.failure(UiError::Invalid("fixture release channel")))?;
+        Err(control.failure(UiError::Cancelled))
+    })?;
+    *owner.state.lock().await = State::Working(worker);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), owner.prepare())
+            .await
+            .is_err()
+    );
+    assert!(budget.used_bytes() >= baseline + owner.control.limits().native_worker_bytes);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), owner.stop())
+            .await
+            .is_err()
+    );
+    assert!(budget.used_bytes() >= baseline + owner.control.limits().native_worker_bytes);
+    {
+        let state = owner.state.lock().await;
+        let State::Working(worker) = &*state else {
+            return Err("held worker was detached".into());
+        };
+        assert_eq!(worker.deadline, deadline);
+    }
+    release.send(())?;
+    let failure = tokio::time::timeout(Duration::from_secs(2), owner.stop())
+        .await?
+        .err()
+        .ok_or("dropped waiter became green")?;
+    assert!(matches!(failure.cause, UiError::WaiterDropped));
+    assert_eq!(budget.used_bytes(), baseline);
+    Ok(())
+}
+
+#[tokio::test]
+async fn original_deadline_failure_is_retained_after_late_worker_exit() -> Result<(), Box<dyn Error>>
+{
+    let fixture = Fixture::new(b"expected")?;
+    let owner = &fixture.owner;
+    let budget = owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    let (release, wait) = mpsc::sync_channel::<()>(1);
+    let control = Arc::clone(&owner.control);
+    let deadline = Instant::now() + Duration::from_millis(10);
+    let worker = owner.begin(deadline, move || {
+        let _ = wait.recv();
+        Err(control.failure(UiError::Cancelled))
+    })?;
+    *owner.state.lock().await = State::Working(worker);
+    let first = owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("expired worker became ready")?;
+    assert!(matches!(first.cause, UiError::Deadline));
+    assert!(budget.used_bytes() >= baseline + owner.control.limits().native_worker_bytes);
+    release.send(())?;
+    let stopped = owner
+        .stop()
+        .await
+        .err()
+        .ok_or("deadline failure became green")?;
+    assert!(Arc::ptr_eq(&first, &stopped));
+    assert_eq!(budget.used_bytes(), baseline);
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_refusal_precedes_worker_creation_and_new_owner_can_recover(
+) -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("dist");
+    fs::create_dir(&source)?;
+    fs::write(source.join("index.html"), b"real public UI")?;
+    let root = directory.path().join("ui-store");
+    UiArtifactStore::new(root.clone(), UiBuildLimits::default())?.publish(&source)?;
+    let limited = UiPreparation::new(
+        &settings(directory.path(), &root, "max_retained_bytes=1048576")?,
+        &startup()?,
+    )?;
+    let budget = limited.control.budget.clone();
+    let baseline = budget.used_bytes();
+    let failure = limited
+        .prepare()
+        .await
+        .err()
+        .ok_or("native reservation exceeded quota")?;
+    assert!(matches!(failure.cause, UiError::Capacity(_)));
+    assert_eq!(budget.used_bytes(), baseline);
+    let recovered = UiPreparation::new(&settings(directory.path(), &root, "")?, &startup()?)?;
+    let service = recovered.prepare().await?;
+    assert!(service.index.files.contains_key(b"index.html".as_slice()));
+    drop(service);
+    recovered.stop().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn declared_symlink_replacement_and_unlisted_private_files_never_escape(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let artifact = fixture.store.current()?.ok_or("source missing")?;
+    let outside = fixture._directory.path().join("outside");
+    fs::write(&outside, b"outside fixture")?;
+    fs::remove_file(artifact.directory.join("asset.bin"))?;
+    std::os::unix::fs::symlink(&outside, artifact.directory.join("asset.bin"))?;
+    assert!(fixture.owner.prepare().await.is_err());
+    let fixture = Fixture::new(b"expected")?;
+    let artifact = fixture.store.current()?.ok_or("source missing")?;
+    fs::write(
+        artifact.directory.join("private.env"),
+        b"not declared in public manifest",
+    )?;
+    let service = fixture.owner.prepare().await?;
+    assert!(!service.index.files.contains_key(b"private.env".as_slice()));
+    let request = test::TestRequest::get()
+        .uri("/private.env")
+        .to_http_request();
+    assert_eq!(
+        super::super::response::serve(&request, &service).status(),
+        actix_web::http::StatusCode::NOT_FOUND
+    );
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rfc_preconditions_run_before_range_and_etags_supersede_dates() -> Result<(), Box<dyn Error>>
+{
+    let fixture = Fixture::new(b"0123456789abcdefghij")?;
+    let service = fixture.owner.prepare().await?;
+    let asset = service
+        .index
+        .files
+        .get(b"asset.bin".as_slice())
+        .ok_or("asset missing")?;
+    let tag = asset.identity.etag.to_str()?.to_owned();
+    let weak = format!("W/{tag}");
+    let modified = asset
+        .modified_header
+        .as_ref()
+        .ok_or("same-fd time missing")?
+        .to_str()?
+        .to_owned();
+    let earlier = "Thu, 01 Jan 1970 00:00:00 GMT".to_owned();
+    let later = "Fri, 01 Jan 2100 00:00:00 GMT".to_owned();
+    let cases = vec![
+        (
+            vec![
+                (header::IF_MATCH, "*".to_owned()),
+                (header::IF_UNMODIFIED_SINCE, earlier.clone()),
+            ],
+            actix_web::http::StatusCode::OK,
+        ),
+        (
+            vec![
+                (header::IF_MATCH, "\"different\"".to_owned()),
+                (header::RANGE, "bytes=invalid".to_owned()),
+            ],
+            actix_web::http::StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            vec![
+                (header::IF_NONE_MATCH, tag.clone()),
+                (header::RANGE, "bytes=invalid".to_owned()),
+            ],
+            actix_web::http::StatusCode::NOT_MODIFIED,
+        ),
+        (
+            vec![
+                (header::IF_NONE_MATCH, "\"different\"".to_owned()),
+                (header::IF_MODIFIED_SINCE, later),
+            ],
+            actix_web::http::StatusCode::OK,
+        ),
+        (
+            vec![(header::IF_MATCH, weak.clone())],
+            actix_web::http::StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            vec![(header::IF_NONE_MATCH, weak.clone())],
+            actix_web::http::StatusCode::NOT_MODIFIED,
+        ),
+        (
+            vec![(header::IF_UNMODIFIED_SINCE, earlier.clone())],
+            actix_web::http::StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            vec![(header::IF_MODIFIED_SINCE, modified.clone())],
+            actix_web::http::StatusCode::NOT_MODIFIED,
+        ),
+        (
+            vec![(header::IF_UNMODIFIED_SINCE, "invalid-date".to_owned())],
+            actix_web::http::StatusCode::OK,
+        ),
+        (
+            vec![
+                (header::IF_RANGE, tag),
+                (header::RANGE, "bytes=0-1".to_owned()),
+            ],
+            actix_web::http::StatusCode::PARTIAL_CONTENT,
+        ),
+        (
+            vec![
+                (header::IF_RANGE, weak),
+                (header::RANGE, "bytes=0-1".to_owned()),
+            ],
+            actix_web::http::StatusCode::OK,
+        ),
+        (
+            vec![
+                (header::IF_RANGE, modified),
+                (header::RANGE, "bytes=0-1".to_owned()),
+            ],
+            // Last-Modified has no demonstrated strong uniqueness guarantee.
+            actix_web::http::StatusCode::OK,
+        ),
+        (
+            vec![
+                (header::IF_RANGE, earlier),
+                (header::RANGE, "bytes=0-1".to_owned()),
+            ],
+            actix_web::http::StatusCode::OK,
+        ),
+    ];
+    for (headers, status) in cases {
+        let mut request = test::TestRequest::get().uri("/asset.bin");
+        for pair in headers {
+            request = request.insert_header(pair);
+        }
+        let response = super::super::response::serve(&request.to_http_request(), &service);
+        assert_eq!(response.status(), status);
+        if status == actix_web::http::StatusCode::NOT_MODIFIED
+            || status == actix_web::http::StatusCode::PRECONDITION_FAILED
+        {
+            assert!(to_bytes(response.into_body()).await?.is_empty());
+        }
+    }
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranges_head_and_multipart_keep_checked_exact_lengths() -> Result<(), Box<dyn Error>> {
+    let payload = b"0123456789abcdefghij";
+    let fixture = Fixture::new(payload)?;
+    let service = fixture.owner.prepare().await?;
+    for (range, expected) in [
+        ("bytes=0-0", b"0".as_slice()),
+        ("bytes=-3", b"hij".as_slice()),
+        ("bytes=15-99999", b"fghij".as_slice()),
+        ("bytes=0-1,2-4,3-5", b"012345".as_slice()),
+    ] {
+        let request = test::TestRequest::get()
+            .uri("/asset.bin")
+            .insert_header((header::RANGE, range))
+            .to_http_request();
+        let response = super::super::response::serve(&request, &service);
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::PARTIAL_CONTENT
+        );
+        assert_eq!(&to_bytes(response.into_body()).await?[..], expected);
+    }
+    for range in ["bytes=999-1000", "bytes=-0", "bytes=bad"] {
+        let request = test::TestRequest::get()
+            .uri("/asset.bin")
+            .insert_header((header::RANGE, range))
+            .to_http_request();
+        let response = super::super::response::serve(&request, &service);
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .ok_or("unsatisfied range metadata missing")?,
+            "bytes */20"
+        );
+    }
+    let request = test::TestRequest::default()
+        .method(actix_web::http::Method::HEAD)
+        .uri("/asset.bin")
+        .insert_header((header::RANGE, "bytes=not-valid"))
+        .to_http_request();
+    let response = super::super::response::serve(&request, &service);
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .ok_or("HEAD length missing")?,
+        "20"
+    );
+    assert!(to_bytes(response.into_body()).await?.is_empty());
+    let request = test::TestRequest::get()
+        .uri("/asset.bin")
+        .insert_header((header::RANGE, "bytes=0-1,10-11"))
+        .to_http_request();
+    let response = super::super::response::serve(&request, &service);
+    assert_eq!(
+        response.status(),
+        actix_web::http::StatusCode::PARTIAL_CONTENT
+    );
+    let kind = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .ok_or("multipart type missing")?
+        .to_str()?
+        .to_owned();
+    let delimiter = kind
+        .strip_prefix("multipart/byteranges; boundary=")
+        .ok_or("bad multipart type")?;
+    let length = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .ok_or("multipart length missing")?
+        .to_str()?
+        .parse::<usize>()?;
+    let bytes = to_bytes(response.into_body()).await?;
+    assert_eq!(bytes.len(), length);
+    let expected=format!("--{delimiter}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-1/20\r\n\r\n01\r\n--{delimiter}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 10-11/20\r\n\r\nab\r\n--{delimiter}--\r\n");
+    assert_eq!(&bytes[..], expected.as_bytes());
+    drop(service);
+    fixture.owner.stop().await?;
+    let empty = Fixture::new(&[])?;
+    let service = empty.owner.prepare().await?;
+    let request = test::TestRequest::get()
+        .uri("/asset.bin")
+        .insert_header((header::RANGE, "bytes=0-0"))
+        .to_http_request();
+    assert_eq!(
+        super::super::response::serve(&request, &service).status(),
+        actix_web::http::StatusCode::RANGE_NOT_SATISFIABLE
+    );
+    drop(service);
+    empty.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_prefix_paths_and_spa_fallback_do_not_expose_unclaimed_api_or_assets(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"payload")?;
+    let service = fixture.owner.prepare().await?;
+    for (path, status) in [
+        ("/", 200),
+        ("/dashboard/devices", 200),
+        ("/apix/devices", 200),
+        ("/api/unknown", 404),
+        ("/%61pi/unknown", 404),
+        ("/health", 404),
+        ("/metrics", 404),
+        ("/missing.js", 404),
+        ("/asset/%2e%2e/private", 400),
+        ("/asset%5cprivate", 400),
+        ("/%00", 400),
+        ("/%ff", 400),
+    ] {
+        let request = test::TestRequest::get().uri(path).to_http_request();
+        assert_eq!(
+            super::super::response::serve(&request, &service)
+                .status()
+                .as_u16(),
+            status,
+            "{path}"
+        );
+    }
+    let request = test::TestRequest::post()
+        .uri("/dashboard")
+        .to_http_request();
+    assert_eq!(
+        super::super::response::serve(&request, &service).status(),
+        actix_web::http::StatusCode::METHOD_NOT_ALLOWED
+    );
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_quota_recovers_and_last_header_alias_retires_real_data(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"payload")?;
+    let service = fixture.owner.prepare().await?;
+    let budget = service.control.budget.clone();
+    let occupancy = budget
+        .reserve(budget.limit() - budget.used_bytes())
+        .ok_or("remaining occupancy denied")?;
+    let request = test::TestRequest::get().uri("/asset.bin").to_http_request();
+    assert_eq!(
+        super::super::response::serve(&request, &service).status(),
+        actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(occupancy);
+    let response = super::super::response::serve(&request, &service);
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let last = response
+        .headers()
+        .get(header::ETAG)
+        .ok_or("entity tag missing")?
+        .clone();
+    drop(response);
+    drop(service);
+    fixture.owner.stop().await?;
+    let retained = budget.used_bytes();
+    let another = last.clone();
+    drop(last);
+    assert_eq!(budget.used_bytes(), retained);
+    drop(another);
+    assert!(budget.used_bytes() < retained);
+    let after_last_alias = budget.used_bytes();
+    let reused = actix_web::HttpResponse::Ok().finish();
+    assert_eq!(budget.used_bytes(), after_last_alias);
+    drop(reused);
+    Ok(())
+}
+
+#[tokio::test]
+async fn common_identity_ranges_match_independent_actix_files_reference(
+) -> Result<(), Box<dyn Error>> {
+    let bytes = b"0123456789abcdefghij";
+    let fixture = Fixture::new(bytes)?;
+    let service = fixture.owner.prepare().await?;
+    let artifact = fixture.store.current()?.ok_or("source missing")?;
+    for range in [
+        None,
+        Some("bytes=0-0"),
+        Some("bytes=4-"),
+        Some("bytes=-3"),
+        Some("bytes=999-1000"),
+    ] {
+        let mut request = test::TestRequest::get().uri("/asset.bin");
+        if let Some(value) = range {
+            request = request.insert_header((header::RANGE, value));
+        }
+        let request = request.to_http_request();
+        let ours = super::super::response::serve(&request, &service);
+        let reference = actix_files::NamedFile::open(artifact.directory.join("asset.bin"))?
+            .into_response(&request);
+        assert_eq!(ours.status(), reference.status());
+        assert_eq!(
+            ours.headers().get(header::CONTENT_RANGE),
+            reference.headers().get(header::CONTENT_RANGE)
+        );
+        assert_eq!(
+            &to_bytes(ours.into_body()).await?[..],
+            &to_bytes(reference.into_body()).await?[..]
+        );
+    }
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallible_native_creation_preserves_io_cause_and_retires_reserved_slot(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let budget = fixture.owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    FAIL_NATIVE_SPAWN.set(true);
+    let error = fixture
+        .owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("injected spawn failure ignored")?;
+    assert!(
+        matches!(&error.cause,UiError::Io{source,..} if source.kind()==std::io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(budget.used_bytes(), baseline);
+    let repeated = fixture
+        .owner
+        .stop()
+        .await
+        .err()
+        .ok_or("native failure became green")?;
+    assert!(Arc::ptr_eq(&error, &repeated));
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_native_io_failure_keeps_original_deadline_and_original_io_cause(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let owner = &fixture.owner;
+    let (release, wait) = mpsc::sync_channel::<()>(1);
+    let control = Arc::clone(&owner.control);
+    let deadline = Instant::now() + Duration::from_millis(10);
+    let worker = owner.begin(deadline, move || {
+        let _ = wait.recv();
+        Err(control.failure(UiError::Io {
+            operation: "fixture late read",
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "native read denied"),
+        }))
+    })?;
+    *owner.state.lock().await = State::Working(worker);
+    let first = owner.prepare().await.err().ok_or("deadline ignored")?;
+    assert!(matches!(first.cause, UiError::Deadline));
+    release.send(())?;
+    let retired = owner.stop().await.err().ok_or("late native failure lost")?;
+    let UiError::Retirement {
+        primary,
+        retirement,
+    } = &retired.cause
+    else {
+        return Err("missing typed composite cause".into());
+    };
+    assert!(Arc::ptr_eq(primary, &first));
+    assert!(
+        matches!(&retirement.cause,UiError::Io{source,..} if source.kind()==std::io::ErrorKind::PermissionDenied && source.to_string()=="native read denied")
+    );
+    let again = owner
+        .stop()
+        .await
+        .err()
+        .ok_or("retirement failure became green")?;
+    assert!(Arc::ptr_eq(&retired, &again));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_entire_owner_keeps_native_and_supervisor_credit_until_physical_join(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let Fixture {
+        owner,
+        _directory,
+        store,
+        source,
+    } = fixture;
+    let budget = owner.control.budget.clone();
+    let required = owner.control.limits().native_worker_bytes;
+    let control = Arc::clone(&owner.control);
+    let (release, wait) = mpsc::sync_channel::<()>(1);
+    let worker = owner.begin(Instant::now() + Duration::from_secs(2), move || {
+        let _ = wait.recv();
+        Err(control.failure(UiError::Cancelled))
+    })?;
+    *owner.state.lock().await = State::Working(worker);
+    drop(owner);
+    assert!(
+        budget.used_bytes() >= required + ByteBudget::control_bytes().expect("root layout"),
+        "dropping the waiter/owner released a still blocked native worker"
+    );
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while budget.used_bytes() != ByteBudget::control_bytes().expect("root layout") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    drop((_directory, store, source));
+    Ok(())
+}
+
+#[cfg(feature = "ui-embedded")]
+#[tokio::test]
+async fn compiled_embedded_tree_uses_image_backing_and_enforces_original_content_limits(
+) -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("gateway.toml");
+    fs::write(&file, "[web.ui]\nenabled=true\nmode='embedded'\n")?;
+    let settings = Settings::new(file.to_string_lossy().into_owned())?;
+    let owner = UiPreparation::new(&settings, &startup()?)?;
+    let budget = owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    let service = owner.prepare().await?;
+    assert_eq!(service.index.tree, env!("NG_EMBEDDED_UI_TREE").parse()?);
+    let asset = service
+        .index
+        .files
+        .get(b"asset.bin".as_slice())
+        .ok_or("actual compiled public fixture missing")?;
+    assert_eq!(asset.identity.body.len(), 1024 * 1024);
+    assert!(asset.identity.body.iter().all(|b| *b == b'x'));
+    assert!(asset.modified.is_none());
+    assert!(asset.modified_header.is_none());
+    assert!(
+        budget.used_bytes() < baseline + asset.identity.body.len() / 2,
+        "fixed image was charged as dynamically released payload heap"
+    );
+    let request = test::TestRequest::get().uri("/asset.bin").to_http_request();
+    let mut response = super::super::response::serve(&request, &service);
+    assert!(response.headers().get(header::LAST_MODIFIED).is_none());
+    response.headers_mut().clear();
+    drop(response);
+    drop(service);
+    owner.stop().await?;
+    fs::write(&file,"[web.ui]\nenabled=true\nmode='embedded'\n[web.ui.limits]\nmax_asset_bytes=16\nmax_content_bytes=16\n")?;
+    let denied = UiPreparation::new(
+        &Settings::new(file.to_string_lossy().into_owned())?,
+        &startup()?,
+    )?;
+    let error = denied
+        .prepare()
+        .await
+        .err()
+        .ok_or("image content limit was ignored")?;
+    assert!(matches!(
+        error.cause,
+        UiError::Capacity("embedded asset bytes") | UiError::Capacity("embedded content bytes")
+    ));
+    Ok(())
+}
+
+#[actix_web::test]
+async fn actual_listener_retires_before_held_ui_and_cancelled_web_drain_resumes(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"original UI")?;
+    let owner = &fixture.owner;
+    let budget = owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    let (release, wait) = mpsc::sync_channel::<()>(1);
+    let control = Arc::clone(&owner.control);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let worker = owner.begin(deadline, move || {
+        wait.recv()
+            .map_err(|_| control.failure(UiError::Invalid("listener fixture release")))?;
+        Err(control.failure(UiError::Cancelled))
+    })?;
+    *owner.state.lock().await = State::Working(worker);
+    let streams = crate::streams::Streams::new(
+        owner.control.settings.web.authentication.clone(),
+        Duration::from_millis(owner.control.settings.general.shutdown_timeout_ms),
+    )?;
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    socket.set_nonblocking(true)?;
+    let address = socket.local_addr()?;
+    let server = actix_web::HttpServer::new(|| {
+        actix_web::App::new().default_service(actix_web::web::to(|| async {
+            actix_web::HttpResponse::Ok().body("actual listener is active")
+        }))
+    })
+    .workers(1)
+    .disable_signals()
+    .listen(socket)?
+    .run();
+    let mut lifecycle =
+        crate::ServerLifecycle::Running(crate::ServerOwner::new(server, startup()?.cancellation));
+    let mut connection = tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await??;
+    tokio::io::AsyncWriteExt::write_all(
+        &mut connection,
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::io::AsyncReadExt::read_to_string(&mut connection, &mut response),
+    )
+    .await??;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.ends_with("actual listener is active"));
+    assert!(tokio::time::timeout(
+        Duration::from_millis(30),
+        lifecycle.drain(Some(owner), None, &streams),
+    )
+    .await
+    .is_err());
+    // The cancelled drain cannot release the held worker's count/backing, but
+    // listener shutdown must already have reached the actual network boundary.
+    assert!(budget.used_bytes() >= baseline + owner.control.limits().native_worker_bytes);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match tokio::net::TcpStream::connect(address).await {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(error) => return Err(error),
+                Ok(connection) => drop(connection),
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
+    assert!(streams.cancel.is_cancelled());
+    {
+        let state = owner.state.lock().await;
+        let State::Working(worker) = &*state else {
+            return Err("real native worker was discarded during Web drain".into());
+        };
+        assert_eq!(worker.deadline, deadline);
+        assert!(!worker.task.is_finished());
+    }
+    release.send(())?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        lifecycle.drain(Some(owner), None, &streams),
+    )
+    .await??;
+    assert!(matches!(
+        lifecycle,
+        crate::ServerLifecycle::Stopped { failure: None }
+    ));
+    assert_eq!(budget.used_bytes(), baseline);
+    lifecycle.drain(Some(owner), None, &streams).await?;
+    assert_eq!(budget.used_bytes(), baseline);
+    Ok(())
+}
+
+#[tokio::test]
+async fn five_prepared_representations_negotiate_quality_wildcards_and_distinct_validators(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(&b"x".repeat(65536))?;
+    let service = fixture.owner.prepare().await?;
+    let asset = service
+        .index
+        .files
+        .get(b"asset.bin".as_slice())
+        .ok_or("asset missing")?;
+    let identity_tag = asset.identity.etag.clone();
+    for (accepted, status, coding) in [
+        ("br", 200, "br"),
+        ("gzip", 200, "gzip"),
+        ("deflate", 200, "deflate"),
+        ("zstd", 200, "zstd"),
+        ("gzip;q=0.4,identity;q=0.8", 200, "identity"),
+        ("br;q=0.5,gzip;q=0.9", 200, "gzip"),
+        ("identity;q=0,*;q=1", 200, "br"),
+        ("gzip;q=0,*;q=1,identity;q=0", 200, "br"),
+        ("*;q=0,gzip;q=1", 200, "gzip"),
+        ("GZIP,identity;q=0", 200, "gzip"),
+        ("unknown,identity;q=0", 406, ""),
+        ("*;q=0", 406, ""),
+        ("gzip;q=2", 400, ""),
+        ("gzip;q=0,gzip;q=1", 400, ""),
+        ("gzip;q=0.1;q=0.2", 400, ""),
+        ("gzip;q=0.0005", 400, ""),
+        ("gzip;foo=bar", 400, ""),
+        ("gzip;q=NaN", 400, ""),
+        ("", 200, "identity"),
+        (", , ", 200, "identity"),
+        ("gzip;q=0.4,,br;q=0.8", 200, "br"),
+    ] {
+        let request = test::TestRequest::get()
+            .uri("/asset.bin")
+            .insert_header((header::ACCEPT_ENCODING, accepted))
+            .to_http_request();
+        let response = super::super::response::serve(&request, &service);
+        assert_eq!(response.status().as_u16(), status, "{accepted}");
+        assert_eq!(
+            response.headers().get(header::VARY).ok_or("Vary missing")?,
+            "Accept-Encoding, Range"
+        );
+        if status != 200 {
+            continue;
+        }
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .ok_or("coding missing")?,
+            coding
+        );
+        if coding != "identity" {
+            assert_ne!(
+                response.headers().get(header::ETAG).ok_or("ETag missing")?,
+                &identity_tag
+            );
+        }
+        let representation = if coding == "identity" {
+            &asset.identity
+        } else {
+            asset
+                .coded
+                .iter()
+                .find(|r| r.encoding.as_str() == coding)
+                .ok_or("prepared coding missing")?
+        };
+        assert_eq!(to_bytes(response.into_body()).await?, representation.body);
+    }
+    let gzip = &asset.coded[2];
+    for (condition, value, status) in [
+        (header::IF_NONE_MATCH, gzip.etag.clone(), 304),
+        (header::IF_NONE_MATCH, identity_tag.clone(), 200),
+        (header::IF_MATCH, identity_tag, 412),
+    ] {
+        let request = test::TestRequest::get()
+            .uri("/asset.bin")
+            .insert_header((header::ACCEPT_ENCODING, "gzip,identity;q=0"))
+            .insert_header((condition, value))
+            .to_http_request();
+        assert_eq!(
+            super::super::response::serve(&request, &service)
+                .status()
+                .as_u16(),
+            status
+        );
+    }
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn coded_head_and_identity_forbidden_ranges_never_encode_a_multipart_container(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(&b"x".repeat(65536))?;
+    let service = fixture.owner.prepare().await?;
+    let asset = service
+        .index
+        .files
+        .get(b"asset.bin".as_slice())
+        .ok_or("asset missing")?;
+    for (method, accepted, range, coding, status) in [
+        (
+            actix_web::http::Method::GET,
+            "gzip",
+            "bytes=0-7",
+            "identity",
+            206,
+        ),
+        (
+            actix_web::http::Method::GET,
+            "gzip,identity;q=0",
+            "bytes=0-7",
+            "gzip",
+            200,
+        ),
+        (
+            actix_web::http::Method::GET,
+            "br,identity;q=0",
+            "bytes=0-1,8-9",
+            "br",
+            200,
+        ),
+        (
+            actix_web::http::Method::HEAD,
+            "gzip",
+            "bytes=0-1,8-9",
+            "gzip",
+            200,
+        ),
+    ] {
+        let request = test::TestRequest::default()
+            .method(method.clone())
+            .uri("/asset.bin")
+            .insert_header((header::ACCEPT_ENCODING, accepted))
+            .insert_header((header::RANGE, range))
+            .to_http_request();
+        let response = super::super::response::serve(&request, &service);
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .ok_or("coding missing")?,
+            coding
+        );
+        if method == actix_web::http::Method::HEAD {
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .ok_or("HEAD length missing")?
+                    .to_str()?
+                    .parse::<usize>()?,
+                asset.coded[2].body.len()
+            );
+            assert!(to_bytes(response.into_body()).await?.is_empty());
+        } else if coding != "identity" {
+            assert!(!response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .ok_or("content type missing")?
+                .to_str()?
+                .starts_with("multipart/"));
+            let expected = asset
+                .coded
+                .iter()
+                .find(|r| r.encoding.as_str() == coding)
+                .ok_or("coding missing")?;
+            assert_eq!(to_bytes(response.into_body()).await?, expected.body);
+        }
+    }
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[actix_web::test]
+async fn actual_ui_route_reaches_wildcard_selection_without_global_compress_rejection(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(&b"x".repeat(65536))?;
+    let service = fixture.owner.prepare().await?;
+    let app = test::init_service(
+        actix_web::App::new()
+            .app_data(service.clone())
+            .configure(crate::api::configure_public_routes)
+            .configure(super::super::configure_ui_routes),
+    )
+    .await;
+    let request = test::TestRequest::get()
+        .uri("/asset.bin")
+        .insert_header((header::ACCEPT_ENCODING, "identity;q=0,*;q=1"))
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .ok_or("coding missing")?,
+        "br"
+    );
+    let expected = service
+        .index
+        .files
+        .get(b"asset.bin".as_slice())
+        .ok_or("asset missing")?
+        .coded[0]
+        .body
+        .clone();
+    assert_eq!(test::read_body(response).await, expected);
+    let health =
+        test::call_service(&app, test::TestRequest::get().uri("/health").to_request()).await;
+    assert_eq!(health.status(), actix_web::http::StatusCode::OK);
+    assert_eq!(&test::read_body(health).await[..], b"OK");
+    drop(app);
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn coded_slice_retains_full_backing_and_coding_quota_refusal_can_recover(
+) -> Result<(), Box<dyn Error>> {
+    let payload: Vec<u8> = (0..262144)
+        .map(|n| ((n * 31 + n / 257) % 256) as u8)
+        .collect();
+    let fixture = Fixture::new(&payload)?;
+    let baseline = fixture.owner.control.budget.used_bytes();
+    let service = fixture.owner.prepare().await?;
+    let asset = service
+        .index
+        .files
+        .get(b"asset.bin".as_slice())
+        .ok_or("asset missing")?;
+    let length = asset.coded[2].body.len();
+    let slice = asset.coded[2].body.slice(..4);
+    drop(service);
+    fixture.owner.stop().await?;
+    assert!(fixture.owner.control.budget.used_bytes() >= baseline + length);
+    drop(slice);
+    assert_eq!(fixture.owner.control.budget.used_bytes(), baseline);
+
+    let fixture = Fixture::new(&b"x".repeat(1024 * 1024))?;
+    let root = fixture._directory.path().join("ui-store");
+    let owner = UiPreparation::new(
+        &settings(
+            fixture._directory.path(),
+            &root,
+            "max_retained_bytes=8388608",
+        )?,
+        &startup()?,
+    )?;
+    let baseline = owner.control.budget.used_bytes();
+    let failure = owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("codec workspace exceeded aggregate quota")?;
+    assert!(matches!(
+        failure.cause,
+        UiError::Compression(ng_gateway_compression::EncodingError::Quota(
+            "codec workspace"
+        ))
+    ));
+    assert_eq!(owner.control.budget.used_bytes(), baseline);
+    let recovered = UiPreparation::new(
+        &settings(fixture._directory.path(), &root, "")?,
+        &startup()?,
+    )?;
+    let ready = recovered.prepare().await?;
+    assert_eq!(
+        ready
+            .index
+            .files
+            .get(b"asset.bin".as_slice())
+            .ok_or("asset missing")?
+            .coded
+            .len(),
+        4
+    );
+    drop(ready);
+    recovered.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn original_http_deadline_fences_body_and_conditional_results() -> Result<(), Box<dyn Error>>
+{
+    let fixture = Fixture::new(b"fenced public body")?;
+    let service = fixture.owner.prepare().await?;
+    let tag = service
+        .index
+        .files
+        .get(b"asset.bin".as_slice())
+        .ok_or("asset missing")?
+        .identity
+        .etag
+        .clone();
+    for conditional in [false, true] {
+        let mut request = test::TestRequest::get().uri("/asset.bin");
+        if conditional {
+            request = request.insert_header((header::IF_NONE_MATCH, tag.clone()));
+        }
+        let request = request.to_http_request();
+        let response = super::super::response::serve_before(
+            &request,
+            &service,
+            Instant::now() - Duration::from_millis(1),
+        );
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(to_bytes(response.into_body()).await?.is_empty());
+    }
+    let sampled = service
+        .control
+        .sample_ui_response()
+        .ok_or("UI response owner missing")?;
+    assert_eq!(sampled.refused_deadline.0, 2);
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_after_construction_cannot_publish_body_or_not_modified(
+) -> Result<(), Box<dyn Error>> {
+    for conditional in [false, true] {
+        let fixture = Fixture::new(b"fenced public body")?;
+        let service = fixture.owner.prepare().await?;
+        let tag = service
+            .index
+            .files
+            .get(b"asset.bin".as_slice())
+            .ok_or("asset missing")?
+            .identity
+            .etag
+            .clone();
+        let mut request = test::TestRequest::get().uri("/asset.bin");
+        if conditional {
+            request = request.insert_header((header::IF_NONE_MATCH, tag));
+        }
+        let request = request.to_http_request();
+        super::super::response::REVOKE_BEFORE_PUBLICATION.set(true);
+        let response = super::super::response::serve(&request, &service);
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(to_bytes(response.into_body()).await?.is_empty());
+        let sampled = service
+            .control
+            .sample_ui_response()
+            .ok_or("UI response owner missing")?;
+        assert_eq!(sampled.refused_deadline.0, 0);
+        drop(service);
+        fixture.owner.stop().await?;
+    }
+    Ok(())
+}
+
+/// Independent original root for source/HTTP tests; no process singleton is used.
+fn startup() -> Result<ng_gateway_models::lifecycle::StartupContext, Box<dyn Error>> {
+    Ok(ng_gateway_models::lifecycle::StartupContext {
+        deadline: Instant::now() + Duration::from_secs(60),
+        cancellation: Cancellation::scope(None, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+                .expect("test budget admission")
+        })?,
+    })
+}
+
+#[tokio::test]
+async fn process_root_cancellation_refuses_original_ui_before_native_admission(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let start = startup()?;
+    let owner = UiPreparation::new(
+        &settings(
+            fixture._directory.path(),
+            &fixture._directory.path().join("ui-store"),
+            "",
+        )?,
+        &start,
+    )?;
+    let budget = owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    start.cancellation.cancel();
+    let error = owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("cancelled process admitted a UI worker")?;
+    assert!(matches!(error.cause, UiError::Cancelled));
+    assert!(matches!(*owner.state.lock().await, State::Failed(_)));
+    assert_eq!(budget.used_bytes(), baseline);
+    Ok(())
+}
+
+#[tokio::test]
+async fn original_process_deadline_is_not_renewed_by_late_ui_preparation(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let settings = settings(
+        fixture._directory.path(),
+        &fixture._directory.path().join("ui-store"),
+        "",
+    )?;
+    let mut start = startup()?;
+    start.deadline = Instant::now() + Duration::from_secs(1);
+    let owner = UiPreparation::new(&settings, &start)?;
+    let budget = owner.control.budget.clone();
+    let baseline = budget.used_bytes();
+    tokio::time::sleep_until(start.deadline.into()).await;
+    let error = owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("UI replaced the original process deadline")?;
+    assert!(matches!(error.cause, UiError::Deadline));
+    assert_eq!(budget.used_bytes(), baseline);
+    let again = owner
+        .prepare()
+        .await
+        .err()
+        .ok_or("late process deadline became green")?;
+    assert!(Arc::ptr_eq(&error, &again));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_ui_retirement_never_cancels_original_process_root() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"expected")?;
+    let start = startup()?;
+    let owner = UiPreparation::new(
+        &settings(
+            fixture._directory.path(),
+            &fixture._directory.path().join("ui-store"),
+            "",
+        )?,
+        &start,
+    )?;
+    owner.stop().await?;
+    assert!(owner.control.cancellation.is_cancelled());
+    assert!(!start.cancellation.is_cancelled());
+    start.check()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsolicited_actual_listener_exit_revokes_original_root_and_retains_failure(
+) -> Result<(), Box<dyn Error>> {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let server = actix_web::HttpServer::new(actix_web::App::new)
+        .workers(1)
+        .disable_signals()
+        .listen(socket)?
+        .run();
+    let start = startup()?;
+    let mut owner = crate::ServerOwner::new(server, start.cancellation.clone());
+    owner.handle.stop(false).await;
+    tokio::time::timeout(Duration::from_secs(2), start.cancellation.cancelled()).await?;
+    let first = owner
+        .drain()
+        .await
+        .err()
+        .ok_or("unexpected listener stop became successful retirement")?;
+    let second = owner
+        .drain()
+        .await
+        .err()
+        .ok_or("unexpected listener failure became green")?;
+    let (NGError::StdError(first), NGError::StdError(second)) = (first, second) else {
+        return Err("listener failure lost its original shared type".into());
+    };
+    let first = first
+        .downcast_ref::<Arc<NGError>>()
+        .ok_or("missing original listener cause")?;
+    let second = second
+        .downcast_ref::<Arc<NGError>>()
+        .ok_or("missing repeated listener cause")?;
+    assert!(Arc::ptr_eq(first, second));
+    assert!(
+        matches!(first.as_ref(), NGError::InvalidStateError(reason) if reason.contains("before original process cancellation"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpolled_actual_server_task_drop_revokes_root_and_releases_socket_after_join(
+) -> Result<(), Box<dyn Error>> {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = socket.local_addr()?;
+    let server = actix_web::HttpServer::new(actix_web::App::new)
+        .workers(1)
+        .disable_signals()
+        .listen(socket)?
+        .run();
+    let start = startup()?;
+    let mut owner = crate::ServerOwner::new(server, start.cancellation.clone());
+    // No await has occurred on this current-thread runtime: the actual future
+    // cannot have run, yet its admitted socket and root guard are already owned.
+    owner
+        .task
+        .as_ref()
+        .ok_or("actual server task was not retained")?
+        .abort();
+    tokio::time::timeout(Duration::from_secs(2), start.cancellation.cancelled()).await?;
+    let error = owner
+        .drain()
+        .await
+        .err()
+        .ok_or("aborted actual task became green")?;
+    let NGError::StdError(error) = error else {
+        return Err("missing original shared task failure".into());
+    };
+    let error = error
+        .downcast_ref::<Arc<NGError>>()
+        .ok_or("actual JoinError was formatted away")?;
+    assert!(matches!(error.as_ref(), NGError::JoinError(error) if error.is_cancelled()));
+    let released = std::net::TcpListener::bind(address)?;
+    drop(released);
+    Ok(())
+}

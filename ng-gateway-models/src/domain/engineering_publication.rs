@@ -1,4 +1,5 @@
 //! Reviewed engineering publication intent and durable configuration provenance.
+use crate::web::input::RequestInput;
 use ng_gateway_sdk::engineering::AssetDigest;
 
 use super::{
@@ -243,13 +244,13 @@ pub trait EngineeringPublication: Send + Sync + 'static {
     async fn preview(
         &self,
         digest: AssetDigest,
-        request: PublicationRequest,
-    ) -> NGResult<EngineeringOutput<PublicationPreview>>;
+        request: RequestInput<PublicationRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<PublicationPreview>>>;
 
     async fn publish(
         &self,
         digest: AssetDigest,
-        request: PublishRequest,
+        request: RequestInput<PublishRequest>,
         principal: AuthenticatedPrincipal,
-    ) -> NGResult<PublicationReceipt>;
+    ) -> RequestInput<NGResult<PublicationReceipt>>;
 }

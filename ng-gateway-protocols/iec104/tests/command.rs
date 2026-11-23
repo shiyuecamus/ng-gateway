@@ -24,6 +24,142 @@ fn identifier(type_id: TypeId, cause: Cause) -> Result<Identifier, Box<dyn StdEr
     })
 }
 
+/// Encode only a qualified request and check that denial leaves the destination intact.
+fn check_request(
+    message: Message,
+    wire: &[u8],
+    denied: Option<Error>,
+) -> Result<(), Box<dyn StdError>> {
+    let mut original = [0; MAX_BYTES];
+    let received = message.write(&mut original)?;
+    assert_eq!(&original[IDENTIFIER_BYTES..received], wire);
+    let mut output = [0xa5; MAX_BYTES];
+    let result =
+        Request::try_from(message).and_then(|request| Message::from(request).write(&mut output));
+    if let Some(expected) = denied {
+        assert_eq!(result, Err(expected));
+        assert_eq!(output, [0xa5; MAX_BYTES]);
+    } else {
+        let written = result?;
+        assert_eq!(received, written);
+        assert_eq!(output[..written], original[..written]);
+    }
+    Ok(())
+}
+
+/// All command octets stay observable. Reserved states and private qualifiers stay inadmissible.
+#[test]
+fn every_control_octet_keeps_its_received_layout_and_request_admission(
+) -> Result<(), Box<dyn StdError>> {
+    let (sco, dco, rco, qos) = (
+        identifier(TypeId::C_SC_NA_1, Cause::Activation)?,
+        identifier(TypeId::C_DC_NA_1, Cause::Activation)?,
+        identifier(TypeId::C_RC_NA_1, Cause::Activation)?,
+        identifier(TypeId::C_SE_NA_1, Cause::Activation)?,
+    );
+    for raw in 0..=u8::MAX {
+        let state = raw % 4;
+        let mode = raw / 4 % 32;
+        let selected = raw >= 128;
+        let invalid_mode = || {
+            (mode > 3).then_some(Error::Field {
+                field: "QU",
+                value: mode,
+            })
+        };
+        let output_mode = if mode <= 3 {
+            Ok(mode)
+        } else {
+            Err(Error::Field {
+                field: "QU",
+                value: mode,
+            })
+        };
+        let body = [7, 0, 1, raw];
+        let single = Message::try_from((sco, body.as_slice()))?;
+        let double = Message::try_from((dco, body.as_slice()))?;
+        let regulating = Message::try_from((rco, body.as_slice()))?;
+        let Value::Single(single_value) = single.object().value else {
+            return Err("SCO absent".into());
+        };
+        let Value::Double(double_value) = double.object().value else {
+            return Err("DCO absent".into());
+        };
+        let Value::Regulating(regulating_value) = regulating.object().value else {
+            return Err("RCO absent".into());
+        };
+        assert_eq!(u8::from(single_value), raw);
+        assert_eq!(u8::from(double_value), raw);
+        assert_eq!(u8::from(regulating_value), raw);
+        assert_eq!(single_value.state(), raw % 2 == 1);
+        assert_eq!(single_value.select(), selected);
+        assert_eq!(double_value.select(), selected);
+        assert_eq!(regulating_value.select(), selected);
+        assert_eq!(single_value.output_mode().map(u8::from), output_mode);
+        assert_eq!(double_value.output_mode().map(u8::from), output_mode);
+        assert_eq!(regulating_value.output_mode().map(u8::from), output_mode);
+        let double_state = match state {
+            1 => Ok(SwitchState::Off),
+            2 => Ok(SwitchState::On),
+            _ => Err(Error::Field {
+                field: "DCS",
+                value: state,
+            }),
+        };
+        let direction = match state {
+            1 => Ok(StepDirection::Lower),
+            2 => Ok(StepDirection::Higher),
+            _ => Err(Error::Field {
+                field: "RCS",
+                value: state,
+            }),
+        };
+        assert_eq!(double_value.state(), double_state);
+        assert_eq!(regulating_value.direction(), direction);
+        check_request(
+            single,
+            &body,
+            if state >= 2 {
+                Some(Error::Field {
+                    field: "SCO reserved bit",
+                    value: raw,
+                })
+            } else {
+                invalid_mode()
+            },
+        )?;
+        check_request(double, &body, double_state.err().or_else(invalid_mode))?;
+        check_request(regulating, &body, direction.err().or_else(invalid_mode))?;
+
+        let body = [7, 0, 1, 0, 0x80, raw];
+        let normalized = Message::try_from((qos, body.as_slice()))?;
+        let Value::Normalized { value, qualifier } = normalized.object().value else {
+            return Err("QOS absent".into());
+        };
+        assert_eq!(i16::from(value), i16::MIN);
+        assert_eq!(u8::from(qualifier), raw);
+        assert_eq!(qualifier.level(), raw % 128);
+        assert_eq!(qualifier.select(), selected);
+        assert_eq!(SetpointQualifier::new(selected, raw % 128)?, qualifier);
+        check_request(
+            normalized,
+            &body,
+            (raw % 128 != 0).then_some(Error::Field {
+                field: "QL",
+                value: raw % 128,
+            }),
+        )?;
+    }
+    assert_eq!(
+        SetpointQualifier::new(false, 128),
+        Err(Error::Field {
+            field: "QL",
+            value: 128
+        })
+    );
+    Ok(())
+}
+
 /// Literal constructor vectors are independently exercised by the pinned public C implementation.
 struct Case {
     type_id: TypeId,
@@ -322,10 +458,19 @@ fn system_request_policy_keeps_qualifiers_cause_and_irrelevant_addresses_exact(
         assert_eq!(CounterQualifier::try_from(raw).is_ok(), expected);
         if let Ok(value) = CounterQualifier::try_from(raw) {
             assert_eq!(value.group(), raw & 0x3f);
-            assert_eq!(value.freeze() == Freeze::Read, raw & 0xc0 == 0);
+            assert_eq!(
+                value.freeze(),
+                [
+                    Freeze::Read,
+                    Freeze::WithoutReset,
+                    Freeze::WithReset,
+                    Freeze::CounterReset
+                ][usize::from(raw / 64)]
+            );
             assert_eq!(u8::from(value), raw);
         }
         let initialization = InitializationCause::from(raw);
+        assert_eq!(u8::from(initialization), raw);
         assert_eq!(initialization.cause(), raw & 0x7f);
         assert_eq!(initialization.parameters_changed(), raw & 0x80 != 0);
     }

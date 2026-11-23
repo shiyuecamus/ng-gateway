@@ -3,55 +3,171 @@
 use crate::build_environment::EnvironmentNames;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::{collections::BTreeSet, env, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
 
-/// Cargo's environment watcher can treat non-Unicode values as absent; native admission cannot.
-pub(super) fn validate(root: &Path, arguments: &[String]) -> Result<()> {
-    let mut command = Command::new("cargo");
-    command.args(["metadata", "--format-version=1", "--locked"]);
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        if matches!(argument.as_str(), "--features" | "-F" | "--config") {
-            let value = arguments
-                .next()
-                .context("Missing Cargo metadata option value")?;
-            command.args([
-                if argument == "-F" {
-                    "--features"
-                } else {
-                    argument
-                },
-                value,
-            ]);
-        } else if argument.starts_with("--features=")
-            || argument.starts_with("--config=")
-            || matches!(
-                argument.as_str(),
-                "--all-features" | "--no-default-features" | "--offline" | "--frozen"
-            )
+/// Actual Cargo output root and package identities for one coherent build.
+pub(super) struct BuildInputs {
+    /// Host directory selected by Cargo configuration, environment and CLI precedence.
+    pub(super) target_directory: PathBuf,
+    /// Package names mapped to the exact identities emitted in Cargo build events.
+    pub(super) package_ids: BTreeMap<String, String>,
+}
+
+impl BuildInputs {
+    /// Validate declared inputs before Cargo can reuse a cached build script.
+    pub(super) fn inspect(root: &Path, arguments: &[String]) -> Result<Self> {
+        let mut command = Command::new("cargo");
+        command.args(["metadata", "--format-version=1", "--locked"]);
+        let mut target_directory = None;
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            if matches!(argument.as_str(), "--features" | "-F" | "--config") {
+                let value = arguments
+                    .next()
+                    .context("Missing Cargo metadata option value")?;
+                command.args([
+                    if argument == "-F" {
+                        "--features"
+                    } else {
+                        argument
+                    },
+                    value,
+                ]);
+            } else if argument.starts_with("--features=")
+                || argument.starts_with("--config=")
+                || matches!(
+                    argument.as_str(),
+                    "--all-features" | "--no-default-features" | "--offline" | "--frozen"
+                )
+            {
+                command.arg(argument);
+            } else if argument == "--target" {
+                let target = arguments.next().context("Missing Cargo target value")?;
+                command.args(["--filter-platform", target]);
+            } else if let Some(target) = argument.strip_prefix("--target=") {
+                command.args(["--filter-platform", target]);
+            } else if argument == "--target-dir" {
+                target_directory = Some(PathBuf::from(
+                    arguments.next().context("Missing Cargo target directory")?,
+                ));
+            } else if let Some(directory) = argument.strip_prefix("--target-dir=") {
+                if directory.is_empty() {
+                    bail!("Missing Cargo target directory");
+                }
+                target_directory = Some(PathBuf::from(directory));
+            }
+        }
+        let output = command
+            .current_dir(root)
+            .output()
+            .context("Failed to inspect native build input declarations")?;
+        if !output.status.success() {
+            bail!("Cannot inspect locked native build input declarations");
+        }
+        let metadata: Value = serde_json::from_slice(&output.stdout)?;
+        validate_metadata(&metadata, &mut |name| match env::var(name) {
+            Ok(_) | Err(env::VarError::NotPresent) => Ok(()),
+            Err(env::VarError::NotUnicode(_)) => {
+                bail!("Build environment input {name} is not Unicode")
+            }
+        })?;
+        Self::from_metadata(root, &metadata, target_directory)
+    }
+
+    /// Keep explicit build output arguments ahead of metadata's environment/config default.
+    fn from_metadata(root: &Path, metadata: &Value, target: Option<PathBuf>) -> Result<Self> {
+        let directory = match target {
+            Some(directory) => directory,
+            None => PathBuf::from(
+                metadata["target_directory"]
+                    .as_str()
+                    .context("Cargo omitted its target directory")?,
+            ),
+        };
+        let target_directory = if directory.is_absolute() {
+            directory
+        } else {
+            root.join(directory)
+        };
+        let mut package_ids = BTreeMap::new();
+        for package in metadata["packages"]
+            .as_array()
+            .context("Cargo omitted packages")?
         {
-            command.arg(argument);
-        } else if argument == "--target" {
-            let target = arguments.next().context("Missing Cargo target value")?;
-            command.args(["--filter-platform", target]);
-        } else if let Some(target) = argument.strip_prefix("--target=") {
-            command.args(["--filter-platform", target]);
+            let name = package["name"]
+                .as_str()
+                .context("Cargo omitted package name")?;
+            let id = package["id"]
+                .as_str()
+                .context("Cargo omitted package identity")?;
+            // Workspace package names are unambiguous even when dependencies have multiple versions.
+            if package["source"].is_null()
+                && package_ids.insert(name.to_owned(), id.to_owned()).is_some()
+            {
+                bail!("Ambiguous local build package {name}");
+            }
         }
+        Ok(Self {
+            target_directory,
+            package_ids,
+        })
     }
-    let output = command
-        .current_dir(root)
-        .output()
-        .context("Failed to inspect native build input declarations")?;
-    if !output.status.success() {
-        bail!("Cannot inspect locked native build input declarations");
-    }
-    let metadata: Value = serde_json::from_slice(&output.stdout)?;
-    validate_metadata(&metadata, &mut |name| match env::var(name) {
-        Ok(_) | Err(env::VarError::NotPresent) => Ok(()),
-        Err(env::VarError::NotUnicode(_)) => {
-            bail!("Build environment input {name} is not Unicode")
+
+    /// Resolve only this invocation's host paths or the fixed Cross target mount.
+    pub(super) fn resolve_artifact(&self, reported: &Path, cross: bool) -> Result<PathBuf> {
+        if !reported.is_absolute()
+            || reported
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            bail!(
+                "Cargo reported an invalid artifact path: {}",
+                reported.display()
+            );
         }
-    })
+        let host = if reported.starts_with(&self.target_directory) {
+            reported.to_path_buf()
+        } else if cross && reported.starts_with("/target") {
+            self.target_directory
+                .join(reported.strip_prefix("/target").with_context(|| {
+                    format!(
+                        "Cross artifact is outside its target mount: {}",
+                        reported.display()
+                    )
+                })?)
+        } else {
+            reported.to_path_buf()
+        };
+        let root = self
+            .target_directory
+            .canonicalize()
+            .context("Cannot resolve the selected Cargo target directory")?;
+        if !host
+            .symlink_metadata()
+            .with_context(|| format!("Cannot inspect reported Cargo artifact {}", host.display()))?
+            .is_file()
+        {
+            bail!(
+                "Reported Cargo artifact is not a regular file: {}",
+                host.display()
+            );
+        }
+        let resolved = host.canonicalize().with_context(|| {
+            format!("Cannot resolve reported Cargo artifact {}", host.display())
+        })?;
+        if !resolved.starts_with(root) || !resolved.is_file() {
+            bail!(
+                "Cargo artifact escapes its target directory: {}",
+                host.display()
+            );
+        }
+        Ok(resolved)
+    }
 }
 
 /// Only workspace and local dependency declarations own global native inputs.
@@ -79,6 +195,30 @@ fn validate_metadata(metadata: &Value, read: &mut dyn FnMut(&str) -> Result<()>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Explicit build CLI output roots override Cargo's resolved environment/config default.
+    #[test]
+    fn metadata_output_root_and_explicit_target_directory_keep_cargo_precedence() -> Result<()> {
+        let metadata = serde_json::json!({"target_directory":"/configured/output",
+            "packages":[{"name":"ng-gateway-bin","id":"host-id","source":null},
+            {"name":"registry-only","id":"registry-id","source":"registry"}]});
+        let root = Path::new("/workspace");
+        let configured = BuildInputs::from_metadata(root, &metadata, None)?;
+        assert_eq!(configured.target_directory, Path::new("/configured/output"));
+        assert_eq!(
+            configured.package_ids,
+            BTreeMap::from([("ng-gateway-bin".to_owned(), "host-id".to_owned())])
+        );
+        for (requested, expected) in [
+            ("relative-output", "/workspace/relative-output"),
+            ("/explicit/output", "/explicit/output"),
+        ] {
+            let explicit =
+                BuildInputs::from_metadata(root, &metadata, Some(PathBuf::from(requested)))?;
+            assert_eq!(explicit.target_directory, Path::new(expected));
+        }
+        Ok(())
+    }
 
     /// An already cached SDK script cannot bypass exact local/global input admission.
     #[test]

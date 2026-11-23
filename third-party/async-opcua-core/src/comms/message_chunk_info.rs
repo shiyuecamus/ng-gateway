@@ -7,7 +7,10 @@
 
 use std::io::Cursor;
 
-use opcua_types::{EncodingResult, SimpleBinaryDecodable};
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    DecodingOptions, EncodingResult, SimpleBinaryDecodable,
+};
 
 use super::{
     message_chunk::{MessageChunk, MessageChunkHeader},
@@ -39,10 +42,18 @@ pub struct ChunkInfo {
 impl ChunkInfo {
     /// Create a new message chunk info instance, containing detailed information
     /// about the chunk.
-    pub fn new(chunk: &MessageChunk, secure_channel: &SecureChannel) -> EncodingResult<ChunkInfo> {
+    pub fn new(
+        chunk: &MessageChunk,
+        secure_channel: &SecureChannel,
+    ) -> EncodingResult<Decoded<ChunkInfo>> {
         let mut stream = Cursor::new(&chunk.data);
 
-        let decoding_options = secure_channel.decoding_options();
+        let context = secure_channel.context();
+        let scope = DecodeScope::new(context.allocation_budget());
+        let decoding_options = DecodingOptions {
+            allocation: Some(&scope),
+            ..context.options().clone()
+        };
 
         let message_header = MessageChunkHeader::decode(&mut stream, &decoding_options)?;
 
@@ -74,6 +85,6 @@ impl ChunkInfo {
             body_length,
         };
 
-        Ok(chunk_info)
+        Ok(scope.finish(chunk_info))
     }
 }

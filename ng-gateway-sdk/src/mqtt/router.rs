@@ -1,13 +1,28 @@
 use crate::error::NorthwardResult;
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use std::time::Instant;
 use std::{cmp::Reverse, future::Future, pin::Pin, sync::Arc};
 use tokio::sync::RwLock;
 
 /// Result type for message handlers
 pub type HandlerResult = NorthwardResult<()>;
 
+/// Explicit original receiving context for one actual MQTT callback and its result.
+#[derive(Clone)]
+pub struct MessageContext {
+    /// Original decoded/raw work capacity supplied by the protocol owner before copying.
+    pub receiving: Shared<DataLease>,
+    /// Monotonic ingress instant retained through handler and queue waits.
+    pub received_at: Instant,
+}
+
 /// Message handler callback type
 pub type MessageHandler = Arc<
-    dyn Fn(&str, &[u8]) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
+    dyn Fn(
+            MessageContext,
+            &str,
+            &[u8],
+        ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>
         + Send
         + Sync,
 >;
@@ -104,7 +119,12 @@ impl MessageRouter {
     }
 
     /// Route a message to the appropriate handler
-    pub async fn route_message(&self, topic: &str, payload: &[u8]) -> HandlerResult {
+    pub async fn route_message(
+        &self,
+        context: MessageContext,
+        topic: &str,
+        payload: &[u8],
+    ) -> HandlerResult {
         // IMPORTANT: never hold `RwLock` guards across `.await`.
         let matched: Option<MessageHandler> = {
             let routes = self.routes.read().await;
@@ -114,14 +134,14 @@ impl MessageRouter {
                 .map(|(_, handler)| Arc::clone(handler))
         };
         if let Some(handler) = matched {
-            return handler(topic, payload).await;
+            return handler(context, topic, payload).await;
         }
 
         // Try default handler if no route matched
         let default_handler = self.default_handler.read().await.clone();
         if let Some(handler) = default_handler {
             tracing::debug!("No specific route found for topic '{topic}', using default handler");
-            return handler(topic, payload).await;
+            return handler(context, topic, payload).await;
         }
 
         tracing::warn!("No handler found for topic: {topic}");

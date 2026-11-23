@@ -47,7 +47,7 @@ impl Layout {
             return Err(Error::Width);
         }
         let mut output = [0; N];
-        for (index, bytes) in output.chunks_exact_mut(2).enumerate() {
+        for (index, bytes) in output.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             bytes.copy_from_slice(&self.word(words, index));
         }
         Ok(output)

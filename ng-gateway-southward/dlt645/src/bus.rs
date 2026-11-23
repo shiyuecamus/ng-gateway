@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_proto_dlt645::{
     address::Address,
     control::Version,
@@ -87,7 +88,7 @@ pub trait Bus: Send + Sync {
         address: Address,
         di: Di,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: Cancellation,
     ) -> Result<Observation, Error>;
     /// Completely prepared native control; successful send-only returns false.
     async fn control(
@@ -130,7 +131,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> MeterBus<T> {
     async fn lock(
         &self,
         deadline: Instant,
-        cancel: &CancellationToken,
+        cancel: &Cancellation,
     ) -> Result<tokio::sync::MutexGuard<'_, Option<Framed<Guarded<T>, Framing>>>, Error> {
         tokio::select! {biased;
             _=self.owner.cancelled()=>Err(Error::Cancelled),
@@ -161,7 +162,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         address: Address,
         di: Di,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: Cancellation,
     ) -> Result<Observation, Error> {
         let _count = Arc::clone(&self.requests)
             .try_acquire_owned()
@@ -216,6 +217,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<bool, Error> {
+        let cancel = Cancellation::from(cancel);
         let not_sent = |error: Error| Error::NotSent(error.to_string());
         let _count = Arc::clone(&self.requests)
             .try_acquire_owned()

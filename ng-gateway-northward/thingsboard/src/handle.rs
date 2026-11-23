@@ -1,21 +1,31 @@
 //! ThingsBoard admission and encoding, separated from native MQTT confirmation.
 
 use super::{
-    config::{MessageFormat, ThingsBoardPluginConfig},
+    config::{MessageFormat, PublishLimits, ThingsBoardPluginConfig},
     payload,
-    topics::Topics,
+    topics::{
+        ATTRIBUTES, BASE_DEVICE_API_TOPIC, BASE_GATEWAY_API_TOPIC, CONNECT, DEVICE_RPC_RESPONSE,
+        DISCONNECT, RPC, TELEMETRY,
+    },
 };
 use bytes::Bytes;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::{BackingOwner, Shared},
+};
 use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
     northward::{supervised::NorthwardHandle, types::TargetType, NorthwardData},
     sample::PointSample,
 };
-use rumqttc::{AsyncClient, QoS};
-use serde_json::json;
-use std::{collections::VecDeque, sync::Arc, time::Instant};
-use tokio::sync::mpsc;
+use std::{
+    collections::VecDeque,
+    fmt::{self, Write as _},
+    sync::Arc,
+    time::Instant,
+};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use uuid::Uuid;
 
 /// Encoded MQTT packet waiting for the session's sole publishing owner.
@@ -26,12 +36,117 @@ pub(crate) struct MqttPublish {
     pub retain: bool,
 }
 
+/// Count and validate the complete formatted topic before creating owned topic bytes.
+struct TopicLength(usize);
+
+impl fmt::Write for TopicLength {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let length = self.0.checked_add(value.len()).ok_or(fmt::Error)?;
+        if length > usize::from(u16::MAX) || value.contains(['\0', '+', '#']) {
+            return Err(fmt::Error);
+        }
+        self.0 = length;
+        Ok(())
+    }
+}
+
 impl MqttPublish {
-    fn new(topic: String, payload: Vec<u8>, retain: bool) -> Self {
-        Self {
+    /// Admit original topic backing and one native copy before allocating either representation.
+    pub(crate) fn new(
+        original: &ByteBudget,
+        topic: fmt::Arguments<'_>,
+        payload: Bytes,
+        retain: bool,
+    ) -> NorthwardResult<Self> {
+        let mut length = TopicLength(0);
+        length
+            .write_fmt(topic)
+            .map_err(|_| NorthwardError::SerializationError {
+                reason: "invalid MQTT publish topic or topic exceeds 65535 bytes".into(),
+            })?;
+        if length.0 == 0 {
+            return Err(NorthwardError::SerializationError {
+                reason: "empty MQTT publish topic".into(),
+            });
+        }
+        let receiving = Shared::try_new(original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })
+        .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
+        // The official tracked API copies the retained &str to its native String/Bytes topic.
+        // Keep this separate copy reservation through every native payload alias, including retry.
+        receiving
+            .grow(length.0)
+            .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
+        let topic = original
+            .format(topic)
+            .and_then(|topic| topic.transfer(&receiving))
+            .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
+        if topic.len() != length.0 || !rumqttc::valid_topic(&topic) {
+            return Err(NorthwardError::SerializationError {
+                reason: "MQTT topic formatting changed after validation".into(),
+            });
+        }
+        Ok(Self {
             topic,
-            payload: Bytes::from(payload),
+            payload: Bytes::from_owner(BackingOwner::new(payload, receiving)),
             retain,
+        })
+    }
+}
+
+/// Encoded packets consume the original host wire bound as each chunk is produced.
+struct EncodedDelivery {
+    /// Only accepted bounded packets enter this finite collection.
+    messages: VecDeque<MqttPublish>,
+    /// Remaining aggregate wire bytes, including duplicated topic names.
+    remaining: usize,
+}
+
+impl EncodedDelivery {
+    /// Begin one host attempt without allocating packet data or assuming successful encoding.
+    fn new(limit: usize) -> Self {
+        Self {
+            messages: VecDeque::new(),
+            remaining: limit,
+        }
+    }
+
+    /// Reject the first overflowing chunk before admitting any later chunk or native work.
+    fn push(&mut self, message: MqttPublish) -> NorthwardResult<()> {
+        let bytes = message
+            .payload
+            .len()
+            .checked_add(message.topic.len())
+            .ok_or_else(|| NorthwardError::SerializationError {
+                reason: "encoded ThingsBoard delivery size overflow".into(),
+            })?;
+        let remaining = self.remaining.checked_sub(bytes).ok_or_else(|| {
+            NorthwardError::SerializationError {
+                reason: "encoded ThingsBoard delivery exceeds reserved payload budget".into(),
+            }
+        })?;
+        self.messages.push_back(message);
+        self.remaining = remaining;
+        Ok(())
+    }
+}
+
+/// Actual native publishing class; only RPC replies use the reserved lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryLane {
+    /// Telemetry, attributes and lifecycle messages.
+    Data,
+    /// Replies to already received platform requests.
+    Reply,
+}
+
+impl DeliveryLane {
+    /// Stable index into the two attempt-local queues and native notice counters.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Data => 0,
+            Self::Reply => 1,
         }
     }
 }
@@ -43,43 +158,90 @@ pub(crate) struct OutboundDelivery {
     pub messages: VecDeque<MqttPublish>,
     pub deadline: Instant,
     pub completion: DeliveryCompletion,
+    /// Logical class binds both admission and native notice capacity.
+    pub lane: DeliveryLane,
+    /// Retained until pending confirmation and every native payload alias retire.
+    pub slot: Arc<OwnedSemaphorePermit>,
 }
 
 /// ThingsBoard encoder and bounded admission handle for one MQTT session.
 pub struct ThingsBoardHandle {
     pub(crate) config: Arc<ThingsBoardPluginConfig>,
-    pub(crate) client: AsyncClient,
+    /// Original host byte domain, never a numerically equivalent plugin-local replacement.
+    pub(crate) allocation_budget: ByteBudget,
     outbound: mpsc::Sender<OutboundDelivery>,
+    /// Ordinary work cannot reserve reply capacity.
+    data_slots: Arc<Semaphore>,
+    /// Independent reply admission survives a full telemetry lane.
+    reply_slots: Arc<Semaphore>,
 }
 
 impl ThingsBoardHandle {
     /// Create an attempt-scoped handle; only the session sends MQTT publishes.
     pub(crate) fn new(
         config: Arc<ThingsBoardPluginConfig>,
-        client: AsyncClient,
+        allocation_budget: ByteBudget,
         outbound: mpsc::Sender<OutboundDelivery>,
-    ) -> Self {
-        Self {
-            config,
-            client,
-            outbound,
+    ) -> NorthwardResult<Self> {
+        config.communication.validate()?;
+        let limits = PublishLimits::try_from(&config.communication)?;
+        if outbound.max_capacity() != limits.host_queue {
+            return Err(NorthwardError::ConfigurationError {
+                message:
+                    "ThingsBoard mailbox capacity differs from configured data plus reply slots"
+                        .into(),
+            });
         }
+        Ok(Self {
+            data_slots: Arc::new(Semaphore::new(config.communication.outbound_queue_capacity)),
+            reply_slots: Arc::new(Semaphore::new(config.communication.reply_queue_capacity)),
+            config,
+            allocation_budget,
+            outbound,
+        })
     }
 
-    /// Borrow the client for subscription setup, never direct data publishing.
-    pub fn client(&self) -> &AsyncClient {
-        &self.client
+    /// Reserve a real lifetime slot before encoding; a closed attempt cannot admit new work.
+    pub(crate) fn reserve_slot(
+        &self,
+        lane: DeliveryLane,
+    ) -> NorthwardResult<Arc<OwnedSemaphorePermit>> {
+        if self.outbound.is_closed() {
+            return Err(NorthwardError::NotConnected);
+        }
+        let slots = match lane {
+            DeliveryLane::Data => &self.data_slots,
+            DeliveryLane::Reply => &self.reply_slots,
+        };
+        Arc::clone(slots)
+            .try_acquire_owned()
+            .map(Arc::new)
+            .map_err(|error| match error {
+                TryAcquireError::Closed => NorthwardError::NotConnected,
+                TryAcquireError::NoPermits => NorthwardError::QueueFull,
+            })
+    }
+
+    /// Close both logical admission lanes without releasing any existing native owner.
+    pub(crate) fn close_admission(&self) {
+        self.data_slots.close();
+        self.reply_slots.close();
     }
 
     fn telemetry(
         &self,
         device: &str,
         samples: &[PointSample],
+        max_total_bytes: usize,
     ) -> NorthwardResult<VecDeque<MqttPublish>> {
-        let mut messages = VecDeque::new();
+        let mut messages = EncodedDelivery::new(max_total_bytes);
         let mut chunker = payload::TelemetryChunker::new(
+            &self.allocation_budget,
             device,
-            self.config.communication.max_payload_bytes.max(256),
+            self.config
+                .communication
+                .max_payload_bytes
+                .min(max_total_bytes),
         )?;
         for sample in samples {
             let Some(data_time) = sample.data_time() else {
@@ -88,50 +250,59 @@ impl ThingsBoardHandle {
             if let Some(bytes) =
                 chunker.push(&sample.point_key, sample, data_time.time.timestamp_millis())?
             {
-                messages.push_back(MqttPublish::new(
-                    Topics::gateway_telemetry(),
+                messages.push(MqttPublish::new(
+                    &self.allocation_budget,
+                    format_args!("{BASE_GATEWAY_API_TOPIC}{TELEMETRY}"),
                     bytes,
                     self.config.communication.retain_messages,
-                ));
+                )?)?;
             }
         }
-        if let Some(bytes) = chunker.finish() {
-            messages.push_back(MqttPublish::new(
-                Topics::gateway_telemetry(),
+        if let Some(bytes) = chunker.finish()? {
+            messages.push(MqttPublish::new(
+                &self.allocation_budget,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{TELEMETRY}"),
                 bytes,
                 self.config.communication.retain_messages,
-            ));
+            )?)?;
         }
-        Ok(messages)
+        Ok(messages.messages)
     }
 
     fn attributes(
         &self,
         device: &str,
         samples: &[PointSample],
+        max_total_bytes: usize,
     ) -> NorthwardResult<VecDeque<MqttPublish>> {
-        let mut messages = VecDeque::new();
+        let mut messages = EncodedDelivery::new(max_total_bytes);
         let mut chunker = payload::AttributesChunker::new(
+            &self.allocation_budget,
             device,
-            self.config.communication.max_payload_bytes.max(256),
+            self.config
+                .communication
+                .max_payload_bytes
+                .min(max_total_bytes),
         )?;
         for sample in samples {
             if let Some(bytes) = chunker.push(&sample.point_key, sample)? {
-                messages.push_back(MqttPublish::new(
-                    Topics::gateway_attributes(),
+                messages.push(MqttPublish::new(
+                    &self.allocation_budget,
+                    format_args!("{BASE_GATEWAY_API_TOPIC}{ATTRIBUTES}"),
                     bytes,
                     self.config.communication.retain_messages,
-                ));
+                )?)?;
             }
         }
-        if let Some(bytes) = chunker.finish() {
-            messages.push_back(MqttPublish::new(
-                Topics::gateway_attributes(),
+        if let Some(bytes) = chunker.finish()? {
+            messages.push(MqttPublish::new(
+                &self.allocation_budget,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{ATTRIBUTES}"),
                 bytes,
                 self.config.communication.retain_messages,
-            ));
+            )?)?;
         }
-        Ok(messages)
+        Ok(messages.messages)
     }
 }
 
@@ -145,11 +316,6 @@ impl NorthwardHandle for ThingsBoardHandle {
                 operation: "ThingsBoard delivery admission".into(),
             });
         }
-        if self.config.communication.qos() == QoS::AtMostOnce {
-            return Err(NorthwardError::ConfigurationError {
-                message: "MQTT QoS 0 cannot confirm delivery".into(),
-            });
-        }
         if !matches!(
             self.config.communication.message_format,
             MessageFormat::Json
@@ -159,34 +325,65 @@ impl NorthwardHandle for ThingsBoardHandle {
             });
         }
         let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
-        let encode = |value: &serde_json::Value| {
-            serde_json::to_vec(value).map_err(|error| NorthwardError::SerializationError {
-                reason: error.to_string(),
-            })
+        let lane = match request.data.as_ref() {
+            NorthwardData::RpcResponse(_) => DeliveryLane::Reply,
+            NorthwardData::WritePointResponse(_) | NorthwardData::Alarm(_) => {
+                completion.complete(Ok(DeliveryConfirmation::NotApplicable));
+                return Ok(ticket);
+            }
+            _ => DeliveryLane::Data,
         };
+        let slot = self.reserve_slot(lane)?;
         let retain = self.config.communication.retain_messages;
         let messages = match request.data.as_ref() {
-            NorthwardData::Telemetry(data) => self.telemetry(&data.device_name, &data.values)?,
+            NorthwardData::Telemetry(data) => {
+                self.telemetry(&data.device_name, &data.values, request.max_payload_bytes)?
+            }
             NorthwardData::Attributes(data) => {
                 if !data.shared_attributes.is_empty() || !data.server_attributes.is_empty() {
                     return Err(NorthwardError::ConfigurationError {
                         message: "ThingsBoard Gateway attributes support client scope only".into(),
                     });
                 }
-                self.attributes(&data.device_name, &data.client_attributes)?
+                self.attributes(
+                    &data.device_name,
+                    &data.client_attributes,
+                    request.max_payload_bytes,
+                )?
             }
             NorthwardData::DeviceConnected(data) => VecDeque::from([MqttPublish::new(
-                Topics::gateway_connect(),
-                encode(&json!({"device":data.device_name,"type":data.device_type}))?,
+                &self.allocation_budget,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{CONNECT}"),
+                payload::encode(
+                    &self.allocation_budget,
+                    self.config
+                        .communication
+                        .max_payload_bytes
+                        .min(request.max_payload_bytes),
+                    &payload::wire::Connected {
+                        device: &data.device_name,
+                        device_type: &data.device_type,
+                    },
+                )?,
                 retain,
-            )]),
+            )?]),
             NorthwardData::DeviceDisconnected(data) => VecDeque::from([MqttPublish::new(
-                Topics::gateway_disconnect(),
-                encode(&json!({"device":data.device_name}))?,
+                &self.allocation_budget,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{DISCONNECT}"),
+                payload::encode(
+                    &self.allocation_budget,
+                    self.config
+                        .communication
+                        .max_payload_bytes
+                        .min(request.max_payload_bytes),
+                    &payload::wire::Disconnected {
+                        device: &data.device_name,
+                    },
+                )?,
                 retain,
-            )]),
+            )?]),
             NorthwardData::RpcResponse(response) => {
-                let (topic, body) = match response.target_type {
+                let body = match response.target_type {
                     TargetType::SubDevice => {
                         let name = response.device_name.as_deref().ok_or_else(|| {
                             NorthwardError::SerializationError {
@@ -198,29 +395,40 @@ impl NorthwardHandle for ThingsBoardHandle {
                                 reason: error.to_string(),
                             }
                         })?;
-                        let result = if response.is_success() {
-                            json!({"accepted":true,"operation":response.result})
-                        } else {
-                            json!({"accepted":false,"error":response.error})
-                        };
-                        (
-                            Topics::gateway_rpc(),
-                            json!({"device":name,"id":id,"data":result}),
-                        )
+                        payload::wire::Reply::SubDevice {
+                            device: name,
+                            id,
+                            response,
+                        }
                     }
-                    TargetType::Gateway => {
-                        let body = if response.is_success() {
-                            response.result.clone().unwrap_or(json!({"success":true}))
-                        } else {
-                            json!({"success":false,"error":response.error})
-                        };
-                        (
-                            Topics::device_rpc_response_topic(&response.request_id),
-                            body,
-                        )
-                    }
+                    TargetType::Gateway => payload::wire::Reply::Gateway(response),
                 };
-                VecDeque::from([MqttPublish::new(topic, encode(&body)?, false)])
+                let encoded = payload::encode(
+                    &self.allocation_budget,
+                    self.config
+                        .communication
+                        .max_payload_bytes
+                        .min(request.max_payload_bytes),
+                    &body,
+                )?;
+                let message = match response.target_type {
+                    TargetType::SubDevice => MqttPublish::new(
+                        &self.allocation_budget,
+                        format_args!("{BASE_GATEWAY_API_TOPIC}{RPC}"),
+                        encoded,
+                        false,
+                    )?,
+                    TargetType::Gateway => MqttPublish::new(
+                        &self.allocation_budget,
+                        format_args!(
+                            "{BASE_DEVICE_API_TOPIC}{DEVICE_RPC_RESPONSE}{}",
+                            response.request_id
+                        ),
+                        encoded,
+                        false,
+                    )?,
+                };
+                VecDeque::from([message])
             }
             NorthwardData::WritePointResponse(_) | NorthwardData::Alarm(_) => {
                 completion.complete(Ok(DeliveryConfirmation::NotApplicable));
@@ -236,7 +444,7 @@ impl NorthwardHandle for ThingsBoardHandle {
             message.topic.is_empty()
                 || message.topic.len() > usize::from(u16::MAX)
                 || message.topic.contains('\0')
-                || !rumqttc::mqttbytes::valid_topic(&message.topic)
+                || !rumqttc::valid_topic(&message.topic)
         }) {
             return Err(NorthwardError::SerializationError {
                 reason: "invalid MQTT publish topic".into(),
@@ -258,6 +466,8 @@ impl NorthwardHandle for ThingsBoardHandle {
                 messages,
                 deadline: request.deadline,
                 completion,
+                lane,
+                slot,
             })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
@@ -272,8 +482,8 @@ mod tests {
     use super::*;
     use crate::config::{CommunicationConfig, ConnectionConfig};
     use chrono::{DateTime, Duration};
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{sample::Freshness, value::NGValue};
-    use rumqttc::MqttOptions;
 
     /// Real ThingsBoard framing derives every group timestamp from its retained sample evidence.
     #[tokio::test]
@@ -287,10 +497,10 @@ mod tests {
             },
             communication: CommunicationConfig::default(),
         });
-        let (client, _events) =
-            AsyncClient::new(MqttOptions::new("time-contract", "127.0.0.1", 1883), 1);
-        let (outbound, _receiver) = mpsc::channel(1);
-        let handle = ThingsBoardHandle::new(config, client, outbound);
+        let (outbound, _receiver) = mpsc::channel(
+            crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
+        );
+        let handle = ThingsBoardHandle::new(config, ByteBudget::try_new(1024 * 1024)?, outbound)?;
         let received = DateTime::UNIX_EPOCH + Duration::days(20_000);
         let source = received - Duration::seconds(10);
         let supplied =
@@ -301,7 +511,7 @@ mod tests {
         stale.point_id = 3;
         stale.point_key = Arc::from("stale");
         let initial = PointSample::uninitialized(4, Arc::from("initial"), received);
-        let messages = handle.telemetry("device", &[supplied, polled, stale, initial])?;
+        let messages = handle.telemetry("device", &[supplied, polled, stale, initial], 8192)?;
         let bytes = &messages.front().ok_or("missing telemetry")?.payload;
         let json: serde_json::Value = serde_json::from_slice(bytes)?;
         let entries = json["device"]
@@ -333,11 +543,117 @@ mod tests {
                         4,
                         Arc::from("initial"),
                         received
-                    )]
+                    )],
+                    8192,
                 )?
                 .len(),
             0
         );
+        Ok(())
+    }
+
+    /// Reject duplicated framing at the first aggregate overflow while preserving existing data.
+    #[tokio::test]
+    async fn telemetry_aggregate_limit_stops_the_next_chunk_and_releases_rejected_backing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(1024 * 1024)?;
+        let baseline = original.used_bytes();
+        let sample = PointSample::observed(
+            1,
+            Arc::from("bounded"),
+            NGValue::String(Arc::from("x".repeat(128))),
+            chrono::Utc::now(),
+        );
+        let packet_limit = serde_json::to_vec(&sample)?.len() + 100;
+        let config = Arc::new(ThingsBoardPluginConfig {
+            connection: ConnectionConfig::None {
+                host: "127.0.0.1".into(),
+                port: 1883,
+                client_id: None,
+            },
+            communication: CommunicationConfig {
+                max_payload_bytes: packet_limit,
+                ..CommunicationConfig::default()
+            },
+        });
+        let (outbound, _receiver) = mpsc::channel(
+            crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
+        );
+        let handle = ThingsBoardHandle::new(config, original.clone(), outbound)?;
+        let accepted = handle.telemetry("meter", std::slice::from_ref(&sample), 8192)?;
+        let aggregate = accepted
+            .iter()
+            .map(|message| message.payload.len() + message.topic.len())
+            .sum();
+        let held = original.used_bytes();
+        assert!(matches!(
+            handle.telemetry("meter", &[sample.clone(), sample], aggregate),
+            Err(NorthwardError::SerializationError { .. })
+        ));
+        assert_eq!(
+            original.used_bytes(),
+            held,
+            "rejected batch cannot retain backing or retire earlier accepted data"
+        );
+        assert_eq!(accepted.len(), 1);
+        drop(accepted);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Topic validation precedes allocation and the same original reservation survives all native aliases.
+    #[test]
+    fn publish_topic_reservation_rejects_invalid_input_and_follows_last_native_alias(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(4096)?;
+        let baseline = original.used_bytes();
+        let oversized = "x".repeat(usize::from(u16::MAX) + 1);
+        let pressure = original
+            .reserve(original.limit() - baseline)
+            .ok_or("topic pressure")?;
+        for bad in ["", "bad/+", "bad/#", "bad\0topic", oversized.as_str()] {
+            assert!(matches!(
+                MqttPublish::new(&original, format_args!("{bad}"), Bytes::new(), false),
+                Err(NorthwardError::SerializationError { .. })
+            ));
+        }
+        assert!(matches!(
+            MqttPublish::new(
+                &original,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{TELEMETRY}"),
+                Bytes::from_static(b"native"),
+                false
+            ),
+            Err(NorthwardError::MemoryAdmission {
+                kind: std::io::ErrorKind::OutOfMemory
+            })
+        ));
+        drop(pressure);
+        assert_eq!(original.used_bytes(), baseline);
+        let message = MqttPublish::new(
+            &original,
+            format_args!("{BASE_DEVICE_API_TOPIC}{DEVICE_RPC_RESPONSE}{}", 77),
+            Bytes::from_static(b"native"),
+            false,
+        )?;
+        assert_eq!(message.topic, "v1/devices/me/rpc/response/77");
+        let held = original.used_bytes();
+        assert!(
+            held >= baseline + message.topic.len() * 2,
+            "original topic and native-copy capacity are both reserved"
+        );
+        let alias = message.payload.slice(1..4);
+        let clone = message.payload.clone();
+        drop(message);
+        drop(clone);
+        assert_eq!(
+            original.used_bytes(),
+            held,
+            "native alias still owns the topic-copy reservation"
+        );
+        assert_eq!(&alias[..], b"ati");
+        drop(alias);
+        assert_eq!(original.used_bytes(), baseline);
         Ok(())
     }
 }

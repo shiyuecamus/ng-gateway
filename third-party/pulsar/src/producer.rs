@@ -1,41 +1,52 @@
 //! Message publication
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    io::Write,
+    collections::{btree_map::Entry, BTreeMap, HashMap, VecDeque},
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use base64::Engine;
 use futures::{
     channel::{mpsc, oneshot},
     future::{self, try_join_all, Either},
+    lock::{Mutex, MutexGuard},
+    pin_mut,
     task::{Context, Poll},
     Future, SinkExt, StreamExt,
 };
 use rand::Rng;
+use uuid::Uuid;
 
 use crate::{
     client::SerializeMessage,
     compression::Compression,
     connection::{Connection, SerialId},
-    error::{ConnectionError, ProducerError},
-    executor::Executor,
+    connection_manager::BrokerRoute,
+    error::{ConnectionError, ProducerError, ServiceDiscoveryError},
+    executor::{Executor, PayloadAdmission},
     message::{
+        admit_metadata,
         proto::{self, CommandSendReceipt, EncryptionKeys, Schema},
-        BatchedMessage,
+        BackingMeasure, BatchedMessage, OutboundPayload,
     },
-    proto::CommandSuccess,
-    retry_op::retry_create_producer,
+    retry_op::{retry_create_producer, CreatedProducer, ProducerValue},
     routing_policy::RoutingPolicy,
-    BrokerAddress, Error, Pulsar,
+    Error, Pulsar,
 };
 
+#[cfg(any(
+    feature = "lz4",
+    feature = "flate2",
+    feature = "zstd",
+    feature = "snap"
+))]
+mod compress;
+
 type ProducerId = u64;
-type ProducerName = String;
 
 /// returned by [Producer::send]
 ///
@@ -74,6 +85,8 @@ pub struct Message {
     pub properties: HashMap<String, String>,
     /// key to decide partition for the message
     pub partition_key: ::std::option::Option<String>,
+    /// whether [`partition_key`](Self::partition_key) is a Base64 encoding of raw key bytes
+    pub partition_key_b64_encoded: ::std::option::Option<bool>,
     /// key to decide partition for the message
     pub ordering_key: ::std::option::Option<Vec<u8>>,
     /// Override namespace's replication
@@ -86,16 +99,21 @@ pub struct Message {
     /// UTC Unix timestamp in milliseconds, time at which the message should be
     /// delivered to consumers
     pub deliver_at_time: ::std::option::Option<i64>,
+    /// Original application-data capacity responsibility, retained through native message copies.
+    /// This is not a promise that every additional wire/compression allocation is charged.
+    pub data_owner: Option<bytes::Bytes>,
 }
 
 /// internal message type carrying options that must be defined
 /// by the producer
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ProducerMessage {
     pub payload: Vec<u8>,
     pub properties: HashMap<String, String>,
     ///key to decide partition for the msg
     pub partition_key: ::std::option::Option<String>,
+    /// whether [`partition_key`](Self::partition_key) is Base64-encoded raw key bytes
+    pub partition_key_b64_encoded: ::std::option::Option<bool>,
     ///key to decide partition for the msg
     pub ordering_key: ::std::option::Option<Vec<u8>>,
     /// Override namespace's replication
@@ -118,6 +136,8 @@ pub(crate) struct ProducerMessage {
     /// UTC Unix timestamp in milliseconds, time at which the message should be
     /// delivered to consumers
     pub deliver_at_time: ::std::option::Option<i64>,
+    /// Declared last so actual message fields retire before their retained responsibility.
+    pub data_owner: Option<bytes::Bytes>,
 }
 
 impl From<Message> for ProducerMessage {
@@ -125,8 +145,10 @@ impl From<Message> for ProducerMessage {
     fn from(m: Message) -> Self {
         ProducerMessage {
             payload: m.payload,
+            data_owner: m.data_owner,
             properties: m.properties,
             partition_key: m.partition_key,
+            partition_key_b64_encoded: m.partition_key_b64_encoded,
             ordering_key: m.ordering_key,
             replicate_to: m.replicate_to,
             event_time: m.event_time,
@@ -134,6 +156,62 @@ impl From<Message> for ProducerMessage {
             deliver_at_time: m.deliver_at_time,
             ..Default::default()
         }
+    }
+}
+
+impl ProducerMessage {
+    pub(crate) fn into_outbound(
+        self,
+        admission: Option<&PayloadAdmission>,
+    ) -> Result<OutboundPayload, ConnectionError> {
+        let metadata = proto::MessageMetadata {
+            partition_key: self.partition_key,
+            partition_key_b64_encoded: self.partition_key_b64_encoded,
+            ordering_key: self.ordering_key,
+            replicate_to: self.replicate_to,
+            compression: self.compression,
+            uncompressed_size: self.uncompressed_size,
+            num_messages_in_batch: self.num_messages_in_batch,
+            event_time: self.event_time,
+            encryption_keys: self.encryption_keys,
+            encryption_algo: self.encryption_algo,
+            encryption_param: self.encryption_param,
+            schema_version: self.schema_version,
+            deliver_at_time: self.deliver_at_time,
+            ..Default::default()
+        };
+        let properties = self.properties;
+        let owner = admit_metadata(admission, || {
+            let descriptors = properties
+                .len()
+                .checked_mul(std::mem::size_of::<proto::KeyValue>())?;
+            let existing = metadata.heap_bytes(BackingMeasure::Existing)?;
+            properties
+                .iter()
+                .try_fold(existing.checked_add(descriptors)?, |bytes, (key, value)| {
+                    bytes
+                        .checked_add(key.capacity())?
+                        .checked_add(value.capacity())
+                })
+        })?;
+        let count = properties.len();
+        let allocation_error = || std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+        let mut outbound = OutboundPayload::new(metadata, self.payload, self.data_owner)
+            .with_metadata_owner(owner);
+        outbound
+            .metadata
+            .properties
+            .try_reserve_exact(count)
+            .map_err(|_| allocation_error())?;
+        if outbound.metadata.properties.capacity() != count {
+            return Err(allocation_error().into());
+        }
+        outbound.metadata.properties.extend(
+            properties
+                .into_iter()
+                .map(|(key, value)| proto::KeyValue { key, value }),
+        );
+        Ok(outbound)
     }
 }
 
@@ -215,7 +293,7 @@ impl<Exe: Executor> MultiTopicProducer<Exe> {
     /// stops the producer
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn close_producer<S: Into<String>>(&mut self, topic: S) -> Result<(), Error> {
-        let partitions = self.client.lookup_partitioned_topic(topic).await?;
+        let partitions = self.client.lookup_partitioned_topic_routes(topic).await?;
         for (topic, _) in partitions {
             self.producers.remove(&topic);
         }
@@ -245,20 +323,22 @@ impl<Exe: Executor> MultiTopicProducer<Exe> {
     ) -> Result<SendFuture, Error> {
         let message = T::serialize_message(message)?;
         let topic = topic.into();
-        if !self.producers.contains_key(&topic) {
-            let mut builder = self
-                .client
-                .producer()
-                .with_topic(&topic)
-                .with_options(self.options.clone());
-            if let Some(name) = &self.name {
-                builder = builder.with_name(name.clone());
+        let producer = match self.producers.entry(topic) {
+            Entry::Vacant(entry) => {
+                let mut builder = self
+                    .client
+                    .producer()
+                    .with_topic(entry.key())
+                    .with_options(self.options.clone());
+                if let Some(name) = &self.name {
+                    builder = builder.with_name(name);
+                }
+                let producer = builder.build().await?;
+                entry.insert(producer)
             }
-            let producer = builder.build().await?;
-            self.producers.insert(topic.clone(), producer);
-        }
+            Entry::Occupied(entry) => entry.into_mut(),
+        };
 
-        let producer = self.producers.get_mut(&topic).unwrap();
         producer.send_non_blocking(message).await
     }
 
@@ -574,15 +654,12 @@ impl<Exe: Executor> PartitionedProducer<Exe> {
 /// a producer is used to publish messages on a topic
 struct TopicProducer<Exe: Executor> {
     client: Pulsar<Exe>,
-    connection: Arc<Connection<Exe>>,
+    connection: Arc<ProducerConnection<Exe>>,
     id: ProducerId,
-    name: ProducerName,
     topic: String,
     batch: Option<Batch>,
-    sequence_id: SerialId,
-    compression: Option<Compression>,
     options: ProducerOptions,
-    /// A confirmed close prevents new sends and detached duplicate close requests.
+    /// Only a correlated broker Success confirms closure and suppresses Drop.
     closed: bool,
 }
 
@@ -590,7 +667,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub(crate) async fn new<S: Into<String>>(
         client: Pulsar<Exe>,
-        addr: BrokerAddress,
+        addr: Arc<BrokerRoute>,
         topic: S,
         name: Option<String>,
         options: ProducerOptions,
@@ -599,13 +676,14 @@ impl<Exe: Executor> TopicProducer<Exe> {
 
         let topic = topic.into();
         let producer_id = PRODUCER_ID_GENERATOR.fetch_add(1, Ordering::SeqCst);
-        let sequence_id = SerialId::new();
 
         let topic = topic.clone();
-        let compression = options.compression.clone();
         let mut connection = client.manager.get_connection(&addr).await?;
 
-        let producer_name = retry_create_producer(
+        let CreatedProducer {
+            name: producer_name,
+            schema_version,
+        } = retry_create_producer(
             &client,
             &mut connection,
             addr,
@@ -615,16 +693,30 @@ impl<Exe: Executor> TopicProducer<Exe> {
             &options,
         )
         .await?;
+        let connection = Arc::new(ProducerConnection {
+            client: client.clone(),
+            topic: topic.clone(),
+            id: producer_id,
+            name: producer_name,
+            options: options.clone(),
+            payload_admission: client.executor.payload_admission(),
+            sequence_id: SerialId::new(),
+            pending: Default::default(),
+            state: Mutex::new(ProducerState {
+                connection,
+                ready: true,
+                schema_version,
+                current_close_confirmed: false,
+                unconfirmed_close: None,
+            }),
+        });
 
         if !options.enabled_batching() {
             return Ok(TopicProducer {
                 client,
                 connection,
                 id: producer_id,
-                name: producer_name,
                 topic,
-                sequence_id,
-                compression,
                 options,
                 batch: None,
                 closed: false,
@@ -645,8 +737,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
         let (msg_sender, msg_receiver) = mpsc::channel::<BatchItem>(10);
         let executor_clone = executor.clone();
         let (batch_sender, batch_receiver) = mpsc::channel::<Vec<BatchItem>>(1);
-        let (close_sender, close_receiver) =
-            oneshot::channel::<Result<CommandSuccess, ConnectionError>>();
+        let (close_sender, close_receiver) = oneshot::channel::<Result<(), Error>>();
 
         let _ = executor.spawn(Box::pin(batch_process_loop(
             producer_id,
@@ -658,28 +749,19 @@ impl<Exe: Executor> TopicProducer<Exe> {
         let _ = executor.spawn(Box::pin(message_send_loop(
             batch_receiver,
             close_sender,
-            client.clone(),
             connection.clone(),
-            topic.clone(),
-            producer_id,
-            producer_name.clone(),
-            sequence_id.clone(),
-            options.clone(),
         )));
 
         Ok(TopicProducer {
             client,
             connection,
             id: producer_id,
-            name: producer_name,
             topic,
             batch: Some(Batch {
                 msg_sender,
                 close_receiver,
             }),
             closed: false,
-            sequence_id,
-            compression,
             options,
         })
     }
@@ -696,7 +778,14 @@ impl<Exe: Executor> TopicProducer<Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn check_connection(&self) -> Result<(), Error> {
-        self.connection.sender().send_ping().await?;
+        let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
+        let connection = self
+            .connection
+            .lock_state(deadline)
+            .await?
+            .connection
+            .clone();
+        connection.sender().send_ping().await?;
         Ok(())
     }
 
@@ -725,9 +814,19 @@ impl<Exe: Executor> TopicProducer<Exe> {
         if self.closed {
             return Err(ProducerError::Closed.into());
         }
-        let (tx, rx) = oneshot::channel();
+        if message.data_owner.is_some() && self.options.enabled_batching() {
+            return Err(ProducerError::Custom(
+                "retained application-data messages require unbatched producer ownership".into(),
+            )
+            .into());
+        }
         match &mut self.batch.as_mut().map(|batch| &mut batch.msg_sender) {
             Some(msg_sender) => {
+                // Per-message schema_version is not supported by the Pulsar
+                // protocol for batched messages. The schema_version is set
+                // on the batch envelope when it is sent instead. Any
+                // user-provided schema_version on individual messages is
+                // structurally dropped here.
                 let properties = message
                     .properties
                     .into_iter()
@@ -737,6 +836,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
                     metadata: proto::SingleMessageMetadata {
                         properties,
                         partition_key: message.partition_key,
+                        partition_key_b64_encoded: message.partition_key_b64_encoded,
                         ordering_key: message.ordering_key,
                         payload_size: message.payload.len() as i32,
                         event_time: message.event_time,
@@ -744,38 +844,18 @@ impl<Exe: Executor> TopicProducer<Exe> {
                     },
                     payload: message.payload,
                 };
+                let (tx, rx) = oneshot::channel();
                 let item = BatchItem::SingleMessage(tx, batched);
                 msg_sender.send(item).await.map_err(|e| {
                     Error::Producer(ProducerError::Custom(format!(
                         "failed to send message to batch_process_loop: {e}"
                     )))
                 })?;
+                Ok(SendFuture(rx))
             }
-            None if self.options.enabled_batching() => {
-                return Err(ProducerError::Closed.into());
-            }
-            _ => {
-                let compressed_message = compress_message(message, &self.compression)?;
-                let fut = send_message(
-                    &self.client,
-                    &self.topic,
-                    &mut self.connection,
-                    compressed_message,
-                    self.id,
-                    &self.name,
-                    &self.sequence_id,
-                    &self.options,
-                )
-                .await?;
-                self.client
-                    .executor
-                    .spawn(Box::pin(async move {
-                        let _ = tx.send(fut.await);
-                    }))
-                    .map_err(|_| Error::Executor)?;
-            }
-        };
-        Ok(SendFuture(rx))
+            None if self.options.enabled_batching() => Err(ProducerError::Closed.into()),
+            _ => self.connection.send(message).await,
+        }
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -785,40 +865,14 @@ impl<Exe: Executor> TopicProducer<Exe> {
         }
         match self.batch.take() {
             None => {
-                if let Err(error) = self.connection.sender().close_producer(self.id).await {
-                    if self.options.enabled_batching()
-                        || !matches!(error, ConnectionError::Disconnected)
-                    {
-                        return Err(error.into());
-                    }
-                    // Reclaim the original broker identity before requesting its close.
-                    // A transport error alone is never a successful close acknowledgement.
-                    let broker = self.client.lookup_topic(&self.topic).await?;
-                    let name = retry_create_producer(
-                        &self.client,
-                        &mut self.connection,
-                        broker,
-                        &self.topic,
-                        self.id,
-                        Some(self.name.clone()),
-                        &self.options,
-                    )
-                    .await?;
-                    if name != self.name {
-                        return Err(ProducerError::Custom(
-                            "broker changed the producer identity during close recovery".into(),
-                        )
-                        .into());
-                    }
-                    self.connection.sender().close_producer(self.id).await?;
-                }
+                self.connection.close().await?;
             }
             Some(mut batch) if self.options.enabled_batching() => {
                 batch.msg_sender.close_channel();
                 let close_receiver = &mut batch.close_receiver;
                 match close_receiver.await {
                     Ok(Ok(_)) => {}
-                    Ok(Err(error)) => return Err(ProducerError::Connection(error).into()),
+                    Ok(Err(error)) => return Err(error),
                     Err(_) => return Err(ProducerError::Closed.into()),
                 }
             }
@@ -834,141 +888,604 @@ impl<Exe: Executor> TopicProducer<Exe> {
     }
 }
 
-#[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-fn compress_message(
-    mut message: ProducerMessage,
-    compression: &Option<Compression>,
-) -> Result<ProducerMessage, Error> {
-    let compressed_message = match compression {
-        None | Some(Compression::None) => message,
-        #[cfg(feature = "lz4")]
-        Some(Compression::Lz4(compression)) => {
-            let compressed_payload: Vec<u8> =
-                lz4::block::compress(&message.payload[..], Some(compression.mode), false)
-                    .map_err(ProducerError::Io)?;
-
-            message.uncompressed_size = Some(message.payload.len() as u32);
-            message.payload = compressed_payload;
-            message.compression = Some(proto::CompressionType::Lz4.into());
-            message
-        }
-        #[cfg(feature = "flate2")]
-        Some(Compression::Zlib(compression)) => {
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), compression.level);
-            e.write_all(&message.payload[..])
-                .map_err(ProducerError::Io)?;
-            let compressed_payload = e.finish().map_err(ProducerError::Io)?;
-
-            message.uncompressed_size = Some(message.payload.len() as u32);
-            message.payload = compressed_payload;
-            message.compression = Some(proto::CompressionType::Zlib.into());
-            message
-        }
-        #[cfg(feature = "zstd")]
-        Some(Compression::Zstd(compression)) => {
-            let compressed_payload = zstd::encode_all(&message.payload[..], compression.level)
-                .map_err(ProducerError::Io)?;
-            message.uncompressed_size = Some(message.payload.len() as u32);
-            message.payload = compressed_payload;
-            message.compression = Some(proto::CompressionType::Zstd.into());
-            message
-        }
-        #[cfg(feature = "snap")]
-        Some(Compression::Snappy(..)) => {
-            let mut compressed_payload = Vec::new();
-            {
-                let mut encoder = snap::write::FrameEncoder::new(&mut compressed_payload);
-                encoder
-                    .write_all(&message.payload[..])
-                    .map_err(ProducerError::Io)?;
-                encoder.flush().map_err(ProducerError::Io)?;
-            }
-
-            message.uncompressed_size = Some(message.payload.len() as u32);
-            message.payload = compressed_payload;
-            message.compression = Some(proto::CompressionType::Snappy.into());
-            message
-        }
-    };
-    Ok(compressed_message)
+/// The producer's connection and its messages waiting for a receipt, shared with the tasks
+/// waiting for those receipts: when the broker closes the producer (e.g. on topic unload) or the
+/// connection drops, they re-create it and resend the messages, even if the application stopped
+/// sending. Like Java's `sendTimeout`, a message fails once `operation_timeout` has passed since
+/// it was first sent, whatever the resends and re-creations.
+struct ProducerConnection<Exe: Executor> {
+    client: Pulsar<Exe>,
+    topic: String,
+    id: ProducerId,
+    name: ProducerValue<String>,
+    options: ProducerOptions,
+    payload_admission: Option<PayloadAdmission>,
+    sequence_id: SerialId,
+    /// a std mutex, never held across an await, so that messages can expire while a
+    /// re-creation holds `state`
+    pending: parking_lot::Mutex<Pending>,
+    state: Mutex<ProducerState<Exe>>,
 }
 
-#[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-async fn send_message<Exe>(
-    client: &Pulsar<Exe>,
-    topic: &String,
-    connection: &mut Arc<Connection<Exe>>,
-    message: ProducerMessage,
-    producer_id: ProducerId,
-    producer_name: &ProducerName,
-    sequence_id: &SerialId,
-    options: &ProducerOptions,
-) -> Result<impl Future<Output = Result<CommandSendReceipt, Error>>, Error>
-where
-    Exe: Executor,
-{
-    loop {
-        let message = message.clone();
-        match connection
-            .sender()
-            .send(
-                producer_id,
-                producer_name.clone(),
-                sequence_id.get(),
-                message,
-                options.block_queue_if_full,
-            )
-            .await
-        {
-            Ok(fut) => {
-                let fut = async move {
-                    let res = fut.await;
-                    res.map_err(|e| {
-                        error!("wait send receipt got error: {:?}", e);
-                        Error::Producer(ProducerError::Connection(e))
-                    })
-                };
-                return Ok(fut);
+/// Identity of one native association. Generation is the local pending epoch,
+/// not a claim that the optional Pulsar wire epoch was negotiated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProducerAssociation {
+    /// Producer id used on the captured connection.
+    pub producer_id: u64,
+    /// Exact native transport association, never substituted after lookup.
+    pub connection_id: Uuid,
+    /// Local pending generation at the original close attempt.
+    pub generation: u64,
+}
+
+struct UnconfirmedClose<Exe: Executor> {
+    association: ProducerAssociation,
+    // Keep the original owner and its explicit broker notification observable.
+    connection: Arc<Connection<Exe>>,
+}
+
+struct ProducerState<Exe: Executor> {
+    connection: Arc<Connection<Exe>>,
+    /// whether the producer exists on `connection`: false from the start of a re-creation
+    /// until it succeeds
+    ready: bool,
+    /// Schema version returned by the broker in `CommandProducerSuccess`, used for the messages
+    /// that do not set one
+    schema_version: Option<ProducerValue<Vec<u8>>>,
+    current_close_confirmed: bool,
+    unconfirmed_close: Option<UnconfirmedClose<Exe>>,
+}
+
+impl<Exe: Executor> ProducerState<Exe> {
+    /// A retry signal is insufficient; only the original connection's explicit
+    /// broker closure can settle this retained uncertainty.
+    fn unconfirmed_association(&mut self) -> Option<ProducerAssociation> {
+        if self.unconfirmed_close.as_ref().is_some_and(|origin| {
+            origin
+                .connection
+                .is_producer_close_confirmed(origin.association.producer_id)
+        }) {
+            self.unconfirmed_close = None;
+        }
+        self.unconfirmed_close
+            .as_ref()
+            .map(|origin| origin.association)
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    /// incremented each time the producer is re-created
+    epoch: u64,
+    /// set on close, so that the producer is not re-created anymore
+    closed: bool,
+    /// messages sent but not acknowledged yet, by sequence id, resent in order on re-creation
+    messages: BTreeMap<u64, PendingMessage>,
+}
+
+struct PendingMessage {
+    message: Arc<OutboundPayload>,
+    tx: oneshot::Sender<Result<CommandSendReceipt, Error>>,
+    /// `operation_timeout` after the first send: resends do not extend it
+    deadline: Instant,
+}
+
+impl Pending {
+    fn complete(&mut self, sequence_id: u64, result: Result<CommandSendReceipt, Error>) {
+        if let Some(message) = self.messages.remove(&sequence_id) {
+            let _ = message.tx.send(result);
+        }
+    }
+}
+
+impl<Exe: Executor> ProducerConnection<Exe> {
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn send(self: &Arc<Self>, message: ProducerMessage) -> Result<SendFuture, Error> {
+        #[cfg(any(
+            feature = "lz4",
+            feature = "flate2",
+            feature = "zstd",
+            feature = "snap"
+        ))]
+        let message = message.compress(
+            self.options.compression.as_ref(),
+            self.client.manager.max_frame_bytes,
+            self.payload_admission.as_ref(),
+        )?;
+        let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
+        let sequence_id = self.sequence_id.get();
+        let admission = self.payload_admission.as_ref();
+        let mut message = message
+            .into_outbound(admission)
+            .map_err(ProducerError::Connection)?;
+        loop {
+            if self.pending.lock().closed {
+                return Err(ProducerError::Closed.into());
             }
-            Err(ConnectionError::Disconnected) => {}
-            Err(ConnectionError::Io(e)) => {
-                if e.kind() != std::io::ErrorKind::TimedOut {
-                    error!("send_message got io error: {:?}", e);
-                    return Err(ProducerError::Connection(ConnectionError::Io(e)).into());
+            let state = self
+                .lock_state(deadline)
+                .await
+                .map_err(ProducerError::Connection)?;
+            if self.pending.lock().closed {
+                return Err(ProducerError::Closed.into());
+            }
+            if self.is_ready(&state) {
+                message
+                    .apply_schema(
+                        state
+                            .schema_version
+                            .as_ref()
+                            .map(|schema| schema.value.as_slice()),
+                        admission,
+                    )
+                    .map_err(ProducerError::Connection)?;
+                let frame = message
+                    .try_for_send(&self.name.value, admission)
+                    .map_err(ProducerError::Connection)?;
+                match state
+                    .connection
+                    .sender()
+                    .send(
+                        self.id,
+                        sequence_id,
+                        frame,
+                        self.options.block_queue_if_full,
+                    )
+                    .await
+                {
+                    Ok(receipt) => {
+                        let (tx, rx) = oneshot::channel();
+                        let epoch = {
+                            let mut pending = self.pending.lock();
+                            let message = PendingMessage {
+                                message: Arc::new(message),
+                                tx,
+                                deadline,
+                            };
+                            pending.messages.insert(sequence_id, message);
+                            pending.epoch
+                        };
+                        let connection = state.connection.clone();
+                        if let Err(e) = self.wait_for_receipt(
+                            sequence_id,
+                            epoch,
+                            deadline,
+                            false,
+                            connection,
+                            receipt,
+                        ) {
+                            self.pending.lock().messages.remove(&sequence_id);
+                            return Err(e);
+                        }
+                        return Ok(SendFuture(rx));
+                    }
+                    Err(ConnectionError::Disconnected) => {}
+                    Err(ConnectionError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(e) => {
+                        error!("send_message got error: {:?}", e);
+                        return Err(ProducerError::Connection(e).into());
+                    }
                 }
             }
-            Err(e) => {
-                error!("send_message got error: {:?}", e);
-                return Err(ProducerError::Connection(e).into());
+            // Re-create in the background: waiting for it can time out, while cancelling it
+            // midway could leave the connection manager waiting forever on a half-created
+            // connection.
+            let epoch = self.pending.lock().epoch;
+            drop(state);
+            let reconnected = self.spawn_reconnect(epoch)?;
+            match self.wait_until(reconnected, deadline).await {
+                Some(Ok(Err(e))) if is_permanent(&e) => return Err(e),
+                Some(Ok(_)) => {} // re-created, or failed for now: try again
+                Some(Err(oneshot::Canceled)) => return Err(Error::Executor),
+                None => {
+                    let error = timed_out("could not re-create the producer in time");
+                    return Err(ProducerError::Connection(error).into());
+                }
             }
-        };
-
-        error!(
-            "send_message: connection {} disconnected, reconnecting producer for topic: {}",
-            connection.id(),
-            &topic
-        );
-
-        if let Err(e) = connection.sender().close_producer(producer_id).await {
-            error!(
-                "could not close producer {:?}({}) for topic {}: {:?}",
-                producer_name, producer_id, &topic, e
-            );
         }
+    }
 
-        let broker_address = client.lookup_topic(topic).await?;
+    fn is_ready(&self, state: &ProducerState<Exe>) -> bool {
+        state.ready && state.connection.is_valid() && !state.connection.is_producer_closed(self.id)
+    }
 
-        let _producer_name = retry_create_producer(
-            client,
-            connection,
+    /// Waits for `fut`, but not past `deadline`.
+    async fn wait_until<T>(&self, fut: impl Future<Output = T>, deadline: Instant) -> Option<T> {
+        let expiry = self
+            .client
+            .executor
+            .delay(deadline.saturating_duration_since(Instant::now()));
+        pin_mut!(fut, expiry);
+        match future::select(fut, expiry).await {
+            Either::Left((output, _)) => Some(output),
+            Either::Right(_) => None,
+        }
+    }
+
+    /// Locks the state, waiting for a running re-creation at most until `deadline`.
+    async fn lock_state(
+        &self,
+        deadline: Instant,
+    ) -> Result<MutexGuard<'_, ProducerState<Exe>>, ConnectionError> {
+        self.wait_until(self.state.lock(), deadline)
+            .await
+            .ok_or_else(|| timed_out("timed out waiting for the producer to be re-created"))
+    }
+
+    /// Re-creates the producer in the background, unless another task did since `epoch`.
+    fn spawn_reconnect(
+        self: &Arc<Self>,
+        epoch: u64,
+    ) -> Result<oneshot::Receiver<Result<(), Error>>, Error> {
+        let (tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.client
+            .executor
+            .spawn(Box::pin(async move {
+                let mut state = this.state.lock().await;
+                let stale = this.pending.lock().epoch != epoch;
+                let result = if stale {
+                    Ok(())
+                } else {
+                    this.reconnect(&mut state, false).await
+                };
+                let _ = tx.send(result);
+            }))
+            .map_err(|_| Error::Executor)?;
+        Ok(rx)
+    }
+
+    /// Re-creates the producer, then resends the pending messages in order, before any new one.
+    /// With `retry`, a failed attempt is retried while messages are pending: they expire on
+    /// their own. After an error that retrying cannot fix, the pending messages fail right away.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn reconnect(
+        self: &Arc<Self>,
+        state: &mut ProducerState<Exe>,
+        retry: bool,
+    ) -> Result<(), Error> {
+        loop {
+            match self.recreate(state).await {
+                Ok(()) => break,
+                Err(e) if is_permanent(&e) => {
+                    let messages = std::mem::take(&mut self.pending.lock().messages);
+                    for (_, message) in messages {
+                        let error = match &e {
+                            Error::Producer(ProducerError::Closed) => ProducerError::Closed,
+                            Error::Producer(ProducerError::UnconfirmedAssociation(origin)) => {
+                                ProducerError::UnconfirmedAssociation(*origin)
+                            }
+                            e => ProducerError::Custom(format!(
+                                "could not re-create the producer: {e}"
+                            )),
+                        };
+                        let _ = message.tx.send(Err(error.into()));
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    if !retry || self.pending.lock().messages.is_empty() {
+                        return Err(e);
+                    }
+                    warn!(
+                        "could not re-create producer {:?}({}) for topic {}, retrying: {:?}",
+                        self.name.value, self.id, self.topic, e
+                    );
+                }
+            }
+        }
+        let (epoch, to_resend) = {
+            let mut pending = self.pending.lock();
+            pending.epoch += 1;
+            let now = Instant::now();
+            let expired_ids: Vec<u64> = pending
+                .messages
+                .iter()
+                .filter(|(_, message)| message.deadline <= now)
+                .map(|(sequence_id, _)| *sequence_id)
+                .collect();
+            for sequence_id in expired_ids {
+                pending.complete(sequence_id, Err(expired()));
+            }
+            let to_resend: Vec<(u64, Instant)> = pending
+                .messages
+                .iter()
+                .map(|(sequence_id, message)| (*sequence_id, message.deadline))
+                .collect();
+            (pending.epoch, to_resend)
+        };
+        for (sequence_id, deadline) in to_resend {
+            let message = self
+                .pending
+                .lock()
+                .messages
+                .get(&sequence_id)
+                .map(|pending| Arc::clone(&pending.message));
+            let Some(message) = message else {
+                continue; // acknowledged meanwhile
+            };
+            let connection = state.connection.clone();
+            let frame = message.try_for_send(&self.name.value, self.payload_admission.as_ref());
+            drop(message);
+            let receipt = match frame {
+                Ok(frame) => {
+                    connection
+                        .sender()
+                        .send(self.id, sequence_id, frame, true)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            // a failed resend is handled by its receipt task, like a failed receipt
+            let receipt = async move { receipt?.await };
+            self.wait_for_receipt(sequence_id, epoch, deadline, true, connection, receipt)?;
+        }
+        Ok(())
+    }
+
+    /// One attempt at re-creating the producer.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn recreate(self: &Arc<Self>, state: &mut ProducerState<Exe>) -> Result<(), Error> {
+        state.ready = false;
+        // Like the Java client's first backoff step, give the broker a moment (e.g. to finish
+        // unloading the topic), and do not spin if it keeps closing the producer (e.g. bookies
+        // down) or cannot be reached.
+        // shortcut: fixed delay, use an exponential backoff if that is not enough
+        self.client.executor.delay(Duration::from_millis(100)).await;
+        let closed = self.pending.lock().closed;
+        if closed {
+            return Err(ProducerError::Closed.into());
+        }
+        warn!(
+            "reconnecting producer {:?}({}) for topic {}, connection {}",
+            self.name.value,
+            self.id,
+            self.topic,
+            state.connection.id()
+        );
+        if let Some(origin) = state.unconfirmed_association() {
+            return Err(ProducerError::UnconfirmedAssociation(origin).into());
+        }
+        if !state.connection.is_producer_close_confirmed(self.id) {
+            match state.connection.sender().close_producer(self.id).await {
+                Ok(_) => {}
+                Err(error) if state.connection.is_valid() => return Err(error.into()),
+                Err(_) => {
+                    let association = ProducerAssociation {
+                        producer_id: self.id,
+                        connection_id: state.connection.id(),
+                        generation: self.pending.lock().epoch,
+                    };
+                    state.unconfirmed_close = Some(UnconfirmedClose {
+                        association,
+                        connection: Arc::clone(&state.connection),
+                    });
+                    return Err(ProducerError::UnconfirmedAssociation(association).into());
+                }
+            }
+        }
+        let broker_address = self.client.lookup_topic_route(&self.topic).await?;
+        let CreatedProducer {
+            name: producer_name,
+            schema_version,
+        } = retry_create_producer(
+            &self.client,
+            &mut state.connection,
             broker_address,
-            topic,
-            producer_id,
-            Some(producer_name.clone()),
-            options,
+            &self.topic,
+            self.id,
+            Some(self.name.value.clone()),
+            &self.options,
         )
         .await?;
+        if producer_name.value != self.name.value {
+            return Err(ConnectionError::ProducerIdentityChanged.into());
+        }
+        // for future messages, the pending ones keep the schema version they were sent with
+        state.schema_version = schema_version;
+        state.current_close_confirmed = false;
+        let closed = self.pending.lock().closed;
+        if closed {
+            // closed meanwhile: do not leave the producer open on the broker
+            let _ = state.connection.sender().close_producer(self.id).await;
+            return Err(ProducerError::Closed.into());
+        }
+        state.ready = true;
+        Ok(())
     }
+
+    /// Waits for a receipt in the background. If the broker closed the producer or the
+    /// connection dropped meanwhile, the producer is re-created and the pending messages are
+    /// resent, instead of failing this message.
+    fn wait_for_receipt(
+        self: &Arc<Self>,
+        sequence_id: u64,
+        epoch: u64,
+        deadline: Instant,
+        resent: bool,
+        connection: Arc<Connection<Exe>>,
+        receipt: impl Future<Output = Result<CommandSendReceipt, ConnectionError>> + Send + 'static,
+    ) -> Result<(), Error> {
+        let this = self.clone();
+        self.client
+            .executor
+            .spawn(Box::pin(async move {
+                // The first send keeps the connection's receipt timeout, which marks the
+                // connection broken when it expires; a resend gets what is left before the
+                // deadline.
+                let result = if resent {
+                    match this.wait_until(receipt, deadline).await {
+                        Some(result) => result,
+                        None => return this.expire(sequence_id),
+                    }
+                } else {
+                    receipt.await
+                };
+                let error = match result {
+                    Ok(receipt) => return this.complete(sequence_id, Ok(receipt)),
+                    Err(e) => e,
+                };
+                let stale = this.pending.lock().epoch != epoch;
+                if stale {
+                    return; // resent since then, a newer task waits for its receipt
+                }
+                let lost = connection.is_producer_closed(this.id)
+                    || matches!(error, ConnectionError::Disconnected);
+                if !lost {
+                    error!("wait send receipt got error: {:?}", error);
+                    return this
+                        .complete(sequence_id, Err(ProducerError::Connection(error).into()));
+                }
+                this.recover(sequence_id, epoch, deadline).await;
+            }))
+            .map_err(|_| Error::Executor)
+    }
+
+    /// Re-creates the producer after a receipt was lost with the producer or its connection.
+    /// This message fails if its deadline passes first.
+    async fn recover(self: &Arc<Self>, sequence_id: u64, epoch: u64, deadline: Instant) {
+        let Ok(mut state) = self.lock_state(deadline).await else {
+            return self.expire(sequence_id);
+        };
+        let done = {
+            let pending = self.pending.lock();
+            pending.epoch != epoch || !pending.messages.contains_key(&sequence_id)
+        };
+        if done {
+            return; // re-created by another task meanwhile, or completed
+        }
+        let reconnect = self.reconnect(&mut state, true);
+        pin_mut!(reconnect);
+        if self
+            .wait_until(reconnect.as_mut(), deadline)
+            .await
+            .is_none()
+        {
+            self.expire(sequence_id);
+            // an attempt cannot be cancelled safely, and other messages may still be resent
+            let _ = reconnect.await;
+        }
+    }
+
+    fn complete(&self, sequence_id: u64, result: Result<CommandSendReceipt, Error>) {
+        self.pending.lock().complete(sequence_id, result);
+    }
+
+    fn expire(&self, sequence_id: u64) {
+        self.complete(sequence_id, Err(expired()));
+    }
+
+    /// Closes the producer, which is then no longer re-created.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn close(&self) -> Result<(), Error> {
+        self.pending.lock().closed = true;
+        let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
+        let mut state = self.lock_state(deadline).await?;
+        let previous = state.unconfirmed_association();
+        if state.current_close_confirmed || state.connection.is_producer_close_confirmed(self.id) {
+            state.current_close_confirmed = true;
+            state.ready = false;
+            return match previous {
+                Some(origin) => Err(ProducerError::UnconfirmedAssociation(origin).into()),
+                None => Ok(()),
+            };
+        }
+        match state.connection.sender().close_producer(self.id).await {
+            Ok(_) => {
+                state.current_close_confirmed = true;
+                state.ready = false;
+                match previous {
+                    Some(origin) => Err(ProducerError::UnconfirmedAssociation(origin).into()),
+                    None => Ok(()),
+                }
+            }
+            Err(ConnectionError::Disconnected) if previous.is_none() => {
+                // Retain before any await that may replace the native connection.
+                // A replacement's close can retire that replacement only.
+                let association = ProducerAssociation {
+                    producer_id: self.id,
+                    connection_id: state.connection.id(),
+                    generation: self.pending.lock().epoch,
+                };
+                state.unconfirmed_close = Some(UnconfirmedClose {
+                    association,
+                    connection: Arc::clone(&state.connection),
+                });
+                let broker = self.client.lookup_topic_route(&self.topic).await?;
+                let CreatedProducer {
+                    name,
+                    schema_version,
+                } = retry_create_producer(
+                    &self.client,
+                    &mut state.connection,
+                    broker,
+                    &self.topic,
+                    self.id,
+                    Some(self.name.value.clone()),
+                    &self.options,
+                )
+                .await?;
+                if name.value != self.name.value {
+                    return Err(ConnectionError::ProducerIdentityChanged.into());
+                }
+                state.schema_version = schema_version;
+                state.connection.sender().close_producer(self.id).await?;
+                state.current_close_confirmed = true;
+                state.ready = false;
+                match state.unconfirmed_association() {
+                    Some(origin) => Err(ProducerError::UnconfirmedAssociation(origin).into()),
+                    None => Ok(()),
+                }
+            }
+            Err(error) => match previous {
+                Some(origin) => Err(ProducerError::UnconfirmedAssociation(origin).into()),
+                None => Err(error.into()),
+            },
+        }
+    }
+}
+
+fn timed_out(message: &'static str) -> ConnectionError {
+    ConnectionError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+}
+
+/// The error of a message not acknowledged within `operation_timeout` of its first send.
+fn expired() -> Error {
+    ProducerError::Connection(timed_out(
+        "the message was not acknowledged within the operation timeout",
+    ))
+    .into()
+}
+
+/// Errors after which re-creating the producer cannot succeed.
+fn is_permanent(error: &Error) -> bool {
+    use proto::ServerError as E;
+    let kind = match error {
+        Error::Producer(ProducerError::Closed)
+        | Error::Producer(ProducerError::UnconfirmedAssociation(_))
+        | Error::Connection(ConnectionError::ProducerIdentityChanged)
+        | Error::Producer(ProducerError::Connection(ConnectionError::ProducerIdentityChanged)) => {
+            return true;
+        }
+        Error::Connection(ConnectionError::PulsarError(kind, _))
+        | Error::Producer(ProducerError::Connection(ConnectionError::PulsarError(kind, _)))
+        | Error::ServiceDiscovery(ServiceDiscoveryError::Query(kind, _)) => kind,
+        _ => return false,
+    };
+    matches!(
+        kind,
+        Some(
+            E::TopicNotFound
+                | E::TopicTerminatedError
+                | E::AuthenticationError
+                | E::AuthorizationError
+                | E::ProducerFenced
+                | E::IncompatibleSchema
+                | E::NotAllowedError
+                | E::InvalidTopicName
+        )
+    )
 }
 
 impl<Exe: Executor> std::ops::Drop for TopicProducer<Exe> {
@@ -976,18 +1493,17 @@ impl<Exe: Executor> std::ops::Drop for TopicProducer<Exe> {
         if self.closed {
             return;
         }
-        let conn = self.connection.clone();
+        let conn = Arc::clone(&self.connection);
         let id = self.id;
-        let name = self.name.clone();
         let topic = self.topic.clone();
         if let Some(mut batch) = self.batch.take() {
             batch.msg_sender.close_channel();
         }
         let _ = self.client.executor.spawn(Box::pin(async move {
-            if let Err(e) = conn.sender().close_producer(id).await {
+            if let Err(e) = conn.close().await {
                 error!(
                     "could not close producer {:?}({}) for topic {}: {:?}",
-                    name, id, topic, e
+                    conn.name.value, id, topic, e
                 );
             }
         }));
@@ -1052,7 +1568,7 @@ impl<Exe: Executor> ProducerBuilder<Exe> {
 
         let mut producers: Vec<TopicProducer<Exe>> = try_join_all(
             pulsar
-                .lookup_partitioned_topic(&topic)
+                .lookup_partitioned_topic_routes(&topic)
                 .await?
                 .into_iter()
                 .map(|(topic, addr)| {
@@ -1109,7 +1625,7 @@ impl<Exe: Executor> ProducerBuilder<Exe> {
         } = self;
         let topic = topic.ok_or_else(|| Error::Custom("topic not set".to_string()))?;
         let options = producer_options.unwrap_or_default();
-        let address = pulsar.lookup_topic(&topic).await?;
+        let address = pulsar.lookup_topic_route(&topic).await?;
         let producer = TopicProducer::new(pulsar, address, topic, name, options).await?;
         Ok(Producer {
             inner: ProducerInner::Single(producer),
@@ -1179,7 +1695,7 @@ struct Batch {
     // sends a message or trigger a flush
     msg_sender: mpsc::Sender<BatchItem>,
     // receives the notification when `bath_process_loop` is closed
-    close_receiver: oneshot::Receiver<Result<CommandSuccess, ConnectionError>>,
+    close_receiver: oneshot::Receiver<Result<(), Error>>,
 }
 
 #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -1221,8 +1737,10 @@ async fn batch_process_loop(
             Either::Left((None, _)) => {
                 let count = batch_storage.storage.len();
                 if count > 0 {
-                    warn!("producer {}'s batch_process_loop exits when there are {} messages not flushed",
-                        producer_id, count);
+                    warn!(
+                        "producer {}'s batch_process_loop exits when there are {} messages not flushed",
+                        producer_id, count
+                    );
                     for item in batch_storage.get_messages() {
                         if let BatchItem::SingleMessage(tx, _) = item {
                             let _ = tx.send(Err(Error::Producer(ProducerError::Closed)));
@@ -1247,17 +1765,12 @@ async fn batch_process_loop(
 #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
 async fn message_send_loop<Exe>(
     mut msg_receiver: mpsc::Receiver<Vec<BatchItem>>,
-    close_sender: oneshot::Sender<Result<CommandSuccess, ConnectionError>>,
-    client: Pulsar<Exe>,
-    mut connection: Arc<Connection<Exe>>,
-    topic: String,
-    producer_id: ProducerId,
-    producer_name: ProducerName,
-    sequence_id: SerialId,
-    options: ProducerOptions,
+    close_sender: oneshot::Sender<Result<(), Error>>,
+    connection: Arc<ProducerConnection<Exe>>,
 ) where
     Exe: Executor,
 {
+    let producer_id = connection.id;
     loop {
         match msg_receiver.next().await {
             Some(mut batch_items) => {
@@ -1309,21 +1822,7 @@ async fn message_send_loop<Exe>(
 
                 trace!("sending a batched message of size {}", counter);
 
-                let send = async || {
-                    let compressed_message = compress_message(message, &options.compression)?;
-                    send_message(
-                        &client,
-                        &topic,
-                        &mut connection,
-                        compressed_message,
-                        producer_id,
-                        &producer_name,
-                        &sequence_id,
-                        &options,
-                    )
-                    .await?
-                    .await
-                };
+                let send = async || connection.send(message).await?.await;
                 match send().await {
                     Ok(receipt) => {
                         for (batch_index, tx) in receipts.into_iter().enumerate() {
@@ -1349,7 +1848,7 @@ async fn message_send_loop<Exe>(
             }
             None => {
                 debug!("producer {producer_id} message_send_loop: channel closed, exiting");
-                let close_result = connection.sender().close_producer(producer_id).await;
+                let close_result = connection.close().await;
                 let _ = close_sender.send(close_result).inspect_err(|e| {
                     warn!(
                         "{producer_id} could not notify the message_send_loop is closed: {:?}, the producer might be dropped without closing",
@@ -1369,6 +1868,7 @@ pub struct MessageBuilder<'a, T, Exe: Executor> {
     producer: &'a mut Producer<Exe>,
     properties: HashMap<String, String>,
     partition_key: Option<String>,
+    partition_key_b64_encoded: Option<bool>,
     ordering_key: Option<Vec<u8>>,
     deliver_at_time: Option<i64>,
     event_time: Option<u64>,
@@ -1383,6 +1883,7 @@ impl<'a, Exe: Executor> MessageBuilder<'a, (), Exe> {
             producer,
             properties: HashMap::new(),
             partition_key: None,
+            partition_key_b64_encoded: None,
             ordering_key: None,
             deliver_at_time: None,
             event_time: None,
@@ -1399,6 +1900,7 @@ impl<'a, T, Exe: Executor> MessageBuilder<'a, T, Exe> {
             producer: self.producer,
             properties: self.properties,
             partition_key: self.partition_key,
+            partition_key_b64_encoded: self.partition_key_b64_encoded,
             ordering_key: self.ordering_key,
             deliver_at_time: self.deliver_at_time,
             event_time: self.event_time,
@@ -1406,10 +1908,12 @@ impl<'a, T, Exe: Executor> MessageBuilder<'a, T, Exe> {
         }
     }
 
-    /// sets the message's partition key
+    /// sets the message's partition key as a UTF-8 string
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn with_partition_key<S: Into<String>>(mut self, partition_key: S) -> Self {
-        self.partition_key = Some(partition_key.into());
+        let (key, b64) = utf8_partition_key(partition_key);
+        self.partition_key = Some(key);
+        self.partition_key_b64_encoded = Some(b64);
         self
     }
 
@@ -1420,13 +1924,27 @@ impl<'a, T, Exe: Executor> MessageBuilder<'a, T, Exe> {
         self
     }
 
-    /// sets the message's partition key
+    /// sets the message's partition key as a UTF-8 string
     ///
     /// this is the same as `with_partition_key`, this method is added for
     /// more consistency with other clients
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn with_key<S: Into<String>>(mut self, partition_key: S) -> Self {
-        self.partition_key = Some(partition_key.into());
+        let (key, b64) = utf8_partition_key(partition_key);
+        self.partition_key = Some(key);
+        self.partition_key_b64_encoded = Some(b64);
+        self
+    }
+
+    /// sets the message's partition key from raw bytes
+    ///
+    /// The bytes are Base64-encoded into `partition_key` and
+    /// `partition_key_b64_encoded` is set to `true`.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub fn with_key_bytes<S: AsRef<[u8]>>(mut self, key: S) -> Self {
+        let (encoded, b64) = partition_key_from_bytes(key.as_ref());
+        self.partition_key = Some(encoded);
+        self.partition_key_b64_encoded = Some(b64);
         self
     }
 
@@ -1486,6 +2004,7 @@ impl<T: SerializeMessage + Sized, Exe: Executor> MessageBuilder<'_, T, Exe> {
             producer,
             properties,
             partition_key,
+            partition_key_b64_encoded,
             ordering_key,
             content,
             deliver_at_time,
@@ -1495,11 +2014,26 @@ impl<T: SerializeMessage + Sized, Exe: Executor> MessageBuilder<'_, T, Exe> {
         let mut message = T::serialize_message(content)?;
         message.properties = properties;
         message.partition_key = partition_key;
+        message.partition_key_b64_encoded = partition_key_b64_encoded;
         message.ordering_key = ordering_key;
         message.event_time = event_time;
         message.deliver_at_time = deliver_at_time;
         producer.send_non_blocking(message).await
     }
+}
+
+/// Encode raw key bytes for the partition key wire field.
+///
+/// Returns the Base64-encoded key string and `partition_key_b64_encoded = true`.
+pub(crate) fn partition_key_from_bytes(key: &[u8]) -> (String, bool) {
+    (base64::engine::general_purpose::STANDARD.encode(key), true)
+}
+
+/// Mark a UTF-8 partition key.
+///
+/// Returns the key string and `partition_key_b64_encoded = false`.
+pub(crate) fn utf8_partition_key(key: impl Into<String>) -> (String, bool) {
+    (key.into(), false)
 }
 
 #[cfg(test)]
@@ -1543,11 +2077,13 @@ mod tests {
             payload: b"hello".to_vec(),
             properties: props.clone(),
             partition_key: Some("key".into()),
+            partition_key_b64_encoded: Some(true),
             ordering_key: Some(vec![1, 2, 3]),
             replicate_to: vec!["r1".into(), "r2".into()],
             event_time: Some(42),
             schema_version: Some(vec![9, 9]),
             deliver_at_time: Some(123456789),
+            data_owner: None,
         };
 
         let pm: ProducerMessage = m.clone().into();
@@ -1555,6 +2091,7 @@ mod tests {
         assert_eq!(pm.payload, m.payload);
         assert_eq!(pm.properties, m.properties);
         assert_eq!(pm.partition_key, m.partition_key);
+        assert_eq!(pm.partition_key_b64_encoded, Some(true));
         assert_eq!(pm.ordering_key, m.ordering_key);
         assert_eq!(pm.replicate_to, m.replicate_to);
         assert_eq!(pm.event_time, m.event_time);
@@ -1565,6 +2102,135 @@ mod tests {
         assert!(pm.num_messages_in_batch.is_none());
         assert!(pm.compression.is_none());
         assert!(pm.uncompressed_size.is_none());
+    }
+
+    #[test]
+    fn partition_key_from_bytes_encodes_and_sets_b64_flag() {
+        let raw_key = b"\x00\x01binary-key";
+        let (encoded, b64) = partition_key_from_bytes(raw_key);
+        assert_eq!(
+            encoded,
+            base64::engine::general_purpose::STANDARD.encode(raw_key)
+        );
+        assert!(b64);
+
+        let message = Message {
+            payload: b"payload".to_vec(),
+            partition_key: Some(encoded.clone()),
+            partition_key_b64_encoded: Some(b64),
+            ..Default::default()
+        };
+        let pm: ProducerMessage = message.into();
+        assert_eq!(pm.partition_key.as_deref(), Some(encoded.as_str()));
+        assert_eq!(pm.partition_key_b64_encoded, Some(true));
+    }
+
+    #[test]
+    fn utf8_partition_key_sets_b64_flag_false() {
+        let (key, b64) = utf8_partition_key("plain-key");
+        assert_eq!(key, "plain-key");
+        assert!(!b64);
+
+        let message = Message {
+            payload: b"payload".to_vec(),
+            partition_key: Some(key),
+            partition_key_b64_encoded: Some(b64),
+            ..Default::default()
+        };
+        let pm: ProducerMessage = message.into();
+        assert_eq!(pm.partition_key.as_deref(), Some("plain-key"));
+        assert_eq!(pm.partition_key_b64_encoded, Some(false));
+    }
+
+    #[tokio::test]
+    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    async fn key_bytes_round_trip() {
+        use crate::{
+            consumer::Consumer, message::proto::command_subscribe::SubType, DeserializeMessage,
+            Payload,
+        };
+        use futures::StreamExt;
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        struct KeyBytesTestData {
+            data: String,
+        }
+
+        impl SerializeMessage for &KeyBytesTestData {
+            fn serialize_message(input: Self) -> Result<Message, Error> {
+                let payload =
+                    serde_json::to_vec(input).map_err(|e| Error::Custom(e.to_string()))?;
+                Ok(Message {
+                    payload,
+                    ..Default::default()
+                })
+            }
+        }
+
+        impl DeserializeMessage for KeyBytesTestData {
+            type Output = Result<KeyBytesTestData, serde_json::Error>;
+
+            fn deserialize_message(payload: &Payload) -> Self::Output {
+                serde_json::from_slice(&payload.data)
+            }
+        }
+
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+
+        let pulsar: Pulsar<_> = Pulsar::builder("pulsar://127.0.0.1:6650", TokioExecutor)
+            .build()
+            .await
+            .unwrap();
+        let topic = format!("key_bytes_round_trip_{}", rand::random::<u16>());
+        let raw_key = b"\x00\x01\x02avro-like-key";
+
+        let mut producer = pulsar.producer().with_topic(&topic).build().await.unwrap();
+
+        let mut consumer: Consumer<KeyBytesTestData, _> = pulsar
+            .consumer()
+            .with_topic(&topic)
+            .with_subscription(format!("sub_{}", rand::random::<u16>()))
+            .with_subscription_type(SubType::Exclusive)
+            .build()
+            .await
+            .unwrap();
+
+        let data = KeyBytesTestData {
+            data: "hello-key-bytes".to_string(),
+        };
+        producer
+            .create_message()
+            .with_content(&data)
+            .with_key_bytes(raw_key)
+            .send_non_blocking()
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), consumer.next())
+            .await
+            .expect("timed out waiting for key_bytes round-trip message")
+            .unwrap()
+            .unwrap();
+        assert!(msg.has_base64_encoded_key());
+        assert_eq!(
+            msg.key_bytes().unwrap().as_deref(),
+            Some(raw_key.as_slice())
+        );
+        assert_eq!(
+            msg.key().as_deref(),
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(raw_key)
+                    .as_str()
+            )
+        );
+        assert_eq!(msg.metadata().partition_key_b64_encoded, Some(true));
+        assert_eq!(msg.deserialize().unwrap(), data);
+        consumer.ack(&msg).await.unwrap();
     }
 
     #[tokio::test]
@@ -1596,7 +2262,7 @@ mod tests {
                 Err(e) => panic!("failed to send {}: {}", i, e),
             }
         }
-        info!("Messages failed due to SlowDown: {:?}", &failed_indexes);
+        info!("Messages failed due to SlowDown: {:?}", failed_indexes);
         assert!(!failed_indexes.is_empty());
 
         let mut producer = pulsar
@@ -1619,6 +2285,152 @@ mod tests {
                 Err(e) => panic!("failed to send {}: {}", i, e),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn producer_resends_pending_messages_after_topic_unload() {
+        use crate::{consumer::Consumer, OperationRetryOptions};
+
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let pulsar: Pulsar<_> = Pulsar::builder("pulsar://127.0.0.1:6650", TokioExecutor)
+            // the topic may still be unloading when the producer is re-created
+            .with_operation_retry_options(OperationRetryOptions {
+                retry_delay: Duration::from_millis(100),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let batched = ProducerOptions {
+            batch_size: Some(10),
+            batch_timeout: Some(Duration::from_millis(5)),
+            ..Default::default()
+        };
+        for options in [ProducerOptions::default(), batched] {
+            let topic = format!("producer_unload_pending_{}", rand::random::<u32>());
+            let mut consumer: Consumer<String, _> = pulsar
+                .consumer()
+                .with_topic(&topic)
+                .with_subscription("sub")
+                .build()
+                .await
+                .unwrap();
+            let mut producer = pulsar
+                .producer()
+                .with_topic(&topic)
+                .with_options(options)
+                .build()
+                .await
+                .unwrap();
+
+            // unloading the topic makes the broker send CommandCloseProducer
+            let unload_topic = topic.clone();
+            let unload = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                test_utils::unload_topic("public", "default", &unload_topic).await;
+            });
+            // keep sending until the unload is done, then a bit more, so it lands mid-stream
+            let mut receipts = Vec::new();
+            let mut after_unload = 0;
+            while after_unload < 20 {
+                if unload.is_finished() {
+                    after_unload += 1;
+                }
+                let message = format!("msg-{}", receipts.len());
+                receipts.push(producer.send_non_blocking(message).await.unwrap());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            unload.await.unwrap();
+            let count = receipts.len();
+            // without handling the close, sends wait for the 30s operation timeout and fail
+            tokio::time::timeout(Duration::from_secs(10), try_join_all(receipts))
+                .await
+                .expect("receipts timed out")
+                .unwrap();
+
+            // every message arrives, first in send order: resends may add duplicates when the
+            // broker does not deduplicate
+            let mut next = 0;
+            while next < count {
+                let msg = tokio::time::timeout(Duration::from_secs(10), consumer.next())
+                    .await
+                    .expect("message lost")
+                    .unwrap()
+                    .unwrap();
+                consumer.ack(&msg).await.unwrap();
+                let i: usize = msg.deserialize().unwrap()["msg-".len()..].parse().unwrap();
+                assert!(i <= next, "msg-{i} arrived before msg-{next}");
+                if i == next {
+                    next += 1;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn producer_send_times_out_when_it_cannot_be_recreated() {
+        use crate::OperationRetryOptions;
+
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let operation_timeout = Duration::from_secs(2);
+        let pulsar: Pulsar<_> = Pulsar::builder("pulsar://127.0.0.1:6650", TokioExecutor)
+            .with_operation_retry_options(OperationRetryOptions {
+                operation_timeout,
+                retry_delay: Duration::from_millis(100),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let topic = format!("producer_recreate_timeout_{}", rand::random::<u32>());
+        let mut producer = pulsar.producer().with_topic(&topic).build().await.unwrap();
+        producer
+            .send_non_blocking("before")
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+
+        // after the unload, an exclusive producer takes the topic: ours cannot be re-created
+        test_utils::unload_topic("public", "default", &topic).await;
+        let exclusive = ProducerOptions {
+            access_mode: Some(proto::ProducerAccessMode::Exclusive as i32),
+            ..Default::default()
+        };
+        let mut exclusive = pulsar
+            .producer()
+            .with_topic(&topic)
+            .with_options(exclusive)
+            .build()
+            .await
+            .unwrap();
+
+        let start = Instant::now();
+        let blocked = async { producer.send_non_blocking("blocked").await?.await };
+        let result = tokio::time::timeout(Duration::from_secs(10), blocked)
+            .await
+            .expect("the send hangs while the producer cannot be re-created");
+        assert!(result.is_err());
+        assert!(
+            start.elapsed() < 2 * operation_timeout,
+            "{:?}",
+            start.elapsed()
+        );
+
+        // once the topic is free again, the producer is re-created
+        exclusive.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            producer
+                .send_non_blocking("after")
+                .await
+                .unwrap()
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("the send after the exclusive producer closed timed out");
     }
 
     #[tokio::test]
@@ -1829,5 +2641,24 @@ mod tests {
 
             assert!(send_receipt.producer_id == producer_id);
         }
+    }
+}
+
+#[cfg(all(test, feature = "snap"))]
+mod snappy_raw_wire_evidence_tests {
+    use super::*;
+    /// The literal comes from the raw Snappy varint-length/tag format used by Pulsar Java.
+    #[test]
+    fn native_snappy_encoder_emits_raw_literal() -> Result<(), Box<dyn std::error::Error>> {
+        let message = ProducerMessage {
+            payload: b"state".to_vec(),
+            ..Default::default()
+        }
+        .compress(Some(&Compression::Snappy(Default::default())), None, None)?;
+        assert_eq!(
+            message.payload, b"\x05\x10state",
+            "Pulsar Snappy must not add a framed-stream envelope"
+        );
+        Ok(())
     }
 }

@@ -247,11 +247,15 @@ impl<'a> Planner<'a> {
                     },
                 })
                 .map_err(|error| {
-                    interruption.take().unwrap_or_else(|| match error {
-                        ng_gateway_sdk::error::DriverError::ResourceExhausted { .. } => {
-                            EngineeringError::Capacity("GOOSE preflight documentary applicability")
+                    interruption.take().unwrap_or_else(|| {
+                        match ng_gateway_sdk::error::DriverError::from(error) {
+                            ng_gateway_sdk::error::DriverError::ResourceExhausted { .. } => {
+                                EngineeringError::Capacity(
+                                    "GOOSE preflight documentary applicability",
+                                )
+                            }
+                            error => invalid(&error.to_string()),
                         }
-                        error => invalid(&error.to_string()),
                     })
                 })?;
                 applicability_bytes = applicability.reserved_bytes();

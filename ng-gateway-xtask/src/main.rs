@@ -1,55 +1,23 @@
 use anyhow::{Context, Result};
+use build_artifacts::{BuildManifest, BuildOutput};
+use build_cohort::{BuildPublication, PublishedBuild};
+use build_inputs::BuildInputs;
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env, fs,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitCode, Stdio},
+    process::{Command, ExitCode},
 };
 
+mod build_artifacts;
+mod build_cohort;
 #[path = "../../ng-gateway-sdk/build_environment.rs"]
 mod build_environment;
 mod build_inputs;
 mod protocol_boundary;
 mod sdk_public_paths;
-
-const BUILD_MANIFEST: &str = "ng-plugin-build-manifest.json";
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ArtifactReceipt {
-    filename: String,
-    sha256: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct BuildManifest {
-    build_id: String,
-    artifacts: Vec<ArtifactReceipt>,
-}
-
-/// Do not leave Cargo running after a receipt parsing or filesystem failure.
-struct BuildProcess(Child);
-
-impl Drop for BuildProcess {
-    fn drop(&mut self) {
-        match self.0.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {}
-            Err(error) => eprintln!("Failed to inspect build process during cleanup: {error}"),
-        }
-        if let Err(error) = self.0.kill() {
-            eprintln!("Failed to stop build process during cleanup: {error}");
-        }
-        if let Err(error) = self.0.wait() {
-            eprintln!("Failed to reap build process during cleanup: {error}");
-        }
-    }
-}
 
 #[derive(Parser)]
 #[command(name = "ng-gateway-xtask")]
@@ -63,8 +31,23 @@ struct Cli {
 enum Commands {
     /// Verify that protocol kernels are plain libraries with approved infrastructure dependencies.
     CheckProtocolBoundaries,
-    /// Reject SDK public aliases and dependency re-exports from factory macros.
-    CheckSdkPublicPaths,
+    /// Require original definition paths throughout the first-party Rust workspace.
+    CheckPublicPaths,
+    /// Publish an existing public UI dist as an immutable build input.
+    StageUi {
+        /// Complete public Vite output directory.
+        #[arg(long)]
+        dist_dir: PathBuf,
+        /// Owned append-only artifact store.
+        #[arg(long, default_value = "ng-gateway-web/ui-dist")]
+        out_dir: PathBuf,
+    },
+    /// Completely verify a selected immutable public UI tree.
+    VerifyUi {
+        /// Owned UI artifact store with a selected CURRENT object.
+        #[arg(long, default_value = "ng-gateway-web/ui-dist")]
+        dir: PathBuf,
+    },
     /// Build drivers and plugins, then deploy them
     Build {
         /// Build profile (debug/release)
@@ -91,15 +74,15 @@ enum Commands {
         #[arg(long, default_value = "ng-gateway-ui")]
         ui_root: PathBuf,
 
-        /// Existing dist directory to pack, e.g. `ng-gateway-ui/apps/web-antd/dist`.
+        /// Existing complete dist directory to stage, e.g. `ng-gateway-ui/apps/web-antd/dist`.
         ///
         /// If not set, xtask will run pnpm build to generate it.
         #[arg(long)]
         ui_dist_dir: Option<PathBuf>,
 
-        /// Output zip path for embedding.
-        #[arg(long, default_value = "ng-gateway-web/ui-dist.zip")]
-        ui_out_zip: PathBuf,
+        /// Content-identified UI artifact store for embedding.
+        #[arg(long, default_value = "ng-gateway-web/ui-dist")]
+        ui_out_dir: PathBuf,
 
         /// Run `pnpm install --frozen-lockfile` before UI build (when `--ui-dist-dir` is not set).
         #[arg(long, default_value_t = true)]
@@ -114,6 +97,10 @@ enum Commands {
         /// Skip deploying built drivers/plugins into `drivers/builtin` and `plugins/builtin`.
         #[arg(long, default_value_t = false)]
         no_deploy: bool,
+
+        /// Record the immutable output directory in a new file for this invocation.
+        #[arg(long)]
+        cohort_path_file: Option<PathBuf>,
 
         /// Additional cargo build arguments
         #[arg(last = true)]
@@ -134,6 +121,21 @@ enum Commands {
         target: Option<String>,
     },
 
+    /// Print the selected immutable gateway build directory.
+    CohortDir {
+        /// Build profile to resolve (debug/release).
+        #[arg(short, long, default_value = "debug")]
+        profile: String,
+
+        /// Cargo target triple for a build that used an explicit target.
+        #[arg(long)]
+        target: Option<String>,
+
+        /// Resolve the host-only build.
+        #[arg(long)]
+        bin_only: bool,
+    },
+
     /// Clean build artifacts and deployed libraries
     Clean {
         /// Also remove deployed drivers and plugins
@@ -150,7 +152,7 @@ enum Commands {
 struct BuildCommandArgs<'a> {
     /// Build profile name (e.g. `debug`, `release`).
     profile: &'a str,
-    /// Whether to build and package the Web UI (`dist` + `ui-dist.zip`).
+    /// Whether to build and package the Web UI (`dist` + immutable UI store).
     build_ui: bool,
     /// UI app name under `ng-gateway-ui/apps/`, e.g. `web-antd`.
     ui_app: &'a str,
@@ -158,14 +160,16 @@ struct BuildCommandArgs<'a> {
     ui_root: &'a Path,
     /// Existing dist directory to pack. If not set, xtask will build it with pnpm.
     ui_dist_dir: Option<&'a PathBuf>,
-    /// Output zip path for embedding.
-    ui_out_zip: &'a Path,
+    /// Content-identified UI artifact store for embedding.
+    ui_out_dir: &'a Path,
     /// Whether to run `pnpm install --frozen-lockfile` before building UI.
     ui_install: bool,
     /// Only build the gateway binary.
     bin_only: bool,
     /// Skip deploying built drivers/plugins into builtin directories.
     no_deploy: bool,
+    /// Caller-owned destination for the path of this successful build.
+    cohort_path_file: Option<&'a Path>,
     /// Extra cargo args forwarded to `cargo build`.
     cargo_args: &'a [String],
 }
@@ -177,19 +181,54 @@ fn main() -> ExitCode {
         Commands::CheckProtocolBoundaries => {
             workspace_root().and_then(|root| protocol_boundary::check(&root))
         }
-        Commands::CheckSdkPublicPaths => {
+        Commands::CheckPublicPaths => {
             workspace_root().and_then(|root| sdk_public_paths::check(&root))
         }
+        Commands::StageUi { dist_dir, out_dir } => workspace_root().and_then(|root| {
+            let input = if dist_dir.is_absolute() {
+                dist_dir
+            } else {
+                root.join(dist_dir)
+            };
+            let output = if out_dir.is_absolute() {
+                out_dir
+            } else {
+                root.join(out_dir)
+            };
+            let artifact = UiArtifactStore::new(output, UiBuildLimits::from_environment()?)?
+                .publish(&input)?;
+            println!(
+                "UI {}: {} files, {} content bytes",
+                artifact.id, artifact.files, artifact.content_bytes
+            );
+            Ok(())
+        }),
+        Commands::VerifyUi { dir } => workspace_root().and_then(|root| {
+            let directory = if dir.is_absolute() {
+                dir
+            } else {
+                root.join(dir)
+            };
+            let artifact = UiArtifactStore::new(directory, UiBuildLimits::from_environment()?)?
+                .current()?
+                .context("UI artifact store has no selected complete tree")?;
+            println!(
+                "UI {} verified: {} files, {} content bytes",
+                artifact.id, artifact.files, artifact.content_bytes
+            );
+            Ok(())
+        }),
         Commands::Build {
             profile,
             without_ui,
             ui_app,
             ui_root,
             ui_dist_dir,
-            ui_out_zip,
+            ui_out_dir,
             ui_install,
             bin_only,
             no_deploy,
+            cohort_path_file,
             cargo_args,
         } => build_command(BuildCommandArgs {
             profile: &profile,
@@ -197,13 +236,23 @@ fn main() -> ExitCode {
             ui_app: &ui_app,
             ui_root: &ui_root,
             ui_dist_dir: ui_dist_dir.as_ref(),
-            ui_out_zip: &ui_out_zip,
+            ui_out_dir: &ui_out_dir,
             ui_install,
             bin_only,
             no_deploy,
+            cohort_path_file: cohort_path_file.as_deref(),
             cargo_args: &cargo_args,
         }),
         Commands::Deploy { profile, target } => deploy_command(&profile, target.as_deref()),
+        Commands::CohortDir {
+            profile,
+            target,
+            bin_only,
+        } => workspace_root()
+            .and_then(|root| selected_build(&root, &profile, target.as_deref(), bin_only))
+            .map(|cohort| {
+                println!("{}", cohort.directory.display());
+            }),
         Commands::Clean { all } => clean_command(all),
     };
 
@@ -253,12 +302,12 @@ fn extract_target_triple(cargo_args: &[String]) -> Option<String> {
     None
 }
 
-/// Build UI (optional) and pack dist as a zip for embedding.
-fn ui_build_and_pack(
+/// Build UI when requested and publish one immutable public resource tree.
+fn ui_build_and_stage(
     app: &str,
     ui_root: &Path,
     dist_dir: Option<&PathBuf>,
-    out_zip: &Path,
+    out_dir: &Path,
     install: bool,
 ) -> Result<()> {
     let workspace_root = workspace_root()?;
@@ -326,142 +375,17 @@ fn ui_build_and_pack(
         }
     }
 
-    // Ensure output directory exists
-    if let Some(parent) = out_zip.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create output dir: {}", parent.display()))?;
-    }
-
-    println!("🗜️  Packing dist -> {}", out_zip.display());
-    pack_dir_to_zip(&dist_dir, out_zip)?;
-    println!("✅ UI packed successfully");
-
-    Ok(())
-}
-
-/// Stream a deterministic archive; unchanged output never mutates its watched parent.
-fn pack_dir_to_zip(dir: &Path, out_zip: &Path) -> Result<()> {
-    if !dir.exists() || !dir.is_dir() {
-        anyhow::bail!("dist dir not found: {}", dir.display());
-    }
-    if fs::symlink_metadata(dir)?.file_type().is_symlink() {
-        anyhow::bail!("UI source directory must not be a symlink");
-    }
-    let parent = out_zip
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if fs::canonicalize(parent)?.starts_with(fs::canonicalize(dir)?) {
-        anyhow::bail!("UI archive output must be outside its input directory");
-    }
-
-    let mut entries = Vec::<PathBuf>::new();
-    collect_files_recursively(dir, &mut entries)?;
-    entries.sort();
-
-    // Anonymous system-temp storage is outside watched package parents. Creating
-    // a sibling candidate even for an unchanged pack would invalidate Cargo.
-    let mut candidate = tempfile::tempfile()?;
-    let mut zip = zip::ZipWriter::new(&mut candidate);
-    let options = zip::write::SimpleFileOptions::default()
-        // The unified zip `time` feature otherwise chooses wall-clock time.
-        .last_modified_time(zip::DateTime::default())
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o644);
-
-    for path in entries {
-        let rel = path
-            .strip_prefix(dir)
-            .with_context(|| format!("Failed to compute relative path: {}", path.display()))?;
-        let name = rel
-            .to_str()
-            .context("UI archive path is not UTF-8")?
-            .replace('\\', "/");
-        let mut input = fs::File::open(&path)
-            .with_context(|| format!("Failed to read file for zip: {}", path.display()))?;
-
-        zip.start_file(name, options)?;
-        io::copy(&mut input, &mut zip)?;
-    }
-
-    zip.finish()?;
-    candidate.seek(SeekFrom::Start(0))?;
-    if archive_matches(&mut candidate, out_zip)? {
-        return Ok(());
-    }
-    let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
-    candidate.seek(SeekFrom::Start(0))?;
-    io::copy(&mut candidate, replacement.as_file_mut())?;
-    match fs::metadata(out_zip) {
-        Ok(metadata) => replacement
-            .as_file()
-            .set_permissions(metadata.permissions())?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            replacement
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o644))?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    replacement.as_file().sync_all()?;
-    replacement.persist(out_zip).with_context(|| {
-        format!(
-            "Failed to atomically replace UI archive: {}",
-            out_zip.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Compare complete bytes through fixed-size buffers; metadata alone never admits reuse.
-fn archive_matches(candidate: &mut fs::File, output: &Path) -> Result<bool> {
-    match fs::symlink_metadata(output) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            anyhow::bail!("UI archive output must not be a symlink")
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    }
-    let mut existing = match fs::File::open(output) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let output = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        workspace_root.join(out_dir)
     };
-    if candidate.metadata()?.len() != existing.metadata()?.len() {
-        return Ok(false);
-    }
-    let mut left = [0_u8; 64 * 1024];
-    let mut right = [0_u8; 64 * 1024];
-    loop {
-        let count = candidate.read(&mut left)?;
-        if count == 0 {
-            return Ok(true);
-        }
-        existing.read_exact(&mut right[..count])?;
-        if left[..count] != right[..count] {
-            return Ok(false);
-        }
-    }
-}
-
-fn collect_files_recursively(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries =
-        fs::read_dir(dir).with_context(|| format!("Failed to read dir: {}", dir.display()))?;
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let ty = entry.file_type()?;
-        if ty.is_symlink() {
-            anyhow::bail!("UI archive input must not be a symlink: {}", path.display());
-        }
-        if ty.is_dir() {
-            collect_files_recursively(&path, out)?;
-        } else if ty.is_file() {
-            out.push(path);
-        }
-    }
+    let artifact =
+        UiArtifactStore::new(output, UiBuildLimits::from_environment()?)?.publish(&dist_dir)?;
+    println!(
+        "UI {} published: {} files, {} content bytes",
+        artifact.id, artifact.files, artifact.content_bytes
+    );
     Ok(())
 }
 
@@ -480,15 +404,39 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
 
     let workspace_root = workspace_root()?;
 
-    build_inputs::validate(&workspace_root, args.cargo_args)?;
+    let inputs = BuildInputs::inspect(&workspace_root, args.cargo_args)?;
+    let publication = BuildPublication::begin(&inputs.target_directory)?;
+
+    let cargo_program = cargo_build_program();
+    let cross = Path::new(&cargo_program)
+        .file_stem()
+        .is_some_and(|name| name == "cross");
+    let ui_store = if args.ui_out_dir.is_absolute() {
+        args.ui_out_dir.to_path_buf()
+    } else {
+        workspace_root.join(args.ui_out_dir)
+    };
+    let parent = fs::canonicalize(ui_store.parent().context("UI store needs a parent")?)?;
+    let ui_store = parent.join(
+        ui_store
+            .file_name()
+            .context("UI store needs a directory name")?,
+    );
+    let ui_build_input = if cross {
+        ui_store
+            .strip_prefix(&workspace_root)
+            .context("cross UI input must be inside the mounted workspace")?
+    } else {
+        &ui_store
+    };
 
     if args.build_ui {
         println!("🎨 Building UI assets...");
-        ui_build_and_pack(
+        ui_build_and_stage(
             args.ui_app,
             args.ui_root,
             args.ui_dist_dir,
-            args.ui_out_zip,
+            args.ui_out_dir,
             args.ui_install,
         )?;
         println!();
@@ -507,8 +455,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     };
 
     if drivers.is_empty() && plugins.is_empty() && !args.bin_only {
-        println!("⚠️  No drivers or plugins found to build");
-        return Ok(());
+        anyhow::bail!("No drivers or plugins found to build");
     }
 
     // Print discovered packages
@@ -532,9 +479,16 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     println!("🔨 Building (profile: {})...", args.profile);
     println!();
 
-    let cargo_program = cargo_build_program();
+    let ui_tree = UiArtifactStore::new(ui_store.clone(), UiBuildLimits::from_environment()?)?
+        .current()?
+        .map(|artifact| artifact.id.to_string());
     let mut cmd = Command::new(&cargo_program);
     cmd.current_dir(&workspace_root);
+    cmd.env("NG_UI_ARTIFACT_STORE", ui_build_input);
+    cmd.env(
+        "NG_UI_ARTIFACT_TREE",
+        ui_tree.as_deref().unwrap_or("unavailable"),
+    );
     cmd.arg("build");
     cmd.arg("--message-format=json-render-diagnostics");
 
@@ -561,9 +515,10 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     packages.sort();
     let context = serde_json::json!({
         "schema": 1,
-        "packages": packages,
+        "packages": &packages,
         "profile": args.profile,
         "cargo_args": args.cargo_args,
+        "ui_tree": ui_tree,
     });
     cmd.env("NG_GATEWAY_BUILD_CONTEXT", serde_json::to_string(&context)?);
 
@@ -580,7 +535,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     // We therefore set toolchain env vars only for the `cross` process (NOT for
     // building/running xtask itself), and rely on `Cross.toml` passthrough to
     // forward them into the container.
-    if cargo_program == "cross" {
+    if cross {
         if let Some(triple) = extract_target_triple(args.cargo_args) {
             if triple == "aarch64-unknown-linux-gnu" {
                 cmd.env("CC", "aarch64-linux-gnu-gcc");
@@ -592,182 +547,49 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
         }
     }
 
-    let (manifest, source_dir) = run_build(&mut cmd)?;
-    fs::create_dir_all(&source_dir)?;
-    fs::write(
-        source_dir.join(BUILD_MANIFEST),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    let output = BuildOutput::run(&mut cmd, &inputs, &packages, cross)?;
+    let cohort = publication.publish(output, args.bin_only)?;
 
     println!();
     println!("✅ Build completed successfully");
+    println!("   Artifacts: {}", cohort.directory.display());
     println!();
 
     // Deploy drivers and plugins
     // Deploy only makes sense when we built drivers/plugins.
     if !args.bin_only && !args.no_deploy {
-        deploy_from(&workspace_root, &source_dir, &manifest)?;
+        deploy_from(&workspace_root, &cohort)?;
+    }
+    if let Some(path) = args.cohort_path_file {
+        cohort.write_path(path)?;
     }
 
     Ok(())
-}
-
-/// Record only artifacts reported by the successful shared Cargo invocation.
-fn run_build(command: &mut Command) -> Result<(BuildManifest, PathBuf)> {
-    let mut process = BuildProcess(
-        command
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("Failed to execute cargo build")?,
-    );
-    let child = &mut process.0;
-    let stdout = child.stdout.take().context("Cargo stdout was not piped")?;
-    let mut build_ids = BTreeSet::new();
-    let mut artifacts = BTreeMap::new();
-    let mut source_dir = None;
-    for line in BufReader::new(stdout).lines() {
-        let line = line?;
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
-            println!("{line}");
-            continue;
-        };
-        match message["reason"].as_str() {
-            Some("build-script-executed") => {
-                if let Some(environment) = message["env"].as_array() {
-                    for entry in environment {
-                        if entry[0].as_str() == Some("NG_SDK_BUILD_ID") {
-                            let id = entry[1]
-                                .as_str()
-                                .context("Invalid SDK build identity output")?;
-                            build_ids.insert(id.to_owned());
-                        }
-                    }
-                }
-            }
-            Some("compiler-artifact") => {
-                if let Some(executable) = message["executable"].as_str() {
-                    if message["target"]["name"].as_str() == Some("ng-gateway-bin") {
-                        let executable = Path::new(executable);
-                        record_artifact(executable, &mut artifacts)?;
-                        source_dir = executable.parent().map(Path::to_path_buf);
-                    }
-                }
-                if let Some(filenames) = message["filenames"].as_array() {
-                    for filename in filenames.iter().filter_map(serde_json::Value::as_str) {
-                        let path = Path::new(filename);
-                        let name = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("");
-                        if (name.starts_with("libng_driver_")
-                            || name.starts_with("libng_plugin_")
-                            || name.starts_with("ng_driver_")
-                            || name.starts_with("ng_plugin_"))
-                            && matches!(
-                                path.extension().and_then(|ext| ext.to_str()),
-                                Some("so" | "dylib" | "dll")
-                            )
-                        {
-                            record_artifact(path, &mut artifacts)?;
-                        }
-                    }
-                }
-            }
-            Some("compiler-message") => {
-                if let Some(rendered) = message["message"]["rendered"].as_str() {
-                    eprint!("{rendered}");
-                }
-            }
-            _ => {}
-        }
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        anyhow::bail!("Build failed");
-    }
-    if build_ids.len() != 1 {
-        anyhow::bail!(
-            "Shared build must produce exactly one SDK identity, observed {}",
-            build_ids.len()
-        );
-    }
-    let build_id = build_ids
-        .into_iter()
-        .next()
-        .context("Missing SDK build identity")?;
-    if artifacts.is_empty() {
-        anyhow::bail!("Shared build did not report host or plugin artifacts");
-    }
-    let manifest = BuildManifest {
-        build_id,
-        artifacts: artifacts
-            .into_iter()
-            .map(|(filename, sha256)| ArtifactReceipt { filename, sha256 })
-            .collect(),
-    };
-    let source_dir = source_dir.context("Cargo did not report the gateway executable directory")?;
-    validate_artifacts(&source_dir, &manifest)?;
-    Ok((manifest, source_dir))
-}
-
-fn record_artifact(path: &Path, artifacts: &mut BTreeMap<String, String>) -> Result<()> {
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("Invalid artifact filename")?;
-    let sha256 = artifact_checksum(path)?;
-    if let Some(previous) = artifacts.insert(filename.to_owned(), sha256.clone()) {
-        if previous != sha256 {
-            anyhow::bail!("Cargo reported conflicting artifacts named {filename}");
-        }
-    }
-    Ok(())
-}
-
-fn artifact_checksum(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn build_output_dir(workspace_root: &Path, profile: &str, target: Option<&str>) -> PathBuf {
-    let target_dir = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root.join("target"));
-    let target_dir = if target_dir.is_absolute() {
-        target_dir
-    } else {
-        workspace_root.join(target_dir)
-    };
-    match target {
-        Some(triple) => target_dir.join(triple).join(profile),
-        None => target_dir.join(profile),
-    }
 }
 
 /// Deploy built drivers and plugins
 fn deploy_command(profile: &str, target: Option<&str>) -> Result<()> {
     let workspace_root = workspace_root()?;
-    let source_dir = build_output_dir(&workspace_root, profile, target);
-    let manifest: BuildManifest = serde_json::from_slice(
-        &fs::read(source_dir.join(BUILD_MANIFEST))
-            .context("Missing shared build manifest; run cargo xtask build before deployment")?,
-    )?;
-    deploy_from(&workspace_root, &source_dir, &manifest)
+    let cohort = selected_build(&workspace_root, profile, target, false)?;
+    deploy_from(&workspace_root, &cohort)
 }
 
-fn deploy_from(workspace_root: &Path, source_dir: &Path, manifest: &BuildManifest) -> Result<()> {
+/// Resolve the selected cohort using Cargo's active target configuration.
+fn selected_build(
+    workspace_root: &Path,
+    profile: &str,
+    target: Option<&str>,
+    bin_only: bool,
+) -> Result<PublishedBuild> {
+    let inputs = BuildInputs::inspect(workspace_root, &[])?;
+    PublishedBuild::current(&inputs.target_directory, profile, target, bin_only)
+}
+
+fn deploy_from(workspace_root: &Path, cohort: &PublishedBuild) -> Result<()> {
+    let source_dir = cohort.directory.as_path();
+    let manifest = &cohort.manifest;
     println!("📦 Deploying drivers and plugins...");
     println!();
-    validate_artifacts(source_dir, manifest)?;
 
     println!("   Source: {}", source_dir.display());
     println!();
@@ -816,7 +638,7 @@ fn deploy_from(workspace_root: &Path, source_dir: &Path, manifest: &BuildManifes
 
     println!(
         "🚀 Ready to run: {}",
-        source_dir.join("ng-gateway-bin").display()
+        source_dir.join(manifest.host_filename()?).display()
     );
 
     Ok(())
@@ -949,43 +771,6 @@ fn deploy_libraries(
     Ok(copied_count)
 }
 
-fn validate_artifacts(source_dir: &Path, manifest: &BuildManifest) -> Result<()> {
-    if manifest.build_id.len() != 64
-        || !manifest
-            .build_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        anyhow::bail!("Invalid SDK identity in shared build manifest");
-    }
-    let mut filenames = BTreeSet::new();
-    let mut host_present = false;
-    for artifact in &manifest.artifacts {
-        let path = Path::new(&artifact.filename);
-        if path.components().count() != 1
-            || path.file_name().and_then(|name| name.to_str()) != Some(&artifact.filename)
-            || !filenames.insert(&artifact.filename)
-        {
-            anyhow::bail!("Invalid or duplicate artifact name in shared build manifest");
-        }
-        host_present |= matches!(
-            artifact.filename.as_str(),
-            "ng-gateway-bin" | "ng-gateway-bin.exe"
-        );
-        let checksum = artifact_checksum(&source_dir.join(path))?;
-        if checksum != artifact.sha256 {
-            anyhow::bail!(
-                "Artifact {} differs from the shared build manifest; rebuild the complete cohort",
-                artifact.filename
-            );
-        }
-    }
-    if !host_present {
-        anyhow::bail!("Shared build manifest has no gateway host binary");
-    }
-    Ok(())
-}
-
 /// Get workspace root directory
 fn workspace_root() -> Result<PathBuf> {
     let output = Command::new("cargo")
@@ -1027,6 +812,8 @@ fn matches_pattern(filename: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_artifacts::ArtifactReceipt;
+    use cap_std::{ambient_authority, fs::Dir};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -1052,33 +839,33 @@ mod tests {
     }
 
     fn recorded_build(directory: &Path) -> Result<BuildManifest> {
-        let mut records = BTreeMap::new();
+        let opened = Dir::open_ambient_dir(directory, ambient_authority())?;
+        let mut records = Vec::new();
         for name in ["ng-gateway-bin", "libng_driver_test.so"] {
             let path = directory.join(name);
             fs::write(&path, format!("current build: {name}"))?;
-            record_artifact(&path, &mut records)?;
+            records.push(ArtifactReceipt::capture(&opened, name.as_ref())?.0);
         }
         Ok(BuildManifest {
             build_id: "a".repeat(64),
-            artifacts: records
-                .into_iter()
-                .map(|(filename, sha256)| ArtifactReceipt { filename, sha256 })
-                .collect(),
+            artifacts: records,
         })
     }
 
     #[test]
     fn deployment_refuses_replaced_or_missing_host_and_plugins() -> Result<()> {
         let directory = TestDirectory::create()?;
+        let opened = Dir::open_ambient_dir(&directory.0, ambient_authority())?;
         let mut manifest = recorded_build(&directory.0)?;
-        validate_artifacts(&directory.0, &manifest)?;
+        manifest.validate()?;
+        manifest.verify_payloads(&opened)?;
         fs::write(directory.0.join("libng_driver_test.so"), "old plugin")?;
-        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        assert!(manifest.verify_payloads(&opened).is_err());
         manifest
             .artifacts
             .retain(|artifact| artifact.filename != "libng_driver_test.so");
         fs::remove_file(directory.0.join("ng-gateway-bin"))?;
-        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        assert!(manifest.verify_payloads(&opened).is_err());
         Ok(())
     }
 
@@ -1096,7 +883,9 @@ mod tests {
             destination.join("libng_driver_previous.so"),
             "previous cohort",
         )?;
-        validate_artifacts(&directory.0, &manifest)?;
+        manifest.validate()?;
+        let opened = Dir::open_ambient_dir(&directory.0, ambient_authority())?;
+        manifest.verify_payloads(&opened)?;
         assert_eq!(
             deploy_libraries(
                 &directory.0,
@@ -1118,99 +907,101 @@ mod tests {
         let directory = TestDirectory::create()?;
         let mut manifest = recorded_build(&directory.0)?;
         manifest.artifacts[0].filename = "../outside".to_owned();
-        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        assert!(manifest.validate().is_err());
         manifest.artifacts.clear();
-        assert!(validate_artifacts(&directory.0, &manifest).is_err());
+        assert!(manifest.validate().is_err());
         Ok(())
     }
 
     #[test]
-    fn identical_ui_archive_preserves_output_and_parent_timestamps() -> Result<()> {
+    fn identical_ui_tree_preserves_pointer_and_watched_parent_timestamps() -> Result<()> {
         let directory = TestDirectory::create()?;
         let dist = directory.0.join("dist");
         fs::create_dir(&dist)?;
         fs::write(dist.join("index.html"), b"same UI")?;
-        let output = directory.0.join("ui.zip");
-        pack_dir_to_zip(&dist, &output)?;
-        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        fs::File::open(&output)?.set_times(fs::FileTimes::new().set_modified(timestamp))?;
-        let before = fs::metadata(&output)?.modified()?;
-        let parent_before = fs::metadata(&directory.0)?.modified()?;
-        let original = fs::read(&output)?;
-        // ZIP's DOS timestamp has two-second resolution. Short repeat tests can
-        // accidentally conceal wall-clock timestamps enabled by another crate.
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
-        pack_dir_to_zip(&dist, &output)?;
-        let mut archive = zip::ZipArchive::new(fs::File::open(&output)?)?;
+        let root = directory.0.join("ui-store");
+        let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
+        let initial = store.publish(&dist)?;
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::open(root.join("CURRENT"))?
+            .set_times(fs::FileTimes::new().set_modified(stamp))?;
+        let pointer_before = fs::metadata(root.join("CURRENT"))?.modified()?;
+        let parent_before = fs::metadata(&root)?.modified()?;
+        // Identity must not depend on source mtime, including ZIP's former
+        // two-second DOS timestamp resolution.
+        fs::File::open(dist.join("index.html"))?.set_times(
+            fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(100_000)),
+        )?;
+        assert_eq!(store.publish(&dist)?.id, initial.id);
         assert_eq!(
-            archive.by_index_raw(0)?.last_modified(),
-            Some(zip::DateTime::default())
+            fs::metadata(root.join("CURRENT"))?.modified()?,
+            pointer_before
         );
-        assert_eq!(fs::read(&output)?, original);
-        assert_eq!(fs::metadata(&output)?.modified()?, before);
-        assert_eq!(fs::metadata(&directory.0)?.modified()?, parent_before);
+        assert_eq!(fs::metadata(&root)?.modified()?, parent_before);
         Ok(())
     }
 
     #[test]
-    fn ui_archive_tracks_add_edit_remove_without_stale_members() -> Result<()> {
+    fn ui_tree_tracks_add_edit_remove_without_stale_members() -> Result<()> {
         let directory = TestDirectory::create()?;
         let dist = directory.0.join("dist");
         fs::create_dir(&dist)?;
         fs::write(dist.join("index.html"), b"initial UI")?;
-        let output = directory.0.join("ui.zip");
-        pack_dir_to_zip(&dist, &output)?;
-        let initial = fs::read(&output)?;
+        let store = UiArtifactStore::new(directory.0.join("ui-store"), UiBuildLimits::default())?;
+        let initial = store.publish(&dist)?;
         fs::write(dist.join("extra.js"), b"new script")?;
-        pack_dir_to_zip(&dist, &output)?;
-        assert_ne!(fs::read(&output)?, initial);
+        assert_ne!(store.publish(&dist)?.id, initial.id);
         fs::write(dist.join("index.html"), b"changed UI")?;
-        pack_dir_to_zip(&dist, &output)?;
-        let mut archive = zip::ZipArchive::new(fs::File::open(&output)?)?;
-        let mut bytes = Vec::new();
-        archive.by_name("index.html")?.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"changed UI");
-        assert_eq!(archive.len(), 2);
-        drop(archive);
+        let changed = store.publish(&dist)?;
+        assert_eq!(
+            fs::read(changed.directory.join("index.html"))?,
+            b"changed UI"
+        );
+        assert_eq!(changed.files, 2);
         fs::remove_file(dist.join("extra.js"))?;
         fs::write(dist.join("index.html"), b"initial UI")?;
-        pack_dir_to_zip(&dist, &output)?;
-        assert_eq!(fs::read(&output)?, initial);
+        assert_eq!(store.publish(&dist)?.id, initial.id);
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn failed_ui_pack_preserves_prior_archive_and_rejects_symlinks() -> Result<()> {
+    fn failed_ui_stage_preserves_prior_selection_and_rejects_symlinks() -> Result<()> {
         let directory = TestDirectory::create()?;
         let dist = directory.0.join("dist");
         fs::create_dir(&dist)?;
         fs::write(dist.join("index.html"), b"valid UI")?;
-        let output = directory.0.join("ui.zip");
-        pack_dir_to_zip(&dist, &output)?;
-        let initial = fs::read(&output)?;
-        let before = fs::metadata(&output)?.modified()?;
+        let root = directory.0.join("ui-store");
+        let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
+        let initial = store.publish(&dist)?;
+        let before = fs::metadata(root.join("CURRENT"))?.modified()?;
         std::os::unix::fs::symlink(dist.join("index.html"), dist.join("linked.html"))?;
-        assert!(pack_dir_to_zip(&dist, &output).is_err());
-        assert_eq!(fs::read(&output)?, initial);
-        assert_eq!(fs::metadata(&output)?.modified()?, before);
+        assert!(store.publish(&dist).is_err());
+        assert_eq!(
+            store
+                .current()?
+                .ok_or_else(|| anyhow::anyhow!("selection absent"))?
+                .id,
+            initial.id
+        );
+        assert_eq!(fs::metadata(root.join("CURRENT"))?.modified()?, before);
         Ok(())
     }
 
     #[test]
-    fn archive_comparison_checks_bytes_beyond_the_first_buffer() -> Result<()> {
+    fn ui_identity_checks_bytes_beyond_the_first_buffer() -> Result<()> {
         let directory = TestDirectory::create()?;
-        let output = directory.0.join("existing.zip");
-        let mut data = vec![b'a'; 150_000];
-        fs::write(&output, &data)?;
-        let mut candidate = tempfile::tempfile()?;
-        io::copy(&mut data.as_slice(), &mut candidate)?;
-        candidate.seek(SeekFrom::Start(0))?;
-        assert!(archive_matches(&mut candidate, &output)?);
-        data[140_000] = b'b';
-        fs::write(&output, data)?;
-        candidate.seek(SeekFrom::Start(0))?;
-        assert!(!archive_matches(&mut candidate, &output)?);
+        let dist = directory.0.join("dist");
+        fs::create_dir(&dist)?;
+        let mut bytes = vec![b'a'; 150_000];
+        fs::write(dist.join("index.html"), &bytes)?;
+        let store = UiArtifactStore::new(directory.0.join("ui-store"), UiBuildLimits::default())?;
+        let initial = store.publish(&dist)?;
+        bytes[140_000] = b'b';
+        fs::write(dist.join("index.html"), &bytes)?;
+        let changed = store.publish(&dist)?;
+        assert_ne!(changed.id, initial.id);
+        assert_eq!(fs::read(changed.directory.join("index.html"))?, bytes);
         Ok(())
     }
 }

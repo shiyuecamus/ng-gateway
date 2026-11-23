@@ -5,10 +5,6 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
 pub mod enums;
 pub use enums::*;
 pub mod action_method_data_type;
@@ -621,4448 +617,6185 @@ pub mod x_509_identity_token;
 pub use x_509_identity_token::*;
 pub mod xv_type;
 pub use xv_type::*;
-static TYPES: std::sync::LazyLock<opcua::types::TypeLoaderInstance> =
-    std::sync::LazyLock::new(|| {
-        let mut inst = opcua::types::TypeLoaderInstance::new();
-        {
-            inst.add_binary_type(
-                crate::DataTypeId::ActionMethodDataType as u32,
-                crate::ObjectId::ActionMethodDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ActionMethodDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ActionTargetDataType as u32,
-                crate::ObjectId::ActionTargetDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ActionTargetDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ActivateSessionRequest as u32,
-                crate::ObjectId::ActivateSessionRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ActivateSessionRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ActivateSessionResponse as u32,
-                crate::ObjectId::ActivateSessionResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ActivateSessionResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AddNodesItem as u32,
-                crate::ObjectId::AddNodesItem_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AddNodesItem>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AddNodesRequest as u32,
-                crate::ObjectId::AddNodesRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AddNodesRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AddNodesResponse as u32,
-                crate::ObjectId::AddNodesResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AddNodesResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AddNodesResult as u32,
-                crate::ObjectId::AddNodesResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AddNodesResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AddReferencesItem as u32,
-                crate::ObjectId::AddReferencesItem_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AddReferencesItem>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AddReferencesRequest as u32,
-                crate::ObjectId::AddReferencesRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AddReferencesRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AddReferencesResponse as u32,
-                crate::ObjectId::AddReferencesResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AddReferencesResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AdditionalParametersType as u32,
-                crate::ObjectId::AdditionalParametersType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AdditionalParametersType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AggregateConfiguration as u32,
-                crate::ObjectId::AggregateConfiguration_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AggregateConfiguration>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AggregateFilter as u32,
-                crate::ObjectId::AggregateFilter_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AggregateFilter>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AggregateFilterResult as u32,
-                crate::ObjectId::AggregateFilterResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AggregateFilterResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AliasNameDataType as u32,
-                crate::ObjectId::AliasNameDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AliasNameDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::Annotation as u32,
-                crate::ObjectId::Annotation_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<Annotation>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AnnotationDataType as u32,
-                crate::ObjectId::AnnotationDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AnnotationDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AnonymousIdentityToken as u32,
-                crate::ObjectId::AnonymousIdentityToken_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AnonymousIdentityToken>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ApplicationDescription as u32,
-                crate::ObjectId::ApplicationDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ApplicationDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AttributeOperand as u32,
-                crate::ObjectId::AttributeOperand_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AttributeOperand>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::AxisInformation as u32,
-                crate::ObjectId::AxisInformation_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<AxisInformation>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BitFieldDefinition as u32,
-                crate::ObjectId::BitFieldDefinition_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BitFieldDefinition>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrokerConnectionTransportDataType as u32,
-                crate::ObjectId::BrokerConnectionTransportDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrokerConnectionTransportDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrokerDataSetReaderTransportDataType as u32,
-                crate::ObjectId::BrokerDataSetReaderTransportDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrokerDataSetReaderTransportDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrokerDataSetWriterTransportDataType as u32,
-                crate::ObjectId::BrokerDataSetWriterTransportDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrokerDataSetWriterTransportDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrokerWriterGroupTransportDataType as u32,
-                crate::ObjectId::BrokerWriterGroupTransportDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrokerWriterGroupTransportDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowseDescription as u32,
-                crate::ObjectId::BrowseDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowseDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowseNextRequest as u32,
-                crate::ObjectId::BrowseNextRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowseNextRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowseNextResponse as u32,
-                crate::ObjectId::BrowseNextResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowseNextResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowsePath as u32,
-                crate::ObjectId::BrowsePath_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowsePath>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowsePathResult as u32,
-                crate::ObjectId::BrowsePathResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowsePathResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowsePathTarget as u32,
-                crate::ObjectId::BrowsePathTarget_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowsePathTarget>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowseRequest as u32,
-                crate::ObjectId::BrowseRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowseRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowseResponse as u32,
-                crate::ObjectId::BrowseResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowseResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BrowseResult as u32,
-                crate::ObjectId::BrowseResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BrowseResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::BuildInfo as u32,
-                crate::ObjectId::BuildInfo_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<BuildInfo>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CallMethodRequest as u32,
-                crate::ObjectId::CallMethodRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CallMethodRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CallMethodResult as u32,
-                crate::ObjectId::CallMethodResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CallMethodResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CallRequest as u32,
-                crate::ObjectId::CallRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CallRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CallResponse as u32,
-                crate::ObjectId::CallResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CallResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CancelRequest as u32,
-                crate::ObjectId::CancelRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CancelRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CancelResponse as u32,
-                crate::ObjectId::CancelResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CancelResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ChannelSecurityToken as u32,
-                crate::ObjectId::ChannelSecurityToken_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ChannelSecurityToken>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CloseSecureChannelRequest as u32,
-                crate::ObjectId::CloseSecureChannelRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CloseSecureChannelRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CloseSecureChannelResponse as u32,
-                crate::ObjectId::CloseSecureChannelResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CloseSecureChannelResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CloseSessionRequest as u32,
-                crate::ObjectId::CloseSessionRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CloseSessionRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CloseSessionResponse as u32,
-                crate::ObjectId::CloseSessionResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CloseSessionResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ComplexNumberType as u32,
-                crate::ObjectId::ComplexNumberType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ComplexNumberType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ConfigurationVersionDataType as u32,
-                crate::ObjectId::ConfigurationVersionDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ConfigurationVersionDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ContentFilter as u32,
-                crate::ObjectId::ContentFilter_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ContentFilter>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ContentFilterElement as u32,
-                crate::ObjectId::ContentFilterElement_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ContentFilterElement>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ContentFilterElementResult as u32,
-                crate::ObjectId::ContentFilterElementResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ContentFilterElementResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ContentFilterResult as u32,
-                crate::ObjectId::ContentFilterResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ContentFilterResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CreateMonitoredItemsRequest as u32,
-                crate::ObjectId::CreateMonitoredItemsRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CreateMonitoredItemsRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CreateMonitoredItemsResponse as u32,
-                crate::ObjectId::CreateMonitoredItemsResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CreateMonitoredItemsResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CreateSessionRequest as u32,
-                crate::ObjectId::CreateSessionRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CreateSessionRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CreateSessionResponse as u32,
-                crate::ObjectId::CreateSessionResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CreateSessionResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CreateSubscriptionRequest as u32,
-                crate::ObjectId::CreateSubscriptionRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CreateSubscriptionRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CreateSubscriptionResponse as u32,
-                crate::ObjectId::CreateSubscriptionResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CreateSubscriptionResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::CurrencyUnitType as u32,
-                crate::ObjectId::CurrencyUnitType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<CurrencyUnitType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DataChangeFilter as u32,
-                crate::ObjectId::DataChangeFilter_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DataChangeFilter>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DataChangeNotification as u32,
-                crate::ObjectId::DataChangeNotification_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DataChangeNotification>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DataSetMetaDataType as u32,
-                crate::ObjectId::DataSetMetaDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DataSetMetaDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DataSetReaderDataType as u32,
-                crate::ObjectId::DataSetReaderDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DataSetReaderDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DataSetWriterDataType as u32,
-                crate::ObjectId::DataSetWriterDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DataSetWriterDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DataTypeAttributes as u32,
-                crate::ObjectId::DataTypeAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DataTypeAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DatagramConnectionTransport2DataType as u32,
-                crate::ObjectId::DatagramConnectionTransport2DataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DatagramConnectionTransport2DataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DatagramConnectionTransportDataType as u32,
-                crate::ObjectId::DatagramConnectionTransportDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DatagramConnectionTransportDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DatagramDataSetReaderTransportDataType as u32,
-                crate::ObjectId::DatagramDataSetReaderTransportDataType_Encoding_DefaultBinary
-                    as u32,
-                opcua::types::binary_decode_to_enc::<DatagramDataSetReaderTransportDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DatagramWriterGroupTransport2DataType as u32,
-                crate::ObjectId::DatagramWriterGroupTransport2DataType_Encoding_DefaultBinary
-                    as u32,
-                opcua::types::binary_decode_to_enc::<DatagramWriterGroupTransport2DataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DatagramWriterGroupTransportDataType as u32,
-                crate::ObjectId::DatagramWriterGroupTransportDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DatagramWriterGroupTransportDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DecimalDataType as u32,
-                crate::ObjectId::DecimalDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DecimalDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteAtTimeDetails as u32,
-                crate::ObjectId::DeleteAtTimeDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteAtTimeDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteEventDetails as u32,
-                crate::ObjectId::DeleteEventDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteEventDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteMonitoredItemsRequest as u32,
-                crate::ObjectId::DeleteMonitoredItemsRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteMonitoredItemsRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteMonitoredItemsResponse as u32,
-                crate::ObjectId::DeleteMonitoredItemsResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteMonitoredItemsResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteNodesItem as u32,
-                crate::ObjectId::DeleteNodesItem_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteNodesItem>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteNodesRequest as u32,
-                crate::ObjectId::DeleteNodesRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteNodesRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteNodesResponse as u32,
-                crate::ObjectId::DeleteNodesResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteNodesResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteRawModifiedDetails as u32,
-                crate::ObjectId::DeleteRawModifiedDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteRawModifiedDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteReferencesItem as u32,
-                crate::ObjectId::DeleteReferencesItem_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteReferencesItem>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteReferencesRequest as u32,
-                crate::ObjectId::DeleteReferencesRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteReferencesRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteReferencesResponse as u32,
-                crate::ObjectId::DeleteReferencesResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteReferencesResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteSubscriptionsRequest as u32,
-                crate::ObjectId::DeleteSubscriptionsRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteSubscriptionsRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DeleteSubscriptionsResponse as u32,
-                crate::ObjectId::DeleteSubscriptionsResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DeleteSubscriptionsResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DiscoveryConfiguration as u32,
-                crate::ObjectId::DiscoveryConfiguration_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DiscoveryConfiguration>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DoubleComplexNumberType as u32,
-                crate::ObjectId::DoubleComplexNumberType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DoubleComplexNumberType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::DtlsPubSubConnectionDataType as u32,
-                crate::ObjectId::DtlsPubSubConnectionDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<DtlsPubSubConnectionDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EUInformation as u32,
-                crate::ObjectId::EUInformation_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EUInformation>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ElementOperand as u32,
-                crate::ObjectId::ElementOperand_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ElementOperand>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EndpointConfiguration as u32,
-                crate::ObjectId::EndpointConfiguration_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EndpointConfiguration>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EndpointDescription as u32,
-                crate::ObjectId::EndpointDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EndpointDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EndpointType as u32,
-                crate::ObjectId::EndpointType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EndpointType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EndpointUrlListDataType as u32,
-                crate::ObjectId::EndpointUrlListDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EndpointUrlListDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EnumDefinition as u32,
-                crate::ObjectId::EnumDefinition_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EnumDefinition>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EnumDescription as u32,
-                crate::ObjectId::EnumDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EnumDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EnumField as u32,
-                crate::ObjectId::EnumField_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EnumField>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EnumValueType as u32,
-                crate::ObjectId::EnumValueType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EnumValueType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EphemeralKeyType as u32,
-                crate::ObjectId::EphemeralKeyType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EphemeralKeyType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EventFieldList as u32,
-                crate::ObjectId::EventFieldList_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EventFieldList>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EventFilter as u32,
-                crate::ObjectId::EventFilter_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EventFilter>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EventFilterResult as u32,
-                crate::ObjectId::EventFilterResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EventFilterResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::EventNotificationList as u32,
-                crate::ObjectId::EventNotificationList_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<EventNotificationList>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::FieldMetaData as u32,
-                crate::ObjectId::FieldMetaData_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<FieldMetaData>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::FieldTargetDataType as u32,
-                crate::ObjectId::FieldTargetDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<FieldTargetDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::FindServersOnNetworkRequest as u32,
-                crate::ObjectId::FindServersOnNetworkRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<FindServersOnNetworkRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::FindServersOnNetworkResponse as u32,
-                crate::ObjectId::FindServersOnNetworkResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<FindServersOnNetworkResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::FindServersRequest as u32,
-                crate::ObjectId::FindServersRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<FindServersRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::FindServersResponse as u32,
-                crate::ObjectId::FindServersResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<FindServersResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::GenericAttributeValue as u32,
-                crate::ObjectId::GenericAttributeValue_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<GenericAttributeValue>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::GenericAttributes as u32,
-                crate::ObjectId::GenericAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<GenericAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::GetEndpointsRequest as u32,
-                crate::ObjectId::GetEndpointsRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<GetEndpointsRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::GetEndpointsResponse as u32,
-                crate::ObjectId::GetEndpointsResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<GetEndpointsResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryData as u32,
-                crate::ObjectId::HistoryData_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryData>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryEvent as u32,
-                crate::ObjectId::HistoryEvent_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryEvent>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryEventFieldList as u32,
-                crate::ObjectId::HistoryEventFieldList_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryEventFieldList>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryModifiedData as u32,
-                crate::ObjectId::HistoryModifiedData_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryModifiedData>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryModifiedEvent as u32,
-                crate::ObjectId::HistoryModifiedEvent_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryModifiedEvent>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryReadRequest as u32,
-                crate::ObjectId::HistoryReadRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryReadRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryReadResponse as u32,
-                crate::ObjectId::HistoryReadResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryReadResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryReadResult as u32,
-                crate::ObjectId::HistoryReadResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryReadResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryReadValueId as u32,
-                crate::ObjectId::HistoryReadValueId_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryReadValueId>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryUpdateRequest as u32,
-                crate::ObjectId::HistoryUpdateRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryUpdateRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryUpdateResponse as u32,
-                crate::ObjectId::HistoryUpdateResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryUpdateResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::HistoryUpdateResult as u32,
-                crate::ObjectId::HistoryUpdateResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<HistoryUpdateResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::IdentityMappingRuleType as u32,
-                crate::ObjectId::IdentityMappingRuleType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<IdentityMappingRuleType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::IssuedIdentityToken as u32,
-                crate::ObjectId::IssuedIdentityToken_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<IssuedIdentityToken>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::JsonDataSetReaderMessageDataType as u32,
-                crate::ObjectId::JsonDataSetReaderMessageDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<JsonDataSetReaderMessageDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::JsonDataSetWriterMessageDataType as u32,
-                crate::ObjectId::JsonDataSetWriterMessageDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<JsonDataSetWriterMessageDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::JsonWriterGroupMessageDataType as u32,
-                crate::ObjectId::JsonWriterGroupMessageDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<JsonWriterGroupMessageDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::KeyValuePair as u32,
-                crate::ObjectId::KeyValuePair_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<KeyValuePair>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::LinearConversionDataType as u32,
-                crate::ObjectId::LinearConversionDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<LinearConversionDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::LiteralOperand as u32,
-                crate::ObjectId::LiteralOperand_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<LiteralOperand>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::LldpManagementAddressTxPortType as u32,
-                crate::ObjectId::LldpManagementAddressTxPortType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<LldpManagementAddressTxPortType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::LldpManagementAddressType as u32,
-                crate::ObjectId::LldpManagementAddressType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<LldpManagementAddressType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::LldpTlvType as u32,
-                crate::ObjectId::LldpTlvType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<LldpTlvType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MdnsDiscoveryConfiguration as u32,
-                crate::ObjectId::MdnsDiscoveryConfiguration_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MdnsDiscoveryConfiguration>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MethodAttributes as u32,
-                crate::ObjectId::MethodAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MethodAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ModelChangeStructureDataType as u32,
-                crate::ObjectId::ModelChangeStructureDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ModelChangeStructureDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ModificationInfo as u32,
-                crate::ObjectId::ModificationInfo_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ModificationInfo>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ModifyMonitoredItemsRequest as u32,
-                crate::ObjectId::ModifyMonitoredItemsRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ModifyMonitoredItemsRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ModifyMonitoredItemsResponse as u32,
-                crate::ObjectId::ModifyMonitoredItemsResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ModifyMonitoredItemsResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ModifySubscriptionRequest as u32,
-                crate::ObjectId::ModifySubscriptionRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ModifySubscriptionRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ModifySubscriptionResponse as u32,
-                crate::ObjectId::ModifySubscriptionResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ModifySubscriptionResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoredItemCreateRequest as u32,
-                crate::ObjectId::MonitoredItemCreateRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoredItemCreateRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoredItemCreateResult as u32,
-                crate::ObjectId::MonitoredItemCreateResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoredItemCreateResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoredItemModifyRequest as u32,
-                crate::ObjectId::MonitoredItemModifyRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoredItemModifyRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoredItemModifyResult as u32,
-                crate::ObjectId::MonitoredItemModifyResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoredItemModifyResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoredItemNotification as u32,
-                crate::ObjectId::MonitoredItemNotification_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoredItemNotification>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoringFilter as u32,
-                crate::ObjectId::MonitoringFilter_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoringFilter>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoringFilterResult as u32,
-                crate::ObjectId::MonitoringFilterResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoringFilterResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::MonitoringParameters as u32,
-                crate::ObjectId::MonitoringParameters_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<MonitoringParameters>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::NetworkAddressUrlDataType as u32,
-                crate::ObjectId::NetworkAddressUrlDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<NetworkAddressUrlDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::NetworkGroupDataType as u32,
-                crate::ObjectId::NetworkGroupDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<NetworkGroupDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::NodeAttributes as u32,
-                crate::ObjectId::NodeAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<NodeAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::NodeReference as u32,
-                crate::ObjectId::NodeReference_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<NodeReference>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::NodeTypeDescription as u32,
-                crate::ObjectId::NodeTypeDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<NodeTypeDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::NotificationData as u32,
-                crate::ObjectId::NotificationData_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<NotificationData>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::NotificationMessage as u32,
-                crate::ObjectId::NotificationMessage_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<NotificationMessage>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ObjectAttributes as u32,
-                crate::ObjectId::ObjectAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ObjectAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ObjectTypeAttributes as u32,
-                crate::ObjectId::ObjectTypeAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ObjectTypeAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::OpenSecureChannelRequest as u32,
-                crate::ObjectId::OpenSecureChannelRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<OpenSecureChannelRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::OpenSecureChannelResponse as u32,
-                crate::ObjectId::OpenSecureChannelResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<OpenSecureChannelResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ParsingResult as u32,
-                crate::ObjectId::ParsingResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ParsingResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PortableNodeId as u32,
-                crate::ObjectId::PortableNodeId_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PortableNodeId>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PortableQualifiedName as u32,
-                crate::ObjectId::PortableQualifiedName_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PortableQualifiedName>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PriorityMappingEntryType as u32,
-                crate::ObjectId::PriorityMappingEntryType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PriorityMappingEntryType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ProgramDiagnostic2DataType as u32,
-                crate::ObjectId::ProgramDiagnostic2DataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ProgramDiagnostic2DataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ProgramDiagnosticDataType as u32,
-                crate::ObjectId::ProgramDiagnosticDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ProgramDiagnosticDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PubSubConfiguration2DataType as u32,
-                crate::ObjectId::PubSubConfiguration2DataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PubSubConfiguration2DataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PubSubConfigurationDataType as u32,
-                crate::ObjectId::PubSubConfigurationDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PubSubConfigurationDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PubSubConfigurationRefDataType as u32,
-                crate::ObjectId::PubSubConfigurationRefDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PubSubConfigurationRefDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PubSubConfigurationValueDataType as u32,
-                crate::ObjectId::PubSubConfigurationValueDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PubSubConfigurationValueDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PubSubConnectionDataType as u32,
-                crate::ObjectId::PubSubConnectionDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PubSubConnectionDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PubSubKeyPushTargetDataType as u32,
-                crate::ObjectId::PubSubKeyPushTargetDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PubSubKeyPushTargetDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishRequest as u32,
-                crate::ObjectId::PublishRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishResponse as u32,
-                crate::ObjectId::PublishResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishedActionDataType as u32,
-                crate::ObjectId::PublishedActionDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishedActionDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishedActionMethodDataType as u32,
-                crate::ObjectId::PublishedActionMethodDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishedActionMethodDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishedDataItemsDataType as u32,
-                crate::ObjectId::PublishedDataItemsDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishedDataItemsDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishedDataSetCustomSourceDataType as u32,
-                crate::ObjectId::PublishedDataSetCustomSourceDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishedDataSetCustomSourceDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishedDataSetDataType as u32,
-                crate::ObjectId::PublishedDataSetDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishedDataSetDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishedEventsDataType as u32,
-                crate::ObjectId::PublishedEventsDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishedEventsDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::PublishedVariableDataType as u32,
-                crate::ObjectId::PublishedVariableDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<PublishedVariableDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::QuantityDimension as u32,
-                crate::ObjectId::QuantityDimension_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<QuantityDimension>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::QueryDataDescription as u32,
-                crate::ObjectId::QueryDataDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<QueryDataDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::QueryDataSet as u32,
-                crate::ObjectId::QueryDataSet_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<QueryDataSet>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::QueryFirstRequest as u32,
-                crate::ObjectId::QueryFirstRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<QueryFirstRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::QueryFirstResponse as u32,
-                crate::ObjectId::QueryFirstResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<QueryFirstResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::QueryNextRequest as u32,
-                crate::ObjectId::QueryNextRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<QueryNextRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::QueryNextResponse as u32,
-                crate::ObjectId::QueryNextResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<QueryNextResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::Range as u32,
-                crate::ObjectId::Range_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<Range>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RationalNumber as u32,
-                crate::ObjectId::RationalNumber_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RationalNumber>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadAnnotationDataDetails as u32,
-                crate::ObjectId::ReadAnnotationDataDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadAnnotationDataDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadAtTimeDetails as u32,
-                crate::ObjectId::ReadAtTimeDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadAtTimeDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadEventDetails as u32,
-                crate::ObjectId::ReadEventDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadEventDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadEventDetails2 as u32,
-                crate::ObjectId::ReadEventDetails2_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadEventDetails2>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadEventDetailsSorted as u32,
-                crate::ObjectId::ReadEventDetailsSorted_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadEventDetailsSorted>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadProcessedDetails as u32,
-                crate::ObjectId::ReadProcessedDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadProcessedDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadRawModifiedDetails as u32,
-                crate::ObjectId::ReadRawModifiedDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadRawModifiedDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadRequest as u32,
-                crate::ObjectId::ReadRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadResponse as u32,
-                crate::ObjectId::ReadResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReadValueId as u32,
-                crate::ObjectId::ReadValueId_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReadValueId>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReaderGroupDataType as u32,
-                crate::ObjectId::ReaderGroupDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReaderGroupDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReceiveQosPriorityDataType as u32,
-                crate::ObjectId::ReceiveQosPriorityDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReceiveQosPriorityDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RedundantServerDataType as u32,
-                crate::ObjectId::RedundantServerDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RedundantServerDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReferenceDescription as u32,
-                crate::ObjectId::ReferenceDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReferenceDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReferenceDescriptionDataType as u32,
-                crate::ObjectId::ReferenceDescriptionDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReferenceDescriptionDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReferenceListEntryDataType as u32,
-                crate::ObjectId::ReferenceListEntryDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReferenceListEntryDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ReferenceTypeAttributes as u32,
-                crate::ObjectId::ReferenceTypeAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ReferenceTypeAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RegisterNodesRequest as u32,
-                crate::ObjectId::RegisterNodesRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RegisterNodesRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RegisterNodesResponse as u32,
-                crate::ObjectId::RegisterNodesResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RegisterNodesResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RegisterServer2Request as u32,
-                crate::ObjectId::RegisterServer2Request_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RegisterServer2Request>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RegisterServer2Response as u32,
-                crate::ObjectId::RegisterServer2Response_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RegisterServer2Response>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RegisterServerRequest as u32,
-                crate::ObjectId::RegisterServerRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RegisterServerRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RegisterServerResponse as u32,
-                crate::ObjectId::RegisterServerResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RegisterServerResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RegisteredServer as u32,
-                crate::ObjectId::RegisteredServer_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RegisteredServer>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RelativePath as u32,
-                crate::ObjectId::RelativePath_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RelativePath>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RelativePathElement as u32,
-                crate::ObjectId::RelativePathElement_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RelativePathElement>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RepublishRequest as u32,
-                crate::ObjectId::RepublishRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RepublishRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RepublishResponse as u32,
-                crate::ObjectId::RepublishResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RepublishResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::RolePermissionType as u32,
-                crate::ObjectId::RolePermissionType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<RolePermissionType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SamplingIntervalDiagnosticsDataType as u32,
-                crate::ObjectId::SamplingIntervalDiagnosticsDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SamplingIntervalDiagnosticsDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SecurityGroupDataType as u32,
-                crate::ObjectId::SecurityGroupDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SecurityGroupDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SemanticChangeStructureDataType as u32,
-                crate::ObjectId::SemanticChangeStructureDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SemanticChangeStructureDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ServerDiagnosticsSummaryDataType as u32,
-                crate::ObjectId::ServerDiagnosticsSummaryDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ServerDiagnosticsSummaryDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ServerOnNetwork as u32,
-                crate::ObjectId::ServerOnNetwork_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ServerOnNetwork>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ServerStatusDataType as u32,
-                crate::ObjectId::ServerStatusDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ServerStatusDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ServiceCounterDataType as u32,
-                crate::ObjectId::ServiceCounterDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ServiceCounterDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ServiceFault as u32,
-                crate::ObjectId::ServiceFault_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ServiceFault>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SessionDiagnosticsDataType as u32,
-                crate::ObjectId::SessionDiagnosticsDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SessionDiagnosticsDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SessionSecurityDiagnosticsDataType as u32,
-                crate::ObjectId::SessionSecurityDiagnosticsDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SessionSecurityDiagnosticsDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SessionlessInvokeRequestType as u32,
-                crate::ObjectId::SessionlessInvokeRequestType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SessionlessInvokeRequestType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SessionlessInvokeResponseType as u32,
-                crate::ObjectId::SessionlessInvokeResponseType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SessionlessInvokeResponseType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SetMonitoringModeRequest as u32,
-                crate::ObjectId::SetMonitoringModeRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SetMonitoringModeRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SetMonitoringModeResponse as u32,
-                crate::ObjectId::SetMonitoringModeResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SetMonitoringModeResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SetPublishingModeRequest as u32,
-                crate::ObjectId::SetPublishingModeRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SetPublishingModeRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SetPublishingModeResponse as u32,
-                crate::ObjectId::SetPublishingModeResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SetPublishingModeResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SetTriggeringRequest as u32,
-                crate::ObjectId::SetTriggeringRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SetTriggeringRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SetTriggeringResponse as u32,
-                crate::ObjectId::SetTriggeringResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SetTriggeringResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SignatureData as u32,
-                crate::ObjectId::SignatureData_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SignatureData>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SignedSoftwareCertificate as u32,
-                crate::ObjectId::SignedSoftwareCertificate_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SignedSoftwareCertificate>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SimpleAttributeOperand as u32,
-                crate::ObjectId::SimpleAttributeOperand_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SimpleAttributeOperand>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SimpleTypeDescription as u32,
-                crate::ObjectId::SimpleTypeDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SimpleTypeDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SortRuleElement as u32,
-                crate::ObjectId::SortRuleElement_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SortRuleElement>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::StandaloneSubscribedDataSetDataType as u32,
-                crate::ObjectId::StandaloneSubscribedDataSetDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<StandaloneSubscribedDataSetDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::StandaloneSubscribedDataSetRefDataType as u32,
-                crate::ObjectId::StandaloneSubscribedDataSetRefDataType_Encoding_DefaultBinary
-                    as u32,
-                opcua::types::binary_decode_to_enc::<StandaloneSubscribedDataSetRefDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::StatusChangeNotification as u32,
-                crate::ObjectId::StatusChangeNotification_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<StatusChangeNotification>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::StatusResult as u32,
-                crate::ObjectId::StatusResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<StatusResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::StructureDefinition as u32,
-                crate::ObjectId::StructureDefinition_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<StructureDefinition>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::StructureDescription as u32,
-                crate::ObjectId::StructureDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<StructureDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::StructureField as u32,
-                crate::ObjectId::StructureField_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<StructureField>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SubscribedDataSetMirrorDataType as u32,
-                crate::ObjectId::SubscribedDataSetMirrorDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SubscribedDataSetMirrorDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SubscriptionAcknowledgement as u32,
-                crate::ObjectId::SubscriptionAcknowledgement_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SubscriptionAcknowledgement>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::SubscriptionDiagnosticsDataType as u32,
-                crate::ObjectId::SubscriptionDiagnosticsDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<SubscriptionDiagnosticsDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TargetVariablesDataType as u32,
-                crate::ObjectId::TargetVariablesDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TargetVariablesDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ThreeDCartesianCoordinates as u32,
-                crate::ObjectId::ThreeDCartesianCoordinates_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ThreeDCartesianCoordinates>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ThreeDFrame as u32,
-                crate::ObjectId::ThreeDFrame_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ThreeDFrame>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ThreeDOrientation as u32,
-                crate::ObjectId::ThreeDOrientation_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ThreeDOrientation>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ThreeDVector as u32,
-                crate::ObjectId::ThreeDVector_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ThreeDVector>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TimeZoneDataType as u32,
-                crate::ObjectId::TimeZoneDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TimeZoneDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TransactionErrorType as u32,
-                crate::ObjectId::TransactionErrorType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TransactionErrorType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TransferResult as u32,
-                crate::ObjectId::TransferResult_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TransferResult>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TransferSubscriptionsRequest as u32,
-                crate::ObjectId::TransferSubscriptionsRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TransferSubscriptionsRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TransferSubscriptionsResponse as u32,
-                crate::ObjectId::TransferSubscriptionsResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TransferSubscriptionsResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TranslateBrowsePathsToNodeIdsRequest as u32,
-                crate::ObjectId::TranslateBrowsePathsToNodeIdsRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TranslateBrowsePathsToNodeIdsRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TranslateBrowsePathsToNodeIdsResponse as u32,
-                crate::ObjectId::TranslateBrowsePathsToNodeIdsResponse_Encoding_DefaultBinary
-                    as u32,
-                opcua::types::binary_decode_to_enc::<TranslateBrowsePathsToNodeIdsResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TransmitQosPriorityDataType as u32,
-                crate::ObjectId::TransmitQosPriorityDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TransmitQosPriorityDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::TrustListDataType as u32,
-                crate::ObjectId::TrustListDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<TrustListDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UABinaryFileDataType as u32,
-                crate::ObjectId::UABinaryFileDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UABinaryFileDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UadpDataSetReaderMessageDataType as u32,
-                crate::ObjectId::UadpDataSetReaderMessageDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UadpDataSetReaderMessageDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UadpDataSetWriterMessageDataType as u32,
-                crate::ObjectId::UadpDataSetWriterMessageDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UadpDataSetWriterMessageDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UadpWriterGroupMessageDataType as u32,
-                crate::ObjectId::UadpWriterGroupMessageDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UadpWriterGroupMessageDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UnregisterNodesRequest as u32,
-                crate::ObjectId::UnregisterNodesRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UnregisterNodesRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UnregisterNodesResponse as u32,
-                crate::ObjectId::UnregisterNodesResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UnregisterNodesResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UnsignedRationalNumber as u32,
-                crate::ObjectId::UnsignedRationalNumber_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UnsignedRationalNumber>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UpdateDataDetails as u32,
-                crate::ObjectId::UpdateDataDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UpdateDataDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UpdateEventDetails as u32,
-                crate::ObjectId::UpdateEventDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UpdateEventDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UpdateStructureDataDetails as u32,
-                crate::ObjectId::UpdateStructureDataDetails_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UpdateStructureDataDetails>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UserManagementDataType as u32,
-                crate::ObjectId::UserManagementDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UserManagementDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UserNameIdentityToken as u32,
-                crate::ObjectId::UserNameIdentityToken_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UserNameIdentityToken>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::UserTokenPolicy as u32,
-                crate::ObjectId::UserTokenPolicy_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<UserTokenPolicy>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::VariableAttributes as u32,
-                crate::ObjectId::VariableAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<VariableAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::VariableTypeAttributes as u32,
-                crate::ObjectId::VariableTypeAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<VariableTypeAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ViewAttributes as u32,
-                crate::ObjectId::ViewAttributes_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ViewAttributes>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::ViewDescription as u32,
-                crate::ObjectId::ViewDescription_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<ViewDescription>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::WriteRequest as u32,
-                crate::ObjectId::WriteRequest_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<WriteRequest>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::WriteResponse as u32,
-                crate::ObjectId::WriteResponse_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<WriteResponse>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::WriteValue as u32,
-                crate::ObjectId::WriteValue_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<WriteValue>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::WriterGroupDataType as u32,
-                crate::ObjectId::WriterGroupDataType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<WriterGroupDataType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::X509IdentityToken as u32,
-                crate::ObjectId::X509IdentityToken_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<X509IdentityToken>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::XVType as u32,
-                crate::ObjectId::XVType_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<XVType>,
-            );
-            inst.add_binary_type(
-                crate::DataTypeId::Argument as u32,
-                crate::ObjectId::Argument_Encoding_DefaultBinary as u32,
-                opcua::types::binary_decode_to_enc::<crate::argument::Argument>,
-            );
-        }
-        #[cfg(feature = "xml")]
-        {
-            inst.add_xml_type(
-                crate::DataTypeId::ActionMethodDataType as u32,
-                crate::ObjectId::ActionMethodDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ActionMethodDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ActionTargetDataType as u32,
-                crate::ObjectId::ActionTargetDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ActionTargetDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ActivateSessionRequest as u32,
-                crate::ObjectId::ActivateSessionRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ActivateSessionRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ActivateSessionResponse as u32,
-                crate::ObjectId::ActivateSessionResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ActivateSessionResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AddNodesItem as u32,
-                crate::ObjectId::AddNodesItem_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AddNodesItem>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AddNodesRequest as u32,
-                crate::ObjectId::AddNodesRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AddNodesRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AddNodesResponse as u32,
-                crate::ObjectId::AddNodesResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AddNodesResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AddNodesResult as u32,
-                crate::ObjectId::AddNodesResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AddNodesResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AddReferencesItem as u32,
-                crate::ObjectId::AddReferencesItem_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AddReferencesItem>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AddReferencesRequest as u32,
-                crate::ObjectId::AddReferencesRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AddReferencesRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AddReferencesResponse as u32,
-                crate::ObjectId::AddReferencesResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AddReferencesResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AdditionalParametersType as u32,
-                crate::ObjectId::AdditionalParametersType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AdditionalParametersType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AggregateConfiguration as u32,
-                crate::ObjectId::AggregateConfiguration_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AggregateConfiguration>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AggregateFilter as u32,
-                crate::ObjectId::AggregateFilter_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AggregateFilter>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AggregateFilterResult as u32,
-                crate::ObjectId::AggregateFilterResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AggregateFilterResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AliasNameDataType as u32,
-                crate::ObjectId::AliasNameDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AliasNameDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::Annotation as u32,
-                crate::ObjectId::Annotation_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<Annotation>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AnnotationDataType as u32,
-                crate::ObjectId::AnnotationDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AnnotationDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AnonymousIdentityToken as u32,
-                crate::ObjectId::AnonymousIdentityToken_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AnonymousIdentityToken>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ApplicationDescription as u32,
-                crate::ObjectId::ApplicationDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ApplicationDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AttributeOperand as u32,
-                crate::ObjectId::AttributeOperand_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AttributeOperand>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::AxisInformation as u32,
-                crate::ObjectId::AxisInformation_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<AxisInformation>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BitFieldDefinition as u32,
-                crate::ObjectId::BitFieldDefinition_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BitFieldDefinition>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrokerConnectionTransportDataType as u32,
-                crate::ObjectId::BrokerConnectionTransportDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrokerConnectionTransportDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrokerDataSetReaderTransportDataType as u32,
-                crate::ObjectId::BrokerDataSetReaderTransportDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrokerDataSetReaderTransportDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrokerDataSetWriterTransportDataType as u32,
-                crate::ObjectId::BrokerDataSetWriterTransportDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrokerDataSetWriterTransportDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrokerWriterGroupTransportDataType as u32,
-                crate::ObjectId::BrokerWriterGroupTransportDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrokerWriterGroupTransportDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowseDescription as u32,
-                crate::ObjectId::BrowseDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowseDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowseNextRequest as u32,
-                crate::ObjectId::BrowseNextRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowseNextRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowseNextResponse as u32,
-                crate::ObjectId::BrowseNextResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowseNextResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowsePath as u32,
-                crate::ObjectId::BrowsePath_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowsePath>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowsePathResult as u32,
-                crate::ObjectId::BrowsePathResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowsePathResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowsePathTarget as u32,
-                crate::ObjectId::BrowsePathTarget_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowsePathTarget>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowseRequest as u32,
-                crate::ObjectId::BrowseRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowseRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowseResponse as u32,
-                crate::ObjectId::BrowseResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowseResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BrowseResult as u32,
-                crate::ObjectId::BrowseResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BrowseResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::BuildInfo as u32,
-                crate::ObjectId::BuildInfo_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<BuildInfo>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CallMethodRequest as u32,
-                crate::ObjectId::CallMethodRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CallMethodRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CallMethodResult as u32,
-                crate::ObjectId::CallMethodResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CallMethodResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CallRequest as u32,
-                crate::ObjectId::CallRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CallRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CallResponse as u32,
-                crate::ObjectId::CallResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CallResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CancelRequest as u32,
-                crate::ObjectId::CancelRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CancelRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CancelResponse as u32,
-                crate::ObjectId::CancelResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CancelResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ChannelSecurityToken as u32,
-                crate::ObjectId::ChannelSecurityToken_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ChannelSecurityToken>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CloseSecureChannelRequest as u32,
-                crate::ObjectId::CloseSecureChannelRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CloseSecureChannelRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CloseSecureChannelResponse as u32,
-                crate::ObjectId::CloseSecureChannelResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CloseSecureChannelResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CloseSessionRequest as u32,
-                crate::ObjectId::CloseSessionRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CloseSessionRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CloseSessionResponse as u32,
-                crate::ObjectId::CloseSessionResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CloseSessionResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ComplexNumberType as u32,
-                crate::ObjectId::ComplexNumberType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ComplexNumberType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ConfigurationVersionDataType as u32,
-                crate::ObjectId::ConfigurationVersionDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ConfigurationVersionDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ContentFilter as u32,
-                crate::ObjectId::ContentFilter_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ContentFilter>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ContentFilterElement as u32,
-                crate::ObjectId::ContentFilterElement_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ContentFilterElement>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ContentFilterElementResult as u32,
-                crate::ObjectId::ContentFilterElementResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ContentFilterElementResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ContentFilterResult as u32,
-                crate::ObjectId::ContentFilterResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ContentFilterResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CreateMonitoredItemsRequest as u32,
-                crate::ObjectId::CreateMonitoredItemsRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CreateMonitoredItemsRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CreateMonitoredItemsResponse as u32,
-                crate::ObjectId::CreateMonitoredItemsResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CreateMonitoredItemsResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CreateSessionRequest as u32,
-                crate::ObjectId::CreateSessionRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CreateSessionRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CreateSessionResponse as u32,
-                crate::ObjectId::CreateSessionResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CreateSessionResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CreateSubscriptionRequest as u32,
-                crate::ObjectId::CreateSubscriptionRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CreateSubscriptionRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CreateSubscriptionResponse as u32,
-                crate::ObjectId::CreateSubscriptionResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CreateSubscriptionResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::CurrencyUnitType as u32,
-                crate::ObjectId::CurrencyUnitType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<CurrencyUnitType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DataChangeFilter as u32,
-                crate::ObjectId::DataChangeFilter_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DataChangeFilter>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DataChangeNotification as u32,
-                crate::ObjectId::DataChangeNotification_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DataChangeNotification>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DataSetMetaDataType as u32,
-                crate::ObjectId::DataSetMetaDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DataSetMetaDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DataSetReaderDataType as u32,
-                crate::ObjectId::DataSetReaderDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DataSetReaderDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DataSetWriterDataType as u32,
-                crate::ObjectId::DataSetWriterDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DataSetWriterDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DataTypeAttributes as u32,
-                crate::ObjectId::DataTypeAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DataTypeAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DatagramConnectionTransport2DataType as u32,
-                crate::ObjectId::DatagramConnectionTransport2DataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DatagramConnectionTransport2DataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DatagramConnectionTransportDataType as u32,
-                crate::ObjectId::DatagramConnectionTransportDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DatagramConnectionTransportDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DatagramDataSetReaderTransportDataType as u32,
-                crate::ObjectId::DatagramDataSetReaderTransportDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DatagramDataSetReaderTransportDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DatagramWriterGroupTransport2DataType as u32,
-                crate::ObjectId::DatagramWriterGroupTransport2DataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DatagramWriterGroupTransport2DataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DatagramWriterGroupTransportDataType as u32,
-                crate::ObjectId::DatagramWriterGroupTransportDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DatagramWriterGroupTransportDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DecimalDataType as u32,
-                crate::ObjectId::DecimalDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DecimalDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteAtTimeDetails as u32,
-                crate::ObjectId::DeleteAtTimeDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteAtTimeDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteEventDetails as u32,
-                crate::ObjectId::DeleteEventDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteEventDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteMonitoredItemsRequest as u32,
-                crate::ObjectId::DeleteMonitoredItemsRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteMonitoredItemsRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteMonitoredItemsResponse as u32,
-                crate::ObjectId::DeleteMonitoredItemsResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteMonitoredItemsResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteNodesItem as u32,
-                crate::ObjectId::DeleteNodesItem_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteNodesItem>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteNodesRequest as u32,
-                crate::ObjectId::DeleteNodesRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteNodesRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteNodesResponse as u32,
-                crate::ObjectId::DeleteNodesResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteNodesResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteRawModifiedDetails as u32,
-                crate::ObjectId::DeleteRawModifiedDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteRawModifiedDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteReferencesItem as u32,
-                crate::ObjectId::DeleteReferencesItem_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteReferencesItem>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteReferencesRequest as u32,
-                crate::ObjectId::DeleteReferencesRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteReferencesRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteReferencesResponse as u32,
-                crate::ObjectId::DeleteReferencesResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteReferencesResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteSubscriptionsRequest as u32,
-                crate::ObjectId::DeleteSubscriptionsRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteSubscriptionsRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DeleteSubscriptionsResponse as u32,
-                crate::ObjectId::DeleteSubscriptionsResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DeleteSubscriptionsResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DiscoveryConfiguration as u32,
-                crate::ObjectId::DiscoveryConfiguration_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DiscoveryConfiguration>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DoubleComplexNumberType as u32,
-                crate::ObjectId::DoubleComplexNumberType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DoubleComplexNumberType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::DtlsPubSubConnectionDataType as u32,
-                crate::ObjectId::DtlsPubSubConnectionDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<DtlsPubSubConnectionDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EUInformation as u32,
-                crate::ObjectId::EUInformation_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EUInformation>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ElementOperand as u32,
-                crate::ObjectId::ElementOperand_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ElementOperand>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EndpointConfiguration as u32,
-                crate::ObjectId::EndpointConfiguration_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EndpointConfiguration>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EndpointDescription as u32,
-                crate::ObjectId::EndpointDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EndpointDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EndpointType as u32,
-                crate::ObjectId::EndpointType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EndpointType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EndpointUrlListDataType as u32,
-                crate::ObjectId::EndpointUrlListDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EndpointUrlListDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EnumDefinition as u32,
-                crate::ObjectId::EnumDefinition_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EnumDefinition>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EnumDescription as u32,
-                crate::ObjectId::EnumDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EnumDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EnumField as u32,
-                crate::ObjectId::EnumField_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EnumField>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EnumValueType as u32,
-                crate::ObjectId::EnumValueType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EnumValueType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EphemeralKeyType as u32,
-                crate::ObjectId::EphemeralKeyType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EphemeralKeyType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EventFieldList as u32,
-                crate::ObjectId::EventFieldList_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EventFieldList>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EventFilter as u32,
-                crate::ObjectId::EventFilter_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EventFilter>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EventFilterResult as u32,
-                crate::ObjectId::EventFilterResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EventFilterResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::EventNotificationList as u32,
-                crate::ObjectId::EventNotificationList_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<EventNotificationList>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::FieldMetaData as u32,
-                crate::ObjectId::FieldMetaData_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<FieldMetaData>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::FieldTargetDataType as u32,
-                crate::ObjectId::FieldTargetDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<FieldTargetDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::FindServersOnNetworkRequest as u32,
-                crate::ObjectId::FindServersOnNetworkRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<FindServersOnNetworkRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::FindServersOnNetworkResponse as u32,
-                crate::ObjectId::FindServersOnNetworkResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<FindServersOnNetworkResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::FindServersRequest as u32,
-                crate::ObjectId::FindServersRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<FindServersRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::FindServersResponse as u32,
-                crate::ObjectId::FindServersResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<FindServersResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::GenericAttributeValue as u32,
-                crate::ObjectId::GenericAttributeValue_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<GenericAttributeValue>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::GenericAttributes as u32,
-                crate::ObjectId::GenericAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<GenericAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::GetEndpointsRequest as u32,
-                crate::ObjectId::GetEndpointsRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<GetEndpointsRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::GetEndpointsResponse as u32,
-                crate::ObjectId::GetEndpointsResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<GetEndpointsResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryData as u32,
-                crate::ObjectId::HistoryData_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryData>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryEvent as u32,
-                crate::ObjectId::HistoryEvent_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryEvent>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryEventFieldList as u32,
-                crate::ObjectId::HistoryEventFieldList_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryEventFieldList>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryModifiedData as u32,
-                crate::ObjectId::HistoryModifiedData_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryModifiedData>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryModifiedEvent as u32,
-                crate::ObjectId::HistoryModifiedEvent_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryModifiedEvent>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryReadRequest as u32,
-                crate::ObjectId::HistoryReadRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryReadRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryReadResponse as u32,
-                crate::ObjectId::HistoryReadResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryReadResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryReadResult as u32,
-                crate::ObjectId::HistoryReadResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryReadResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryReadValueId as u32,
-                crate::ObjectId::HistoryReadValueId_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryReadValueId>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryUpdateRequest as u32,
-                crate::ObjectId::HistoryUpdateRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryUpdateRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryUpdateResponse as u32,
-                crate::ObjectId::HistoryUpdateResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryUpdateResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::HistoryUpdateResult as u32,
-                crate::ObjectId::HistoryUpdateResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<HistoryUpdateResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::IdentityMappingRuleType as u32,
-                crate::ObjectId::IdentityMappingRuleType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<IdentityMappingRuleType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::IssuedIdentityToken as u32,
-                crate::ObjectId::IssuedIdentityToken_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<IssuedIdentityToken>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::JsonDataSetReaderMessageDataType as u32,
-                crate::ObjectId::JsonDataSetReaderMessageDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<JsonDataSetReaderMessageDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::JsonDataSetWriterMessageDataType as u32,
-                crate::ObjectId::JsonDataSetWriterMessageDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<JsonDataSetWriterMessageDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::JsonWriterGroupMessageDataType as u32,
-                crate::ObjectId::JsonWriterGroupMessageDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<JsonWriterGroupMessageDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::KeyValuePair as u32,
-                crate::ObjectId::KeyValuePair_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<KeyValuePair>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::LinearConversionDataType as u32,
-                crate::ObjectId::LinearConversionDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<LinearConversionDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::LiteralOperand as u32,
-                crate::ObjectId::LiteralOperand_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<LiteralOperand>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::LldpManagementAddressTxPortType as u32,
-                crate::ObjectId::LldpManagementAddressTxPortType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<LldpManagementAddressTxPortType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::LldpManagementAddressType as u32,
-                crate::ObjectId::LldpManagementAddressType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<LldpManagementAddressType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::LldpTlvType as u32,
-                crate::ObjectId::LldpTlvType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<LldpTlvType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MdnsDiscoveryConfiguration as u32,
-                crate::ObjectId::MdnsDiscoveryConfiguration_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MdnsDiscoveryConfiguration>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MethodAttributes as u32,
-                crate::ObjectId::MethodAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MethodAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ModelChangeStructureDataType as u32,
-                crate::ObjectId::ModelChangeStructureDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ModelChangeStructureDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ModificationInfo as u32,
-                crate::ObjectId::ModificationInfo_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ModificationInfo>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ModifyMonitoredItemsRequest as u32,
-                crate::ObjectId::ModifyMonitoredItemsRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ModifyMonitoredItemsRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ModifyMonitoredItemsResponse as u32,
-                crate::ObjectId::ModifyMonitoredItemsResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ModifyMonitoredItemsResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ModifySubscriptionRequest as u32,
-                crate::ObjectId::ModifySubscriptionRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ModifySubscriptionRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ModifySubscriptionResponse as u32,
-                crate::ObjectId::ModifySubscriptionResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ModifySubscriptionResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoredItemCreateRequest as u32,
-                crate::ObjectId::MonitoredItemCreateRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoredItemCreateRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoredItemCreateResult as u32,
-                crate::ObjectId::MonitoredItemCreateResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoredItemCreateResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoredItemModifyRequest as u32,
-                crate::ObjectId::MonitoredItemModifyRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoredItemModifyRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoredItemModifyResult as u32,
-                crate::ObjectId::MonitoredItemModifyResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoredItemModifyResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoredItemNotification as u32,
-                crate::ObjectId::MonitoredItemNotification_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoredItemNotification>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoringFilter as u32,
-                crate::ObjectId::MonitoringFilter_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoringFilter>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoringFilterResult as u32,
-                crate::ObjectId::MonitoringFilterResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoringFilterResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::MonitoringParameters as u32,
-                crate::ObjectId::MonitoringParameters_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<MonitoringParameters>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::NetworkAddressUrlDataType as u32,
-                crate::ObjectId::NetworkAddressUrlDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<NetworkAddressUrlDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::NetworkGroupDataType as u32,
-                crate::ObjectId::NetworkGroupDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<NetworkGroupDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::NodeAttributes as u32,
-                crate::ObjectId::NodeAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<NodeAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::NodeReference as u32,
-                crate::ObjectId::NodeReference_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<NodeReference>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::NodeTypeDescription as u32,
-                crate::ObjectId::NodeTypeDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<NodeTypeDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::NotificationData as u32,
-                crate::ObjectId::NotificationData_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<NotificationData>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::NotificationMessage as u32,
-                crate::ObjectId::NotificationMessage_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<NotificationMessage>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ObjectAttributes as u32,
-                crate::ObjectId::ObjectAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ObjectAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ObjectTypeAttributes as u32,
-                crate::ObjectId::ObjectTypeAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ObjectTypeAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::OpenSecureChannelRequest as u32,
-                crate::ObjectId::OpenSecureChannelRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<OpenSecureChannelRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::OpenSecureChannelResponse as u32,
-                crate::ObjectId::OpenSecureChannelResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<OpenSecureChannelResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ParsingResult as u32,
-                crate::ObjectId::ParsingResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ParsingResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PortableNodeId as u32,
-                crate::ObjectId::PortableNodeId_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PortableNodeId>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PortableQualifiedName as u32,
-                crate::ObjectId::PortableQualifiedName_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PortableQualifiedName>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PriorityMappingEntryType as u32,
-                crate::ObjectId::PriorityMappingEntryType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PriorityMappingEntryType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ProgramDiagnostic2DataType as u32,
-                crate::ObjectId::ProgramDiagnostic2DataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ProgramDiagnostic2DataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ProgramDiagnosticDataType as u32,
-                crate::ObjectId::ProgramDiagnosticDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ProgramDiagnosticDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PubSubConfiguration2DataType as u32,
-                crate::ObjectId::PubSubConfiguration2DataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PubSubConfiguration2DataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PubSubConfigurationDataType as u32,
-                crate::ObjectId::PubSubConfigurationDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PubSubConfigurationDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PubSubConfigurationRefDataType as u32,
-                crate::ObjectId::PubSubConfigurationRefDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PubSubConfigurationRefDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PubSubConfigurationValueDataType as u32,
-                crate::ObjectId::PubSubConfigurationValueDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PubSubConfigurationValueDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PubSubConnectionDataType as u32,
-                crate::ObjectId::PubSubConnectionDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PubSubConnectionDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PubSubKeyPushTargetDataType as u32,
-                crate::ObjectId::PubSubKeyPushTargetDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PubSubKeyPushTargetDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishRequest as u32,
-                crate::ObjectId::PublishRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishResponse as u32,
-                crate::ObjectId::PublishResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishedActionDataType as u32,
-                crate::ObjectId::PublishedActionDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishedActionDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishedActionMethodDataType as u32,
-                crate::ObjectId::PublishedActionMethodDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishedActionMethodDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishedDataItemsDataType as u32,
-                crate::ObjectId::PublishedDataItemsDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishedDataItemsDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishedDataSetCustomSourceDataType as u32,
-                crate::ObjectId::PublishedDataSetCustomSourceDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishedDataSetCustomSourceDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishedDataSetDataType as u32,
-                crate::ObjectId::PublishedDataSetDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishedDataSetDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishedEventsDataType as u32,
-                crate::ObjectId::PublishedEventsDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishedEventsDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::PublishedVariableDataType as u32,
-                crate::ObjectId::PublishedVariableDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<PublishedVariableDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::QuantityDimension as u32,
-                crate::ObjectId::QuantityDimension_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<QuantityDimension>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::QueryDataDescription as u32,
-                crate::ObjectId::QueryDataDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<QueryDataDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::QueryDataSet as u32,
-                crate::ObjectId::QueryDataSet_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<QueryDataSet>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::QueryFirstRequest as u32,
-                crate::ObjectId::QueryFirstRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<QueryFirstRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::QueryFirstResponse as u32,
-                crate::ObjectId::QueryFirstResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<QueryFirstResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::QueryNextRequest as u32,
-                crate::ObjectId::QueryNextRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<QueryNextRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::QueryNextResponse as u32,
-                crate::ObjectId::QueryNextResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<QueryNextResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::Range as u32,
-                crate::ObjectId::Range_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<Range>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RationalNumber as u32,
-                crate::ObjectId::RationalNumber_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RationalNumber>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadAnnotationDataDetails as u32,
-                crate::ObjectId::ReadAnnotationDataDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadAnnotationDataDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadAtTimeDetails as u32,
-                crate::ObjectId::ReadAtTimeDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadAtTimeDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadEventDetails as u32,
-                crate::ObjectId::ReadEventDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadEventDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadEventDetails2 as u32,
-                crate::ObjectId::ReadEventDetails2_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadEventDetails2>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadEventDetailsSorted as u32,
-                crate::ObjectId::ReadEventDetailsSorted_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadEventDetailsSorted>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadProcessedDetails as u32,
-                crate::ObjectId::ReadProcessedDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadProcessedDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadRawModifiedDetails as u32,
-                crate::ObjectId::ReadRawModifiedDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadRawModifiedDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadRequest as u32,
-                crate::ObjectId::ReadRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadResponse as u32,
-                crate::ObjectId::ReadResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReadValueId as u32,
-                crate::ObjectId::ReadValueId_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReadValueId>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReaderGroupDataType as u32,
-                crate::ObjectId::ReaderGroupDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReaderGroupDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReceiveQosPriorityDataType as u32,
-                crate::ObjectId::ReceiveQosPriorityDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReceiveQosPriorityDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RedundantServerDataType as u32,
-                crate::ObjectId::RedundantServerDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RedundantServerDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReferenceDescription as u32,
-                crate::ObjectId::ReferenceDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReferenceDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReferenceDescriptionDataType as u32,
-                crate::ObjectId::ReferenceDescriptionDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReferenceDescriptionDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReferenceListEntryDataType as u32,
-                crate::ObjectId::ReferenceListEntryDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReferenceListEntryDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ReferenceTypeAttributes as u32,
-                crate::ObjectId::ReferenceTypeAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ReferenceTypeAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RegisterNodesRequest as u32,
-                crate::ObjectId::RegisterNodesRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RegisterNodesRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RegisterNodesResponse as u32,
-                crate::ObjectId::RegisterNodesResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RegisterNodesResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RegisterServer2Request as u32,
-                crate::ObjectId::RegisterServer2Request_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RegisterServer2Request>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RegisterServer2Response as u32,
-                crate::ObjectId::RegisterServer2Response_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RegisterServer2Response>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RegisterServerRequest as u32,
-                crate::ObjectId::RegisterServerRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RegisterServerRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RegisterServerResponse as u32,
-                crate::ObjectId::RegisterServerResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RegisterServerResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RegisteredServer as u32,
-                crate::ObjectId::RegisteredServer_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RegisteredServer>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RelativePath as u32,
-                crate::ObjectId::RelativePath_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RelativePath>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RelativePathElement as u32,
-                crate::ObjectId::RelativePathElement_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RelativePathElement>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RepublishRequest as u32,
-                crate::ObjectId::RepublishRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RepublishRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RepublishResponse as u32,
-                crate::ObjectId::RepublishResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RepublishResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::RolePermissionType as u32,
-                crate::ObjectId::RolePermissionType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<RolePermissionType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SamplingIntervalDiagnosticsDataType as u32,
-                crate::ObjectId::SamplingIntervalDiagnosticsDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SamplingIntervalDiagnosticsDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SecurityGroupDataType as u32,
-                crate::ObjectId::SecurityGroupDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SecurityGroupDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SemanticChangeStructureDataType as u32,
-                crate::ObjectId::SemanticChangeStructureDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SemanticChangeStructureDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ServerDiagnosticsSummaryDataType as u32,
-                crate::ObjectId::ServerDiagnosticsSummaryDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ServerDiagnosticsSummaryDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ServerOnNetwork as u32,
-                crate::ObjectId::ServerOnNetwork_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ServerOnNetwork>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ServerStatusDataType as u32,
-                crate::ObjectId::ServerStatusDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ServerStatusDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ServiceCounterDataType as u32,
-                crate::ObjectId::ServiceCounterDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ServiceCounterDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ServiceFault as u32,
-                crate::ObjectId::ServiceFault_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ServiceFault>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SessionDiagnosticsDataType as u32,
-                crate::ObjectId::SessionDiagnosticsDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SessionDiagnosticsDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SessionSecurityDiagnosticsDataType as u32,
-                crate::ObjectId::SessionSecurityDiagnosticsDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SessionSecurityDiagnosticsDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SessionlessInvokeRequestType as u32,
-                crate::ObjectId::SessionlessInvokeRequestType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SessionlessInvokeRequestType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SessionlessInvokeResponseType as u32,
-                crate::ObjectId::SessionlessInvokeResponseType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SessionlessInvokeResponseType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SetMonitoringModeRequest as u32,
-                crate::ObjectId::SetMonitoringModeRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SetMonitoringModeRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SetMonitoringModeResponse as u32,
-                crate::ObjectId::SetMonitoringModeResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SetMonitoringModeResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SetPublishingModeRequest as u32,
-                crate::ObjectId::SetPublishingModeRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SetPublishingModeRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SetPublishingModeResponse as u32,
-                crate::ObjectId::SetPublishingModeResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SetPublishingModeResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SetTriggeringRequest as u32,
-                crate::ObjectId::SetTriggeringRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SetTriggeringRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SetTriggeringResponse as u32,
-                crate::ObjectId::SetTriggeringResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SetTriggeringResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SignatureData as u32,
-                crate::ObjectId::SignatureData_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SignatureData>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SignedSoftwareCertificate as u32,
-                crate::ObjectId::SignedSoftwareCertificate_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SignedSoftwareCertificate>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SimpleAttributeOperand as u32,
-                crate::ObjectId::SimpleAttributeOperand_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SimpleAttributeOperand>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SimpleTypeDescription as u32,
-                crate::ObjectId::SimpleTypeDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SimpleTypeDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SortRuleElement as u32,
-                crate::ObjectId::SortRuleElement_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SortRuleElement>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::StandaloneSubscribedDataSetDataType as u32,
-                crate::ObjectId::StandaloneSubscribedDataSetDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<StandaloneSubscribedDataSetDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::StandaloneSubscribedDataSetRefDataType as u32,
-                crate::ObjectId::StandaloneSubscribedDataSetRefDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<StandaloneSubscribedDataSetRefDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::StatusChangeNotification as u32,
-                crate::ObjectId::StatusChangeNotification_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<StatusChangeNotification>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::StatusResult as u32,
-                crate::ObjectId::StatusResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<StatusResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::StructureDefinition as u32,
-                crate::ObjectId::StructureDefinition_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<StructureDefinition>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::StructureDescription as u32,
-                crate::ObjectId::StructureDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<StructureDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::StructureField as u32,
-                crate::ObjectId::StructureField_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<StructureField>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SubscribedDataSetMirrorDataType as u32,
-                crate::ObjectId::SubscribedDataSetMirrorDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SubscribedDataSetMirrorDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SubscriptionAcknowledgement as u32,
-                crate::ObjectId::SubscriptionAcknowledgement_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SubscriptionAcknowledgement>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::SubscriptionDiagnosticsDataType as u32,
-                crate::ObjectId::SubscriptionDiagnosticsDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<SubscriptionDiagnosticsDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TargetVariablesDataType as u32,
-                crate::ObjectId::TargetVariablesDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TargetVariablesDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ThreeDCartesianCoordinates as u32,
-                crate::ObjectId::ThreeDCartesianCoordinates_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ThreeDCartesianCoordinates>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ThreeDFrame as u32,
-                crate::ObjectId::ThreeDFrame_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ThreeDFrame>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ThreeDOrientation as u32,
-                crate::ObjectId::ThreeDOrientation_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ThreeDOrientation>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ThreeDVector as u32,
-                crate::ObjectId::ThreeDVector_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ThreeDVector>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TimeZoneDataType as u32,
-                crate::ObjectId::TimeZoneDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TimeZoneDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TransactionErrorType as u32,
-                crate::ObjectId::TransactionErrorType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TransactionErrorType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TransferResult as u32,
-                crate::ObjectId::TransferResult_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TransferResult>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TransferSubscriptionsRequest as u32,
-                crate::ObjectId::TransferSubscriptionsRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TransferSubscriptionsRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TransferSubscriptionsResponse as u32,
-                crate::ObjectId::TransferSubscriptionsResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TransferSubscriptionsResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TranslateBrowsePathsToNodeIdsRequest as u32,
-                crate::ObjectId::TranslateBrowsePathsToNodeIdsRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TranslateBrowsePathsToNodeIdsRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TranslateBrowsePathsToNodeIdsResponse as u32,
-                crate::ObjectId::TranslateBrowsePathsToNodeIdsResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TranslateBrowsePathsToNodeIdsResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TransmitQosPriorityDataType as u32,
-                crate::ObjectId::TransmitQosPriorityDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TransmitQosPriorityDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::TrustListDataType as u32,
-                crate::ObjectId::TrustListDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<TrustListDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UABinaryFileDataType as u32,
-                crate::ObjectId::UABinaryFileDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UABinaryFileDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UadpDataSetReaderMessageDataType as u32,
-                crate::ObjectId::UadpDataSetReaderMessageDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UadpDataSetReaderMessageDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UadpDataSetWriterMessageDataType as u32,
-                crate::ObjectId::UadpDataSetWriterMessageDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UadpDataSetWriterMessageDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UadpWriterGroupMessageDataType as u32,
-                crate::ObjectId::UadpWriterGroupMessageDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UadpWriterGroupMessageDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UnregisterNodesRequest as u32,
-                crate::ObjectId::UnregisterNodesRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UnregisterNodesRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UnregisterNodesResponse as u32,
-                crate::ObjectId::UnregisterNodesResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UnregisterNodesResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UnsignedRationalNumber as u32,
-                crate::ObjectId::UnsignedRationalNumber_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UnsignedRationalNumber>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UpdateDataDetails as u32,
-                crate::ObjectId::UpdateDataDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UpdateDataDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UpdateEventDetails as u32,
-                crate::ObjectId::UpdateEventDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UpdateEventDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UpdateStructureDataDetails as u32,
-                crate::ObjectId::UpdateStructureDataDetails_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UpdateStructureDataDetails>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UserManagementDataType as u32,
-                crate::ObjectId::UserManagementDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UserManagementDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UserNameIdentityToken as u32,
-                crate::ObjectId::UserNameIdentityToken_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UserNameIdentityToken>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::UserTokenPolicy as u32,
-                crate::ObjectId::UserTokenPolicy_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<UserTokenPolicy>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::VariableAttributes as u32,
-                crate::ObjectId::VariableAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<VariableAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::VariableTypeAttributes as u32,
-                crate::ObjectId::VariableTypeAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<VariableTypeAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ViewAttributes as u32,
-                crate::ObjectId::ViewAttributes_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ViewAttributes>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::ViewDescription as u32,
-                crate::ObjectId::ViewDescription_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<ViewDescription>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::WriteRequest as u32,
-                crate::ObjectId::WriteRequest_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<WriteRequest>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::WriteResponse as u32,
-                crate::ObjectId::WriteResponse_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<WriteResponse>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::WriteValue as u32,
-                crate::ObjectId::WriteValue_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<WriteValue>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::WriterGroupDataType as u32,
-                crate::ObjectId::WriterGroupDataType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<WriterGroupDataType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::X509IdentityToken as u32,
-                crate::ObjectId::X509IdentityToken_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<X509IdentityToken>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::XVType as u32,
-                crate::ObjectId::XVType_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<XVType>,
-            );
-            inst.add_xml_type(
-                crate::DataTypeId::Argument as u32,
-                crate::ObjectId::Argument_Encoding_DefaultXml as u32,
-                opcua::types::xml_decode_to_enc::<crate::argument::Argument>,
-            );
-        }
-        #[cfg(feature = "json")]
-        {
-            inst.add_json_type(
-                crate::DataTypeId::ActionMethodDataType as u32,
-                crate::ObjectId::ActionMethodDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ActionMethodDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ActionTargetDataType as u32,
-                crate::ObjectId::ActionTargetDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ActionTargetDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ActivateSessionRequest as u32,
-                crate::ObjectId::ActivateSessionRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ActivateSessionRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ActivateSessionResponse as u32,
-                crate::ObjectId::ActivateSessionResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ActivateSessionResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AddNodesItem as u32,
-                crate::ObjectId::AddNodesItem_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AddNodesItem>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AddNodesRequest as u32,
-                crate::ObjectId::AddNodesRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AddNodesRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AddNodesResponse as u32,
-                crate::ObjectId::AddNodesResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AddNodesResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AddNodesResult as u32,
-                crate::ObjectId::AddNodesResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AddNodesResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AddReferencesItem as u32,
-                crate::ObjectId::AddReferencesItem_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AddReferencesItem>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AddReferencesRequest as u32,
-                crate::ObjectId::AddReferencesRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AddReferencesRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AddReferencesResponse as u32,
-                crate::ObjectId::AddReferencesResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AddReferencesResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AdditionalParametersType as u32,
-                crate::ObjectId::AdditionalParametersType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AdditionalParametersType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AggregateConfiguration as u32,
-                crate::ObjectId::AggregateConfiguration_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AggregateConfiguration>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AggregateFilter as u32,
-                crate::ObjectId::AggregateFilter_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AggregateFilter>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AggregateFilterResult as u32,
-                crate::ObjectId::AggregateFilterResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AggregateFilterResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AliasNameDataType as u32,
-                crate::ObjectId::AliasNameDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AliasNameDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::Annotation as u32,
-                crate::ObjectId::Annotation_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<Annotation>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AnnotationDataType as u32,
-                crate::ObjectId::AnnotationDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AnnotationDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AnonymousIdentityToken as u32,
-                crate::ObjectId::AnonymousIdentityToken_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AnonymousIdentityToken>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ApplicationDescription as u32,
-                crate::ObjectId::ApplicationDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ApplicationDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AttributeOperand as u32,
-                crate::ObjectId::AttributeOperand_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AttributeOperand>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::AxisInformation as u32,
-                crate::ObjectId::AxisInformation_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<AxisInformation>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BitFieldDefinition as u32,
-                crate::ObjectId::BitFieldDefinition_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BitFieldDefinition>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrokerConnectionTransportDataType as u32,
-                crate::ObjectId::BrokerConnectionTransportDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrokerConnectionTransportDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrokerDataSetReaderTransportDataType as u32,
-                crate::ObjectId::BrokerDataSetReaderTransportDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrokerDataSetReaderTransportDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrokerDataSetWriterTransportDataType as u32,
-                crate::ObjectId::BrokerDataSetWriterTransportDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrokerDataSetWriterTransportDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrokerWriterGroupTransportDataType as u32,
-                crate::ObjectId::BrokerWriterGroupTransportDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrokerWriterGroupTransportDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowseDescription as u32,
-                crate::ObjectId::BrowseDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowseDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowseNextRequest as u32,
-                crate::ObjectId::BrowseNextRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowseNextRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowseNextResponse as u32,
-                crate::ObjectId::BrowseNextResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowseNextResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowsePath as u32,
-                crate::ObjectId::BrowsePath_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowsePath>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowsePathResult as u32,
-                crate::ObjectId::BrowsePathResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowsePathResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowsePathTarget as u32,
-                crate::ObjectId::BrowsePathTarget_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowsePathTarget>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowseRequest as u32,
-                crate::ObjectId::BrowseRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowseRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowseResponse as u32,
-                crate::ObjectId::BrowseResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowseResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BrowseResult as u32,
-                crate::ObjectId::BrowseResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BrowseResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::BuildInfo as u32,
-                crate::ObjectId::BuildInfo_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<BuildInfo>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CallMethodRequest as u32,
-                crate::ObjectId::CallMethodRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CallMethodRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CallMethodResult as u32,
-                crate::ObjectId::CallMethodResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CallMethodResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CallRequest as u32,
-                crate::ObjectId::CallRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CallRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CallResponse as u32,
-                crate::ObjectId::CallResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CallResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CancelRequest as u32,
-                crate::ObjectId::CancelRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CancelRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CancelResponse as u32,
-                crate::ObjectId::CancelResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CancelResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ChannelSecurityToken as u32,
-                crate::ObjectId::ChannelSecurityToken_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ChannelSecurityToken>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CloseSecureChannelRequest as u32,
-                crate::ObjectId::CloseSecureChannelRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CloseSecureChannelRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CloseSecureChannelResponse as u32,
-                crate::ObjectId::CloseSecureChannelResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CloseSecureChannelResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CloseSessionRequest as u32,
-                crate::ObjectId::CloseSessionRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CloseSessionRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CloseSessionResponse as u32,
-                crate::ObjectId::CloseSessionResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CloseSessionResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ComplexNumberType as u32,
-                crate::ObjectId::ComplexNumberType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ComplexNumberType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ConfigurationVersionDataType as u32,
-                crate::ObjectId::ConfigurationVersionDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ConfigurationVersionDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ContentFilter as u32,
-                crate::ObjectId::ContentFilter_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ContentFilter>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ContentFilterElement as u32,
-                crate::ObjectId::ContentFilterElement_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ContentFilterElement>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ContentFilterElementResult as u32,
-                crate::ObjectId::ContentFilterElementResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ContentFilterElementResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ContentFilterResult as u32,
-                crate::ObjectId::ContentFilterResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ContentFilterResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CreateMonitoredItemsRequest as u32,
-                crate::ObjectId::CreateMonitoredItemsRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CreateMonitoredItemsRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CreateMonitoredItemsResponse as u32,
-                crate::ObjectId::CreateMonitoredItemsResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CreateMonitoredItemsResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CreateSessionRequest as u32,
-                crate::ObjectId::CreateSessionRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CreateSessionRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CreateSessionResponse as u32,
-                crate::ObjectId::CreateSessionResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CreateSessionResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CreateSubscriptionRequest as u32,
-                crate::ObjectId::CreateSubscriptionRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CreateSubscriptionRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CreateSubscriptionResponse as u32,
-                crate::ObjectId::CreateSubscriptionResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CreateSubscriptionResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::CurrencyUnitType as u32,
-                crate::ObjectId::CurrencyUnitType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<CurrencyUnitType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DataChangeFilter as u32,
-                crate::ObjectId::DataChangeFilter_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DataChangeFilter>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DataChangeNotification as u32,
-                crate::ObjectId::DataChangeNotification_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DataChangeNotification>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DataSetMetaDataType as u32,
-                crate::ObjectId::DataSetMetaDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DataSetMetaDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DataSetReaderDataType as u32,
-                crate::ObjectId::DataSetReaderDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DataSetReaderDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DataSetWriterDataType as u32,
-                crate::ObjectId::DataSetWriterDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DataSetWriterDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DataTypeAttributes as u32,
-                crate::ObjectId::DataTypeAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DataTypeAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DatagramConnectionTransport2DataType as u32,
-                crate::ObjectId::DatagramConnectionTransport2DataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DatagramConnectionTransport2DataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DatagramConnectionTransportDataType as u32,
-                crate::ObjectId::DatagramConnectionTransportDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DatagramConnectionTransportDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DatagramDataSetReaderTransportDataType as u32,
-                crate::ObjectId::DatagramDataSetReaderTransportDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DatagramDataSetReaderTransportDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DatagramWriterGroupTransport2DataType as u32,
-                crate::ObjectId::DatagramWriterGroupTransport2DataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DatagramWriterGroupTransport2DataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DatagramWriterGroupTransportDataType as u32,
-                crate::ObjectId::DatagramWriterGroupTransportDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DatagramWriterGroupTransportDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DecimalDataType as u32,
-                crate::ObjectId::DecimalDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DecimalDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteAtTimeDetails as u32,
-                crate::ObjectId::DeleteAtTimeDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteAtTimeDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteEventDetails as u32,
-                crate::ObjectId::DeleteEventDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteEventDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteMonitoredItemsRequest as u32,
-                crate::ObjectId::DeleteMonitoredItemsRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteMonitoredItemsRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteMonitoredItemsResponse as u32,
-                crate::ObjectId::DeleteMonitoredItemsResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteMonitoredItemsResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteNodesItem as u32,
-                crate::ObjectId::DeleteNodesItem_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteNodesItem>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteNodesRequest as u32,
-                crate::ObjectId::DeleteNodesRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteNodesRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteNodesResponse as u32,
-                crate::ObjectId::DeleteNodesResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteNodesResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteRawModifiedDetails as u32,
-                crate::ObjectId::DeleteRawModifiedDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteRawModifiedDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteReferencesItem as u32,
-                crate::ObjectId::DeleteReferencesItem_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteReferencesItem>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteReferencesRequest as u32,
-                crate::ObjectId::DeleteReferencesRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteReferencesRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteReferencesResponse as u32,
-                crate::ObjectId::DeleteReferencesResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteReferencesResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteSubscriptionsRequest as u32,
-                crate::ObjectId::DeleteSubscriptionsRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteSubscriptionsRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DeleteSubscriptionsResponse as u32,
-                crate::ObjectId::DeleteSubscriptionsResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DeleteSubscriptionsResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DiscoveryConfiguration as u32,
-                crate::ObjectId::DiscoveryConfiguration_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DiscoveryConfiguration>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DoubleComplexNumberType as u32,
-                crate::ObjectId::DoubleComplexNumberType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DoubleComplexNumberType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::DtlsPubSubConnectionDataType as u32,
-                crate::ObjectId::DtlsPubSubConnectionDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<DtlsPubSubConnectionDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EUInformation as u32,
-                crate::ObjectId::EUInformation_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EUInformation>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ElementOperand as u32,
-                crate::ObjectId::ElementOperand_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ElementOperand>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EndpointConfiguration as u32,
-                crate::ObjectId::EndpointConfiguration_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EndpointConfiguration>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EndpointDescription as u32,
-                crate::ObjectId::EndpointDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EndpointDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EndpointType as u32,
-                crate::ObjectId::EndpointType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EndpointType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EndpointUrlListDataType as u32,
-                crate::ObjectId::EndpointUrlListDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EndpointUrlListDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EnumDefinition as u32,
-                crate::ObjectId::EnumDefinition_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EnumDefinition>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EnumDescription as u32,
-                crate::ObjectId::EnumDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EnumDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EnumField as u32,
-                crate::ObjectId::EnumField_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EnumField>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EnumValueType as u32,
-                crate::ObjectId::EnumValueType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EnumValueType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EphemeralKeyType as u32,
-                crate::ObjectId::EphemeralKeyType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EphemeralKeyType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EventFieldList as u32,
-                crate::ObjectId::EventFieldList_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EventFieldList>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EventFilter as u32,
-                crate::ObjectId::EventFilter_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EventFilter>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EventFilterResult as u32,
-                crate::ObjectId::EventFilterResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EventFilterResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::EventNotificationList as u32,
-                crate::ObjectId::EventNotificationList_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<EventNotificationList>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::FieldMetaData as u32,
-                crate::ObjectId::FieldMetaData_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<FieldMetaData>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::FieldTargetDataType as u32,
-                crate::ObjectId::FieldTargetDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<FieldTargetDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::FindServersOnNetworkRequest as u32,
-                crate::ObjectId::FindServersOnNetworkRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<FindServersOnNetworkRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::FindServersOnNetworkResponse as u32,
-                crate::ObjectId::FindServersOnNetworkResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<FindServersOnNetworkResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::FindServersRequest as u32,
-                crate::ObjectId::FindServersRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<FindServersRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::FindServersResponse as u32,
-                crate::ObjectId::FindServersResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<FindServersResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::GenericAttributeValue as u32,
-                crate::ObjectId::GenericAttributeValue_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<GenericAttributeValue>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::GenericAttributes as u32,
-                crate::ObjectId::GenericAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<GenericAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::GetEndpointsRequest as u32,
-                crate::ObjectId::GetEndpointsRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<GetEndpointsRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::GetEndpointsResponse as u32,
-                crate::ObjectId::GetEndpointsResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<GetEndpointsResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryData as u32,
-                crate::ObjectId::HistoryData_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryData>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryEvent as u32,
-                crate::ObjectId::HistoryEvent_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryEvent>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryEventFieldList as u32,
-                crate::ObjectId::HistoryEventFieldList_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryEventFieldList>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryModifiedData as u32,
-                crate::ObjectId::HistoryModifiedData_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryModifiedData>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryModifiedEvent as u32,
-                crate::ObjectId::HistoryModifiedEvent_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryModifiedEvent>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryReadRequest as u32,
-                crate::ObjectId::HistoryReadRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryReadRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryReadResponse as u32,
-                crate::ObjectId::HistoryReadResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryReadResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryReadResult as u32,
-                crate::ObjectId::HistoryReadResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryReadResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryReadValueId as u32,
-                crate::ObjectId::HistoryReadValueId_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryReadValueId>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryUpdateRequest as u32,
-                crate::ObjectId::HistoryUpdateRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryUpdateRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryUpdateResponse as u32,
-                crate::ObjectId::HistoryUpdateResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryUpdateResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::HistoryUpdateResult as u32,
-                crate::ObjectId::HistoryUpdateResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<HistoryUpdateResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::IdentityMappingRuleType as u32,
-                crate::ObjectId::IdentityMappingRuleType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<IdentityMappingRuleType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::IssuedIdentityToken as u32,
-                crate::ObjectId::IssuedIdentityToken_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<IssuedIdentityToken>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::JsonDataSetReaderMessageDataType as u32,
-                crate::ObjectId::JsonDataSetReaderMessageDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<JsonDataSetReaderMessageDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::JsonDataSetWriterMessageDataType as u32,
-                crate::ObjectId::JsonDataSetWriterMessageDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<JsonDataSetWriterMessageDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::JsonWriterGroupMessageDataType as u32,
-                crate::ObjectId::JsonWriterGroupMessageDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<JsonWriterGroupMessageDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::KeyValuePair as u32,
-                crate::ObjectId::KeyValuePair_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<KeyValuePair>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::LinearConversionDataType as u32,
-                crate::ObjectId::LinearConversionDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<LinearConversionDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::LiteralOperand as u32,
-                crate::ObjectId::LiteralOperand_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<LiteralOperand>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::LldpManagementAddressTxPortType as u32,
-                crate::ObjectId::LldpManagementAddressTxPortType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<LldpManagementAddressTxPortType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::LldpManagementAddressType as u32,
-                crate::ObjectId::LldpManagementAddressType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<LldpManagementAddressType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::LldpTlvType as u32,
-                crate::ObjectId::LldpTlvType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<LldpTlvType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MdnsDiscoveryConfiguration as u32,
-                crate::ObjectId::MdnsDiscoveryConfiguration_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MdnsDiscoveryConfiguration>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MethodAttributes as u32,
-                crate::ObjectId::MethodAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MethodAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ModelChangeStructureDataType as u32,
-                crate::ObjectId::ModelChangeStructureDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ModelChangeStructureDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ModificationInfo as u32,
-                crate::ObjectId::ModificationInfo_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ModificationInfo>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ModifyMonitoredItemsRequest as u32,
-                crate::ObjectId::ModifyMonitoredItemsRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ModifyMonitoredItemsRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ModifyMonitoredItemsResponse as u32,
-                crate::ObjectId::ModifyMonitoredItemsResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ModifyMonitoredItemsResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ModifySubscriptionRequest as u32,
-                crate::ObjectId::ModifySubscriptionRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ModifySubscriptionRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ModifySubscriptionResponse as u32,
-                crate::ObjectId::ModifySubscriptionResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ModifySubscriptionResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoredItemCreateRequest as u32,
-                crate::ObjectId::MonitoredItemCreateRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoredItemCreateRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoredItemCreateResult as u32,
-                crate::ObjectId::MonitoredItemCreateResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoredItemCreateResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoredItemModifyRequest as u32,
-                crate::ObjectId::MonitoredItemModifyRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoredItemModifyRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoredItemModifyResult as u32,
-                crate::ObjectId::MonitoredItemModifyResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoredItemModifyResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoredItemNotification as u32,
-                crate::ObjectId::MonitoredItemNotification_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoredItemNotification>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoringFilter as u32,
-                crate::ObjectId::MonitoringFilter_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoringFilter>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoringFilterResult as u32,
-                crate::ObjectId::MonitoringFilterResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoringFilterResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::MonitoringParameters as u32,
-                crate::ObjectId::MonitoringParameters_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<MonitoringParameters>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::NetworkAddressUrlDataType as u32,
-                crate::ObjectId::NetworkAddressUrlDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<NetworkAddressUrlDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::NetworkGroupDataType as u32,
-                crate::ObjectId::NetworkGroupDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<NetworkGroupDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::NodeAttributes as u32,
-                crate::ObjectId::NodeAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<NodeAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::NodeReference as u32,
-                crate::ObjectId::NodeReference_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<NodeReference>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::NodeTypeDescription as u32,
-                crate::ObjectId::NodeTypeDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<NodeTypeDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::NotificationData as u32,
-                crate::ObjectId::NotificationData_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<NotificationData>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::NotificationMessage as u32,
-                crate::ObjectId::NotificationMessage_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<NotificationMessage>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ObjectAttributes as u32,
-                crate::ObjectId::ObjectAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ObjectAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ObjectTypeAttributes as u32,
-                crate::ObjectId::ObjectTypeAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ObjectTypeAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::OpenSecureChannelRequest as u32,
-                crate::ObjectId::OpenSecureChannelRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<OpenSecureChannelRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::OpenSecureChannelResponse as u32,
-                crate::ObjectId::OpenSecureChannelResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<OpenSecureChannelResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ParsingResult as u32,
-                crate::ObjectId::ParsingResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ParsingResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PortableNodeId as u32,
-                crate::ObjectId::PortableNodeId_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PortableNodeId>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PortableQualifiedName as u32,
-                crate::ObjectId::PortableQualifiedName_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PortableQualifiedName>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PriorityMappingEntryType as u32,
-                crate::ObjectId::PriorityMappingEntryType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PriorityMappingEntryType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ProgramDiagnostic2DataType as u32,
-                crate::ObjectId::ProgramDiagnostic2DataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ProgramDiagnostic2DataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ProgramDiagnosticDataType as u32,
-                crate::ObjectId::ProgramDiagnosticDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ProgramDiagnosticDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PubSubConfiguration2DataType as u32,
-                crate::ObjectId::PubSubConfiguration2DataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PubSubConfiguration2DataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PubSubConfigurationDataType as u32,
-                crate::ObjectId::PubSubConfigurationDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PubSubConfigurationDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PubSubConfigurationRefDataType as u32,
-                crate::ObjectId::PubSubConfigurationRefDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PubSubConfigurationRefDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PubSubConfigurationValueDataType as u32,
-                crate::ObjectId::PubSubConfigurationValueDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PubSubConfigurationValueDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PubSubConnectionDataType as u32,
-                crate::ObjectId::PubSubConnectionDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PubSubConnectionDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PubSubKeyPushTargetDataType as u32,
-                crate::ObjectId::PubSubKeyPushTargetDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PubSubKeyPushTargetDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishRequest as u32,
-                crate::ObjectId::PublishRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishResponse as u32,
-                crate::ObjectId::PublishResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishedActionDataType as u32,
-                crate::ObjectId::PublishedActionDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishedActionDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishedActionMethodDataType as u32,
-                crate::ObjectId::PublishedActionMethodDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishedActionMethodDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishedDataItemsDataType as u32,
-                crate::ObjectId::PublishedDataItemsDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishedDataItemsDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishedDataSetCustomSourceDataType as u32,
-                crate::ObjectId::PublishedDataSetCustomSourceDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishedDataSetCustomSourceDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishedDataSetDataType as u32,
-                crate::ObjectId::PublishedDataSetDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishedDataSetDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishedEventsDataType as u32,
-                crate::ObjectId::PublishedEventsDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishedEventsDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::PublishedVariableDataType as u32,
-                crate::ObjectId::PublishedVariableDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<PublishedVariableDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::QuantityDimension as u32,
-                crate::ObjectId::QuantityDimension_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<QuantityDimension>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::QueryDataDescription as u32,
-                crate::ObjectId::QueryDataDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<QueryDataDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::QueryDataSet as u32,
-                crate::ObjectId::QueryDataSet_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<QueryDataSet>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::QueryFirstRequest as u32,
-                crate::ObjectId::QueryFirstRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<QueryFirstRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::QueryFirstResponse as u32,
-                crate::ObjectId::QueryFirstResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<QueryFirstResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::QueryNextRequest as u32,
-                crate::ObjectId::QueryNextRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<QueryNextRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::QueryNextResponse as u32,
-                crate::ObjectId::QueryNextResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<QueryNextResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::Range as u32,
-                crate::ObjectId::Range_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<Range>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RationalNumber as u32,
-                crate::ObjectId::RationalNumber_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RationalNumber>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadAnnotationDataDetails as u32,
-                crate::ObjectId::ReadAnnotationDataDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadAnnotationDataDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadAtTimeDetails as u32,
-                crate::ObjectId::ReadAtTimeDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadAtTimeDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadEventDetails as u32,
-                crate::ObjectId::ReadEventDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadEventDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadEventDetails2 as u32,
-                crate::ObjectId::ReadEventDetails2_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadEventDetails2>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadEventDetailsSorted as u32,
-                crate::ObjectId::ReadEventDetailsSorted_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadEventDetailsSorted>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadProcessedDetails as u32,
-                crate::ObjectId::ReadProcessedDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadProcessedDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadRawModifiedDetails as u32,
-                crate::ObjectId::ReadRawModifiedDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadRawModifiedDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadRequest as u32,
-                crate::ObjectId::ReadRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadResponse as u32,
-                crate::ObjectId::ReadResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReadValueId as u32,
-                crate::ObjectId::ReadValueId_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReadValueId>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReaderGroupDataType as u32,
-                crate::ObjectId::ReaderGroupDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReaderGroupDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReceiveQosPriorityDataType as u32,
-                crate::ObjectId::ReceiveQosPriorityDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReceiveQosPriorityDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RedundantServerDataType as u32,
-                crate::ObjectId::RedundantServerDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RedundantServerDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReferenceDescription as u32,
-                crate::ObjectId::ReferenceDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReferenceDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReferenceDescriptionDataType as u32,
-                crate::ObjectId::ReferenceDescriptionDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReferenceDescriptionDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReferenceListEntryDataType as u32,
-                crate::ObjectId::ReferenceListEntryDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReferenceListEntryDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ReferenceTypeAttributes as u32,
-                crate::ObjectId::ReferenceTypeAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ReferenceTypeAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RegisterNodesRequest as u32,
-                crate::ObjectId::RegisterNodesRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RegisterNodesRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RegisterNodesResponse as u32,
-                crate::ObjectId::RegisterNodesResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RegisterNodesResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RegisterServer2Request as u32,
-                crate::ObjectId::RegisterServer2Request_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RegisterServer2Request>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RegisterServer2Response as u32,
-                crate::ObjectId::RegisterServer2Response_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RegisterServer2Response>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RegisterServerRequest as u32,
-                crate::ObjectId::RegisterServerRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RegisterServerRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RegisterServerResponse as u32,
-                crate::ObjectId::RegisterServerResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RegisterServerResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RegisteredServer as u32,
-                crate::ObjectId::RegisteredServer_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RegisteredServer>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RelativePath as u32,
-                crate::ObjectId::RelativePath_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RelativePath>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RelativePathElement as u32,
-                crate::ObjectId::RelativePathElement_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RelativePathElement>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RepublishRequest as u32,
-                crate::ObjectId::RepublishRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RepublishRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RepublishResponse as u32,
-                crate::ObjectId::RepublishResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RepublishResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::RolePermissionType as u32,
-                crate::ObjectId::RolePermissionType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<RolePermissionType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SamplingIntervalDiagnosticsDataType as u32,
-                crate::ObjectId::SamplingIntervalDiagnosticsDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SamplingIntervalDiagnosticsDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SecurityGroupDataType as u32,
-                crate::ObjectId::SecurityGroupDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SecurityGroupDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SemanticChangeStructureDataType as u32,
-                crate::ObjectId::SemanticChangeStructureDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SemanticChangeStructureDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ServerDiagnosticsSummaryDataType as u32,
-                crate::ObjectId::ServerDiagnosticsSummaryDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ServerDiagnosticsSummaryDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ServerOnNetwork as u32,
-                crate::ObjectId::ServerOnNetwork_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ServerOnNetwork>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ServerStatusDataType as u32,
-                crate::ObjectId::ServerStatusDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ServerStatusDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ServiceCounterDataType as u32,
-                crate::ObjectId::ServiceCounterDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ServiceCounterDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ServiceFault as u32,
-                crate::ObjectId::ServiceFault_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ServiceFault>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SessionDiagnosticsDataType as u32,
-                crate::ObjectId::SessionDiagnosticsDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SessionDiagnosticsDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SessionSecurityDiagnosticsDataType as u32,
-                crate::ObjectId::SessionSecurityDiagnosticsDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SessionSecurityDiagnosticsDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SessionlessInvokeRequestType as u32,
-                crate::ObjectId::SessionlessInvokeRequestType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SessionlessInvokeRequestType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SessionlessInvokeResponseType as u32,
-                crate::ObjectId::SessionlessInvokeResponseType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SessionlessInvokeResponseType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SetMonitoringModeRequest as u32,
-                crate::ObjectId::SetMonitoringModeRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SetMonitoringModeRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SetMonitoringModeResponse as u32,
-                crate::ObjectId::SetMonitoringModeResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SetMonitoringModeResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SetPublishingModeRequest as u32,
-                crate::ObjectId::SetPublishingModeRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SetPublishingModeRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SetPublishingModeResponse as u32,
-                crate::ObjectId::SetPublishingModeResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SetPublishingModeResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SetTriggeringRequest as u32,
-                crate::ObjectId::SetTriggeringRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SetTriggeringRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SetTriggeringResponse as u32,
-                crate::ObjectId::SetTriggeringResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SetTriggeringResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SignatureData as u32,
-                crate::ObjectId::SignatureData_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SignatureData>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SignedSoftwareCertificate as u32,
-                crate::ObjectId::SignedSoftwareCertificate_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SignedSoftwareCertificate>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SimpleAttributeOperand as u32,
-                crate::ObjectId::SimpleAttributeOperand_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SimpleAttributeOperand>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SimpleTypeDescription as u32,
-                crate::ObjectId::SimpleTypeDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SimpleTypeDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SortRuleElement as u32,
-                crate::ObjectId::SortRuleElement_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SortRuleElement>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::StandaloneSubscribedDataSetDataType as u32,
-                crate::ObjectId::StandaloneSubscribedDataSetDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<StandaloneSubscribedDataSetDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::StandaloneSubscribedDataSetRefDataType as u32,
-                crate::ObjectId::StandaloneSubscribedDataSetRefDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<StandaloneSubscribedDataSetRefDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::StatusChangeNotification as u32,
-                crate::ObjectId::StatusChangeNotification_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<StatusChangeNotification>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::StatusResult as u32,
-                crate::ObjectId::StatusResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<StatusResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::StructureDefinition as u32,
-                crate::ObjectId::StructureDefinition_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<StructureDefinition>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::StructureDescription as u32,
-                crate::ObjectId::StructureDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<StructureDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::StructureField as u32,
-                crate::ObjectId::StructureField_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<StructureField>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SubscribedDataSetMirrorDataType as u32,
-                crate::ObjectId::SubscribedDataSetMirrorDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SubscribedDataSetMirrorDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SubscriptionAcknowledgement as u32,
-                crate::ObjectId::SubscriptionAcknowledgement_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SubscriptionAcknowledgement>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::SubscriptionDiagnosticsDataType as u32,
-                crate::ObjectId::SubscriptionDiagnosticsDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<SubscriptionDiagnosticsDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TargetVariablesDataType as u32,
-                crate::ObjectId::TargetVariablesDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TargetVariablesDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ThreeDCartesianCoordinates as u32,
-                crate::ObjectId::ThreeDCartesianCoordinates_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ThreeDCartesianCoordinates>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ThreeDFrame as u32,
-                crate::ObjectId::ThreeDFrame_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ThreeDFrame>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ThreeDOrientation as u32,
-                crate::ObjectId::ThreeDOrientation_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ThreeDOrientation>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ThreeDVector as u32,
-                crate::ObjectId::ThreeDVector_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ThreeDVector>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TimeZoneDataType as u32,
-                crate::ObjectId::TimeZoneDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TimeZoneDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TransactionErrorType as u32,
-                crate::ObjectId::TransactionErrorType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TransactionErrorType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TransferResult as u32,
-                crate::ObjectId::TransferResult_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TransferResult>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TransferSubscriptionsRequest as u32,
-                crate::ObjectId::TransferSubscriptionsRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TransferSubscriptionsRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TransferSubscriptionsResponse as u32,
-                crate::ObjectId::TransferSubscriptionsResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TransferSubscriptionsResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TranslateBrowsePathsToNodeIdsRequest as u32,
-                crate::ObjectId::TranslateBrowsePathsToNodeIdsRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TranslateBrowsePathsToNodeIdsRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TranslateBrowsePathsToNodeIdsResponse as u32,
-                crate::ObjectId::TranslateBrowsePathsToNodeIdsResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TranslateBrowsePathsToNodeIdsResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TransmitQosPriorityDataType as u32,
-                crate::ObjectId::TransmitQosPriorityDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TransmitQosPriorityDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::TrustListDataType as u32,
-                crate::ObjectId::TrustListDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<TrustListDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UABinaryFileDataType as u32,
-                crate::ObjectId::UABinaryFileDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UABinaryFileDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UadpDataSetReaderMessageDataType as u32,
-                crate::ObjectId::UadpDataSetReaderMessageDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UadpDataSetReaderMessageDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UadpDataSetWriterMessageDataType as u32,
-                crate::ObjectId::UadpDataSetWriterMessageDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UadpDataSetWriterMessageDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UadpWriterGroupMessageDataType as u32,
-                crate::ObjectId::UadpWriterGroupMessageDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UadpWriterGroupMessageDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UnregisterNodesRequest as u32,
-                crate::ObjectId::UnregisterNodesRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UnregisterNodesRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UnregisterNodesResponse as u32,
-                crate::ObjectId::UnregisterNodesResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UnregisterNodesResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UnsignedRationalNumber as u32,
-                crate::ObjectId::UnsignedRationalNumber_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UnsignedRationalNumber>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UpdateDataDetails as u32,
-                crate::ObjectId::UpdateDataDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UpdateDataDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UpdateEventDetails as u32,
-                crate::ObjectId::UpdateEventDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UpdateEventDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UpdateStructureDataDetails as u32,
-                crate::ObjectId::UpdateStructureDataDetails_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UpdateStructureDataDetails>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UserManagementDataType as u32,
-                crate::ObjectId::UserManagementDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UserManagementDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UserNameIdentityToken as u32,
-                crate::ObjectId::UserNameIdentityToken_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UserNameIdentityToken>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::UserTokenPolicy as u32,
-                crate::ObjectId::UserTokenPolicy_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<UserTokenPolicy>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::VariableAttributes as u32,
-                crate::ObjectId::VariableAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<VariableAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::VariableTypeAttributes as u32,
-                crate::ObjectId::VariableTypeAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<VariableTypeAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ViewAttributes as u32,
-                crate::ObjectId::ViewAttributes_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ViewAttributes>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::ViewDescription as u32,
-                crate::ObjectId::ViewDescription_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<ViewDescription>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::WriteRequest as u32,
-                crate::ObjectId::WriteRequest_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<WriteRequest>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::WriteResponse as u32,
-                crate::ObjectId::WriteResponse_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<WriteResponse>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::WriteValue as u32,
-                crate::ObjectId::WriteValue_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<WriteValue>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::WriterGroupDataType as u32,
-                crate::ObjectId::WriterGroupDataType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<WriterGroupDataType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::X509IdentityToken as u32,
-                crate::ObjectId::X509IdentityToken_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<X509IdentityToken>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::XVType as u32,
-                crate::ObjectId::XVType_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<XVType>,
-            );
-            inst.add_json_type(
-                crate::DataTypeId::Argument as u32,
-                crate::ObjectId::Argument_Encoding_DefaultJson as u32,
-                opcua::types::json_decode_to_enc::<crate::argument::Argument>,
-            );
-        }
-        inst
-    });
+static TYPES: std::sync::LazyLock<crate::TypeLoaderInstance> = std::sync::LazyLock::new(|| {
+    let mut inst = crate::TypeLoaderInstance::new();
+    {
+        inst.add_binary_type(
+            crate::DataTypeId::Argument as u32,
+            crate::ObjectId::ArgumentEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<crate::argument::Argument>,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ActionMethodDataType as u32,
+            crate::ObjectId::ActionMethodDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::action_method_data_type::ActionMethodDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ActionTargetDataType as u32,
+            crate::ObjectId::ActionTargetDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::action_target_data_type::ActionTargetDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ActivateSessionRequest as u32,
+            crate::ObjectId::ActivateSessionRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::activate_session_request::ActivateSessionRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ActivateSessionResponse as u32,
+            crate::ObjectId::ActivateSessionResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::activate_session_response::ActivateSessionResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AddNodesItem as u32,
+            crate::ObjectId::AddNodesItemEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::add_nodes_item::AddNodesItem,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AddNodesRequest as u32,
+            crate::ObjectId::AddNodesRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::add_nodes_request::AddNodesRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AddNodesResponse as u32,
+            crate::ObjectId::AddNodesResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::add_nodes_response::AddNodesResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AddNodesResult as u32,
+            crate::ObjectId::AddNodesResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::add_nodes_result::AddNodesResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AddReferencesItem as u32,
+            crate::ObjectId::AddReferencesItemEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::add_references_item::AddReferencesItem,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AddReferencesRequest as u32,
+            crate::ObjectId::AddReferencesRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::add_references_request::AddReferencesRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AddReferencesResponse as u32,
+            crate::ObjectId::AddReferencesResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::add_references_response::AddReferencesResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AdditionalParametersType as u32,
+            crate::ObjectId::AdditionalParametersTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::additional_parameters_type::AdditionalParametersType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AggregateConfiguration as u32,
+            crate::ObjectId::AggregateConfigurationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::aggregate_configuration::AggregateConfiguration,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AggregateFilter as u32,
+            crate::ObjectId::AggregateFilterEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::aggregate_filter::AggregateFilter,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AggregateFilterResult as u32,
+            crate::ObjectId::AggregateFilterResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::aggregate_filter_result::AggregateFilterResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AliasNameDataType as u32,
+            crate::ObjectId::AliasNameDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::alias_name_data_type::AliasNameDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::Annotation as u32,
+            crate::ObjectId::AnnotationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<self::annotation::Annotation>,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AnnotationDataType as u32,
+            crate::ObjectId::AnnotationDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::annotation_data_type::AnnotationDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AnonymousIdentityToken as u32,
+            crate::ObjectId::AnonymousIdentityTokenEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::anonymous_identity_token::AnonymousIdentityToken,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ApplicationDescription as u32,
+            crate::ObjectId::ApplicationDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::application_description::ApplicationDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AttributeOperand as u32,
+            crate::ObjectId::AttributeOperandEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::attribute_operand::AttributeOperand,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::AxisInformation as u32,
+            crate::ObjectId::AxisInformationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::axis_information::AxisInformation,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BitFieldDefinition as u32,
+            crate::ObjectId::BitFieldDefinitionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::bit_field_definition::BitFieldDefinition,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrokerConnectionTransportDataType as u32,
+            crate::ObjectId::BrokerConnectionTransportDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::broker_connection_transport_data_type::BrokerConnectionTransportDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrokerDataSetReaderTransportDataType as u32,
+            crate::ObjectId::BrokerDataSetReaderTransportDataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::broker_data_set_reader_transport_data_type::BrokerDataSetReaderTransportDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrokerDataSetWriterTransportDataType as u32,
+            crate::ObjectId::BrokerDataSetWriterTransportDataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::broker_data_set_writer_transport_data_type::BrokerDataSetWriterTransportDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrokerWriterGroupTransportDataType as u32,
+            crate::ObjectId::BrokerWriterGroupTransportDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::broker_writer_group_transport_data_type::BrokerWriterGroupTransportDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowseDescription as u32,
+            crate::ObjectId::BrowseDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_description::BrowseDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowseNextRequest as u32,
+            crate::ObjectId::BrowseNextRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_next_request::BrowseNextRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowseNextResponse as u32,
+            crate::ObjectId::BrowseNextResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_next_response::BrowseNextResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowsePath as u32,
+            crate::ObjectId::BrowsePathEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_path::BrowsePath,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowsePathResult as u32,
+            crate::ObjectId::BrowsePathResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_path_result::BrowsePathResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowsePathTarget as u32,
+            crate::ObjectId::BrowsePathTargetEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_path_target::BrowsePathTarget,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowseRequest as u32,
+            crate::ObjectId::BrowseRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_request::BrowseRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowseResponse as u32,
+            crate::ObjectId::BrowseResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_response::BrowseResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BrowseResult as u32,
+            crate::ObjectId::BrowseResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::browse_result::BrowseResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::BuildInfo as u32,
+            crate::ObjectId::BuildInfoEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<self::build_info::BuildInfo>,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CallMethodRequest as u32,
+            crate::ObjectId::CallMethodRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::call_method_request::CallMethodRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CallMethodResult as u32,
+            crate::ObjectId::CallMethodResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::call_method_result::CallMethodResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CallRequest as u32,
+            crate::ObjectId::CallRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::call_request::CallRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CallResponse as u32,
+            crate::ObjectId::CallResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::call_response::CallResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CancelRequest as u32,
+            crate::ObjectId::CancelRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::cancel_request::CancelRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CancelResponse as u32,
+            crate::ObjectId::CancelResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::cancel_response::CancelResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ChannelSecurityToken as u32,
+            crate::ObjectId::ChannelSecurityTokenEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::channel_security_token::ChannelSecurityToken,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CloseSecureChannelRequest as u32,
+            crate::ObjectId::CloseSecureChannelRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::close_secure_channel_request::CloseSecureChannelRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CloseSecureChannelResponse as u32,
+            crate::ObjectId::CloseSecureChannelResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::close_secure_channel_response::CloseSecureChannelResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CloseSessionRequest as u32,
+            crate::ObjectId::CloseSessionRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::close_session_request::CloseSessionRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CloseSessionResponse as u32,
+            crate::ObjectId::CloseSessionResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::close_session_response::CloseSessionResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ComplexNumberType as u32,
+            crate::ObjectId::ComplexNumberTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::complex_number_type::ComplexNumberType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ConfigurationVersionDataType as u32,
+            crate::ObjectId::ConfigurationVersionDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::configuration_version_data_type::ConfigurationVersionDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ContentFilter as u32,
+            crate::ObjectId::ContentFilterEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::content_filter::ContentFilter,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ContentFilterElement as u32,
+            crate::ObjectId::ContentFilterElementEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::content_filter_element::ContentFilterElement,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ContentFilterElementResult as u32,
+            crate::ObjectId::ContentFilterElementResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::content_filter_element_result::ContentFilterElementResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ContentFilterResult as u32,
+            crate::ObjectId::ContentFilterResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::content_filter_result::ContentFilterResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CreateMonitoredItemsRequest as u32,
+            crate::ObjectId::CreateMonitoredItemsRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::create_monitored_items_request::CreateMonitoredItemsRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CreateMonitoredItemsResponse as u32,
+            crate::ObjectId::CreateMonitoredItemsResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::create_monitored_items_response::CreateMonitoredItemsResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CreateSessionRequest as u32,
+            crate::ObjectId::CreateSessionRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::create_session_request::CreateSessionRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CreateSessionResponse as u32,
+            crate::ObjectId::CreateSessionResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::create_session_response::CreateSessionResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CreateSubscriptionRequest as u32,
+            crate::ObjectId::CreateSubscriptionRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::create_subscription_request::CreateSubscriptionRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CreateSubscriptionResponse as u32,
+            crate::ObjectId::CreateSubscriptionResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::create_subscription_response::CreateSubscriptionResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::CurrencyUnitType as u32,
+            crate::ObjectId::CurrencyUnitTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::currency_unit_type::CurrencyUnitType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DataChangeFilter as u32,
+            crate::ObjectId::DataChangeFilterEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::data_change_filter::DataChangeFilter,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DataChangeNotification as u32,
+            crate::ObjectId::DataChangeNotificationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::data_change_notification::DataChangeNotification,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DataSetMetaDataType as u32,
+            crate::ObjectId::DataSetMetaDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::data_set_meta_data_type::DataSetMetaDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DataSetReaderDataType as u32,
+            crate::ObjectId::DataSetReaderDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::data_set_reader_data_type::DataSetReaderDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DataSetWriterDataType as u32,
+            crate::ObjectId::DataSetWriterDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::data_set_writer_data_type::DataSetWriterDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DataTypeAttributes as u32,
+            crate::ObjectId::DataTypeAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::data_type_attributes::DataTypeAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DatagramConnectionTransport2DataType as u32,
+            crate::ObjectId::DatagramConnectionTransport2DataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::datagram_connection_transport_2_data_type::DatagramConnectionTransport2DataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DatagramConnectionTransportDataType as u32,
+            crate::ObjectId::DatagramConnectionTransportDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::datagram_connection_transport_data_type::DatagramConnectionTransportDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DatagramDataSetReaderTransportDataType as u32,
+            crate::ObjectId::DatagramDataSetReaderTransportDataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::datagram_data_set_reader_transport_data_type::DatagramDataSetReaderTransportDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DatagramWriterGroupTransport2DataType as u32,
+            crate::ObjectId::DatagramWriterGroupTransport2DataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::datagram_writer_group_transport_2_data_type::DatagramWriterGroupTransport2DataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DatagramWriterGroupTransportDataType as u32,
+            crate::ObjectId::DatagramWriterGroupTransportDataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::datagram_writer_group_transport_data_type::DatagramWriterGroupTransportDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DecimalDataType as u32,
+            crate::ObjectId::DecimalDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::decimal_data_type::DecimalDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteAtTimeDetails as u32,
+            crate::ObjectId::DeleteAtTimeDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_at_time_details::DeleteAtTimeDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteEventDetails as u32,
+            crate::ObjectId::DeleteEventDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_event_details::DeleteEventDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteMonitoredItemsRequest as u32,
+            crate::ObjectId::DeleteMonitoredItemsRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_monitored_items_request::DeleteMonitoredItemsRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteMonitoredItemsResponse as u32,
+            crate::ObjectId::DeleteMonitoredItemsResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_monitored_items_response::DeleteMonitoredItemsResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteNodesItem as u32,
+            crate::ObjectId::DeleteNodesItemEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_nodes_item::DeleteNodesItem,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteNodesRequest as u32,
+            crate::ObjectId::DeleteNodesRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_nodes_request::DeleteNodesRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteNodesResponse as u32,
+            crate::ObjectId::DeleteNodesResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_nodes_response::DeleteNodesResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteRawModifiedDetails as u32,
+            crate::ObjectId::DeleteRawModifiedDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_raw_modified_details::DeleteRawModifiedDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteReferencesItem as u32,
+            crate::ObjectId::DeleteReferencesItemEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_references_item::DeleteReferencesItem,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteReferencesRequest as u32,
+            crate::ObjectId::DeleteReferencesRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_references_request::DeleteReferencesRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteReferencesResponse as u32,
+            crate::ObjectId::DeleteReferencesResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_references_response::DeleteReferencesResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteSubscriptionsRequest as u32,
+            crate::ObjectId::DeleteSubscriptionsRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_subscriptions_request::DeleteSubscriptionsRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DeleteSubscriptionsResponse as u32,
+            crate::ObjectId::DeleteSubscriptionsResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::delete_subscriptions_response::DeleteSubscriptionsResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DiscoveryConfiguration as u32,
+            crate::ObjectId::DiscoveryConfigurationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::discovery_configuration::DiscoveryConfiguration,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DoubleComplexNumberType as u32,
+            crate::ObjectId::DoubleComplexNumberTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::double_complex_number_type::DoubleComplexNumberType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::DtlsPubSubConnectionDataType as u32,
+            crate::ObjectId::DtlsPubSubConnectionDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::dtls_pub_sub_connection_data_type::DtlsPubSubConnectionDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ElementOperand as u32,
+            crate::ObjectId::ElementOperandEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::element_operand::ElementOperand,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EndpointConfiguration as u32,
+            crate::ObjectId::EndpointConfigurationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::endpoint_configuration::EndpointConfiguration,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EndpointDescription as u32,
+            crate::ObjectId::EndpointDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::endpoint_description::EndpointDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EndpointType as u32,
+            crate::ObjectId::EndpointTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::endpoint_type::EndpointType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EndpointUrlListDataType as u32,
+            crate::ObjectId::EndpointUrlListDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::endpoint_url_list_data_type::EndpointUrlListDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EnumDefinition as u32,
+            crate::ObjectId::EnumDefinitionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::enum_definition::EnumDefinition,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EnumDescription as u32,
+            crate::ObjectId::EnumDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::enum_description::EnumDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EnumField as u32,
+            crate::ObjectId::EnumFieldEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<self::enum_field::EnumField>,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EnumValueType as u32,
+            crate::ObjectId::EnumValueTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::enum_value_type::EnumValueType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EphemeralKeyType as u32,
+            crate::ObjectId::EphemeralKeyTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::ephemeral_key_type::EphemeralKeyType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EuInformation as u32,
+            crate::ObjectId::EuInformationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::eu_information::EUInformation,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EventFieldList as u32,
+            crate::ObjectId::EventFieldListEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::event_field_list::EventFieldList,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EventFilter as u32,
+            crate::ObjectId::EventFilterEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::event_filter::EventFilter,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EventFilterResult as u32,
+            crate::ObjectId::EventFilterResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::event_filter_result::EventFilterResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::EventNotificationList as u32,
+            crate::ObjectId::EventNotificationListEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::event_notification_list::EventNotificationList,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::FieldMetaData as u32,
+            crate::ObjectId::FieldMetaDataEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::field_meta_data::FieldMetaData,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::FieldTargetDataType as u32,
+            crate::ObjectId::FieldTargetDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::field_target_data_type::FieldTargetDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::FindServersOnNetworkRequest as u32,
+            crate::ObjectId::FindServersOnNetworkRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::find_servers_on_network_request::FindServersOnNetworkRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::FindServersOnNetworkResponse as u32,
+            crate::ObjectId::FindServersOnNetworkResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::find_servers_on_network_response::FindServersOnNetworkResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::FindServersRequest as u32,
+            crate::ObjectId::FindServersRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::find_servers_request::FindServersRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::FindServersResponse as u32,
+            crate::ObjectId::FindServersResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::find_servers_response::FindServersResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::GenericAttributeValue as u32,
+            crate::ObjectId::GenericAttributeValueEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::generic_attribute_value::GenericAttributeValue,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::GenericAttributes as u32,
+            crate::ObjectId::GenericAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::generic_attributes::GenericAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::GetEndpointsRequest as u32,
+            crate::ObjectId::GetEndpointsRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::get_endpoints_request::GetEndpointsRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::GetEndpointsResponse as u32,
+            crate::ObjectId::GetEndpointsResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::get_endpoints_response::GetEndpointsResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryData as u32,
+            crate::ObjectId::HistoryDataEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_data::HistoryData,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryEvent as u32,
+            crate::ObjectId::HistoryEventEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_event::HistoryEvent,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryEventFieldList as u32,
+            crate::ObjectId::HistoryEventFieldListEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_event_field_list::HistoryEventFieldList,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryModifiedData as u32,
+            crate::ObjectId::HistoryModifiedDataEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_modified_data::HistoryModifiedData,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryModifiedEvent as u32,
+            crate::ObjectId::HistoryModifiedEventEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_modified_event::HistoryModifiedEvent,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryReadRequest as u32,
+            crate::ObjectId::HistoryReadRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_read_request::HistoryReadRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryReadResponse as u32,
+            crate::ObjectId::HistoryReadResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_read_response::HistoryReadResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryReadResult as u32,
+            crate::ObjectId::HistoryReadResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_read_result::HistoryReadResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryReadValueId as u32,
+            crate::ObjectId::HistoryReadValueIdEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_read_value_id::HistoryReadValueId,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryUpdateRequest as u32,
+            crate::ObjectId::HistoryUpdateRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_update_request::HistoryUpdateRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryUpdateResponse as u32,
+            crate::ObjectId::HistoryUpdateResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_update_response::HistoryUpdateResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::HistoryUpdateResult as u32,
+            crate::ObjectId::HistoryUpdateResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::history_update_result::HistoryUpdateResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::IdentityMappingRuleType as u32,
+            crate::ObjectId::IdentityMappingRuleTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::identity_mapping_rule_type::IdentityMappingRuleType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::IssuedIdentityToken as u32,
+            crate::ObjectId::IssuedIdentityTokenEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::issued_identity_token::IssuedIdentityToken,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::JsonDataSetReaderMessageDataType as u32,
+            crate::ObjectId::JsonDataSetReaderMessageDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::json_data_set_reader_message_data_type::JsonDataSetReaderMessageDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::JsonDataSetWriterMessageDataType as u32,
+            crate::ObjectId::JsonDataSetWriterMessageDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::json_data_set_writer_message_data_type::JsonDataSetWriterMessageDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::JsonWriterGroupMessageDataType as u32,
+            crate::ObjectId::JsonWriterGroupMessageDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::json_writer_group_message_data_type::JsonWriterGroupMessageDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::KeyValuePair as u32,
+            crate::ObjectId::KeyValuePairEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::key_value_pair::KeyValuePair,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::LinearConversionDataType as u32,
+            crate::ObjectId::LinearConversionDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::linear_conversion_data_type::LinearConversionDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::LiteralOperand as u32,
+            crate::ObjectId::LiteralOperandEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::literal_operand::LiteralOperand,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::LldpManagementAddressTxPortType as u32,
+            crate::ObjectId::LldpManagementAddressTxPortTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::lldp_management_address_tx_port_type::LldpManagementAddressTxPortType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::LldpManagementAddressType as u32,
+            crate::ObjectId::LldpManagementAddressTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::lldp_management_address_type::LldpManagementAddressType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::LldpTlvType as u32,
+            crate::ObjectId::LldpTlvTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::lldp_tlv_type::LldpTlvType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MdnsDiscoveryConfiguration as u32,
+            crate::ObjectId::MdnsDiscoveryConfigurationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::mdns_discovery_configuration::MdnsDiscoveryConfiguration,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MethodAttributes as u32,
+            crate::ObjectId::MethodAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::method_attributes::MethodAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ModelChangeStructureDataType as u32,
+            crate::ObjectId::ModelChangeStructureDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::model_change_structure_data_type::ModelChangeStructureDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ModificationInfo as u32,
+            crate::ObjectId::ModificationInfoEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::modification_info::ModificationInfo,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ModifyMonitoredItemsRequest as u32,
+            crate::ObjectId::ModifyMonitoredItemsRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::modify_monitored_items_request::ModifyMonitoredItemsRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ModifyMonitoredItemsResponse as u32,
+            crate::ObjectId::ModifyMonitoredItemsResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::modify_monitored_items_response::ModifyMonitoredItemsResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ModifySubscriptionRequest as u32,
+            crate::ObjectId::ModifySubscriptionRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::modify_subscription_request::ModifySubscriptionRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ModifySubscriptionResponse as u32,
+            crate::ObjectId::ModifySubscriptionResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::modify_subscription_response::ModifySubscriptionResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoredItemCreateRequest as u32,
+            crate::ObjectId::MonitoredItemCreateRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitored_item_create_request::MonitoredItemCreateRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoredItemCreateResult as u32,
+            crate::ObjectId::MonitoredItemCreateResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitored_item_create_result::MonitoredItemCreateResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoredItemModifyRequest as u32,
+            crate::ObjectId::MonitoredItemModifyRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitored_item_modify_request::MonitoredItemModifyRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoredItemModifyResult as u32,
+            crate::ObjectId::MonitoredItemModifyResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitored_item_modify_result::MonitoredItemModifyResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoredItemNotification as u32,
+            crate::ObjectId::MonitoredItemNotificationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitored_item_notification::MonitoredItemNotification,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoringFilter as u32,
+            crate::ObjectId::MonitoringFilterEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitoring_filter::MonitoringFilter,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoringFilterResult as u32,
+            crate::ObjectId::MonitoringFilterResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitoring_filter_result::MonitoringFilterResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::MonitoringParameters as u32,
+            crate::ObjectId::MonitoringParametersEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::monitoring_parameters::MonitoringParameters,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::NetworkAddressUrlDataType as u32,
+            crate::ObjectId::NetworkAddressUrlDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::network_address_url_data_type::NetworkAddressUrlDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::NetworkGroupDataType as u32,
+            crate::ObjectId::NetworkGroupDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::network_group_data_type::NetworkGroupDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::NodeAttributes as u32,
+            crate::ObjectId::NodeAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::node_attributes::NodeAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::NodeReference as u32,
+            crate::ObjectId::NodeReferenceEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::node_reference::NodeReference,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::NodeTypeDescription as u32,
+            crate::ObjectId::NodeTypeDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::node_type_description::NodeTypeDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::NotificationData as u32,
+            crate::ObjectId::NotificationDataEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::notification_data::NotificationData,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::NotificationMessage as u32,
+            crate::ObjectId::NotificationMessageEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::notification_message::NotificationMessage,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ObjectAttributes as u32,
+            crate::ObjectId::ObjectAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::object_attributes::ObjectAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ObjectTypeAttributes as u32,
+            crate::ObjectId::ObjectTypeAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::object_type_attributes::ObjectTypeAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::OpenSecureChannelRequest as u32,
+            crate::ObjectId::OpenSecureChannelRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::open_secure_channel_request::OpenSecureChannelRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::OpenSecureChannelResponse as u32,
+            crate::ObjectId::OpenSecureChannelResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::open_secure_channel_response::OpenSecureChannelResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ParsingResult as u32,
+            crate::ObjectId::ParsingResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::parsing_result::ParsingResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PortableNodeId as u32,
+            crate::ObjectId::PortableNodeIdEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::portable_node_id::PortableNodeId,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PortableQualifiedName as u32,
+            crate::ObjectId::PortableQualifiedNameEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::portable_qualified_name::PortableQualifiedName,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PriorityMappingEntryType as u32,
+            crate::ObjectId::PriorityMappingEntryTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::priority_mapping_entry_type::PriorityMappingEntryType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ProgramDiagnostic2DataType as u32,
+            crate::ObjectId::ProgramDiagnostic2DataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::program_diagnostic_2_data_type::ProgramDiagnostic2DataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ProgramDiagnosticDataType as u32,
+            crate::ObjectId::ProgramDiagnosticDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::program_diagnostic_data_type::ProgramDiagnosticDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PubSubConfiguration2DataType as u32,
+            crate::ObjectId::PubSubConfiguration2DataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::pub_sub_configuration_2_data_type::PubSubConfiguration2DataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PubSubConfigurationDataType as u32,
+            crate::ObjectId::PubSubConfigurationDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::pub_sub_configuration_data_type::PubSubConfigurationDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PubSubConfigurationRefDataType as u32,
+            crate::ObjectId::PubSubConfigurationRefDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::pub_sub_configuration_ref_data_type::PubSubConfigurationRefDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PubSubConfigurationValueDataType as u32,
+            crate::ObjectId::PubSubConfigurationValueDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::pub_sub_configuration_value_data_type::PubSubConfigurationValueDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PubSubConnectionDataType as u32,
+            crate::ObjectId::PubSubConnectionDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::pub_sub_connection_data_type::PubSubConnectionDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PubSubKeyPushTargetDataType as u32,
+            crate::ObjectId::PubSubKeyPushTargetDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::pub_sub_key_push_target_data_type::PubSubKeyPushTargetDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishRequest as u32,
+            crate::ObjectId::PublishRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::publish_request::PublishRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishResponse as u32,
+            crate::ObjectId::PublishResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::publish_response::PublishResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishedActionDataType as u32,
+            crate::ObjectId::PublishedActionDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::published_action_data_type::PublishedActionDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishedActionMethodDataType as u32,
+            crate::ObjectId::PublishedActionMethodDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::published_action_method_data_type::PublishedActionMethodDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishedDataItemsDataType as u32,
+            crate::ObjectId::PublishedDataItemsDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::published_data_items_data_type::PublishedDataItemsDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishedDataSetCustomSourceDataType as u32,
+            crate::ObjectId::PublishedDataSetCustomSourceDataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::published_data_set_custom_source_data_type::PublishedDataSetCustomSourceDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishedDataSetDataType as u32,
+            crate::ObjectId::PublishedDataSetDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::published_data_set_data_type::PublishedDataSetDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishedEventsDataType as u32,
+            crate::ObjectId::PublishedEventsDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::published_events_data_type::PublishedEventsDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::PublishedVariableDataType as u32,
+            crate::ObjectId::PublishedVariableDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::published_variable_data_type::PublishedVariableDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::QuantityDimension as u32,
+            crate::ObjectId::QuantityDimensionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::quantity_dimension::QuantityDimension,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::QueryDataDescription as u32,
+            crate::ObjectId::QueryDataDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::query_data_description::QueryDataDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::QueryDataSet as u32,
+            crate::ObjectId::QueryDataSetEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::query_data_set::QueryDataSet,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::QueryFirstRequest as u32,
+            crate::ObjectId::QueryFirstRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::query_first_request::QueryFirstRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::QueryFirstResponse as u32,
+            crate::ObjectId::QueryFirstResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::query_first_response::QueryFirstResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::QueryNextRequest as u32,
+            crate::ObjectId::QueryNextRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::query_next_request::QueryNextRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::QueryNextResponse as u32,
+            crate::ObjectId::QueryNextResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::query_next_response::QueryNextResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::Range as u32,
+            crate::ObjectId::RangeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<self::range::Range>,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RationalNumber as u32,
+            crate::ObjectId::RationalNumberEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::rational_number::RationalNumber,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadAnnotationDataDetails as u32,
+            crate::ObjectId::ReadAnnotationDataDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_annotation_data_details::ReadAnnotationDataDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadAtTimeDetails as u32,
+            crate::ObjectId::ReadAtTimeDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_at_time_details::ReadAtTimeDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadEventDetails as u32,
+            crate::ObjectId::ReadEventDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_event_details::ReadEventDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadEventDetails2 as u32,
+            crate::ObjectId::ReadEventDetails2EncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_event_details_2::ReadEventDetails2,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadEventDetailsSorted as u32,
+            crate::ObjectId::ReadEventDetailsSortedEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_event_details_sorted::ReadEventDetailsSorted,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadProcessedDetails as u32,
+            crate::ObjectId::ReadProcessedDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_processed_details::ReadProcessedDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadRawModifiedDetails as u32,
+            crate::ObjectId::ReadRawModifiedDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_raw_modified_details::ReadRawModifiedDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadRequest as u32,
+            crate::ObjectId::ReadRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_request::ReadRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadResponse as u32,
+            crate::ObjectId::ReadResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_response::ReadResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReadValueId as u32,
+            crate::ObjectId::ReadValueIdEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::read_value_id::ReadValueId,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReaderGroupDataType as u32,
+            crate::ObjectId::ReaderGroupDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::reader_group_data_type::ReaderGroupDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReceiveQosPriorityDataType as u32,
+            crate::ObjectId::ReceiveQosPriorityDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::receive_qos_priority_data_type::ReceiveQosPriorityDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RedundantServerDataType as u32,
+            crate::ObjectId::RedundantServerDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::redundant_server_data_type::RedundantServerDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReferenceDescription as u32,
+            crate::ObjectId::ReferenceDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::reference_description::ReferenceDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReferenceDescriptionDataType as u32,
+            crate::ObjectId::ReferenceDescriptionDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::reference_description_data_type::ReferenceDescriptionDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReferenceListEntryDataType as u32,
+            crate::ObjectId::ReferenceListEntryDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::reference_list_entry_data_type::ReferenceListEntryDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ReferenceTypeAttributes as u32,
+            crate::ObjectId::ReferenceTypeAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::reference_type_attributes::ReferenceTypeAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RegisterNodesRequest as u32,
+            crate::ObjectId::RegisterNodesRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::register_nodes_request::RegisterNodesRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RegisterNodesResponse as u32,
+            crate::ObjectId::RegisterNodesResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::register_nodes_response::RegisterNodesResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RegisterServer2Request as u32,
+            crate::ObjectId::RegisterServer2RequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::register_server_2_request::RegisterServer2Request,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RegisterServer2Response as u32,
+            crate::ObjectId::RegisterServer2ResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::register_server_2_response::RegisterServer2Response,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RegisterServerRequest as u32,
+            crate::ObjectId::RegisterServerRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::register_server_request::RegisterServerRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RegisterServerResponse as u32,
+            crate::ObjectId::RegisterServerResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::register_server_response::RegisterServerResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RegisteredServer as u32,
+            crate::ObjectId::RegisteredServerEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::registered_server::RegisteredServer,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RelativePath as u32,
+            crate::ObjectId::RelativePathEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::relative_path::RelativePath,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RelativePathElement as u32,
+            crate::ObjectId::RelativePathElementEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::relative_path_element::RelativePathElement,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RepublishRequest as u32,
+            crate::ObjectId::RepublishRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::republish_request::RepublishRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RepublishResponse as u32,
+            crate::ObjectId::RepublishResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::republish_response::RepublishResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::RolePermissionType as u32,
+            crate::ObjectId::RolePermissionTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::role_permission_type::RolePermissionType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SamplingIntervalDiagnosticsDataType as u32,
+            crate::ObjectId::SamplingIntervalDiagnosticsDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::sampling_interval_diagnostics_data_type::SamplingIntervalDiagnosticsDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SecurityGroupDataType as u32,
+            crate::ObjectId::SecurityGroupDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::security_group_data_type::SecurityGroupDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SemanticChangeStructureDataType as u32,
+            crate::ObjectId::SemanticChangeStructureDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::semantic_change_structure_data_type::SemanticChangeStructureDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ServerDiagnosticsSummaryDataType as u32,
+            crate::ObjectId::ServerDiagnosticsSummaryDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::server_diagnostics_summary_data_type::ServerDiagnosticsSummaryDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ServerOnNetwork as u32,
+            crate::ObjectId::ServerOnNetworkEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::server_on_network::ServerOnNetwork,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ServerStatusDataType as u32,
+            crate::ObjectId::ServerStatusDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::server_status_data_type::ServerStatusDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ServiceCounterDataType as u32,
+            crate::ObjectId::ServiceCounterDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::service_counter_data_type::ServiceCounterDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ServiceFault as u32,
+            crate::ObjectId::ServiceFaultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::service_fault::ServiceFault,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SessionDiagnosticsDataType as u32,
+            crate::ObjectId::SessionDiagnosticsDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::session_diagnostics_data_type::SessionDiagnosticsDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SessionSecurityDiagnosticsDataType as u32,
+            crate::ObjectId::SessionSecurityDiagnosticsDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::session_security_diagnostics_data_type::SessionSecurityDiagnosticsDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SessionlessInvokeRequestType as u32,
+            crate::ObjectId::SessionlessInvokeRequestTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::sessionless_invoke_request_type::SessionlessInvokeRequestType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SessionlessInvokeResponseType as u32,
+            crate::ObjectId::SessionlessInvokeResponseTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::sessionless_invoke_response_type::SessionlessInvokeResponseType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SetMonitoringModeRequest as u32,
+            crate::ObjectId::SetMonitoringModeRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::set_monitoring_mode_request::SetMonitoringModeRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SetMonitoringModeResponse as u32,
+            crate::ObjectId::SetMonitoringModeResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::set_monitoring_mode_response::SetMonitoringModeResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SetPublishingModeRequest as u32,
+            crate::ObjectId::SetPublishingModeRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::set_publishing_mode_request::SetPublishingModeRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SetPublishingModeResponse as u32,
+            crate::ObjectId::SetPublishingModeResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::set_publishing_mode_response::SetPublishingModeResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SetTriggeringRequest as u32,
+            crate::ObjectId::SetTriggeringRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::set_triggering_request::SetTriggeringRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SetTriggeringResponse as u32,
+            crate::ObjectId::SetTriggeringResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::set_triggering_response::SetTriggeringResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SignatureData as u32,
+            crate::ObjectId::SignatureDataEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::signature_data::SignatureData,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SignedSoftwareCertificate as u32,
+            crate::ObjectId::SignedSoftwareCertificateEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::signed_software_certificate::SignedSoftwareCertificate,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SimpleAttributeOperand as u32,
+            crate::ObjectId::SimpleAttributeOperandEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::simple_attribute_operand::SimpleAttributeOperand,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SimpleTypeDescription as u32,
+            crate::ObjectId::SimpleTypeDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::simple_type_description::SimpleTypeDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SortRuleElement as u32,
+            crate::ObjectId::SortRuleElementEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::sort_rule_element::SortRuleElement,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::StandaloneSubscribedDataSetDataType as u32,
+            crate::ObjectId::StandaloneSubscribedDataSetDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::standalone_subscribed_data_set_data_type::StandaloneSubscribedDataSetDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::StandaloneSubscribedDataSetRefDataType as u32,
+            crate::ObjectId::StandaloneSubscribedDataSetRefDataTypeEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::standalone_subscribed_data_set_ref_data_type::StandaloneSubscribedDataSetRefDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::StatusChangeNotification as u32,
+            crate::ObjectId::StatusChangeNotificationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::status_change_notification::StatusChangeNotification,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::StatusResult as u32,
+            crate::ObjectId::StatusResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::status_result::StatusResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::StructureDefinition as u32,
+            crate::ObjectId::StructureDefinitionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::structure_definition::StructureDefinition,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::StructureDescription as u32,
+            crate::ObjectId::StructureDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::structure_description::StructureDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::StructureField as u32,
+            crate::ObjectId::StructureFieldEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::structure_field::StructureField,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SubscribedDataSetMirrorDataType as u32,
+            crate::ObjectId::SubscribedDataSetMirrorDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::subscribed_data_set_mirror_data_type::SubscribedDataSetMirrorDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SubscriptionAcknowledgement as u32,
+            crate::ObjectId::SubscriptionAcknowledgementEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::subscription_acknowledgement::SubscriptionAcknowledgement,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::SubscriptionDiagnosticsDataType as u32,
+            crate::ObjectId::SubscriptionDiagnosticsDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::subscription_diagnostics_data_type::SubscriptionDiagnosticsDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TargetVariablesDataType as u32,
+            crate::ObjectId::TargetVariablesDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::target_variables_data_type::TargetVariablesDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ThreeDCartesianCoordinates as u32,
+            crate::ObjectId::ThreeDCartesianCoordinatesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::three_d_cartesian_coordinates::ThreeDCartesianCoordinates,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ThreeDFrame as u32,
+            crate::ObjectId::ThreeDFrameEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::three_d_frame::ThreeDFrame,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ThreeDOrientation as u32,
+            crate::ObjectId::ThreeDOrientationEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::three_d_orientation::ThreeDOrientation,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ThreeDVector as u32,
+            crate::ObjectId::ThreeDVectorEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::three_d_vector::ThreeDVector,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TimeZoneDataType as u32,
+            crate::ObjectId::TimeZoneDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::time_zone_data_type::TimeZoneDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TransactionErrorType as u32,
+            crate::ObjectId::TransactionErrorTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::transaction_error_type::TransactionErrorType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TransferResult as u32,
+            crate::ObjectId::TransferResultEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::transfer_result::TransferResult,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TransferSubscriptionsRequest as u32,
+            crate::ObjectId::TransferSubscriptionsRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::transfer_subscriptions_request::TransferSubscriptionsRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TransferSubscriptionsResponse as u32,
+            crate::ObjectId::TransferSubscriptionsResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::transfer_subscriptions_response::TransferSubscriptionsResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TranslateBrowsePathsToNodeIdsRequest as u32,
+            crate::ObjectId::TranslateBrowsePathsToNodeIdsRequestEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::translate_browse_paths_to_node_ids_request::TranslateBrowsePathsToNodeIdsRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TranslateBrowsePathsToNodeIdsResponse as u32,
+            crate::ObjectId::TranslateBrowsePathsToNodeIdsResponseEncodingDefaultBinary
+                as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::translate_browse_paths_to_node_ids_response::TranslateBrowsePathsToNodeIdsResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TransmitQosPriorityDataType as u32,
+            crate::ObjectId::TransmitQosPriorityDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::transmit_qos_priority_data_type::TransmitQosPriorityDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::TrustListDataType as u32,
+            crate::ObjectId::TrustListDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::trust_list_data_type::TrustListDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UaBinaryFileDataType as u32,
+            crate::ObjectId::UaBinaryFileDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::ua_binary_file_data_type::UABinaryFileDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UadpDataSetReaderMessageDataType as u32,
+            crate::ObjectId::UadpDataSetReaderMessageDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::uadp_data_set_reader_message_data_type::UadpDataSetReaderMessageDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UadpDataSetWriterMessageDataType as u32,
+            crate::ObjectId::UadpDataSetWriterMessageDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::uadp_data_set_writer_message_data_type::UadpDataSetWriterMessageDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UadpWriterGroupMessageDataType as u32,
+            crate::ObjectId::UadpWriterGroupMessageDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::uadp_writer_group_message_data_type::UadpWriterGroupMessageDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UnregisterNodesRequest as u32,
+            crate::ObjectId::UnregisterNodesRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::unregister_nodes_request::UnregisterNodesRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UnregisterNodesResponse as u32,
+            crate::ObjectId::UnregisterNodesResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::unregister_nodes_response::UnregisterNodesResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UnsignedRationalNumber as u32,
+            crate::ObjectId::UnsignedRationalNumberEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::unsigned_rational_number::UnsignedRationalNumber,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UpdateDataDetails as u32,
+            crate::ObjectId::UpdateDataDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::update_data_details::UpdateDataDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UpdateEventDetails as u32,
+            crate::ObjectId::UpdateEventDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::update_event_details::UpdateEventDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UpdateStructureDataDetails as u32,
+            crate::ObjectId::UpdateStructureDataDetailsEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::update_structure_data_details::UpdateStructureDataDetails,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UserManagementDataType as u32,
+            crate::ObjectId::UserManagementDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::user_management_data_type::UserManagementDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UserNameIdentityToken as u32,
+            crate::ObjectId::UserNameIdentityTokenEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::user_name_identity_token::UserNameIdentityToken,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::UserTokenPolicy as u32,
+            crate::ObjectId::UserTokenPolicyEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::user_token_policy::UserTokenPolicy,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::VariableAttributes as u32,
+            crate::ObjectId::VariableAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::variable_attributes::VariableAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::VariableTypeAttributes as u32,
+            crate::ObjectId::VariableTypeAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::variable_type_attributes::VariableTypeAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ViewAttributes as u32,
+            crate::ObjectId::ViewAttributesEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::view_attributes::ViewAttributes,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::ViewDescription as u32,
+            crate::ObjectId::ViewDescriptionEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::view_description::ViewDescription,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::WriteRequest as u32,
+            crate::ObjectId::WriteRequestEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::write_request::WriteRequest,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::WriteResponse as u32,
+            crate::ObjectId::WriteResponseEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::write_response::WriteResponse,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::WriteValue as u32,
+            crate::ObjectId::WriteValueEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::write_value::WriteValue,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::WriterGroupDataType as u32,
+            crate::ObjectId::WriterGroupDataTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::writer_group_data_type::WriterGroupDataType,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::X509IdentityToken as u32,
+            crate::ObjectId::X509IdentityTokenEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<
+                self::x_509_identity_token::X509IdentityToken,
+            >,
+        );
+        inst.add_binary_type(
+            crate::DataTypeId::XvType as u32,
+            crate::ObjectId::XvTypeEncodingDefaultBinary as u32,
+            crate::extension_object::ExtensionObject::decode_binary::<self::xv_type::XVType>,
+        );
+    }
+    #[cfg(feature = "xml")]
+    {
+        inst.add_xml_type(
+            crate::DataTypeId::Argument as u32,
+            crate::ObjectId::ArgumentEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<crate::argument::Argument>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ActionMethodDataType as u32,
+            crate::ObjectId::ActionMethodDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::action_method_data_type::ActionMethodDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ActionTargetDataType as u32,
+            crate::ObjectId::ActionTargetDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::action_target_data_type::ActionTargetDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ActivateSessionRequest as u32,
+            crate::ObjectId::ActivateSessionRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::activate_session_request::ActivateSessionRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ActivateSessionResponse as u32,
+            crate::ObjectId::ActivateSessionResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::activate_session_response::ActivateSessionResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AddNodesItem as u32,
+            crate::ObjectId::AddNodesItemEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::add_nodes_item::AddNodesItem,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AddNodesRequest as u32,
+            crate::ObjectId::AddNodesRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::add_nodes_request::AddNodesRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AddNodesResponse as u32,
+            crate::ObjectId::AddNodesResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::add_nodes_response::AddNodesResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AddNodesResult as u32,
+            crate::ObjectId::AddNodesResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::add_nodes_result::AddNodesResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AddReferencesItem as u32,
+            crate::ObjectId::AddReferencesItemEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::add_references_item::AddReferencesItem,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AddReferencesRequest as u32,
+            crate::ObjectId::AddReferencesRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::add_references_request::AddReferencesRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AddReferencesResponse as u32,
+            crate::ObjectId::AddReferencesResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::add_references_response::AddReferencesResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AdditionalParametersType as u32,
+            crate::ObjectId::AdditionalParametersTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::additional_parameters_type::AdditionalParametersType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AggregateConfiguration as u32,
+            crate::ObjectId::AggregateConfigurationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::aggregate_configuration::AggregateConfiguration,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AggregateFilter as u32,
+            crate::ObjectId::AggregateFilterEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::aggregate_filter::AggregateFilter,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AggregateFilterResult as u32,
+            crate::ObjectId::AggregateFilterResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::aggregate_filter_result::AggregateFilterResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AliasNameDataType as u32,
+            crate::ObjectId::AliasNameDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::alias_name_data_type::AliasNameDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::Annotation as u32,
+            crate::ObjectId::AnnotationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::annotation::Annotation>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AnnotationDataType as u32,
+            crate::ObjectId::AnnotationDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::annotation_data_type::AnnotationDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AnonymousIdentityToken as u32,
+            crate::ObjectId::AnonymousIdentityTokenEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::anonymous_identity_token::AnonymousIdentityToken,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ApplicationDescription as u32,
+            crate::ObjectId::ApplicationDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::application_description::ApplicationDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AttributeOperand as u32,
+            crate::ObjectId::AttributeOperandEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::attribute_operand::AttributeOperand,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::AxisInformation as u32,
+            crate::ObjectId::AxisInformationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::axis_information::AxisInformation,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BitFieldDefinition as u32,
+            crate::ObjectId::BitFieldDefinitionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::bit_field_definition::BitFieldDefinition,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrokerConnectionTransportDataType as u32,
+            crate::ObjectId::BrokerConnectionTransportDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::broker_connection_transport_data_type::BrokerConnectionTransportDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrokerDataSetReaderTransportDataType as u32,
+            crate::ObjectId::BrokerDataSetReaderTransportDataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::broker_data_set_reader_transport_data_type::BrokerDataSetReaderTransportDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrokerDataSetWriterTransportDataType as u32,
+            crate::ObjectId::BrokerDataSetWriterTransportDataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::broker_data_set_writer_transport_data_type::BrokerDataSetWriterTransportDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrokerWriterGroupTransportDataType as u32,
+            crate::ObjectId::BrokerWriterGroupTransportDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::broker_writer_group_transport_data_type::BrokerWriterGroupTransportDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowseDescription as u32,
+            crate::ObjectId::BrowseDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_description::BrowseDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowseNextRequest as u32,
+            crate::ObjectId::BrowseNextRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_next_request::BrowseNextRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowseNextResponse as u32,
+            crate::ObjectId::BrowseNextResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_next_response::BrowseNextResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowsePath as u32,
+            crate::ObjectId::BrowsePathEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::browse_path::BrowsePath>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowsePathResult as u32,
+            crate::ObjectId::BrowsePathResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_path_result::BrowsePathResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowsePathTarget as u32,
+            crate::ObjectId::BrowsePathTargetEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_path_target::BrowsePathTarget,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowseRequest as u32,
+            crate::ObjectId::BrowseRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_request::BrowseRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowseResponse as u32,
+            crate::ObjectId::BrowseResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_response::BrowseResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BrowseResult as u32,
+            crate::ObjectId::BrowseResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::browse_result::BrowseResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::BuildInfo as u32,
+            crate::ObjectId::BuildInfoEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::build_info::BuildInfo>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CallMethodRequest as u32,
+            crate::ObjectId::CallMethodRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::call_method_request::CallMethodRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CallMethodResult as u32,
+            crate::ObjectId::CallMethodResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::call_method_result::CallMethodResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CallRequest as u32,
+            crate::ObjectId::CallRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::call_request::CallRequest>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CallResponse as u32,
+            crate::ObjectId::CallResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::call_response::CallResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CancelRequest as u32,
+            crate::ObjectId::CancelRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::cancel_request::CancelRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CancelResponse as u32,
+            crate::ObjectId::CancelResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::cancel_response::CancelResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ChannelSecurityToken as u32,
+            crate::ObjectId::ChannelSecurityTokenEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::channel_security_token::ChannelSecurityToken,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CloseSecureChannelRequest as u32,
+            crate::ObjectId::CloseSecureChannelRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::close_secure_channel_request::CloseSecureChannelRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CloseSecureChannelResponse as u32,
+            crate::ObjectId::CloseSecureChannelResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::close_secure_channel_response::CloseSecureChannelResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CloseSessionRequest as u32,
+            crate::ObjectId::CloseSessionRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::close_session_request::CloseSessionRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CloseSessionResponse as u32,
+            crate::ObjectId::CloseSessionResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::close_session_response::CloseSessionResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ComplexNumberType as u32,
+            crate::ObjectId::ComplexNumberTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::complex_number_type::ComplexNumberType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ConfigurationVersionDataType as u32,
+            crate::ObjectId::ConfigurationVersionDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::configuration_version_data_type::ConfigurationVersionDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ContentFilter as u32,
+            crate::ObjectId::ContentFilterEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::content_filter::ContentFilter,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ContentFilterElement as u32,
+            crate::ObjectId::ContentFilterElementEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::content_filter_element::ContentFilterElement,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ContentFilterElementResult as u32,
+            crate::ObjectId::ContentFilterElementResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::content_filter_element_result::ContentFilterElementResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ContentFilterResult as u32,
+            crate::ObjectId::ContentFilterResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::content_filter_result::ContentFilterResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CreateMonitoredItemsRequest as u32,
+            crate::ObjectId::CreateMonitoredItemsRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::create_monitored_items_request::CreateMonitoredItemsRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CreateMonitoredItemsResponse as u32,
+            crate::ObjectId::CreateMonitoredItemsResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::create_monitored_items_response::CreateMonitoredItemsResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CreateSessionRequest as u32,
+            crate::ObjectId::CreateSessionRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::create_session_request::CreateSessionRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CreateSessionResponse as u32,
+            crate::ObjectId::CreateSessionResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::create_session_response::CreateSessionResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CreateSubscriptionRequest as u32,
+            crate::ObjectId::CreateSubscriptionRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::create_subscription_request::CreateSubscriptionRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CreateSubscriptionResponse as u32,
+            crate::ObjectId::CreateSubscriptionResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::create_subscription_response::CreateSubscriptionResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::CurrencyUnitType as u32,
+            crate::ObjectId::CurrencyUnitTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::currency_unit_type::CurrencyUnitType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DataChangeFilter as u32,
+            crate::ObjectId::DataChangeFilterEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::data_change_filter::DataChangeFilter,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DataChangeNotification as u32,
+            crate::ObjectId::DataChangeNotificationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::data_change_notification::DataChangeNotification,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DataSetMetaDataType as u32,
+            crate::ObjectId::DataSetMetaDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::data_set_meta_data_type::DataSetMetaDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DataSetReaderDataType as u32,
+            crate::ObjectId::DataSetReaderDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::data_set_reader_data_type::DataSetReaderDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DataSetWriterDataType as u32,
+            crate::ObjectId::DataSetWriterDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::data_set_writer_data_type::DataSetWriterDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DataTypeAttributes as u32,
+            crate::ObjectId::DataTypeAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::data_type_attributes::DataTypeAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DatagramConnectionTransport2DataType as u32,
+            crate::ObjectId::DatagramConnectionTransport2DataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::datagram_connection_transport_2_data_type::DatagramConnectionTransport2DataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DatagramConnectionTransportDataType as u32,
+            crate::ObjectId::DatagramConnectionTransportDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::datagram_connection_transport_data_type::DatagramConnectionTransportDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DatagramDataSetReaderTransportDataType as u32,
+            crate::ObjectId::DatagramDataSetReaderTransportDataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::datagram_data_set_reader_transport_data_type::DatagramDataSetReaderTransportDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DatagramWriterGroupTransport2DataType as u32,
+            crate::ObjectId::DatagramWriterGroupTransport2DataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::datagram_writer_group_transport_2_data_type::DatagramWriterGroupTransport2DataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DatagramWriterGroupTransportDataType as u32,
+            crate::ObjectId::DatagramWriterGroupTransportDataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::datagram_writer_group_transport_data_type::DatagramWriterGroupTransportDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DecimalDataType as u32,
+            crate::ObjectId::DecimalDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::decimal_data_type::DecimalDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteAtTimeDetails as u32,
+            crate::ObjectId::DeleteAtTimeDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_at_time_details::DeleteAtTimeDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteEventDetails as u32,
+            crate::ObjectId::DeleteEventDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_event_details::DeleteEventDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteMonitoredItemsRequest as u32,
+            crate::ObjectId::DeleteMonitoredItemsRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_monitored_items_request::DeleteMonitoredItemsRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteMonitoredItemsResponse as u32,
+            crate::ObjectId::DeleteMonitoredItemsResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_monitored_items_response::DeleteMonitoredItemsResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteNodesItem as u32,
+            crate::ObjectId::DeleteNodesItemEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_nodes_item::DeleteNodesItem,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteNodesRequest as u32,
+            crate::ObjectId::DeleteNodesRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_nodes_request::DeleteNodesRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteNodesResponse as u32,
+            crate::ObjectId::DeleteNodesResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_nodes_response::DeleteNodesResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteRawModifiedDetails as u32,
+            crate::ObjectId::DeleteRawModifiedDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_raw_modified_details::DeleteRawModifiedDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteReferencesItem as u32,
+            crate::ObjectId::DeleteReferencesItemEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_references_item::DeleteReferencesItem,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteReferencesRequest as u32,
+            crate::ObjectId::DeleteReferencesRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_references_request::DeleteReferencesRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteReferencesResponse as u32,
+            crate::ObjectId::DeleteReferencesResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_references_response::DeleteReferencesResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteSubscriptionsRequest as u32,
+            crate::ObjectId::DeleteSubscriptionsRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_subscriptions_request::DeleteSubscriptionsRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DeleteSubscriptionsResponse as u32,
+            crate::ObjectId::DeleteSubscriptionsResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::delete_subscriptions_response::DeleteSubscriptionsResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DiscoveryConfiguration as u32,
+            crate::ObjectId::DiscoveryConfigurationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::discovery_configuration::DiscoveryConfiguration,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DoubleComplexNumberType as u32,
+            crate::ObjectId::DoubleComplexNumberTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::double_complex_number_type::DoubleComplexNumberType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::DtlsPubSubConnectionDataType as u32,
+            crate::ObjectId::DtlsPubSubConnectionDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::dtls_pub_sub_connection_data_type::DtlsPubSubConnectionDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ElementOperand as u32,
+            crate::ObjectId::ElementOperandEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::element_operand::ElementOperand,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EndpointConfiguration as u32,
+            crate::ObjectId::EndpointConfigurationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::endpoint_configuration::EndpointConfiguration,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EndpointDescription as u32,
+            crate::ObjectId::EndpointDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::endpoint_description::EndpointDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EndpointType as u32,
+            crate::ObjectId::EndpointTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::endpoint_type::EndpointType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EndpointUrlListDataType as u32,
+            crate::ObjectId::EndpointUrlListDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::endpoint_url_list_data_type::EndpointUrlListDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EnumDefinition as u32,
+            crate::ObjectId::EnumDefinitionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::enum_definition::EnumDefinition,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EnumDescription as u32,
+            crate::ObjectId::EnumDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::enum_description::EnumDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EnumField as u32,
+            crate::ObjectId::EnumFieldEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::enum_field::EnumField>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EnumValueType as u32,
+            crate::ObjectId::EnumValueTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::enum_value_type::EnumValueType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EphemeralKeyType as u32,
+            crate::ObjectId::EphemeralKeyTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::ephemeral_key_type::EphemeralKeyType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EuInformation as u32,
+            crate::ObjectId::EuInformationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::eu_information::EUInformation,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EventFieldList as u32,
+            crate::ObjectId::EventFieldListEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::event_field_list::EventFieldList,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EventFilter as u32,
+            crate::ObjectId::EventFilterEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::event_filter::EventFilter>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EventFilterResult as u32,
+            crate::ObjectId::EventFilterResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::event_filter_result::EventFilterResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::EventNotificationList as u32,
+            crate::ObjectId::EventNotificationListEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::event_notification_list::EventNotificationList,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::FieldMetaData as u32,
+            crate::ObjectId::FieldMetaDataEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::field_meta_data::FieldMetaData,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::FieldTargetDataType as u32,
+            crate::ObjectId::FieldTargetDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::field_target_data_type::FieldTargetDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::FindServersOnNetworkRequest as u32,
+            crate::ObjectId::FindServersOnNetworkRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::find_servers_on_network_request::FindServersOnNetworkRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::FindServersOnNetworkResponse as u32,
+            crate::ObjectId::FindServersOnNetworkResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::find_servers_on_network_response::FindServersOnNetworkResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::FindServersRequest as u32,
+            crate::ObjectId::FindServersRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::find_servers_request::FindServersRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::FindServersResponse as u32,
+            crate::ObjectId::FindServersResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::find_servers_response::FindServersResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::GenericAttributeValue as u32,
+            crate::ObjectId::GenericAttributeValueEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::generic_attribute_value::GenericAttributeValue,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::GenericAttributes as u32,
+            crate::ObjectId::GenericAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::generic_attributes::GenericAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::GetEndpointsRequest as u32,
+            crate::ObjectId::GetEndpointsRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::get_endpoints_request::GetEndpointsRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::GetEndpointsResponse as u32,
+            crate::ObjectId::GetEndpointsResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::get_endpoints_response::GetEndpointsResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryData as u32,
+            crate::ObjectId::HistoryDataEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::history_data::HistoryData>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryEvent as u32,
+            crate::ObjectId::HistoryEventEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_event::HistoryEvent,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryEventFieldList as u32,
+            crate::ObjectId::HistoryEventFieldListEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_event_field_list::HistoryEventFieldList,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryModifiedData as u32,
+            crate::ObjectId::HistoryModifiedDataEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_modified_data::HistoryModifiedData,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryModifiedEvent as u32,
+            crate::ObjectId::HistoryModifiedEventEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_modified_event::HistoryModifiedEvent,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryReadRequest as u32,
+            crate::ObjectId::HistoryReadRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_read_request::HistoryReadRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryReadResponse as u32,
+            crate::ObjectId::HistoryReadResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_read_response::HistoryReadResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryReadResult as u32,
+            crate::ObjectId::HistoryReadResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_read_result::HistoryReadResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryReadValueId as u32,
+            crate::ObjectId::HistoryReadValueIdEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_read_value_id::HistoryReadValueId,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryUpdateRequest as u32,
+            crate::ObjectId::HistoryUpdateRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_update_request::HistoryUpdateRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryUpdateResponse as u32,
+            crate::ObjectId::HistoryUpdateResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_update_response::HistoryUpdateResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::HistoryUpdateResult as u32,
+            crate::ObjectId::HistoryUpdateResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::history_update_result::HistoryUpdateResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::IdentityMappingRuleType as u32,
+            crate::ObjectId::IdentityMappingRuleTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::identity_mapping_rule_type::IdentityMappingRuleType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::IssuedIdentityToken as u32,
+            crate::ObjectId::IssuedIdentityTokenEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::issued_identity_token::IssuedIdentityToken,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::JsonDataSetReaderMessageDataType as u32,
+            crate::ObjectId::JsonDataSetReaderMessageDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::json_data_set_reader_message_data_type::JsonDataSetReaderMessageDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::JsonDataSetWriterMessageDataType as u32,
+            crate::ObjectId::JsonDataSetWriterMessageDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::json_data_set_writer_message_data_type::JsonDataSetWriterMessageDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::JsonWriterGroupMessageDataType as u32,
+            crate::ObjectId::JsonWriterGroupMessageDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::json_writer_group_message_data_type::JsonWriterGroupMessageDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::KeyValuePair as u32,
+            crate::ObjectId::KeyValuePairEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::key_value_pair::KeyValuePair,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::LinearConversionDataType as u32,
+            crate::ObjectId::LinearConversionDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::linear_conversion_data_type::LinearConversionDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::LiteralOperand as u32,
+            crate::ObjectId::LiteralOperandEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::literal_operand::LiteralOperand,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::LldpManagementAddressTxPortType as u32,
+            crate::ObjectId::LldpManagementAddressTxPortTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::lldp_management_address_tx_port_type::LldpManagementAddressTxPortType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::LldpManagementAddressType as u32,
+            crate::ObjectId::LldpManagementAddressTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::lldp_management_address_type::LldpManagementAddressType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::LldpTlvType as u32,
+            crate::ObjectId::LldpTlvTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::lldp_tlv_type::LldpTlvType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MdnsDiscoveryConfiguration as u32,
+            crate::ObjectId::MdnsDiscoveryConfigurationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::mdns_discovery_configuration::MdnsDiscoveryConfiguration,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MethodAttributes as u32,
+            crate::ObjectId::MethodAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::method_attributes::MethodAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ModelChangeStructureDataType as u32,
+            crate::ObjectId::ModelChangeStructureDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::model_change_structure_data_type::ModelChangeStructureDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ModificationInfo as u32,
+            crate::ObjectId::ModificationInfoEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::modification_info::ModificationInfo,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ModifyMonitoredItemsRequest as u32,
+            crate::ObjectId::ModifyMonitoredItemsRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::modify_monitored_items_request::ModifyMonitoredItemsRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ModifyMonitoredItemsResponse as u32,
+            crate::ObjectId::ModifyMonitoredItemsResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::modify_monitored_items_response::ModifyMonitoredItemsResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ModifySubscriptionRequest as u32,
+            crate::ObjectId::ModifySubscriptionRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::modify_subscription_request::ModifySubscriptionRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ModifySubscriptionResponse as u32,
+            crate::ObjectId::ModifySubscriptionResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::modify_subscription_response::ModifySubscriptionResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoredItemCreateRequest as u32,
+            crate::ObjectId::MonitoredItemCreateRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitored_item_create_request::MonitoredItemCreateRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoredItemCreateResult as u32,
+            crate::ObjectId::MonitoredItemCreateResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitored_item_create_result::MonitoredItemCreateResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoredItemModifyRequest as u32,
+            crate::ObjectId::MonitoredItemModifyRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitored_item_modify_request::MonitoredItemModifyRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoredItemModifyResult as u32,
+            crate::ObjectId::MonitoredItemModifyResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitored_item_modify_result::MonitoredItemModifyResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoredItemNotification as u32,
+            crate::ObjectId::MonitoredItemNotificationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitored_item_notification::MonitoredItemNotification,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoringFilter as u32,
+            crate::ObjectId::MonitoringFilterEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitoring_filter::MonitoringFilter,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoringFilterResult as u32,
+            crate::ObjectId::MonitoringFilterResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitoring_filter_result::MonitoringFilterResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::MonitoringParameters as u32,
+            crate::ObjectId::MonitoringParametersEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::monitoring_parameters::MonitoringParameters,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::NetworkAddressUrlDataType as u32,
+            crate::ObjectId::NetworkAddressUrlDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::network_address_url_data_type::NetworkAddressUrlDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::NetworkGroupDataType as u32,
+            crate::ObjectId::NetworkGroupDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::network_group_data_type::NetworkGroupDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::NodeAttributes as u32,
+            crate::ObjectId::NodeAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::node_attributes::NodeAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::NodeReference as u32,
+            crate::ObjectId::NodeReferenceEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::node_reference::NodeReference,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::NodeTypeDescription as u32,
+            crate::ObjectId::NodeTypeDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::node_type_description::NodeTypeDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::NotificationData as u32,
+            crate::ObjectId::NotificationDataEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::notification_data::NotificationData,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::NotificationMessage as u32,
+            crate::ObjectId::NotificationMessageEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::notification_message::NotificationMessage,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ObjectAttributes as u32,
+            crate::ObjectId::ObjectAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::object_attributes::ObjectAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ObjectTypeAttributes as u32,
+            crate::ObjectId::ObjectTypeAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::object_type_attributes::ObjectTypeAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::OpenSecureChannelRequest as u32,
+            crate::ObjectId::OpenSecureChannelRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::open_secure_channel_request::OpenSecureChannelRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::OpenSecureChannelResponse as u32,
+            crate::ObjectId::OpenSecureChannelResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::open_secure_channel_response::OpenSecureChannelResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ParsingResult as u32,
+            crate::ObjectId::ParsingResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::parsing_result::ParsingResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PortableNodeId as u32,
+            crate::ObjectId::PortableNodeIdEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::portable_node_id::PortableNodeId,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PortableQualifiedName as u32,
+            crate::ObjectId::PortableQualifiedNameEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::portable_qualified_name::PortableQualifiedName,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PriorityMappingEntryType as u32,
+            crate::ObjectId::PriorityMappingEntryTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::priority_mapping_entry_type::PriorityMappingEntryType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ProgramDiagnostic2DataType as u32,
+            crate::ObjectId::ProgramDiagnostic2DataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::program_diagnostic_2_data_type::ProgramDiagnostic2DataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ProgramDiagnosticDataType as u32,
+            crate::ObjectId::ProgramDiagnosticDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::program_diagnostic_data_type::ProgramDiagnosticDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PubSubConfiguration2DataType as u32,
+            crate::ObjectId::PubSubConfiguration2DataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::pub_sub_configuration_2_data_type::PubSubConfiguration2DataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PubSubConfigurationDataType as u32,
+            crate::ObjectId::PubSubConfigurationDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::pub_sub_configuration_data_type::PubSubConfigurationDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PubSubConfigurationRefDataType as u32,
+            crate::ObjectId::PubSubConfigurationRefDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::pub_sub_configuration_ref_data_type::PubSubConfigurationRefDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PubSubConfigurationValueDataType as u32,
+            crate::ObjectId::PubSubConfigurationValueDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::pub_sub_configuration_value_data_type::PubSubConfigurationValueDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PubSubConnectionDataType as u32,
+            crate::ObjectId::PubSubConnectionDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::pub_sub_connection_data_type::PubSubConnectionDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PubSubKeyPushTargetDataType as u32,
+            crate::ObjectId::PubSubKeyPushTargetDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::pub_sub_key_push_target_data_type::PubSubKeyPushTargetDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishRequest as u32,
+            crate::ObjectId::PublishRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::publish_request::PublishRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishResponse as u32,
+            crate::ObjectId::PublishResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::publish_response::PublishResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishedActionDataType as u32,
+            crate::ObjectId::PublishedActionDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::published_action_data_type::PublishedActionDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishedActionMethodDataType as u32,
+            crate::ObjectId::PublishedActionMethodDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::published_action_method_data_type::PublishedActionMethodDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishedDataItemsDataType as u32,
+            crate::ObjectId::PublishedDataItemsDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::published_data_items_data_type::PublishedDataItemsDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishedDataSetCustomSourceDataType as u32,
+            crate::ObjectId::PublishedDataSetCustomSourceDataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::published_data_set_custom_source_data_type::PublishedDataSetCustomSourceDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishedDataSetDataType as u32,
+            crate::ObjectId::PublishedDataSetDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::published_data_set_data_type::PublishedDataSetDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishedEventsDataType as u32,
+            crate::ObjectId::PublishedEventsDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::published_events_data_type::PublishedEventsDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::PublishedVariableDataType as u32,
+            crate::ObjectId::PublishedVariableDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::published_variable_data_type::PublishedVariableDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::QuantityDimension as u32,
+            crate::ObjectId::QuantityDimensionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::quantity_dimension::QuantityDimension,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::QueryDataDescription as u32,
+            crate::ObjectId::QueryDataDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::query_data_description::QueryDataDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::QueryDataSet as u32,
+            crate::ObjectId::QueryDataSetEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::query_data_set::QueryDataSet,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::QueryFirstRequest as u32,
+            crate::ObjectId::QueryFirstRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::query_first_request::QueryFirstRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::QueryFirstResponse as u32,
+            crate::ObjectId::QueryFirstResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::query_first_response::QueryFirstResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::QueryNextRequest as u32,
+            crate::ObjectId::QueryNextRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::query_next_request::QueryNextRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::QueryNextResponse as u32,
+            crate::ObjectId::QueryNextResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::query_next_response::QueryNextResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::Range as u32,
+            crate::ObjectId::RangeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::range::Range>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RationalNumber as u32,
+            crate::ObjectId::RationalNumberEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::rational_number::RationalNumber,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadAnnotationDataDetails as u32,
+            crate::ObjectId::ReadAnnotationDataDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_annotation_data_details::ReadAnnotationDataDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadAtTimeDetails as u32,
+            crate::ObjectId::ReadAtTimeDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_at_time_details::ReadAtTimeDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadEventDetails as u32,
+            crate::ObjectId::ReadEventDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_event_details::ReadEventDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadEventDetails2 as u32,
+            crate::ObjectId::ReadEventDetails2EncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_event_details_2::ReadEventDetails2,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadEventDetailsSorted as u32,
+            crate::ObjectId::ReadEventDetailsSortedEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_event_details_sorted::ReadEventDetailsSorted,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadProcessedDetails as u32,
+            crate::ObjectId::ReadProcessedDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_processed_details::ReadProcessedDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadRawModifiedDetails as u32,
+            crate::ObjectId::ReadRawModifiedDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_raw_modified_details::ReadRawModifiedDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadRequest as u32,
+            crate::ObjectId::ReadRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::read_request::ReadRequest>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadResponse as u32,
+            crate::ObjectId::ReadResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_response::ReadResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReadValueId as u32,
+            crate::ObjectId::ReadValueIdEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::read_value_id::ReadValueId,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReaderGroupDataType as u32,
+            crate::ObjectId::ReaderGroupDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::reader_group_data_type::ReaderGroupDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReceiveQosPriorityDataType as u32,
+            crate::ObjectId::ReceiveQosPriorityDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::receive_qos_priority_data_type::ReceiveQosPriorityDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RedundantServerDataType as u32,
+            crate::ObjectId::RedundantServerDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::redundant_server_data_type::RedundantServerDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReferenceDescription as u32,
+            crate::ObjectId::ReferenceDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::reference_description::ReferenceDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReferenceDescriptionDataType as u32,
+            crate::ObjectId::ReferenceDescriptionDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::reference_description_data_type::ReferenceDescriptionDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReferenceListEntryDataType as u32,
+            crate::ObjectId::ReferenceListEntryDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::reference_list_entry_data_type::ReferenceListEntryDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ReferenceTypeAttributes as u32,
+            crate::ObjectId::ReferenceTypeAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::reference_type_attributes::ReferenceTypeAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RegisterNodesRequest as u32,
+            crate::ObjectId::RegisterNodesRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::register_nodes_request::RegisterNodesRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RegisterNodesResponse as u32,
+            crate::ObjectId::RegisterNodesResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::register_nodes_response::RegisterNodesResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RegisterServer2Request as u32,
+            crate::ObjectId::RegisterServer2RequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::register_server_2_request::RegisterServer2Request,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RegisterServer2Response as u32,
+            crate::ObjectId::RegisterServer2ResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::register_server_2_response::RegisterServer2Response,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RegisterServerRequest as u32,
+            crate::ObjectId::RegisterServerRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::register_server_request::RegisterServerRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RegisterServerResponse as u32,
+            crate::ObjectId::RegisterServerResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::register_server_response::RegisterServerResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RegisteredServer as u32,
+            crate::ObjectId::RegisteredServerEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::registered_server::RegisteredServer,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RelativePath as u32,
+            crate::ObjectId::RelativePathEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::relative_path::RelativePath,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RelativePathElement as u32,
+            crate::ObjectId::RelativePathElementEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::relative_path_element::RelativePathElement,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RepublishRequest as u32,
+            crate::ObjectId::RepublishRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::republish_request::RepublishRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RepublishResponse as u32,
+            crate::ObjectId::RepublishResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::republish_response::RepublishResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::RolePermissionType as u32,
+            crate::ObjectId::RolePermissionTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::role_permission_type::RolePermissionType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SamplingIntervalDiagnosticsDataType as u32,
+            crate::ObjectId::SamplingIntervalDiagnosticsDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::sampling_interval_diagnostics_data_type::SamplingIntervalDiagnosticsDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SecurityGroupDataType as u32,
+            crate::ObjectId::SecurityGroupDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::security_group_data_type::SecurityGroupDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SemanticChangeStructureDataType as u32,
+            crate::ObjectId::SemanticChangeStructureDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::semantic_change_structure_data_type::SemanticChangeStructureDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ServerDiagnosticsSummaryDataType as u32,
+            crate::ObjectId::ServerDiagnosticsSummaryDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::server_diagnostics_summary_data_type::ServerDiagnosticsSummaryDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ServerOnNetwork as u32,
+            crate::ObjectId::ServerOnNetworkEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::server_on_network::ServerOnNetwork,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ServerStatusDataType as u32,
+            crate::ObjectId::ServerStatusDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::server_status_data_type::ServerStatusDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ServiceCounterDataType as u32,
+            crate::ObjectId::ServiceCounterDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::service_counter_data_type::ServiceCounterDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ServiceFault as u32,
+            crate::ObjectId::ServiceFaultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::service_fault::ServiceFault,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SessionDiagnosticsDataType as u32,
+            crate::ObjectId::SessionDiagnosticsDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::session_diagnostics_data_type::SessionDiagnosticsDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SessionSecurityDiagnosticsDataType as u32,
+            crate::ObjectId::SessionSecurityDiagnosticsDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::session_security_diagnostics_data_type::SessionSecurityDiagnosticsDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SessionlessInvokeRequestType as u32,
+            crate::ObjectId::SessionlessInvokeRequestTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::sessionless_invoke_request_type::SessionlessInvokeRequestType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SessionlessInvokeResponseType as u32,
+            crate::ObjectId::SessionlessInvokeResponseTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::sessionless_invoke_response_type::SessionlessInvokeResponseType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SetMonitoringModeRequest as u32,
+            crate::ObjectId::SetMonitoringModeRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::set_monitoring_mode_request::SetMonitoringModeRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SetMonitoringModeResponse as u32,
+            crate::ObjectId::SetMonitoringModeResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::set_monitoring_mode_response::SetMonitoringModeResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SetPublishingModeRequest as u32,
+            crate::ObjectId::SetPublishingModeRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::set_publishing_mode_request::SetPublishingModeRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SetPublishingModeResponse as u32,
+            crate::ObjectId::SetPublishingModeResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::set_publishing_mode_response::SetPublishingModeResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SetTriggeringRequest as u32,
+            crate::ObjectId::SetTriggeringRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::set_triggering_request::SetTriggeringRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SetTriggeringResponse as u32,
+            crate::ObjectId::SetTriggeringResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::set_triggering_response::SetTriggeringResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SignatureData as u32,
+            crate::ObjectId::SignatureDataEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::signature_data::SignatureData,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SignedSoftwareCertificate as u32,
+            crate::ObjectId::SignedSoftwareCertificateEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::signed_software_certificate::SignedSoftwareCertificate,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SimpleAttributeOperand as u32,
+            crate::ObjectId::SimpleAttributeOperandEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::simple_attribute_operand::SimpleAttributeOperand,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SimpleTypeDescription as u32,
+            crate::ObjectId::SimpleTypeDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::simple_type_description::SimpleTypeDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SortRuleElement as u32,
+            crate::ObjectId::SortRuleElementEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::sort_rule_element::SortRuleElement,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::StandaloneSubscribedDataSetDataType as u32,
+            crate::ObjectId::StandaloneSubscribedDataSetDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::standalone_subscribed_data_set_data_type::StandaloneSubscribedDataSetDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::StandaloneSubscribedDataSetRefDataType as u32,
+            crate::ObjectId::StandaloneSubscribedDataSetRefDataTypeEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::standalone_subscribed_data_set_ref_data_type::StandaloneSubscribedDataSetRefDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::StatusChangeNotification as u32,
+            crate::ObjectId::StatusChangeNotificationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::status_change_notification::StatusChangeNotification,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::StatusResult as u32,
+            crate::ObjectId::StatusResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::status_result::StatusResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::StructureDefinition as u32,
+            crate::ObjectId::StructureDefinitionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::structure_definition::StructureDefinition,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::StructureDescription as u32,
+            crate::ObjectId::StructureDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::structure_description::StructureDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::StructureField as u32,
+            crate::ObjectId::StructureFieldEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::structure_field::StructureField,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SubscribedDataSetMirrorDataType as u32,
+            crate::ObjectId::SubscribedDataSetMirrorDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::subscribed_data_set_mirror_data_type::SubscribedDataSetMirrorDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SubscriptionAcknowledgement as u32,
+            crate::ObjectId::SubscriptionAcknowledgementEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::subscription_acknowledgement::SubscriptionAcknowledgement,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::SubscriptionDiagnosticsDataType as u32,
+            crate::ObjectId::SubscriptionDiagnosticsDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::subscription_diagnostics_data_type::SubscriptionDiagnosticsDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TargetVariablesDataType as u32,
+            crate::ObjectId::TargetVariablesDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::target_variables_data_type::TargetVariablesDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ThreeDCartesianCoordinates as u32,
+            crate::ObjectId::ThreeDCartesianCoordinatesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::three_d_cartesian_coordinates::ThreeDCartesianCoordinates,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ThreeDFrame as u32,
+            crate::ObjectId::ThreeDFrameEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::three_d_frame::ThreeDFrame,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ThreeDOrientation as u32,
+            crate::ObjectId::ThreeDOrientationEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::three_d_orientation::ThreeDOrientation,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ThreeDVector as u32,
+            crate::ObjectId::ThreeDVectorEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::three_d_vector::ThreeDVector,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TimeZoneDataType as u32,
+            crate::ObjectId::TimeZoneDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::time_zone_data_type::TimeZoneDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TransactionErrorType as u32,
+            crate::ObjectId::TransactionErrorTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::transaction_error_type::TransactionErrorType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TransferResult as u32,
+            crate::ObjectId::TransferResultEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::transfer_result::TransferResult,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TransferSubscriptionsRequest as u32,
+            crate::ObjectId::TransferSubscriptionsRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::transfer_subscriptions_request::TransferSubscriptionsRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TransferSubscriptionsResponse as u32,
+            crate::ObjectId::TransferSubscriptionsResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::transfer_subscriptions_response::TransferSubscriptionsResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TranslateBrowsePathsToNodeIdsRequest as u32,
+            crate::ObjectId::TranslateBrowsePathsToNodeIdsRequestEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::translate_browse_paths_to_node_ids_request::TranslateBrowsePathsToNodeIdsRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TranslateBrowsePathsToNodeIdsResponse as u32,
+            crate::ObjectId::TranslateBrowsePathsToNodeIdsResponseEncodingDefaultXml
+                as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::translate_browse_paths_to_node_ids_response::TranslateBrowsePathsToNodeIdsResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TransmitQosPriorityDataType as u32,
+            crate::ObjectId::TransmitQosPriorityDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::transmit_qos_priority_data_type::TransmitQosPriorityDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::TrustListDataType as u32,
+            crate::ObjectId::TrustListDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::trust_list_data_type::TrustListDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UaBinaryFileDataType as u32,
+            crate::ObjectId::UaBinaryFileDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::ua_binary_file_data_type::UABinaryFileDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UadpDataSetReaderMessageDataType as u32,
+            crate::ObjectId::UadpDataSetReaderMessageDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::uadp_data_set_reader_message_data_type::UadpDataSetReaderMessageDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UadpDataSetWriterMessageDataType as u32,
+            crate::ObjectId::UadpDataSetWriterMessageDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::uadp_data_set_writer_message_data_type::UadpDataSetWriterMessageDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UadpWriterGroupMessageDataType as u32,
+            crate::ObjectId::UadpWriterGroupMessageDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::uadp_writer_group_message_data_type::UadpWriterGroupMessageDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UnregisterNodesRequest as u32,
+            crate::ObjectId::UnregisterNodesRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::unregister_nodes_request::UnregisterNodesRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UnregisterNodesResponse as u32,
+            crate::ObjectId::UnregisterNodesResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::unregister_nodes_response::UnregisterNodesResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UnsignedRationalNumber as u32,
+            crate::ObjectId::UnsignedRationalNumberEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::unsigned_rational_number::UnsignedRationalNumber,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UpdateDataDetails as u32,
+            crate::ObjectId::UpdateDataDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::update_data_details::UpdateDataDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UpdateEventDetails as u32,
+            crate::ObjectId::UpdateEventDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::update_event_details::UpdateEventDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UpdateStructureDataDetails as u32,
+            crate::ObjectId::UpdateStructureDataDetailsEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::update_structure_data_details::UpdateStructureDataDetails,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UserManagementDataType as u32,
+            crate::ObjectId::UserManagementDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::user_management_data_type::UserManagementDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UserNameIdentityToken as u32,
+            crate::ObjectId::UserNameIdentityTokenEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::user_name_identity_token::UserNameIdentityToken,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::UserTokenPolicy as u32,
+            crate::ObjectId::UserTokenPolicyEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::user_token_policy::UserTokenPolicy,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::VariableAttributes as u32,
+            crate::ObjectId::VariableAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::variable_attributes::VariableAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::VariableTypeAttributes as u32,
+            crate::ObjectId::VariableTypeAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::variable_type_attributes::VariableTypeAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ViewAttributes as u32,
+            crate::ObjectId::ViewAttributesEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::view_attributes::ViewAttributes,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::ViewDescription as u32,
+            crate::ObjectId::ViewDescriptionEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::view_description::ViewDescription,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::WriteRequest as u32,
+            crate::ObjectId::WriteRequestEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::write_request::WriteRequest,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::WriteResponse as u32,
+            crate::ObjectId::WriteResponseEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::write_response::WriteResponse,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::WriteValue as u32,
+            crate::ObjectId::WriteValueEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::write_value::WriteValue>,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::WriterGroupDataType as u32,
+            crate::ObjectId::WriterGroupDataTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::writer_group_data_type::WriterGroupDataType,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::X509IdentityToken as u32,
+            crate::ObjectId::X509IdentityTokenEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<
+                self::x_509_identity_token::X509IdentityToken,
+            >,
+        );
+        inst.add_xml_type(
+            crate::DataTypeId::XvType as u32,
+            crate::ObjectId::XvTypeEncodingDefaultXml as u32,
+            crate::extension_object::ExtensionObject::decode_xml::<self::xv_type::XVType>,
+        );
+    }
+    #[cfg(feature = "json")]
+    {
+        inst.add_json_type(
+            crate::DataTypeId::Argument as u32,
+            crate::ObjectId::ArgumentEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<crate::argument::Argument>,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ActionMethodDataType as u32,
+            crate::ObjectId::ActionMethodDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::action_method_data_type::ActionMethodDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ActionTargetDataType as u32,
+            crate::ObjectId::ActionTargetDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::action_target_data_type::ActionTargetDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ActivateSessionRequest as u32,
+            crate::ObjectId::ActivateSessionRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::activate_session_request::ActivateSessionRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ActivateSessionResponse as u32,
+            crate::ObjectId::ActivateSessionResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::activate_session_response::ActivateSessionResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AddNodesItem as u32,
+            crate::ObjectId::AddNodesItemEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::add_nodes_item::AddNodesItem,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AddNodesRequest as u32,
+            crate::ObjectId::AddNodesRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::add_nodes_request::AddNodesRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AddNodesResponse as u32,
+            crate::ObjectId::AddNodesResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::add_nodes_response::AddNodesResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AddNodesResult as u32,
+            crate::ObjectId::AddNodesResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::add_nodes_result::AddNodesResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AddReferencesItem as u32,
+            crate::ObjectId::AddReferencesItemEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::add_references_item::AddReferencesItem,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AddReferencesRequest as u32,
+            crate::ObjectId::AddReferencesRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::add_references_request::AddReferencesRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AddReferencesResponse as u32,
+            crate::ObjectId::AddReferencesResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::add_references_response::AddReferencesResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AdditionalParametersType as u32,
+            crate::ObjectId::AdditionalParametersTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::additional_parameters_type::AdditionalParametersType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AggregateConfiguration as u32,
+            crate::ObjectId::AggregateConfigurationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::aggregate_configuration::AggregateConfiguration,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AggregateFilter as u32,
+            crate::ObjectId::AggregateFilterEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::aggregate_filter::AggregateFilter,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AggregateFilterResult as u32,
+            crate::ObjectId::AggregateFilterResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::aggregate_filter_result::AggregateFilterResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AliasNameDataType as u32,
+            crate::ObjectId::AliasNameDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::alias_name_data_type::AliasNameDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::Annotation as u32,
+            crate::ObjectId::AnnotationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<self::annotation::Annotation>,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AnnotationDataType as u32,
+            crate::ObjectId::AnnotationDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::annotation_data_type::AnnotationDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AnonymousIdentityToken as u32,
+            crate::ObjectId::AnonymousIdentityTokenEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::anonymous_identity_token::AnonymousIdentityToken,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ApplicationDescription as u32,
+            crate::ObjectId::ApplicationDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::application_description::ApplicationDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AttributeOperand as u32,
+            crate::ObjectId::AttributeOperandEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::attribute_operand::AttributeOperand,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::AxisInformation as u32,
+            crate::ObjectId::AxisInformationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::axis_information::AxisInformation,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BitFieldDefinition as u32,
+            crate::ObjectId::BitFieldDefinitionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::bit_field_definition::BitFieldDefinition,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrokerConnectionTransportDataType as u32,
+            crate::ObjectId::BrokerConnectionTransportDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::broker_connection_transport_data_type::BrokerConnectionTransportDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrokerDataSetReaderTransportDataType as u32,
+            crate::ObjectId::BrokerDataSetReaderTransportDataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::broker_data_set_reader_transport_data_type::BrokerDataSetReaderTransportDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrokerDataSetWriterTransportDataType as u32,
+            crate::ObjectId::BrokerDataSetWriterTransportDataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::broker_data_set_writer_transport_data_type::BrokerDataSetWriterTransportDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrokerWriterGroupTransportDataType as u32,
+            crate::ObjectId::BrokerWriterGroupTransportDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::broker_writer_group_transport_data_type::BrokerWriterGroupTransportDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowseDescription as u32,
+            crate::ObjectId::BrowseDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_description::BrowseDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowseNextRequest as u32,
+            crate::ObjectId::BrowseNextRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_next_request::BrowseNextRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowseNextResponse as u32,
+            crate::ObjectId::BrowseNextResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_next_response::BrowseNextResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowsePath as u32,
+            crate::ObjectId::BrowsePathEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<self::browse_path::BrowsePath>,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowsePathResult as u32,
+            crate::ObjectId::BrowsePathResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_path_result::BrowsePathResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowsePathTarget as u32,
+            crate::ObjectId::BrowsePathTargetEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_path_target::BrowsePathTarget,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowseRequest as u32,
+            crate::ObjectId::BrowseRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_request::BrowseRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowseResponse as u32,
+            crate::ObjectId::BrowseResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_response::BrowseResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BrowseResult as u32,
+            crate::ObjectId::BrowseResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::browse_result::BrowseResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::BuildInfo as u32,
+            crate::ObjectId::BuildInfoEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<self::build_info::BuildInfo>,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CallMethodRequest as u32,
+            crate::ObjectId::CallMethodRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::call_method_request::CallMethodRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CallMethodResult as u32,
+            crate::ObjectId::CallMethodResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::call_method_result::CallMethodResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CallRequest as u32,
+            crate::ObjectId::CallRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::call_request::CallRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CallResponse as u32,
+            crate::ObjectId::CallResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::call_response::CallResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CancelRequest as u32,
+            crate::ObjectId::CancelRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::cancel_request::CancelRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CancelResponse as u32,
+            crate::ObjectId::CancelResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::cancel_response::CancelResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ChannelSecurityToken as u32,
+            crate::ObjectId::ChannelSecurityTokenEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::channel_security_token::ChannelSecurityToken,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CloseSecureChannelRequest as u32,
+            crate::ObjectId::CloseSecureChannelRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::close_secure_channel_request::CloseSecureChannelRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CloseSecureChannelResponse as u32,
+            crate::ObjectId::CloseSecureChannelResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::close_secure_channel_response::CloseSecureChannelResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CloseSessionRequest as u32,
+            crate::ObjectId::CloseSessionRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::close_session_request::CloseSessionRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CloseSessionResponse as u32,
+            crate::ObjectId::CloseSessionResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::close_session_response::CloseSessionResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ComplexNumberType as u32,
+            crate::ObjectId::ComplexNumberTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::complex_number_type::ComplexNumberType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ConfigurationVersionDataType as u32,
+            crate::ObjectId::ConfigurationVersionDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::configuration_version_data_type::ConfigurationVersionDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ContentFilter as u32,
+            crate::ObjectId::ContentFilterEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::content_filter::ContentFilter,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ContentFilterElement as u32,
+            crate::ObjectId::ContentFilterElementEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::content_filter_element::ContentFilterElement,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ContentFilterElementResult as u32,
+            crate::ObjectId::ContentFilterElementResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::content_filter_element_result::ContentFilterElementResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ContentFilterResult as u32,
+            crate::ObjectId::ContentFilterResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::content_filter_result::ContentFilterResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CreateMonitoredItemsRequest as u32,
+            crate::ObjectId::CreateMonitoredItemsRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::create_monitored_items_request::CreateMonitoredItemsRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CreateMonitoredItemsResponse as u32,
+            crate::ObjectId::CreateMonitoredItemsResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::create_monitored_items_response::CreateMonitoredItemsResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CreateSessionRequest as u32,
+            crate::ObjectId::CreateSessionRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::create_session_request::CreateSessionRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CreateSessionResponse as u32,
+            crate::ObjectId::CreateSessionResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::create_session_response::CreateSessionResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CreateSubscriptionRequest as u32,
+            crate::ObjectId::CreateSubscriptionRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::create_subscription_request::CreateSubscriptionRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CreateSubscriptionResponse as u32,
+            crate::ObjectId::CreateSubscriptionResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::create_subscription_response::CreateSubscriptionResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::CurrencyUnitType as u32,
+            crate::ObjectId::CurrencyUnitTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::currency_unit_type::CurrencyUnitType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DataChangeFilter as u32,
+            crate::ObjectId::DataChangeFilterEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::data_change_filter::DataChangeFilter,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DataChangeNotification as u32,
+            crate::ObjectId::DataChangeNotificationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::data_change_notification::DataChangeNotification,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DataSetMetaDataType as u32,
+            crate::ObjectId::DataSetMetaDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::data_set_meta_data_type::DataSetMetaDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DataSetReaderDataType as u32,
+            crate::ObjectId::DataSetReaderDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::data_set_reader_data_type::DataSetReaderDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DataSetWriterDataType as u32,
+            crate::ObjectId::DataSetWriterDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::data_set_writer_data_type::DataSetWriterDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DataTypeAttributes as u32,
+            crate::ObjectId::DataTypeAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::data_type_attributes::DataTypeAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DatagramConnectionTransport2DataType as u32,
+            crate::ObjectId::DatagramConnectionTransport2DataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::datagram_connection_transport_2_data_type::DatagramConnectionTransport2DataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DatagramConnectionTransportDataType as u32,
+            crate::ObjectId::DatagramConnectionTransportDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::datagram_connection_transport_data_type::DatagramConnectionTransportDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DatagramDataSetReaderTransportDataType as u32,
+            crate::ObjectId::DatagramDataSetReaderTransportDataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::datagram_data_set_reader_transport_data_type::DatagramDataSetReaderTransportDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DatagramWriterGroupTransport2DataType as u32,
+            crate::ObjectId::DatagramWriterGroupTransport2DataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::datagram_writer_group_transport_2_data_type::DatagramWriterGroupTransport2DataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DatagramWriterGroupTransportDataType as u32,
+            crate::ObjectId::DatagramWriterGroupTransportDataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::datagram_writer_group_transport_data_type::DatagramWriterGroupTransportDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DecimalDataType as u32,
+            crate::ObjectId::DecimalDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::decimal_data_type::DecimalDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteAtTimeDetails as u32,
+            crate::ObjectId::DeleteAtTimeDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_at_time_details::DeleteAtTimeDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteEventDetails as u32,
+            crate::ObjectId::DeleteEventDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_event_details::DeleteEventDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteMonitoredItemsRequest as u32,
+            crate::ObjectId::DeleteMonitoredItemsRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_monitored_items_request::DeleteMonitoredItemsRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteMonitoredItemsResponse as u32,
+            crate::ObjectId::DeleteMonitoredItemsResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_monitored_items_response::DeleteMonitoredItemsResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteNodesItem as u32,
+            crate::ObjectId::DeleteNodesItemEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_nodes_item::DeleteNodesItem,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteNodesRequest as u32,
+            crate::ObjectId::DeleteNodesRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_nodes_request::DeleteNodesRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteNodesResponse as u32,
+            crate::ObjectId::DeleteNodesResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_nodes_response::DeleteNodesResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteRawModifiedDetails as u32,
+            crate::ObjectId::DeleteRawModifiedDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_raw_modified_details::DeleteRawModifiedDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteReferencesItem as u32,
+            crate::ObjectId::DeleteReferencesItemEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_references_item::DeleteReferencesItem,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteReferencesRequest as u32,
+            crate::ObjectId::DeleteReferencesRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_references_request::DeleteReferencesRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteReferencesResponse as u32,
+            crate::ObjectId::DeleteReferencesResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_references_response::DeleteReferencesResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteSubscriptionsRequest as u32,
+            crate::ObjectId::DeleteSubscriptionsRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_subscriptions_request::DeleteSubscriptionsRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DeleteSubscriptionsResponse as u32,
+            crate::ObjectId::DeleteSubscriptionsResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::delete_subscriptions_response::DeleteSubscriptionsResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DiscoveryConfiguration as u32,
+            crate::ObjectId::DiscoveryConfigurationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::discovery_configuration::DiscoveryConfiguration,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DoubleComplexNumberType as u32,
+            crate::ObjectId::DoubleComplexNumberTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::double_complex_number_type::DoubleComplexNumberType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::DtlsPubSubConnectionDataType as u32,
+            crate::ObjectId::DtlsPubSubConnectionDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::dtls_pub_sub_connection_data_type::DtlsPubSubConnectionDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ElementOperand as u32,
+            crate::ObjectId::ElementOperandEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::element_operand::ElementOperand,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EndpointConfiguration as u32,
+            crate::ObjectId::EndpointConfigurationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::endpoint_configuration::EndpointConfiguration,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EndpointDescription as u32,
+            crate::ObjectId::EndpointDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::endpoint_description::EndpointDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EndpointType as u32,
+            crate::ObjectId::EndpointTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::endpoint_type::EndpointType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EndpointUrlListDataType as u32,
+            crate::ObjectId::EndpointUrlListDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::endpoint_url_list_data_type::EndpointUrlListDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EnumDefinition as u32,
+            crate::ObjectId::EnumDefinitionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::enum_definition::EnumDefinition,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EnumDescription as u32,
+            crate::ObjectId::EnumDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::enum_description::EnumDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EnumField as u32,
+            crate::ObjectId::EnumFieldEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<self::enum_field::EnumField>,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EnumValueType as u32,
+            crate::ObjectId::EnumValueTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::enum_value_type::EnumValueType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EphemeralKeyType as u32,
+            crate::ObjectId::EphemeralKeyTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::ephemeral_key_type::EphemeralKeyType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EuInformation as u32,
+            crate::ObjectId::EuInformationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::eu_information::EUInformation,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EventFieldList as u32,
+            crate::ObjectId::EventFieldListEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::event_field_list::EventFieldList,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EventFilter as u32,
+            crate::ObjectId::EventFilterEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::event_filter::EventFilter,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EventFilterResult as u32,
+            crate::ObjectId::EventFilterResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::event_filter_result::EventFilterResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::EventNotificationList as u32,
+            crate::ObjectId::EventNotificationListEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::event_notification_list::EventNotificationList,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::FieldMetaData as u32,
+            crate::ObjectId::FieldMetaDataEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::field_meta_data::FieldMetaData,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::FieldTargetDataType as u32,
+            crate::ObjectId::FieldTargetDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::field_target_data_type::FieldTargetDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::FindServersOnNetworkRequest as u32,
+            crate::ObjectId::FindServersOnNetworkRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::find_servers_on_network_request::FindServersOnNetworkRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::FindServersOnNetworkResponse as u32,
+            crate::ObjectId::FindServersOnNetworkResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::find_servers_on_network_response::FindServersOnNetworkResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::FindServersRequest as u32,
+            crate::ObjectId::FindServersRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::find_servers_request::FindServersRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::FindServersResponse as u32,
+            crate::ObjectId::FindServersResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::find_servers_response::FindServersResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::GenericAttributeValue as u32,
+            crate::ObjectId::GenericAttributeValueEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::generic_attribute_value::GenericAttributeValue,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::GenericAttributes as u32,
+            crate::ObjectId::GenericAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::generic_attributes::GenericAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::GetEndpointsRequest as u32,
+            crate::ObjectId::GetEndpointsRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::get_endpoints_request::GetEndpointsRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::GetEndpointsResponse as u32,
+            crate::ObjectId::GetEndpointsResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::get_endpoints_response::GetEndpointsResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryData as u32,
+            crate::ObjectId::HistoryDataEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_data::HistoryData,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryEvent as u32,
+            crate::ObjectId::HistoryEventEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_event::HistoryEvent,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryEventFieldList as u32,
+            crate::ObjectId::HistoryEventFieldListEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_event_field_list::HistoryEventFieldList,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryModifiedData as u32,
+            crate::ObjectId::HistoryModifiedDataEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_modified_data::HistoryModifiedData,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryModifiedEvent as u32,
+            crate::ObjectId::HistoryModifiedEventEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_modified_event::HistoryModifiedEvent,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryReadRequest as u32,
+            crate::ObjectId::HistoryReadRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_read_request::HistoryReadRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryReadResponse as u32,
+            crate::ObjectId::HistoryReadResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_read_response::HistoryReadResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryReadResult as u32,
+            crate::ObjectId::HistoryReadResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_read_result::HistoryReadResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryReadValueId as u32,
+            crate::ObjectId::HistoryReadValueIdEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_read_value_id::HistoryReadValueId,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryUpdateRequest as u32,
+            crate::ObjectId::HistoryUpdateRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_update_request::HistoryUpdateRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryUpdateResponse as u32,
+            crate::ObjectId::HistoryUpdateResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_update_response::HistoryUpdateResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::HistoryUpdateResult as u32,
+            crate::ObjectId::HistoryUpdateResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::history_update_result::HistoryUpdateResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::IdentityMappingRuleType as u32,
+            crate::ObjectId::IdentityMappingRuleTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::identity_mapping_rule_type::IdentityMappingRuleType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::IssuedIdentityToken as u32,
+            crate::ObjectId::IssuedIdentityTokenEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::issued_identity_token::IssuedIdentityToken,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::JsonDataSetReaderMessageDataType as u32,
+            crate::ObjectId::JsonDataSetReaderMessageDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::json_data_set_reader_message_data_type::JsonDataSetReaderMessageDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::JsonDataSetWriterMessageDataType as u32,
+            crate::ObjectId::JsonDataSetWriterMessageDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::json_data_set_writer_message_data_type::JsonDataSetWriterMessageDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::JsonWriterGroupMessageDataType as u32,
+            crate::ObjectId::JsonWriterGroupMessageDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::json_writer_group_message_data_type::JsonWriterGroupMessageDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::KeyValuePair as u32,
+            crate::ObjectId::KeyValuePairEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::key_value_pair::KeyValuePair,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::LinearConversionDataType as u32,
+            crate::ObjectId::LinearConversionDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::linear_conversion_data_type::LinearConversionDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::LiteralOperand as u32,
+            crate::ObjectId::LiteralOperandEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::literal_operand::LiteralOperand,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::LldpManagementAddressTxPortType as u32,
+            crate::ObjectId::LldpManagementAddressTxPortTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::lldp_management_address_tx_port_type::LldpManagementAddressTxPortType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::LldpManagementAddressType as u32,
+            crate::ObjectId::LldpManagementAddressTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::lldp_management_address_type::LldpManagementAddressType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::LldpTlvType as u32,
+            crate::ObjectId::LldpTlvTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::lldp_tlv_type::LldpTlvType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MdnsDiscoveryConfiguration as u32,
+            crate::ObjectId::MdnsDiscoveryConfigurationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::mdns_discovery_configuration::MdnsDiscoveryConfiguration,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MethodAttributes as u32,
+            crate::ObjectId::MethodAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::method_attributes::MethodAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ModelChangeStructureDataType as u32,
+            crate::ObjectId::ModelChangeStructureDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::model_change_structure_data_type::ModelChangeStructureDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ModificationInfo as u32,
+            crate::ObjectId::ModificationInfoEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::modification_info::ModificationInfo,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ModifyMonitoredItemsRequest as u32,
+            crate::ObjectId::ModifyMonitoredItemsRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::modify_monitored_items_request::ModifyMonitoredItemsRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ModifyMonitoredItemsResponse as u32,
+            crate::ObjectId::ModifyMonitoredItemsResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::modify_monitored_items_response::ModifyMonitoredItemsResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ModifySubscriptionRequest as u32,
+            crate::ObjectId::ModifySubscriptionRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::modify_subscription_request::ModifySubscriptionRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ModifySubscriptionResponse as u32,
+            crate::ObjectId::ModifySubscriptionResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::modify_subscription_response::ModifySubscriptionResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoredItemCreateRequest as u32,
+            crate::ObjectId::MonitoredItemCreateRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitored_item_create_request::MonitoredItemCreateRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoredItemCreateResult as u32,
+            crate::ObjectId::MonitoredItemCreateResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitored_item_create_result::MonitoredItemCreateResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoredItemModifyRequest as u32,
+            crate::ObjectId::MonitoredItemModifyRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitored_item_modify_request::MonitoredItemModifyRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoredItemModifyResult as u32,
+            crate::ObjectId::MonitoredItemModifyResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitored_item_modify_result::MonitoredItemModifyResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoredItemNotification as u32,
+            crate::ObjectId::MonitoredItemNotificationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitored_item_notification::MonitoredItemNotification,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoringFilter as u32,
+            crate::ObjectId::MonitoringFilterEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitoring_filter::MonitoringFilter,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoringFilterResult as u32,
+            crate::ObjectId::MonitoringFilterResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitoring_filter_result::MonitoringFilterResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::MonitoringParameters as u32,
+            crate::ObjectId::MonitoringParametersEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::monitoring_parameters::MonitoringParameters,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::NetworkAddressUrlDataType as u32,
+            crate::ObjectId::NetworkAddressUrlDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::network_address_url_data_type::NetworkAddressUrlDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::NetworkGroupDataType as u32,
+            crate::ObjectId::NetworkGroupDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::network_group_data_type::NetworkGroupDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::NodeAttributes as u32,
+            crate::ObjectId::NodeAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::node_attributes::NodeAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::NodeReference as u32,
+            crate::ObjectId::NodeReferenceEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::node_reference::NodeReference,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::NodeTypeDescription as u32,
+            crate::ObjectId::NodeTypeDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::node_type_description::NodeTypeDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::NotificationData as u32,
+            crate::ObjectId::NotificationDataEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::notification_data::NotificationData,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::NotificationMessage as u32,
+            crate::ObjectId::NotificationMessageEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::notification_message::NotificationMessage,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ObjectAttributes as u32,
+            crate::ObjectId::ObjectAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::object_attributes::ObjectAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ObjectTypeAttributes as u32,
+            crate::ObjectId::ObjectTypeAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::object_type_attributes::ObjectTypeAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::OpenSecureChannelRequest as u32,
+            crate::ObjectId::OpenSecureChannelRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::open_secure_channel_request::OpenSecureChannelRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::OpenSecureChannelResponse as u32,
+            crate::ObjectId::OpenSecureChannelResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::open_secure_channel_response::OpenSecureChannelResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ParsingResult as u32,
+            crate::ObjectId::ParsingResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::parsing_result::ParsingResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PortableNodeId as u32,
+            crate::ObjectId::PortableNodeIdEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::portable_node_id::PortableNodeId,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PortableQualifiedName as u32,
+            crate::ObjectId::PortableQualifiedNameEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::portable_qualified_name::PortableQualifiedName,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PriorityMappingEntryType as u32,
+            crate::ObjectId::PriorityMappingEntryTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::priority_mapping_entry_type::PriorityMappingEntryType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ProgramDiagnostic2DataType as u32,
+            crate::ObjectId::ProgramDiagnostic2DataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::program_diagnostic_2_data_type::ProgramDiagnostic2DataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ProgramDiagnosticDataType as u32,
+            crate::ObjectId::ProgramDiagnosticDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::program_diagnostic_data_type::ProgramDiagnosticDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PubSubConfiguration2DataType as u32,
+            crate::ObjectId::PubSubConfiguration2DataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::pub_sub_configuration_2_data_type::PubSubConfiguration2DataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PubSubConfigurationDataType as u32,
+            crate::ObjectId::PubSubConfigurationDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::pub_sub_configuration_data_type::PubSubConfigurationDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PubSubConfigurationRefDataType as u32,
+            crate::ObjectId::PubSubConfigurationRefDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::pub_sub_configuration_ref_data_type::PubSubConfigurationRefDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PubSubConfigurationValueDataType as u32,
+            crate::ObjectId::PubSubConfigurationValueDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::pub_sub_configuration_value_data_type::PubSubConfigurationValueDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PubSubConnectionDataType as u32,
+            crate::ObjectId::PubSubConnectionDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::pub_sub_connection_data_type::PubSubConnectionDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PubSubKeyPushTargetDataType as u32,
+            crate::ObjectId::PubSubKeyPushTargetDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::pub_sub_key_push_target_data_type::PubSubKeyPushTargetDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishRequest as u32,
+            crate::ObjectId::PublishRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::publish_request::PublishRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishResponse as u32,
+            crate::ObjectId::PublishResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::publish_response::PublishResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishedActionDataType as u32,
+            crate::ObjectId::PublishedActionDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::published_action_data_type::PublishedActionDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishedActionMethodDataType as u32,
+            crate::ObjectId::PublishedActionMethodDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::published_action_method_data_type::PublishedActionMethodDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishedDataItemsDataType as u32,
+            crate::ObjectId::PublishedDataItemsDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::published_data_items_data_type::PublishedDataItemsDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishedDataSetCustomSourceDataType as u32,
+            crate::ObjectId::PublishedDataSetCustomSourceDataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::published_data_set_custom_source_data_type::PublishedDataSetCustomSourceDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishedDataSetDataType as u32,
+            crate::ObjectId::PublishedDataSetDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::published_data_set_data_type::PublishedDataSetDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishedEventsDataType as u32,
+            crate::ObjectId::PublishedEventsDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::published_events_data_type::PublishedEventsDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::PublishedVariableDataType as u32,
+            crate::ObjectId::PublishedVariableDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::published_variable_data_type::PublishedVariableDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::QuantityDimension as u32,
+            crate::ObjectId::QuantityDimensionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::quantity_dimension::QuantityDimension,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::QueryDataDescription as u32,
+            crate::ObjectId::QueryDataDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::query_data_description::QueryDataDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::QueryDataSet as u32,
+            crate::ObjectId::QueryDataSetEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::query_data_set::QueryDataSet,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::QueryFirstRequest as u32,
+            crate::ObjectId::QueryFirstRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::query_first_request::QueryFirstRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::QueryFirstResponse as u32,
+            crate::ObjectId::QueryFirstResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::query_first_response::QueryFirstResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::QueryNextRequest as u32,
+            crate::ObjectId::QueryNextRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::query_next_request::QueryNextRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::QueryNextResponse as u32,
+            crate::ObjectId::QueryNextResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::query_next_response::QueryNextResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::Range as u32,
+            crate::ObjectId::RangeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<self::range::Range>,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RationalNumber as u32,
+            crate::ObjectId::RationalNumberEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::rational_number::RationalNumber,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadAnnotationDataDetails as u32,
+            crate::ObjectId::ReadAnnotationDataDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_annotation_data_details::ReadAnnotationDataDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadAtTimeDetails as u32,
+            crate::ObjectId::ReadAtTimeDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_at_time_details::ReadAtTimeDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadEventDetails as u32,
+            crate::ObjectId::ReadEventDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_event_details::ReadEventDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadEventDetails2 as u32,
+            crate::ObjectId::ReadEventDetails2EncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_event_details_2::ReadEventDetails2,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadEventDetailsSorted as u32,
+            crate::ObjectId::ReadEventDetailsSortedEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_event_details_sorted::ReadEventDetailsSorted,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadProcessedDetails as u32,
+            crate::ObjectId::ReadProcessedDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_processed_details::ReadProcessedDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadRawModifiedDetails as u32,
+            crate::ObjectId::ReadRawModifiedDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_raw_modified_details::ReadRawModifiedDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadRequest as u32,
+            crate::ObjectId::ReadRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_request::ReadRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadResponse as u32,
+            crate::ObjectId::ReadResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_response::ReadResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReadValueId as u32,
+            crate::ObjectId::ReadValueIdEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::read_value_id::ReadValueId,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReaderGroupDataType as u32,
+            crate::ObjectId::ReaderGroupDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::reader_group_data_type::ReaderGroupDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReceiveQosPriorityDataType as u32,
+            crate::ObjectId::ReceiveQosPriorityDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::receive_qos_priority_data_type::ReceiveQosPriorityDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RedundantServerDataType as u32,
+            crate::ObjectId::RedundantServerDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::redundant_server_data_type::RedundantServerDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReferenceDescription as u32,
+            crate::ObjectId::ReferenceDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::reference_description::ReferenceDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReferenceDescriptionDataType as u32,
+            crate::ObjectId::ReferenceDescriptionDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::reference_description_data_type::ReferenceDescriptionDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReferenceListEntryDataType as u32,
+            crate::ObjectId::ReferenceListEntryDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::reference_list_entry_data_type::ReferenceListEntryDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ReferenceTypeAttributes as u32,
+            crate::ObjectId::ReferenceTypeAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::reference_type_attributes::ReferenceTypeAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RegisterNodesRequest as u32,
+            crate::ObjectId::RegisterNodesRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::register_nodes_request::RegisterNodesRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RegisterNodesResponse as u32,
+            crate::ObjectId::RegisterNodesResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::register_nodes_response::RegisterNodesResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RegisterServer2Request as u32,
+            crate::ObjectId::RegisterServer2RequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::register_server_2_request::RegisterServer2Request,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RegisterServer2Response as u32,
+            crate::ObjectId::RegisterServer2ResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::register_server_2_response::RegisterServer2Response,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RegisterServerRequest as u32,
+            crate::ObjectId::RegisterServerRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::register_server_request::RegisterServerRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RegisterServerResponse as u32,
+            crate::ObjectId::RegisterServerResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::register_server_response::RegisterServerResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RegisteredServer as u32,
+            crate::ObjectId::RegisteredServerEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::registered_server::RegisteredServer,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RelativePath as u32,
+            crate::ObjectId::RelativePathEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::relative_path::RelativePath,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RelativePathElement as u32,
+            crate::ObjectId::RelativePathElementEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::relative_path_element::RelativePathElement,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RepublishRequest as u32,
+            crate::ObjectId::RepublishRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::republish_request::RepublishRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RepublishResponse as u32,
+            crate::ObjectId::RepublishResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::republish_response::RepublishResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::RolePermissionType as u32,
+            crate::ObjectId::RolePermissionTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::role_permission_type::RolePermissionType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SamplingIntervalDiagnosticsDataType as u32,
+            crate::ObjectId::SamplingIntervalDiagnosticsDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::sampling_interval_diagnostics_data_type::SamplingIntervalDiagnosticsDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SecurityGroupDataType as u32,
+            crate::ObjectId::SecurityGroupDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::security_group_data_type::SecurityGroupDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SemanticChangeStructureDataType as u32,
+            crate::ObjectId::SemanticChangeStructureDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::semantic_change_structure_data_type::SemanticChangeStructureDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ServerDiagnosticsSummaryDataType as u32,
+            crate::ObjectId::ServerDiagnosticsSummaryDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::server_diagnostics_summary_data_type::ServerDiagnosticsSummaryDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ServerOnNetwork as u32,
+            crate::ObjectId::ServerOnNetworkEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::server_on_network::ServerOnNetwork,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ServerStatusDataType as u32,
+            crate::ObjectId::ServerStatusDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::server_status_data_type::ServerStatusDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ServiceCounterDataType as u32,
+            crate::ObjectId::ServiceCounterDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::service_counter_data_type::ServiceCounterDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ServiceFault as u32,
+            crate::ObjectId::ServiceFaultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::service_fault::ServiceFault,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SessionDiagnosticsDataType as u32,
+            crate::ObjectId::SessionDiagnosticsDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::session_diagnostics_data_type::SessionDiagnosticsDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SessionSecurityDiagnosticsDataType as u32,
+            crate::ObjectId::SessionSecurityDiagnosticsDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::session_security_diagnostics_data_type::SessionSecurityDiagnosticsDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SessionlessInvokeRequestType as u32,
+            crate::ObjectId::SessionlessInvokeRequestTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::sessionless_invoke_request_type::SessionlessInvokeRequestType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SessionlessInvokeResponseType as u32,
+            crate::ObjectId::SessionlessInvokeResponseTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::sessionless_invoke_response_type::SessionlessInvokeResponseType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SetMonitoringModeRequest as u32,
+            crate::ObjectId::SetMonitoringModeRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::set_monitoring_mode_request::SetMonitoringModeRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SetMonitoringModeResponse as u32,
+            crate::ObjectId::SetMonitoringModeResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::set_monitoring_mode_response::SetMonitoringModeResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SetPublishingModeRequest as u32,
+            crate::ObjectId::SetPublishingModeRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::set_publishing_mode_request::SetPublishingModeRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SetPublishingModeResponse as u32,
+            crate::ObjectId::SetPublishingModeResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::set_publishing_mode_response::SetPublishingModeResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SetTriggeringRequest as u32,
+            crate::ObjectId::SetTriggeringRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::set_triggering_request::SetTriggeringRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SetTriggeringResponse as u32,
+            crate::ObjectId::SetTriggeringResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::set_triggering_response::SetTriggeringResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SignatureData as u32,
+            crate::ObjectId::SignatureDataEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::signature_data::SignatureData,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SignedSoftwareCertificate as u32,
+            crate::ObjectId::SignedSoftwareCertificateEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::signed_software_certificate::SignedSoftwareCertificate,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SimpleAttributeOperand as u32,
+            crate::ObjectId::SimpleAttributeOperandEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::simple_attribute_operand::SimpleAttributeOperand,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SimpleTypeDescription as u32,
+            crate::ObjectId::SimpleTypeDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::simple_type_description::SimpleTypeDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SortRuleElement as u32,
+            crate::ObjectId::SortRuleElementEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::sort_rule_element::SortRuleElement,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::StandaloneSubscribedDataSetDataType as u32,
+            crate::ObjectId::StandaloneSubscribedDataSetDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::standalone_subscribed_data_set_data_type::StandaloneSubscribedDataSetDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::StandaloneSubscribedDataSetRefDataType as u32,
+            crate::ObjectId::StandaloneSubscribedDataSetRefDataTypeEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::standalone_subscribed_data_set_ref_data_type::StandaloneSubscribedDataSetRefDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::StatusChangeNotification as u32,
+            crate::ObjectId::StatusChangeNotificationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::status_change_notification::StatusChangeNotification,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::StatusResult as u32,
+            crate::ObjectId::StatusResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::status_result::StatusResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::StructureDefinition as u32,
+            crate::ObjectId::StructureDefinitionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::structure_definition::StructureDefinition,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::StructureDescription as u32,
+            crate::ObjectId::StructureDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::structure_description::StructureDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::StructureField as u32,
+            crate::ObjectId::StructureFieldEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::structure_field::StructureField,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SubscribedDataSetMirrorDataType as u32,
+            crate::ObjectId::SubscribedDataSetMirrorDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::subscribed_data_set_mirror_data_type::SubscribedDataSetMirrorDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SubscriptionAcknowledgement as u32,
+            crate::ObjectId::SubscriptionAcknowledgementEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::subscription_acknowledgement::SubscriptionAcknowledgement,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::SubscriptionDiagnosticsDataType as u32,
+            crate::ObjectId::SubscriptionDiagnosticsDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::subscription_diagnostics_data_type::SubscriptionDiagnosticsDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TargetVariablesDataType as u32,
+            crate::ObjectId::TargetVariablesDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::target_variables_data_type::TargetVariablesDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ThreeDCartesianCoordinates as u32,
+            crate::ObjectId::ThreeDCartesianCoordinatesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::three_d_cartesian_coordinates::ThreeDCartesianCoordinates,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ThreeDFrame as u32,
+            crate::ObjectId::ThreeDFrameEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::three_d_frame::ThreeDFrame,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ThreeDOrientation as u32,
+            crate::ObjectId::ThreeDOrientationEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::three_d_orientation::ThreeDOrientation,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ThreeDVector as u32,
+            crate::ObjectId::ThreeDVectorEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::three_d_vector::ThreeDVector,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TimeZoneDataType as u32,
+            crate::ObjectId::TimeZoneDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::time_zone_data_type::TimeZoneDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TransactionErrorType as u32,
+            crate::ObjectId::TransactionErrorTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::transaction_error_type::TransactionErrorType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TransferResult as u32,
+            crate::ObjectId::TransferResultEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::transfer_result::TransferResult,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TransferSubscriptionsRequest as u32,
+            crate::ObjectId::TransferSubscriptionsRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::transfer_subscriptions_request::TransferSubscriptionsRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TransferSubscriptionsResponse as u32,
+            crate::ObjectId::TransferSubscriptionsResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::transfer_subscriptions_response::TransferSubscriptionsResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TranslateBrowsePathsToNodeIdsRequest as u32,
+            crate::ObjectId::TranslateBrowsePathsToNodeIdsRequestEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::translate_browse_paths_to_node_ids_request::TranslateBrowsePathsToNodeIdsRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TranslateBrowsePathsToNodeIdsResponse as u32,
+            crate::ObjectId::TranslateBrowsePathsToNodeIdsResponseEncodingDefaultJson
+                as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::translate_browse_paths_to_node_ids_response::TranslateBrowsePathsToNodeIdsResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TransmitQosPriorityDataType as u32,
+            crate::ObjectId::TransmitQosPriorityDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::transmit_qos_priority_data_type::TransmitQosPriorityDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::TrustListDataType as u32,
+            crate::ObjectId::TrustListDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::trust_list_data_type::TrustListDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UaBinaryFileDataType as u32,
+            crate::ObjectId::UaBinaryFileDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::ua_binary_file_data_type::UABinaryFileDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UadpDataSetReaderMessageDataType as u32,
+            crate::ObjectId::UadpDataSetReaderMessageDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::uadp_data_set_reader_message_data_type::UadpDataSetReaderMessageDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UadpDataSetWriterMessageDataType as u32,
+            crate::ObjectId::UadpDataSetWriterMessageDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::uadp_data_set_writer_message_data_type::UadpDataSetWriterMessageDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UadpWriterGroupMessageDataType as u32,
+            crate::ObjectId::UadpWriterGroupMessageDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::uadp_writer_group_message_data_type::UadpWriterGroupMessageDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UnregisterNodesRequest as u32,
+            crate::ObjectId::UnregisterNodesRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::unregister_nodes_request::UnregisterNodesRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UnregisterNodesResponse as u32,
+            crate::ObjectId::UnregisterNodesResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::unregister_nodes_response::UnregisterNodesResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UnsignedRationalNumber as u32,
+            crate::ObjectId::UnsignedRationalNumberEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::unsigned_rational_number::UnsignedRationalNumber,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UpdateDataDetails as u32,
+            crate::ObjectId::UpdateDataDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::update_data_details::UpdateDataDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UpdateEventDetails as u32,
+            crate::ObjectId::UpdateEventDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::update_event_details::UpdateEventDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UpdateStructureDataDetails as u32,
+            crate::ObjectId::UpdateStructureDataDetailsEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::update_structure_data_details::UpdateStructureDataDetails,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UserManagementDataType as u32,
+            crate::ObjectId::UserManagementDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::user_management_data_type::UserManagementDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UserNameIdentityToken as u32,
+            crate::ObjectId::UserNameIdentityTokenEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::user_name_identity_token::UserNameIdentityToken,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::UserTokenPolicy as u32,
+            crate::ObjectId::UserTokenPolicyEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::user_token_policy::UserTokenPolicy,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::VariableAttributes as u32,
+            crate::ObjectId::VariableAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::variable_attributes::VariableAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::VariableTypeAttributes as u32,
+            crate::ObjectId::VariableTypeAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::variable_type_attributes::VariableTypeAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ViewAttributes as u32,
+            crate::ObjectId::ViewAttributesEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::view_attributes::ViewAttributes,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::ViewDescription as u32,
+            crate::ObjectId::ViewDescriptionEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::view_description::ViewDescription,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::WriteRequest as u32,
+            crate::ObjectId::WriteRequestEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::write_request::WriteRequest,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::WriteResponse as u32,
+            crate::ObjectId::WriteResponseEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::write_response::WriteResponse,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::WriteValue as u32,
+            crate::ObjectId::WriteValueEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<self::write_value::WriteValue>,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::WriterGroupDataType as u32,
+            crate::ObjectId::WriterGroupDataTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::writer_group_data_type::WriterGroupDataType,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::X509IdentityToken as u32,
+            crate::ObjectId::X509IdentityTokenEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<
+                self::x_509_identity_token::X509IdentityToken,
+            >,
+        );
+        inst.add_json_type(
+            crate::DataTypeId::XvType as u32,
+            crate::ObjectId::XvTypeEncodingDefaultJson as u32,
+            crate::extension_object::ExtensionObject::decode_json::<self::xv_type::XVType>,
+        );
+    }
+    inst
+});
 #[derive(Debug, Clone, Copy)]
 pub struct GeneratedTypeLoader;
-impl opcua::types::TypeLoader for GeneratedTypeLoader {
+impl crate::TypeLoader for GeneratedTypeLoader {
     fn load_from_binary(
         &self,
-        node_id: &opcua::types::NodeId,
+        node_id: &crate::NodeId,
         stream: &mut dyn std::io::Read,
-        ctx: &opcua::types::Context<'_>,
+        ctx: &crate::Context<'_>,
         _length: Option<usize>,
-    ) -> Option<opcua::types::EncodingResult<Box<dyn opcua::types::DynEncodable>>> {
+    ) -> Option<crate::EncodingResult<crate::extension_object::ExtensionObject>> {
         if node_id.namespace != 0 {
             return None;
         }
         let Some(num_id) = node_id.as_u32() else {
-            return Some(Err(opcua::types::Error::decoding(
+            return Some(Err(crate::Error::decoding(
                 "Unsupported encoding ID. Only numeric encoding IDs are currently supported",
             )));
         };
@@ -5071,16 +6804,16 @@ impl opcua::types::TypeLoader for GeneratedTypeLoader {
     #[cfg(feature = "xml")]
     fn load_from_xml(
         &self,
-        node_id: &opcua::types::NodeId,
-        stream: &mut opcua::types::xml::XmlStreamReader<&mut dyn std::io::Read>,
-        ctx: &opcua::types::Context<'_>,
+        node_id: &crate::NodeId,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
+        ctx: &crate::Context<'_>,
         _name: &str,
-    ) -> Option<opcua::types::EncodingResult<Box<dyn opcua::types::DynEncodable>>> {
+    ) -> Option<crate::EncodingResult<crate::extension_object::ExtensionObject>> {
         if node_id.namespace != 0 {
             return None;
         }
         let Some(num_id) = node_id.as_u32() else {
-            return Some(Err(opcua::types::Error::decoding(
+            return Some(Err(crate::Error::decoding(
                 "Unsupported encoding ID. Only numeric encoding IDs are currently supported",
             )));
         };
@@ -5089,21 +6822,21 @@ impl opcua::types::TypeLoader for GeneratedTypeLoader {
     #[cfg(feature = "json")]
     fn load_from_json(
         &self,
-        node_id: &opcua::types::NodeId,
-        stream: &mut opcua::types::json::JsonStreamReader<&mut dyn std::io::Read>,
-        ctx: &opcua::types::Context<'_>,
-    ) -> Option<opcua::types::EncodingResult<Box<dyn opcua::types::DynEncodable>>> {
+        node_id: &crate::NodeId,
+        stream: &mut crate::json::JsonStreamReader<&mut dyn std::io::Read>,
+        ctx: &crate::Context<'_>,
+    ) -> Option<crate::EncodingResult<crate::extension_object::ExtensionObject>> {
         if node_id.namespace != 0 {
             return None;
         }
         let Some(num_id) = node_id.as_u32() else {
-            return Some(Err(opcua::types::Error::decoding(
+            return Some(Err(crate::Error::decoding(
                 "Unsupported encoding ID. Only numeric encoding IDs are currently supported",
             )));
         };
         TYPES.decode_json(num_id, stream, ctx)
     }
-    fn priority(&self) -> opcua::types::TypeLoaderPriority {
-        opcua::types::TypeLoaderPriority::Core
+    fn priority(&self) -> crate::TypeLoaderPriority {
+        crate::TypeLoaderPriority::Core
     }
 }

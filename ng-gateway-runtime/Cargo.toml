@@ -1,0 +1,22 @@
+[package]
+name = "ng-gateway-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Aggregate byte admission and owned cancellation for gateway runtime I/O"
+
+[dependencies]
+bytes = { workspace = true }
+fallible_collections = { version = "=0.5.2", default-features = false }
+maitake-sync.workspace = true
+tokio = { version = "1.53.3", features = ["sync", "macros", "rt", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+triomphe = { version = "=0.1.17", default-features = false, features = ["std", "stable_deref_trait", "unsize"] }
+unsize = "=1.1.0"
+safer_owning_ref = "=0.5.1"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "time"] }

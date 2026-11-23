@@ -10,10 +10,10 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 {{- $web := default (dict) .Values.gateway.config.web }}
-{{- $ssl := default (dict) $web.ssl }}
+{{- $tls := default (dict) $web.tls }}
 {{- $httpPort := default .Values.gateway.service.httpPort $web.port }}
-{{- $httpsPort := default .Values.gateway.service.httpsPort $ssl.port }}
-{{- $sslEnabled := default false $ssl.enabled }}
+{{- $httpsPort := default .Values.gateway.service.httpsPort $tls.port }}
+{{- $tlsEnabled := ne (default "disabled" $tls.mode) "disabled" }}
 spec:
   type: {{ .Values.gateway.service.type }}
   ports:
@@ -24,7 +24,7 @@ spec:
       {{- if and (eq .Values.gateway.service.type "NodePort") .Values.gateway.service.nodePort.http }}
       nodePort: {{ .Values.gateway.service.nodePort.http }}
       {{- end }}
-    {{- if $sslEnabled }}
+    {{- if $tlsEnabled }}
     - port: {{ $httpsPort }}
       targetPort: https
       protocol: TCP

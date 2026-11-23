@@ -15,7 +15,7 @@ pub enum Version {
 /// A qualified original edition or independently documented manufacturer profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// Original 2004 plaintext record layouts; encryption is not implemented.
+    /// CJ/T 188-2004 unencrypted exchange using the Table 5 DI0/DI1 notation.
     Standard2004,
     /// Original 2018 plaintext records and explicit cipher indication.
     Standard2018,
@@ -34,8 +34,11 @@ impl Profile {
     /// Encode the explicitly qualified identifier order; no response probing is permitted.
     pub fn identifier_bytes(self, di: Di) -> [u8; 2] {
         match self {
+            // Table 5 lists the printed identifier as DI0/DI1, already in frame order.
+            Self::Standard2004 => di.0.to_be_bytes(),
+            // Table 10 lists DI1/DI0; frames in Tables 6 and 7 carry DI0 before DI1.
             Self::Standard2018 => di.0.to_le_bytes(),
-            Self::Standard2004 | Self::YiduWaterV12 => di.0.to_be_bytes(),
+            Self::YiduWaterV12 => di.0.to_be_bytes(),
         }
     }
 }
@@ -134,7 +137,7 @@ impl FromStr for Address {
             });
         }
         let mut raw = [0; 7];
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             raw[6 - index] = (pair[0] - b'0') << 4 | (pair[1] - b'0');
         }
         Ok(Self(raw))

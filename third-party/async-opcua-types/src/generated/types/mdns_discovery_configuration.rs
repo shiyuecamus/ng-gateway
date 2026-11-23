@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.13.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MdnsDiscoveryConfiguration {
-    pub mdns_server_name: opcua::types::string::UAString,
-    pub server_capabilities: Option<Vec<opcua::types::string::UAString>>,
+    pub mdns_server_name: crate::string::UAString,
+    pub server_capabilities: Option<Vec<crate::string::UAString>>,
 }
-impl opcua::types::MessageInfo for MdnsDiscoveryConfiguration {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MdnsDiscoveryConfiguration_Encoding_DefaultBinary
+impl crate::MessageInfo for MdnsDiscoveryConfiguration {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MdnsDiscoveryConfigurationEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MdnsDiscoveryConfiguration_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MdnsDiscoveryConfigurationEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MdnsDiscoveryConfiguration_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MdnsDiscoveryConfigurationEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::MdnsDiscoveryConfiguration
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::MdnsDiscoveryConfiguration
     }
 }

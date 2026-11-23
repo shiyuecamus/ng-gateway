@@ -1,17 +1,30 @@
 //! Bounded immutable role grants, keyed by stable SQL identity and explicit namespace.
+use chrono::Utc;
 use ng_gateway_error::auth::AuthError;
 use ng_gateway_models::{
     authentication::{AuthorizationDecision, Permission},
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::auth_session::{AuthorizationSnapshot, AuthorizationUser},
+    domain::{
+        auth_session::{AuthorizationSnapshot, AuthorizationUser},
+        resource_quota::{
+            authorization_policy::AuthorizationPolicyQuotaSnapshot, QuotaAmount, QuotaUsage,
+        },
+    },
+    settings::AuthorizationPolicyQuotaLimits,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+use uuid::Uuid;
 
 // The model permits exact names and flat membership only. There is no expression
 // evaluator, username bypass, wildcard expansion or second mutable role authority.
 type Grants = HashMap<String, HashMap<String, HashSet<String>>>;
 pub(super) struct PolicySnapshot {
     pub revision: i64,
+    charged_entries: usize,
+    charged_bytes: usize,
     users: HashMap<i32, AuthorizationUser>,
     roles: HashMap<String, i32>,
     memberships: HashMap<i32, HashSet<i32>>,
@@ -59,6 +72,8 @@ impl PolicySnapshot {
         }
         Ok(Self {
             revision: snapshot.revision,
+            charged_entries: snapshot.charged_entries,
+            charged_bytes: snapshot.charged_bytes,
             users,
             roles,
             memberships,
@@ -121,6 +136,81 @@ impl PolicySnapshot {
     }
 }
 
+/// Original authorization stages with independent capacity decisions.
+pub(super) enum PolicyLimit {
+    Input,
+    GraphWrite,
+    GraphLoad,
+}
+
+/// Counters of the actual authorization service and its immutable current graph.
+#[derive(Default)]
+pub(super) struct PolicyQuota {
+    entries_peak: AtomicUsize,
+    bytes_peak: AtomicUsize,
+    input_refusals: AtomicU64,
+    write_refusals: AtomicU64,
+    load_refusals: AtomicU64,
+}
+
+impl PolicyQuota {
+    pub fn observe(&self, graph: &PolicySnapshot) {
+        if graph.charged_entries > self.entries_peak.load(Ordering::Relaxed) {
+            self.entries_peak
+                .fetch_max(graph.charged_entries, Ordering::Relaxed);
+        }
+        if graph.charged_bytes > self.bytes_peak.load(Ordering::Relaxed) {
+            self.bytes_peak
+                .fetch_max(graph.charged_bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn refuse(&self, limit: PolicyLimit) {
+        let counter = match limit {
+            PolicyLimit::Input => &self.input_refusals,
+            PolicyLimit::GraphWrite => &self.write_refusals,
+            PolicyLimit::GraphLoad => &self.load_refusals,
+        };
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(value.saturating_add(1))
+        });
+    }
+
+    pub fn sample(
+        &self,
+        owner_id: Uuid,
+        accepting: bool,
+        graph: &PolicySnapshot,
+        limits: AuthorizationPolicyQuotaLimits,
+    ) -> Option<AuthorizationPolicyQuotaSnapshot> {
+        let usage = |used: usize, limit: usize, peak: &AtomicUsize| QuotaUsage {
+            limit: limit.into(),
+            used: used.into(),
+            peak: peak.load(Ordering::Relaxed).max(used).into(),
+            available: limit.saturating_sub(used).into(),
+        };
+        Some(AuthorizationPolicyQuotaSnapshot {
+            owner_id,
+            policy_revision: QuotaAmount(u64::try_from(graph.revision).ok()?),
+            sampled_at: Utc::now(),
+            accepting,
+            entries: usage(
+                graph.charged_entries,
+                limits.max_policy_entries,
+                &self.entries_peak,
+            ),
+            input_bytes: usage(
+                graph.charged_bytes,
+                limits.max_policy_bytes,
+                &self.bytes_peak,
+            ),
+            refused_input: QuotaAmount(self.input_refusals.load(Ordering::Relaxed)),
+            refused_graph_write: QuotaAmount(self.write_refusals.load(Ordering::Relaxed)),
+            refused_graph_load: QuotaAmount(self.load_refusals.load(Ordering::Relaxed)),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +221,8 @@ mod tests {
     ) -> Result<(), AuthError> {
         let snapshot = PolicySnapshot::new(AuthorizationSnapshot {
             revision: 4,
+            charged_entries: 6,
+            charged_bytes: 0,
             users: vec![
                 AuthorizationUser {
                     user_id: 1,

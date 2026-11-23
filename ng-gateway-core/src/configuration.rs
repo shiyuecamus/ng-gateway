@@ -2,49 +2,58 @@
 
 use crate::{
     collector::NGCollector,
+    engineering::service::EngineeringService,
     southward::{
+        bus::SouthwardDataBus,
         topology::{
             ChannelActivationState, PreparedChannelActivation, ValidatedChannelConfiguration,
         },
-        NGSouthwardManager, SouthwardDataBus,
+        NGSouthwardManager,
     },
 };
+use chrono::Utc;
 use dashmap::DashMap;
+use fallible_collections::FallibleBox;
 use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     domain::{
+        channel::NewChannel,
         control::ControlCapacity,
-        prelude::{ChangeChannelStatus, NewChannel},
+        resource_quota::{
+            southward_configuration::SouthwardConfigurationQuotaSnapshot, QuotaAmount, QuotaUsage,
+        },
     },
     entities::channel_configuration::MAX_ACTIVATION_ERROR_BYTES,
     enums::common::Status,
-    settings::Southward,
+    settings::{EngineeringPublicationQuotaLimits, Southward},
 };
 use ng_gateway_repository::{
     channel_configuration::ChannelConfigurationRepository,
     configuration_change::{all_channel_ids, load_channels, ConfigurationChange},
     control_authority::ControlAuthorityRepository,
-    control_operation::ControlError,
+    engineering_publication::EngineeringPublicationRepository,
 };
-use sea_orm::{DatabaseConnection, TransactionTrait};
+use ng_gateway_runtime::admission::{task::TaskSet, ByteBudget};
+use sea_orm::{DatabaseConnection, SqliteTransactionMode, TransactionOptions, TransactionTrait};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io::{self, Write},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
     },
     time::Duration,
 };
 use tokio::{
     sync::{oneshot, Mutex, OwnedRwLockWriteGuard, RwLock},
-    task::JoinSet,
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
+use uuid::Uuid;
 
 pub(crate) mod publication;
 
@@ -84,14 +93,25 @@ enum OperationReply {
     Published(Box<PublicationReceipt>),
 }
 
+enum FailureStage {
+    RecoveryValidation,
+    Activation,
+}
+
 #[derive(Default)]
 struct AdmissionState {
     count: usize,
     bytes: usize,
+    count_peak: usize,
+    bytes_peak: usize,
+    refused_count: u64,
+    refused_bytes: u64,
 }
 
 struct Admission {
+    owner_id: Uuid,
     state: StdMutex<AdmissionState>,
+    refused_payload: AtomicU64,
 }
 
 struct AdmissionPermit {
@@ -128,16 +148,22 @@ struct CommittedChange {
 /// Owned mutation work survives an HTTP caller dropping its response future.
 pub(crate) struct ConfigurationCoordinator {
     host_runtime: tokio::runtime::Handle,
+    original: ByteBudget,
     db: DatabaseConnection,
     runtime: Arc<NGSouthwardManager>,
     collector: Arc<NGCollector>,
     bus: Arc<SouthwardDataBus>,
     gates: Arc<ChannelOperationGates>,
     settings: Arc<Southward>,
+    engineering: Option<Arc<EngineeringService>>,
+    /// Durable policy of the coordinator that commits reviewed publications.
+    publication_limits: EngineeringPublicationQuotaLimits,
+    publication_count_refusals: AtomicU64,
+    publication_byte_refusals: AtomicU64,
     control_capacity: ControlCapacity,
     commit: Mutex<()>,
     install: Mutex<()>,
-    tasks: Mutex<JoinSet<()>>,
+    tasks: Mutex<TaskSet<()>>,
     admission: Arc<Admission>,
     stopping: AtomicBool,
     before_commit_stop: CancellationToken,
@@ -151,12 +177,16 @@ pub(crate) struct ConfigurationCoordinatorParams {
     pub bus: Arc<SouthwardDataBus>,
     pub gates: Arc<ChannelOperationGates>,
     pub settings: Arc<Southward>,
+    pub engineering: Option<Arc<EngineeringService>>,
+    /// Original engineering publication limits captured from the same startup source.
+    pub publication_limits: EngineeringPublicationQuotaLimits,
     pub control_capacity: ControlCapacity,
     pub host_runtime: tokio::runtime::Handle,
+    pub original: ByteBudget,
 }
 
 impl ConfigurationCoordinator {
-    pub(crate) fn new(params: ConfigurationCoordinatorParams) -> Arc<Self> {
+    pub(crate) fn new(params: ConfigurationCoordinatorParams) -> NGResult<Arc<Self>> {
         let ConfigurationCoordinatorParams {
             db,
             runtime,
@@ -164,65 +194,128 @@ impl ConfigurationCoordinator {
             bus,
             gates,
             settings,
+            engineering,
+            publication_limits,
             control_capacity,
             host_runtime,
+            original,
         } = params;
-        Arc::new(Self {
+        publication_limits.validate()?;
+        let tasks = TaskSet::new(&original, settings.configuration_max_pending())
+            .map_err(|_| overloaded())?;
+        Ok(Arc::new(Self {
             host_runtime,
+            original,
             db,
             runtime,
             collector,
             bus,
             gates,
             settings,
+            engineering,
+            publication_limits,
+            publication_count_refusals: AtomicU64::new(0),
+            publication_byte_refusals: AtomicU64::new(0),
             control_capacity,
             commit: Mutex::new(()),
             install: Mutex::new(()),
-            tasks: Mutex::new(JoinSet::new()),
+            tasks: Mutex::new(tasks),
             admission: Arc::new(Admission {
+                owner_id: Uuid::new_v4(),
                 state: StdMutex::new(AdmissionState::default()),
+                refused_payload: AtomicU64::new(0),
             }),
             stopping: AtomicBool::new(false),
             before_commit_stop: CancellationToken::new(),
+        }))
+    }
+
+    /// Read the actual original count and encoded-byte charges from one owner.
+    pub(crate) fn quota_snapshot(&self) -> NGResult<SouthwardConfigurationQuotaSnapshot> {
+        let current = self
+            .admission
+            .state
+            .lock()
+            .map_err(|_| NGError::ServiceUnavailable)?;
+        let usage = |limit: usize, used: usize, peak: usize| QuotaUsage {
+            limit: limit.into(),
+            used: used.into(),
+            peak: peak.into(),
+            available: limit.saturating_sub(used).into(),
+        };
+        Ok(SouthwardConfigurationQuotaSnapshot {
+            owner_id: self.admission.owner_id,
+            policy_revision: QuotaAmount(1),
+            sampled_at: Utc::now(),
+            accepting: !self.stopping.load(Ordering::Acquire),
+            pending: usage(
+                self.settings.configuration_max_pending(),
+                current.count,
+                current.count_peak,
+            ),
+            bytes: usage(
+                self.settings.configuration_max_pending_bytes(),
+                current.bytes,
+                current.bytes_peak,
+            ),
+            refused_pending: QuotaAmount(current.refused_count),
+            refused_bytes: QuotaAmount(current.refused_bytes),
+            refused_payload: QuotaAmount(self.admission.refused_payload.load(Ordering::Relaxed)),
         })
     }
 
-    pub(crate) async fn apply(self: &Arc<Self>, change: ConfigurationChange) -> NGResult<()> {
-        self.submit(Operation::Change(change)).await.map(|_| ())
+    pub(crate) async fn apply(
+        self: &Arc<Self>,
+        change: RequestInput<ConfigurationChange>,
+    ) -> RequestInput<NGResult<()>> {
+        self.submit_input(change.map(Operation::Change))
+            .await
+            .map(|result| result.map(|_| ()))
     }
 
     pub(crate) async fn publish(
         self: &Arc<Self>,
-        proposal: PreparedPublication,
-    ) -> NGResult<PublicationReceipt> {
-        match self.submit(Operation::Publish(Box::new(proposal))).await? {
-            OperationReply::Published(receipt) => Ok(*receipt),
-            OperationReply::Applied => Err(NGError::InvalidStateError(
-                "publication worker returned another operation's reply".into(),
-            )),
+        proposal: RequestInput<PreparedPublication>,
+    ) -> RequestInput<NGResult<PublicationReceipt>> {
+        let operation = match proposal.boxed().transpose() {
+            Ok(proposal) => proposal.map(Operation::Publish),
+            Err(error) => return error.map(|_| Err(overloaded())),
+        };
+        self.submit_input(operation)
+            .await
+            .map(|reply| match reply? {
+                OperationReply::Published(receipt) => Ok(*receipt),
+                OperationReply::Applied => Err(NGError::InvalidStateError(
+                    "publication worker returned another operation's reply".into(),
+                )),
+            })
+    }
+
+    pub(crate) async fn create_channel(
+        self: &Arc<Self>,
+        channel: RequestInput<NewChannel>,
+    ) -> RequestInput<NGResult<()>> {
+        match channel
+            .boxed()
+            .map(|result| {
+                result
+                    .map(ConfigurationChange::CreateChannel)
+                    .map_err(|_| overloaded())
+            })
+            .transpose()
+        {
+            Ok(change) => self.apply(change).await,
+            Err(error) => error.map(Err),
         }
     }
 
-    pub(crate) async fn create_channel(self: &Arc<Self>, channel: NewChannel) -> NGResult<()> {
-        self.apply(ConfigurationChange::CreateChannel(Box::new(channel)))
-            .await
-    }
-
-    pub(crate) async fn delete_channel(self: &Arc<Self>, channel_id: i32) -> NGResult<()> {
-        self.apply(ConfigurationChange::DeleteChannel(channel_id))
-            .await
-    }
-
-    pub(crate) async fn change_channel_status(
+    /// Deletion keeps its actual request receipt through mutation and the final response.
+    pub(crate) async fn delete_channel(
         self: &Arc<Self>,
-        channel_id: i32,
-        status: Status,
-    ) -> NGResult<()> {
-        self.apply(ConfigurationChange::SetChannelStatus(ChangeChannelStatus {
-            id: channel_id,
-            status,
-        }))
-        .await
+        channel_id: RequestInput<i32>,
+    ) -> RequestInput<NGResult<()>> {
+        self.apply(channel_id.map(ConfigurationChange::DeleteChannel))
+            .await
     }
 
     /// Retry the saved desired revision without manufacturing a new desired state.
@@ -253,6 +346,11 @@ impl ConfigurationCoordinator {
             limit: self.settings.configuration_max_pending_bytes(),
         };
         serde_json::to_writer(&mut counter, operation).map_err(|error| {
+            let _ = self.admission.refused_payload.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |value| Some(value.saturating_add(1)),
+            );
             debug!(%error, "Configuration admission payload rejected");
             NGError::ServiceUnavailable
         })?;
@@ -261,17 +359,22 @@ impl ConfigurationCoordinator {
             .state
             .lock()
             .map_err(|_| NGError::Error("configuration admission is unavailable".into()))?;
-        let bytes = state
-            .bytes
-            .checked_add(counter.used)
-            .ok_or_else(overloaded)?;
-        if state.count >= self.settings.configuration_max_pending()
-            || bytes > self.settings.configuration_max_pending_bytes()
-        {
+        let bytes = state.bytes.checked_add(counter.used).ok_or_else(|| {
+            state.refused_bytes = state.refused_bytes.saturating_add(1);
+            overloaded()
+        })?;
+        if state.count >= self.settings.configuration_max_pending() {
+            state.refused_count = state.refused_count.saturating_add(1);
+            return Err(overloaded());
+        }
+        if bytes > self.settings.configuration_max_pending_bytes() {
+            state.refused_bytes = state.refused_bytes.saturating_add(1);
             return Err(overloaded());
         }
         state.count += 1;
         state.bytes = bytes;
+        state.count_peak = state.count_peak.max(state.count);
+        state.bytes_peak = state.bytes_peak.max(bytes);
         Ok(AdmissionPermit {
             admission: Arc::clone(&self.admission),
             bytes: counter.used,
@@ -292,12 +395,11 @@ impl ConfigurationCoordinator {
                 }
             }
             let coordinator = Arc::clone(self);
-            tasks.spawn_on(
-                async move {
+            tasks
+                .try_spawn_on(&self.host_runtime, move || async move {
                     coordinator.run(operation, reply, permit).await;
-                },
-                &self.host_runtime,
-            );
+                })
+                .map_err(|_| overloaded())?;
         }
         response.await.map_err(|_| {
             NGError::Error(
@@ -307,104 +409,176 @@ impl ConfigurationCoordinator {
         })?
     }
 
+    /// The actual accepted worker owns both typed input and its outcome after HTTP leaves.
+    async fn submit_input(
+        self: &Arc<Self>,
+        operation: RequestInput<Operation>,
+    ) -> RequestInput<NGResult<OperationReply>> {
+        if !operation
+            .origin()
+            .allocation_budget()
+            .is_same_domain(&self.original)
+            || operation.check().is_err()
+        {
+            return operation.map(|_| Err(stopping()));
+        }
+        let permit = match self.reserve(&operation) {
+            Ok(permit) => permit,
+            Err(error) => return operation.map(|_| Err(error)),
+        };
+        let (reply, response) = oneshot::channel();
+        let failed = operation.context();
+        {
+            let mut tasks = self.tasks.lock().await;
+            if self.stopping.load(Ordering::Acquire) || operation.check().is_err() {
+                return operation.map(|_| Err(stopping()));
+            }
+            while let Some(result) = tasks.try_join_next() {
+                if let Err(error) = result {
+                    error!(%error, "configuration worker ended unexpectedly");
+                }
+            }
+            let coordinator = Arc::clone(self);
+            let context = operation.context();
+            if tasks
+                .try_spawn_on(&self.host_runtime, move || async move {
+                    let result = operation
+                        .then(|operation| async move {
+                            coordinator.execute(operation, permit, Some(&context)).await
+                        })
+                        .await;
+                    drop(reply.send(result));
+                })
+                .is_err()
+            {
+                return failed.map(|_| Err(overloaded()));
+            }
+        }
+        match response.await {
+            Ok(result) => result,
+            Err(_) => failed.map(|_| {
+                Err(NGError::Error(
+                    "configuration worker ended before replying; inspect persisted desired state"
+                        .into(),
+                ))
+            }),
+        }
+    }
+
+    /// Internal recovery keeps its original early acknowledgement; data jobs share execution.
     async fn run(
         self: &Arc<Self>,
         operation: Operation,
         reply: oneshot::Sender<NGResult<OperationReply>>,
         permit: AdmissionPermit,
     ) {
-        match operation {
+        if matches!(operation, Operation::Restore) {
+            self.restore_owned(reply).await;
+            drop(permit);
+        } else {
+            let result = self.execute(operation, permit, None).await;
+            if reply.send(result).is_err() {
+                debug!("configuration worker completed after its caller disconnected");
+            }
+        }
+    }
+
+    /// Accepted data stays live through commit, activation and the typed reply.
+    async fn execute(
+        self: &Arc<Self>,
+        operation: Operation,
+        permit: AdmissionPermit,
+        context: Option<&RequestInput<()>>,
+    ) -> NGResult<OperationReply> {
+        check_input(context)?;
+        let result = match operation {
             Operation::Publish(proposal) => {
+                if let (Some(context), Some(contract)) =
+                    (context, proposal.request.acquisition.contract())
+                {
+                    context
+                        .reserve(contract.retained_bytes().map_err(|_| overloaded())?)
+                        .map_err(|_| overloaded())?;
+                }
                 let contract = proposal.request.acquisition.contract().cloned();
-                let result = match self.commit_publication(*proposal).await {
+                match self.commit_publication(*proposal, context).await {
                     Ok((mut committed, publication)) => {
-                        let channel_guards = std::mem::take(&mut committed.channel_guards);
+                        let guards = std::mem::take(&mut committed.channel_guards);
                         self.activate(committed).await;
-                        let result = ChannelConfigurationRepository::get(
-                            &self.db,
-                            publication.channel_id,
-                        )
-                        .await
-                        .map_err(configuration_error)
-                        .and_then(|row| {
-                            row.ok_or_else(|| {
-                                NGError::InvalidStateError(
-                                    "committed engineering configuration is absent".into(),
-                                )
-                            })
-                        })
-                        .and_then(|row| {
+                        let row =
+                            ChannelConfigurationRepository::get(&self.db, publication.channel_id)
+                                .await
+                                .map_err(configuration_error)?
+                                .ok_or_else(|| {
+                                    NGError::InvalidStateError(
+                                        "committed engineering configuration is absent".into(),
+                                    )
+                                })?;
+                        let configuration =
                             ng_gateway_models::domain::configuration::ConfigurationView::try_from(
                                 &row,
                             )
-                            .map_err(NGError::from)
-                        })
-                        .map(|configuration| {
-                            OperationReply::Published(Box::new(PublicationReceipt {
+                            .map_err(NGError::from)?;
+                        if let Some(context) = context {
+                            context
+                                .reserve(std::alloc::Layout::new::<PublicationReceipt>().size())
+                                .map_err(|_| overloaded())?;
+                        }
+                        let receipt = <Box<PublicationReceipt> as FallibleBox<_>>::try_new(
+                            PublicationReceipt {
                                 publication,
                                 configuration,
                                 contract,
-                            }))
-                        });
-                        drop(channel_guards);
-                        result
+                            },
+                        )
+                        .map_err(|_| overloaded())?;
+                        drop(guards);
+                        Ok(OperationReply::Published(receipt))
                     }
                     Err(error) => Err(error),
-                };
-                drop(permit);
-                if reply.send(result).is_err() {
-                    debug!("engineering publication completed after its caller disconnected");
                 }
             }
-            Operation::Restore => {
-                let restore_permit = permit;
-                self.restore_owned(reply).await;
-                drop(restore_permit);
-            }
-            Operation::Change(change) => {
-                let result = self.commit_change(change).await;
-                let result = match result {
-                    Ok(committed) => {
-                        self.activate(committed).await;
-                        Ok(OperationReply::Applied)
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(permit);
-                if reply.send(result).is_err() {
-                    debug!("configuration request completed after its caller disconnected");
+            Operation::Change(change) => match self
+                .commit_change(change, context.ok_or(NGError::DataAdmission)?)
+                .await
+            {
+                Ok(committed) => {
+                    self.activate(committed).await;
+                    Ok(OperationReply::Applied)
                 }
-            }
+                Err(error) => Err(error),
+            },
             Operation::Reactivate {
                 channel_id,
                 expected_desired,
-            } => {
-                let result = self.commit_reactivation(channel_id, expected_desired).await;
-                let result = match result {
-                    Ok(committed) => {
-                        self.activate(committed).await;
-                        Ok(OperationReply::Applied)
-                    }
-                    Err(error) => {
-                        if matches!(error, NGError::ConfigurationError(_) | NGError::Material(_)) {
-                            self.fail_batch(
-                                &BTreeMap::from([(channel_id, expected_desired)]),
-                                &format!("recovery validation failed: {error}"),
-                            )
-                            .await;
-                        }
-                        Err(error)
-                    }
-                };
-                drop(permit);
-                if reply.send(result).is_err() {
-                    debug!(
-                        channel_id,
-                        "configuration recovery completed after its caller disconnected"
-                    );
+            } => match self.commit_reactivation(channel_id, expected_desired).await {
+                Ok(committed) => {
+                    self.activate(committed).await;
+                    Ok(OperationReply::Applied)
                 }
-            }
-        }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        NGError::ConfigurationError(_)
+                            | NGError::Material(_)
+                            | NGError::Engineering(_)
+                    ) {
+                        self.fail_batch(
+                            &BTreeMap::from([(channel_id, expected_desired)]),
+                            &format!("recovery validation failed: {error}"),
+                            FailureStage::RecoveryValidation,
+                        )
+                        .await;
+                    }
+                    Err(error)
+                }
+            },
+            Operation::Restore => Err(NGError::InvalidStateError(
+                "startup recovery requires its original acknowledgement owner".into(),
+            )),
+        };
+        drop(permit);
+        result
     }
 
     async fn channel_permits(
@@ -428,7 +602,7 @@ impl ConfigurationCoordinator {
     fn material_deadline(&self) -> NGResult<std::time::Instant> {
         std::time::Instant::now()
             .checked_add(Duration::from_millis(
-                self.settings.material_prepare_timeout_ms(),
+                self.runtime.runtime.material_quota.prepare_timeout_ms(),
             ))
             .ok_or_else(|| {
                 NGError::ConfigurationError("material preparation deadline overflow".into())
@@ -458,7 +632,7 @@ impl ConfigurationCoordinator {
                         period: value.period,
                         report_type: value.report_type,
                         status: Status::Disabled,
-                        connection_policy: value.connection_policy.clone(),
+                        connection_policy: serde_json::to_value(&value.connection_policy)?,
                         driver_config: value.driver_config.clone(),
                     },
                 );
@@ -472,7 +646,7 @@ impl ConfigurationCoordinator {
                 channel.collection_type = value.collection_type;
                 channel.period = value.period;
                 channel.report_type = value.report_type;
-                channel.connection_policy = value.connection_policy.clone();
+                channel.connection_policy = serde_json::to_value(&value.connection_policy)?;
                 channel.driver_config.clone_from(&value.driver_config);
             }
             ConfigurationChange::DeleteChannel(id) => {
@@ -495,7 +669,11 @@ impl ConfigurationCoordinator {
         Ok(materials)
     }
 
-    async fn commit_change(&self, change: ConfigurationChange) -> NGResult<CommittedChange> {
+    async fn commit_change(
+        &self,
+        change: ConfigurationChange,
+        context: &RequestInput<()>,
+    ) -> NGResult<CommittedChange> {
         let original = change.affected_channels(&self.db).await?;
         let mut permits = self.channel_permits(&original).await?;
         let commit = tokio::select! {
@@ -511,14 +689,26 @@ impl ConfigurationCoordinator {
         // Owned material IO completes before acquiring the SQLite writer. The same
         // compiled resources are attached to the validated post-mutation topology.
         let materials = self.prepare_change_materials(&change, &original).await?;
-        let transaction = self.db.begin().await?;
+        check_input(Some(context))?;
+        // Reserve the writer before reading the topology snapshot: a deferred
+        // read-to-write upgrade cannot wait safely behind another SQLite writer.
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..TransactionOptions::default()
+            })
+            .await?;
         let plan = async {
             // Acquire the same SQLite writer fence as durable control admission before
             // reading physical aliases. Channel gates alone cannot cover other routes.
-            let routes =
-                ControlAuthorityRepository::guard_configuration_channels(&transaction, &original)
-                    .await
-                    .map_err(authority_error)?;
+            let routes = ControlAuthorityRepository::guard_configuration_channels(
+                &transaction,
+                &original,
+                context.storage_credit(),
+            )
+            .await
+            .map_err(|error| error.into_received_configuration_error(context.storage_credit()))?;
             if change.affected_channels(&transaction).await? != original {
                 return Err(NGError::ConfigurationConflict(
                     "ownership changed before the transaction snapshot".into(),
@@ -531,18 +721,20 @@ impl ConfigurationCoordinator {
                 "system:configuration-coordinator",
                 "Device route removed by a committed topology change",
                 &self.control_capacity,
+                context.storage_credit(),
             )
             .await
-            .map_err(authority_error)?;
+            .map_err(|error| error.into_received_configuration_error(context.storage_credit()))?;
             let mutation = change.apply(&transaction).await?;
             ControlAuthorityRepository::invalidate_changed_configuration_routes(
                 &transaction,
                 &routes,
                 "system:configuration-coordinator",
                 &self.control_capacity,
+                context.storage_credit(),
             )
             .await
-            .map_err(authority_error)?;
+            .map_err(|error| error.into_received_configuration_error(context.storage_credit()))?;
             let mut affected = original.clone();
             for id in &mutation.created_channels {
                 // Creation has no discoverable ID before INSERT. Never wait for
@@ -570,6 +762,7 @@ impl ConfigurationCoordinator {
                     &materials,
                 )
                 .await?;
+            check_input(Some(context))?;
             if self.before_commit_stop.is_cancelled() {
                 return Err(stopping());
             }
@@ -670,15 +863,41 @@ impl ConfigurationCoordinator {
             .await?
             .pop()
             .ok_or_else(|| NGError::ConfigurationError("recovery channel is absent".into()))?;
+        let deadline = self.material_deadline()?;
+        if let Some(publication) =
+            EngineeringPublicationRepository::current(&self.db, channel_id).await?
+        {
+            if publication.desired_revision != expected.to_string() {
+                return Err(NGError::ConfigurationConflict(
+                    "desired revision changed before recovery".into(),
+                ));
+            }
+            let engineering = self.engineering.as_ref().ok_or_else(|| {
+                NGError::ConfigurationError("engineering original verification unavailable".into())
+            })?;
+            tokio::select! {
+                biased;
+                _ = self.before_commit_stop.cancelled() => return Err(stopping()),
+                result = engineering.verify_publication_originals(channel_id, expected, deadline) => result?,
+            }
+        }
         let material = self
             .runtime
             .prepare_channel_materials(
                 &material_channel.channel,
-                self.material_deadline()?,
+                deadline,
                 self.before_commit_stop.child_token(),
             )
             .await?;
-        let transaction = self.db.begin().await?;
+        // Reserve the writer before reading the topology snapshot: a deferred
+        // read-to-write upgrade cannot wait safely behind another SQLite writer.
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..TransactionOptions::default()
+            })
+            .await?;
         let plan = async {
             let state = ChannelConfigurationRepository::get(&transaction, channel_id)
                 .await
@@ -785,7 +1004,12 @@ impl ConfigurationCoordinator {
             }
         }
         if !revoke_errors.is_empty() {
-            self.fail_batch(&revisions, &revoke_errors.join("; ")).await;
+            self.fail_batch(
+                &revisions,
+                &revoke_errors.join("; "),
+                FailureStage::Activation,
+            )
+            .await;
             for id in &deleted {
                 error!(channel_id = id, errors = ?revoke_errors, "Deleted configuration remains fenced; runtime teardown failed");
             }
@@ -815,6 +1039,7 @@ impl ConfigurationCoordinator {
                     self.fail_batch(
                         &revisions,
                         &format!("channel {id} preparation failed: {error}{cleanup}"),
+                        FailureStage::Activation,
                     )
                     .await;
                     return;
@@ -840,6 +1065,7 @@ impl ConfigurationCoordinator {
                         "runtime installation preflight failed: {}{cleanup}",
                         rejected.error
                     ),
+                    FailureStage::Activation,
                 )
                 .await;
                 return;
@@ -886,8 +1112,12 @@ impl ConfigurationCoordinator {
                 let details = format!(
                     "activation failed: {error}; revoke={revoke:?}; collect={collect:?}; stop={stop:?}"
                 );
-                self.fail_batch(&BTreeMap::from([(id, revision)]), &details)
-                    .await;
+                self.fail_batch(
+                    &BTreeMap::from([(id, revision)]),
+                    &details,
+                    FailureStage::Activation,
+                )
+                .await;
             }
         }
         self.bus.notify_lifecycle();
@@ -912,9 +1142,18 @@ impl ConfigurationCoordinator {
         }
     }
 
-    async fn fail_batch(&self, revisions: &BTreeMap<i32, u64>, reason: &str) {
+    async fn fail_batch(&self, revisions: &BTreeMap<i32, u64>, reason: &str, stage: FailureStage) {
         let summary = diagnostic(reason);
         for (id, revision) in revisions {
+            // Only the committed activation still holds the per-channel gates.
+            if matches!(stage, FailureStage::Activation) {
+                if let Err(error) = self
+                    .runtime
+                    .record_activation_failure(*id, *revision, &summary)
+                {
+                    error!(channel_id = id, desired_revision = revision, %error, "Could not record the fenced activation failure in runtime state");
+                }
+            }
             if let Err(error) =
                 ChannelConfigurationRepository::mark_failed(&self.db, *id, *revision, &summary)
                     .await
@@ -930,7 +1169,15 @@ impl ConfigurationCoordinator {
     async fn restore_owned(self: &Arc<Self>, reply: oneshot::Sender<NGResult<OperationReply>>) {
         let initialization = async {
             let commit_guard = self.commit.lock().await;
-            let transaction = self.db.begin().await?;
+            // Reserve the writer before reading the topology snapshot: a deferred
+            // read-to-write upgrade cannot wait safely behind another SQLite writer.
+            let transaction = self
+                .db
+                .begin_with_options(TransactionOptions {
+                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    ..TransactionOptions::default()
+                })
+                .await?;
             let ids = all_channel_ids(&transaction).await?;
             let rows = ChannelConfigurationRepository::list(
                 &transaction,
@@ -983,6 +1230,7 @@ impl ConfigurationCoordinator {
                         self.fail_batch(
                             &BTreeMap::from([(id, revision)]),
                             &format!("startup recovery failed: {error}"),
+                            FailureStage::RecoveryValidation,
                         )
                         .await;
                     }
@@ -1002,6 +1250,7 @@ impl ConfigurationCoordinator {
                 errors.push(error.to_string());
             }
         }
+        tasks.close().map_err(|_| stopping())?;
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1010,20 +1259,6 @@ impl ConfigurationCoordinator {
                 errors.join("; ")
             )))
         }
-    }
-}
-
-/// Preserve conflict and capacity semantics at the configuration boundary.
-fn authority_error(error: ControlError) -> NGError {
-    match error {
-        ControlError::AuthorityFrozen { .. } | ControlError::EngineeringConflict { .. } => {
-            NGError::ConfigurationConflict(error.to_string())
-        }
-        ControlError::CapacityExhausted | ControlError::AuditReservationExhausted => {
-            NGError::ResourceExhausted(error.to_string())
-        }
-        ControlError::Database(error) => error.into(),
-        error => NGError::ConfigurationError(error.to_string()),
     }
 }
 
@@ -1091,3 +1326,14 @@ impl Write for PayloadCounter {
 #[cfg(test)]
 #[path = "configuration_tests.rs"]
 mod tests;
+
+/// Original request time and authority fence precede transactional publication.
+fn check_input(context: Option<&RequestInput<()>>) -> NGResult<()> {
+    if let Some(context) = context {
+        context.check().map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => NGError::Timeout(Duration::ZERO),
+            _ => stopping(),
+        })?;
+    }
+    Ok(())
+}

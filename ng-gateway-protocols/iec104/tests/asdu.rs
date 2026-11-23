@@ -40,6 +40,15 @@ fn file_segment_los_controls_the_complete_payload_admission() -> Result<(), Erro
 #[test]
 fn identifier_cause_bits_and_count_keep_independent_exact_meanings() -> Result<(), Error> {
     for octet in 0..=u8::MAX {
+        let vsq = VariableStructure::from(octet);
+        assert_eq!(vsq.count(), usize::from(octet % 128));
+        assert_eq!(vsq.sequence(), octet >= 128);
+        assert_eq!(u8::from(vsq), octet);
+        assert_eq!(
+            VariableStructure::try_from((octet >= 128, usize::from(octet % 128)))?,
+            vsq
+        );
+
         let cause = octet & 0x3f;
         if matches!(cause, 1..=16 | 20..=41 | 44..=47) {
             let transmission = Transmission::try_from(octet)?;
@@ -47,7 +56,16 @@ fn identifier_cause_bits_and_count_keep_independent_exact_meanings() -> Result<(
             assert_eq!(transmission.negative, octet & 0x40 != 0);
             assert_eq!(u8::from(transmission), octet);
         } else {
-            assert_eq!(Transmission::try_from(octet), Err(Error::Cause(cause)));
+            assert_eq!(Cause::try_from(cause), Err(Error::Cause(cause)));
+            assert_eq!(
+                Transmission::try_from(octet),
+                Err(Error::Transmission(octet))
+            );
+            let header = [1, 1, octet, 9, 0x34, 0x12];
+            assert_eq!(
+                Identifier::try_from(header.as_slice()),
+                Err(Error::IdentifierTransmission(header))
+            );
         }
     }
     assert_eq!(
@@ -63,6 +81,15 @@ fn identifier_cause_bits_and_count_keep_independent_exact_meanings() -> Result<(
     assert_eq!(identifier.common_address, 0x1234);
     assert_eq!(<[u8; IDENTIFIER_BYTES]>::from(identifier), bytes);
     Ok(())
+}
+
+/// A rejected COT must retain the original flag octet and its address context.
+#[test]
+fn unknown_cot_error_keeps_the_wire_identifier() {
+    let raw = [1, 1, 0xd3, 9, 0x34, 0x12];
+    let error = Identifier::try_from(raw.as_slice()).expect_err("reserved cause is inadmissible");
+    assert_eq!(error, Error::IdentifierTransmission(raw));
+    assert!(error.to_string().contains("D3"), "{error}");
 }
 
 /// Complete fixed layouts deny count/length substitution and prove the last inferred SQ address.
@@ -158,10 +185,28 @@ fn complete_fixed_layout_catalogue_bounds_every_supported_type() -> Result<(), E
 /// All octets participate in identity and SQ cannot wrap at the protocol boundary.
 #[test]
 fn address_octets_and_sequence_preserve_complete24bit_identity() -> Result<(), Error> {
-    for value in [0, 7, 0xffff, 0x010007, 0x010000, 0xffffff] {
+    for (value, bytes) in [
+        (0, [0, 0, 0]),
+        (7, [7, 0, 0]),
+        (0xffff, [0xff, 0xff, 0]),
+        (0x010007, [7, 0, 1]),
+        (0x010000, [0, 0, 1]),
+        (0xffffff, [0xff, 0xff, 0xff]),
+    ] {
         let address = Address::try_from(value)?;
-        let bytes = <[u8; 3]>::from(address);
+        assert_eq!(<[u8; 3]>::from(address), bytes);
         assert_eq!(u32::from(Address::from(bytes)), value);
+    }
+    for (address, bytes) in [
+        (0, [0, 0]),
+        (0x1234, [0x34, 0x12]),
+        (0xfffe, [0xfe, 0xff]),
+        (0xffff, [0xff, 0xff]),
+    ] {
+        let raw = [1, 1, 3, 9, bytes[0], bytes[1]];
+        let identifier = Identifier::try_from(raw.as_slice())?;
+        assert_eq!(identifier.common_address, address);
+        assert_eq!(<[u8; IDENTIFIER_BYTES]>::from(identifier), raw);
     }
     assert_ne!(Address::from([7, 0, 0]), Address::from([7, 0, 1]));
     assert_eq!(u32::from(Address::try_from(0xffff)?.next()?), 0x010000);

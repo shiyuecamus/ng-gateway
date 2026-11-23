@@ -6,17 +6,19 @@
 //! - Even without audit logs, we still enforce basic SSRF safety checks to avoid turning the
 //!   gateway into an internal scanning tool.
 
+use crate::ingress::RequestArrival;
+use ng_gateway_models::web::input::RequestInput;
 use std::{collections::BTreeMap, time::Instant};
 
+use crate::extractors::ValidatedJson;
 use crate::{middleware::RequestContext, rbac::has_any_role};
 use actix_web::{http::Method, web};
-use actix_web_validator::Json;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{
+    domain::net_debug::{
         HttpMethod, HttpRequest, HttpResponse, PingMode, PingRequest, PingResponse, PingSample,
         TcpConnectRequest, TcpConnectResponse,
     },
@@ -92,9 +94,10 @@ fn to_reqwest_method(method: HttpMethod) -> reqwest::Method {
 #[instrument(name = "net-debug-ping", skip(_ctx, payload))]
 async fn ping(
     _ctx: RequestContext,
-    payload: Json<PingRequest>,
-) -> WebResult<WebResponse<PingResponse>> {
-    let payload = payload.into_inner();
+    arrival: RequestArrival,
+    payload: ValidatedJson<PingRequest>,
+) -> RequestInput<WebResult<WebResponse<PingResponse>>> {
+    arrival.run_input(payload.into_inner(), move |payload, _context| async move {
 
     let count: u16 = payload.count.unwrap_or(4).clamp(1, 20);
     let timeout_ms: u64 = payload.timeout_ms.unwrap_or(1000).clamp(100, 30_000);
@@ -216,200 +219,212 @@ async fn ping(
         samples,
         note,
     }))
+
+    }).await
 }
 
 #[instrument(name = "net-debug-tcp", skip(_ctx, payload))]
 async fn tcp_connect(
     _ctx: RequestContext,
-    payload: Json<TcpConnectRequest>,
-) -> WebResult<WebResponse<TcpConnectResponse>> {
-    let payload = payload.into_inner();
-
-    if payload.port == 0 {
-        return Err(WebError::BadRequest("Invalid port".to_string()));
-    }
-
-    let timeout_ms: u64 = payload.timeout_ms.unwrap_or(3000).clamp(100, 60_000);
-    let read_banner = payload.read_banner.unwrap_or(true);
-    let banner_bytes: usize = payload.banner_bytes.unwrap_or(256).clamp(1, 4096);
-
-    let resolved = resolve_and_validate_host(&payload.host, Some(payload.port)).await?;
-    if resolved.is_empty() {
-        return Err(WebError::BadRequest("Unable to resolve host".to_string()));
-    }
-
-    let mut last_err: Option<String> = None;
-    for ip in resolved.iter().copied() {
-        let start = Instant::now();
-        let conn = timeout(
-            Duration::from_millis(timeout_ms),
-            TcpStream::connect((ip, payload.port)),
-        )
-        .await;
-
-        match conn {
-            Ok(Ok(stream)) => {
-                let connect_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                let banner = if read_banner {
-                    let mut buf = vec![0u8; banner_bytes];
-                    match timeout(Duration::from_millis(500), stream.readable()).await {
-                        Ok(Ok(())) => match stream.try_read(&mut buf) {
-                            Ok(n) if n > 0 => Some(String::from_utf8_lossy(&buf[..n]).to_string()),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-
-                return Ok(WebResponse::ok(TcpConnectResponse {
-                    host: payload.host,
-                    port: payload.port,
-                    resolved_ips: resolved,
-                    target_ip: Some(ip),
-                    connected: true,
-                    connect_ms: Some(connect_ms),
-                    banner,
-                    error: None,
-                }));
+    arrival: RequestArrival,
+    payload: ValidatedJson<TcpConnectRequest>,
+) -> RequestInput<WebResult<WebResponse<TcpConnectResponse>>> {
+    arrival
+        .run_input(payload.into_inner(), move |payload, _context| async move {
+            if payload.port == 0 {
+                return Err(WebError::BadRequest("Invalid port".to_string()));
             }
-            Ok(Err(e)) => last_err = Some(e.to_string()),
-            Err(_) => last_err = Some("TCP connect timeout".to_string()),
-        }
-    }
 
-    Ok(WebResponse::ok(TcpConnectResponse {
-        host: payload.host,
-        port: payload.port,
-        resolved_ips: resolved,
-        target_ip: None,
-        connected: false,
-        connect_ms: None,
-        banner: None,
-        error: last_err.or(Some("Connect failed".to_string())),
-    }))
+            let timeout_ms: u64 = payload.timeout_ms.unwrap_or(3000).clamp(100, 60_000);
+            let read_banner = payload.read_banner.unwrap_or(true);
+            let banner_bytes: usize = payload.banner_bytes.unwrap_or(256).clamp(1, 4096);
+
+            let resolved = resolve_and_validate_host(&payload.host, Some(payload.port)).await?;
+            if resolved.is_empty() {
+                return Err(WebError::BadRequest("Unable to resolve host".to_string()));
+            }
+
+            let mut last_err: Option<String> = None;
+            for ip in resolved.iter().copied() {
+                let start = Instant::now();
+                let conn = timeout(
+                    Duration::from_millis(timeout_ms),
+                    TcpStream::connect((ip, payload.port)),
+                )
+                .await;
+
+                match conn {
+                    Ok(Ok(stream)) => {
+                        let connect_ms =
+                            start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                        let banner = if read_banner {
+                            let mut buf = vec![0u8; banner_bytes];
+                            match timeout(Duration::from_millis(500), stream.readable()).await {
+                                Ok(Ok(())) => match stream.try_read(&mut buf) {
+                                    Ok(n) if n > 0 => {
+                                        Some(String::from_utf8_lossy(&buf[..n]).to_string())
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        return Ok(WebResponse::ok(TcpConnectResponse {
+                            host: payload.host,
+                            port: payload.port,
+                            resolved_ips: resolved,
+                            target_ip: Some(ip),
+                            connected: true,
+                            connect_ms: Some(connect_ms),
+                            banner,
+                            error: None,
+                        }));
+                    }
+                    Ok(Err(e)) => last_err = Some(e.to_string()),
+                    Err(_) => last_err = Some("TCP connect timeout".to_string()),
+                }
+            }
+
+            Ok(WebResponse::ok(TcpConnectResponse {
+                host: payload.host,
+                port: payload.port,
+                resolved_ips: resolved,
+                target_ip: None,
+                connected: false,
+                connect_ms: None,
+                banner: None,
+                error: last_err.or(Some("Connect failed".to_string())),
+            }))
+        })
+        .await
 }
 
 #[instrument(name = "net-debug-http", skip(_ctx, payload))]
 async fn http_request(
     _ctx: RequestContext,
-    payload: Json<HttpRequest>,
-) -> WebResult<WebResponse<HttpResponse>> {
-    let payload = payload.into_inner();
-    let timeout_ms: u64 = payload.timeout_ms.unwrap_or(8000).clamp(200, 120_000);
-    let follow_redirects = payload.follow_redirects.unwrap_or(true);
-    let insecure_tls = payload.insecure_tls.unwrap_or(false);
-    let max_response_bytes: usize = payload
-        .max_response_bytes
-        .unwrap_or(256 * 1024)
-        .clamp(1_024, 2 * 1024 * 1024);
+    arrival: RequestArrival,
+    payload: ValidatedJson<HttpRequest>,
+) -> RequestInput<WebResult<WebResponse<HttpResponse>>> {
+    arrival
+        .run_input(payload.into_inner(), move |payload, _context| async move {
+            let timeout_ms: u64 = payload.timeout_ms.unwrap_or(8000).clamp(200, 120_000);
+            let follow_redirects = payload.follow_redirects.unwrap_or(true);
+            let insecure_tls = payload.insecure_tls.unwrap_or(false);
+            let max_response_bytes: usize = payload
+                .max_response_bytes
+                .unwrap_or(256 * 1024)
+                .clamp(1_024, 2 * 1024 * 1024);
 
-    let url =
-        Url::parse(&payload.url).map_err(|e| WebError::BadRequest(format!("Invalid URL: {e}")))?;
-    let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(WebError::BadRequest(
-            "Only http/https schemes are allowed".to_string(),
-        ));
-    }
-
-    let host = url
-        .host_str()
-        .ok_or(WebError::BadRequest("Missing URL host".to_string()))?
-        .to_string();
-    let port = url.port_or_known_default();
-    let resolved = resolve_and_validate_host(&host, port).await?;
-
-    let start = Instant::now();
-
-    let redirect_policy = if follow_redirects {
-        reqwest::redirect::Policy::limited(5)
-    } else {
-        reqwest::redirect::Policy::none()
-    };
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .redirect(redirect_policy)
-        .danger_accept_invalid_certs(insecure_tls)
-        .user_agent("ng-gateway/net-debug")
-        .build()
-        .map_err(|e| WebError::BadRequest(format!("HTTP client build failed: {e}")))?;
-
-    let mut req = client.request(to_reqwest_method(payload.method), url.clone());
-
-    if let Some(headers) = payload.headers {
-        for (k, v) in headers {
-            if k.trim().is_empty() {
-                continue;
-            }
-            req = req.header(k, v);
-        }
-    }
-
-    if let Some(body) = payload.body {
-        // Do not attach body for GET/HEAD; let server decide.
-        req = req.body(body);
-    }
-
-    let resp = req.send().await;
-
-    let total_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-
-    match resp {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let mut headers_map: BTreeMap<String, String> = BTreeMap::new();
-            for (k, v) in resp.headers().iter() {
-                headers_map.insert(
-                    k.to_string(),
-                    v.to_str().unwrap_or("<non-utf8>").to_string(),
-                );
+            let url = Url::parse(&payload.url)
+                .map_err(|e| WebError::BadRequest(format!("Invalid URL: {e}")))?;
+            let scheme = url.scheme();
+            if scheme != "http" && scheme != "https" {
+                return Err(WebError::BadRequest(
+                    "Only http/https schemes are allowed".to_string(),
+                ));
             }
 
-            // Stream body with a hard limit.
-            let mut body_bytes: Vec<u8> = Vec::new();
-            let mut truncated = false;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk =
-                    chunk.map_err(|e| WebError::BadRequest(format!("Read body failed: {e}")))?;
-                if body_bytes.len().saturating_add(chunk.len()) > max_response_bytes {
-                    let remaining = max_response_bytes.saturating_sub(body_bytes.len());
-                    body_bytes.extend_from_slice(&chunk[..remaining]);
-                    truncated = true;
-                    break;
-                }
-                body_bytes.extend_from_slice(&chunk);
-            }
+            let host = url
+                .host_str()
+                .ok_or(WebError::BadRequest("Missing URL host".to_string()))?
+                .to_string();
+            let port = url.port_or_known_default();
+            let resolved = resolve_and_validate_host(&host, port).await?;
 
-            let body = if body_bytes.is_empty() {
-                None
+            let start = Instant::now();
+
+            let redirect_policy = if follow_redirects {
+                reqwest::redirect::Policy::limited(5)
             } else {
-                Some(String::from_utf8_lossy(&body_bytes).to_string())
+                reqwest::redirect::Policy::none()
             };
 
-            Ok(WebResponse::ok(HttpResponse {
-                url: payload.url,
-                resolved_ips: resolved,
-                status: Some(status),
-                headers: headers_map,
-                body,
-                body_truncated: truncated,
-                total_ms,
-                error: None,
-            }))
-        }
-        Err(e) => Ok(WebResponse::ok(HttpResponse {
-            url: payload.url,
-            resolved_ips: resolved,
-            status: None,
-            headers: BTreeMap::new(),
-            body: None,
-            body_truncated: false,
-            total_ms,
-            error: Some(e.to_string()),
-        })),
-    }
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_millis(timeout_ms))
+                .redirect(redirect_policy)
+                .danger_accept_invalid_certs(insecure_tls)
+                .user_agent("ng-gateway/net-debug")
+                .build()
+                .map_err(|e| WebError::BadRequest(format!("HTTP client build failed: {e}")))?;
+
+            let mut req = client.request(to_reqwest_method(payload.method), url.clone());
+
+            if let Some(headers) = payload.headers {
+                for (k, v) in headers {
+                    if k.trim().is_empty() {
+                        continue;
+                    }
+                    req = req.header(k, v);
+                }
+            }
+
+            if let Some(body) = payload.body {
+                // Do not attach body for GET/HEAD; let server decide.
+                req = req.body(body);
+            }
+
+            let resp = req.send().await;
+
+            let total_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+            match resp {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let mut headers_map: BTreeMap<String, String> = BTreeMap::new();
+                    for (k, v) in resp.headers().iter() {
+                        headers_map.insert(
+                            k.to_string(),
+                            v.to_str().unwrap_or("<non-utf8>").to_string(),
+                        );
+                    }
+
+                    // Stream body with a hard limit.
+                    let mut body_bytes: Vec<u8> = Vec::new();
+                    let mut truncated = false;
+                    let mut stream = resp.bytes_stream();
+                    while let Some(chunk) = stream.next().await {
+                        let chunk = chunk
+                            .map_err(|e| WebError::BadRequest(format!("Read body failed: {e}")))?;
+                        if body_bytes.len().saturating_add(chunk.len()) > max_response_bytes {
+                            let remaining = max_response_bytes.saturating_sub(body_bytes.len());
+                            body_bytes.extend_from_slice(&chunk[..remaining]);
+                            truncated = true;
+                            break;
+                        }
+                        body_bytes.extend_from_slice(&chunk);
+                    }
+
+                    let body = if body_bytes.is_empty() {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&body_bytes).to_string())
+                    };
+
+                    Ok(WebResponse::ok(HttpResponse {
+                        url: payload.url,
+                        resolved_ips: resolved,
+                        status: Some(status),
+                        headers: headers_map,
+                        body,
+                        body_truncated: truncated,
+                        total_ms,
+                        error: None,
+                    }))
+                }
+                Err(e) => Ok(WebResponse::ok(HttpResponse {
+                    url: payload.url,
+                    resolved_ips: resolved,
+                    status: None,
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_truncated: false,
+                    total_ms,
+                    error: Some(e.to_string()),
+                })),
+            }
+        })
+        .await
 }

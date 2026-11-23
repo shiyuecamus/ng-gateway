@@ -47,7 +47,7 @@ impl FromStr for Address {
             });
         }
         let mut bytes = [0; 6];
-        for (i, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (i, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             bytes[5 - i] = ((pair[0] - b'0') << 4) | (pair[1] - b'0');
         }
         Ok(Self(bytes))

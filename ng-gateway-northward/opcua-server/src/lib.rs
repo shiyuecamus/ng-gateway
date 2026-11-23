@@ -1,5 +1,5 @@
 mod codec;
-mod config;
+pub mod config;
 mod connector;
 mod converter;
 mod handle;
@@ -15,7 +15,6 @@ mod server;
 mod session;
 mod write_dispatch;
 
-pub use config::OpcuaServerPluginConfig;
 use connector::OpcuaServerConnector;
 use converter::OpcuaServerConverter;
 use metadata::build_metadata;

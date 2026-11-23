@@ -62,6 +62,8 @@ impl io::Write for BudgetCounter {
 /// The actual boundary reached by a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryConfirmation {
+    /// Every QoS 0 message was flushed to the transport; no broker acknowledgement exists.
+    TransportFlushed,
     /// The remote broker acknowledged every message in the attempt.
     BrokerAcknowledged,
     /// The local server applied the complete update to its address space.
@@ -82,6 +84,9 @@ pub struct DeliveryReceipt {
 /// A delivery did not reach a confirmed boundary; it may already have been sent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryError {
+    /// Keep the native admission cause without allocating its original transient text.
+    #[error("transient delivery failure: Memory admission refused: {kind}")]
+    ReceivingCapacity { kind: io::ErrorKind },
     /// The transport association ended before confirmation.
     #[error("delivery session disconnected")]
     Disconnected,
@@ -91,12 +96,25 @@ pub enum DeliveryError {
     /// A retryable native transport or applier failure.
     #[error("transient delivery failure: {0}")]
     Transient(String),
-    /// Configuration or encoding must change before retrying this delivery.
-    #[error("permanent delivery failure: {0}")]
-    Permanent(String),
+    /// A different payload revision can repair this rejection without a configuration change.
+    #[error("delivery payload rejected: {0}")]
+    PayloadRejected(String),
+    /// Configuration, credentials or policy must be explicitly repaired before retrying.
+    #[error("delivery configuration rejected: {0}")]
+    ConfigurationRejected(String),
     /// The owner ended without producing a terminal receipt.
     #[error("delivery completion cancelled")]
     Cancelled,
+}
+
+impl DeliveryError {
+    /// A content or configuration rejection is terminal for the matching repair scope.
+    pub fn is_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::PayloadRejected(_) | Self::ConfigurationRejected(_)
+        )
+    }
 }
 
 /// Accepted admission with a separately awaited terminal result.

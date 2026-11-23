@@ -49,7 +49,7 @@ async fn actual_host_quota_survives_close_until_the_last_slot_retires() -> anyho
         Err(DriverError::ResourceExhausted { .. })
     ));
     let (client, mut peer) =
-        connected(rust_ethernet_ip::request::MessagingMode::UnconnectedSend).await?;
+        connected(rust_ethernet_ip::client::MessagingMode::UnconnectedSend).await?;
     let pool = Arc::new(EipSessionPool::new(
         vec![client],
         CancellationToken::new(),
@@ -134,8 +134,10 @@ fn a_slot_count_cannot_expand_the_admitted_pool() -> anyhow::Result<()> {
     drop(permit);
     assert!(CatalogCapacity::claim(&prepared, &channel).is_ok());
     let mut overflow = channel;
-    overflow.config.max_metadata_bytes = usize::MAX;
-    assert!(overflow.config.catalog_capacity_bytes().is_err());
+    for bytes in [usize::MAX / 2 + 1, usize::MAX] {
+        overflow.config.max_metadata_bytes = bytes;
+        assert!(overflow.config.catalog_capacity_bytes().is_err());
+    }
     Ok(())
 }
 
@@ -155,5 +157,33 @@ fn channel_generations_share_one_host_byte_limit_before_compilation() -> anyhow:
     assert_eq!(budget.available_permits(), first_bytes - 1);
     drop(next_owner);
     assert_eq!(budget.available_permits(), first_bytes + next_bytes - 1);
+    Ok(())
+}
+
+/// A full cached/model allowance can coexist with its old buffer during resize.
+/// The host must refuse that possible peak before a driver can create a native pool.
+#[test]
+fn catalog_resize_peak_is_reserved_before_any_native_pool() -> anyhow::Result<()> {
+    let channel = channel(1)?;
+    let peak = channel
+        .config
+        .max_metadata_bytes
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("metadata peak overflow"))?;
+    let budget = Arc::new(Semaphore::new(peak - 1));
+    assert!(
+        admitted(&channel, &budget).is_err(),
+        "catalog host admission omitted the old/new model-buffer resize peak"
+    );
+    assert_eq!(budget.available_permits(), peak - 1);
+
+    let bytes = channel.config.catalog_capacity_bytes()?;
+    budget.add_permits(bytes - (peak - 1));
+    let prepared = admitted(&channel, &budget)?;
+    let owner = CatalogCapacity::claim(&prepared, &channel)?;
+    drop(prepared);
+    assert_eq!(budget.available_permits(), 0);
+    drop(owner);
+    assert_eq!(budget.available_permits(), bytes);
     Ok(())
 }

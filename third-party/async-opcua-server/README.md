@@ -91,3 +91,59 @@ async fn main() {
 For more detailed documentation on the server see [server.md](../docs/server.md) and [advanced_server.md](../docs/advanced_server.md).
 
 The server SDK is _very_ flexible. There are mechanisms to make simple usage easier, but writing an OPC-UA server is never going to be a simple task.
+
+## Connection shutdown
+
+`ServerConfig::connection_shutdown_grace_ms` controls graceful connection draining
+(default 5000 ms; positive and schedulable). Once cancellation is observed, the
+server stops accepting normal and reverse connections and stops periodic service work.
+It requests closure without blocking on full command queues. After the grace period,
+remaining cooperative connection tasks are aborted and joined before return. A forced
+abort returns an error even after retirement, so callers can distinguish it from a
+normal graceful shutdown. This deadline is independent of request and session timeouts.
+
+## Method result ownership
+
+`MethodCall<'request>` borrows its input from the original guarded request.
+`set_outputs`, `set_argument_error` and `set_diagnostic_info` consume `Decoded`
+values from `MethodCall::allocation_budget()` and return `EncodingResult<()>`.
+Foreign domains or inconsistent argument-result counts are refused before
+replacing existing operation state. Callers must propagate that refusal.
+
+`SimpleNodeManagerImpl::add_method_callback` now receives the original result
+budget as its second callback argument and requires
+`EncodingResult<Decoded<Vec<Variant>>>`. Build output vectors and variable data
+through the supplied `DecodeScope`; do not construct a raw output vector and
+attach an empty lease afterward. Read/write/method registration takes a borrowed
+`&NodeId` and returns `EncodingResult<()>`. Captured variable backing must retain
+its original admitted owners. A stopped registry refuses new registration.
+
+Method dispatch admits concrete pinned invocation frames and finite DTO,
+reference, result and diagnostic capacity before executing application callbacks.
+Those owners remain live through completion or cancellation. This does not by
+itself qualify unrelated task/async-trait/native opaque allocations or complete
+the server's platform and production acceptance.
+
+## Authenticated principal and request context ownership
+
+`UserToken` owns immutable principal text and its shared header in the original
+server allocation domain. Construct it with `UserToken::new(text, budget)`;
+authentication producers for username, certificate and issued identities receive
+that budget explicitly. Returned foreign domains are refused before activation.
+Cloning a token shares its existing allocation, including during cleanup with a
+full domain. Equality retains the original principal-text semantics and Debug
+does not print that text.
+
+`RequestContextInner` and its per-request Arc/Deref layer are removed. The native
+`RequestContext` stores metadata inline and clones already retained principal,
+namespace, session and server owners. Authenticated fields remain crate-private;
+external node managers use the existing read-only accessors such as
+`user_token()`, `session()` and `info()`. Session activation now returns
+`EncodingResult<()>` and refuses foreign principal or namespace domains before
+changing session state. Callers must propagate its result.
+
+These changes preserve the original request deadline, namespace snapshot,
+session and authenticated identity. Cleanup does not acquire another principal
+or context-header allocation. Remaining callback/async-trait/task/index/native
+opaque memory and complete concurrent lifecycle qualification are separate
+requirements and are not implied by this API migration.

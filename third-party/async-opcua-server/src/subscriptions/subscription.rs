@@ -1,12 +1,24 @@
+use opcua_nodes::events::event::Event;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_core::handle::Handle;
-use opcua_nodes::{Event, TypeTree};
-use opcua_types::{DataValue, DateTime, DateTimeUtc, NotificationMessage, StatusCode};
-use tracing::{debug, trace, warn};
+use opcua_nodes::TypeTree;
+use opcua_types::{
+    admission::{
+        buffer::{AdmittedRing, StagedVec},
+        shared::SharedDecoded,
+        DecodeScope,
+    },
+    extension_object::{body::ExtensionBody, ExtensionObject},
+    DataChangeNotification, DataValue, DateTime, DateTimeUtc, EncodingResult, Error,
+    EventFieldList, EventNotificationList, MonitoredItemNotification, NotificationMessage,
+    StatusChangeNotification, StatusCode,
+};
+use tracing::trace;
 
 use super::monitored_item::{MonitoredItem, Notification};
 
@@ -61,6 +73,7 @@ pub(super) enum TickResult {
     Expired,
     Enqueued,
     None,
+    AdmissionFailed(StatusCode),
 }
 
 /// This is for debugging purposes. It allows the caller to validate the output state if required.
@@ -122,7 +135,11 @@ pub struct Subscription {
     // The time that the subscription interval last fired
     last_time_publishing_interval_elapsed: Instant,
     // Currently outstanding notifications to send
-    notifications: VecDeque<NotificationMessage>,
+    notifications: AdmittedRing<SharedDecoded<NotificationMessage>>,
+    control_notification: Option<SharedDecoded<NotificationMessage>>,
+    publication_backlog: bool,
+    budget: ByteBudget,
+    resend_cursor: Option<u32>,
     /// Maximum number of queued notifications.
     max_queued_notifications: usize,
     /// Maximum number of notifications per publish.
@@ -135,40 +152,82 @@ pub(crate) enum TickReason {
     TickTimerFired,
 }
 
+/// Complete admission inputs for a real subscription runtime.
+pub(super) struct SubscriptionSpecification {
+    pub id: u32,
+    pub publishing_enabled: bool,
+    pub publishing_interval: Duration,
+    pub lifetime_counter: u32,
+    pub keep_alive_counter: u32,
+    pub priority: u8,
+    pub max_queued_notifications: usize,
+    pub max_notifications_per_publish: u64,
+}
+
+struct PreparedDrain {
+    id: u32,
+    count: usize,
+    limit: usize,
+    released: Option<usize>,
+}
+
 impl Subscription {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        id: u32,
-        publishing_enabled: bool,
-        publishing_interval: Duration,
-        lifetime_counter: u32,
-        keep_alive_counter: u32,
-        priority: u8,
-        max_queued_notifications: usize,
-        max_notifications_per_publish: u64,
-    ) -> Self {
-        Self {
-            id,
-            publishing_interval,
-            max_lifetime_counter: lifetime_counter,
-            max_keep_alive_counter: keep_alive_counter,
-            priority,
+        spec: SubscriptionSpecification,
+        budget: &ByteBudget,
+    ) -> EncodingResult<Self> {
+        if spec.publishing_interval.is_zero()
+            || Instant::now()
+                .checked_add(spec.publishing_interval)
+                .is_none()
+        {
+            return Err(Error::new(
+                StatusCode::BadOutOfRange,
+                "Invalid subscription timing or message capacity",
+            ));
+        }
+        let count_limit = if spec.max_queued_notifications == 0 {
+            budget.limit()
+                / std::mem::size_of::<Option<SharedDecoded<NotificationMessage>>>().max(1)
+        } else {
+            spec.max_queued_notifications
+        };
+        let notifications = AdmittedRing::new(
+            &DecodeScope::new(budget),
+            spec.max_queued_notifications,
+            count_limit,
+        )?;
+        let max_notifications_per_publish = usize::try_from(spec.max_notifications_per_publish)
+            .map_err(|_| {
+                Error::new(
+                    StatusCode::BadOutOfRange,
+                    "Notification count exceeds native size",
+                )
+            })?;
+        Ok(Self {
+            id: spec.id,
+            publishing_interval: spec.publishing_interval,
+            max_lifetime_counter: spec.lifetime_counter,
+            max_keep_alive_counter: spec.keep_alive_counter,
+            priority: spec.priority,
             monitored_items: HashMap::new(),
             notified_monitored_items: HashSet::new(),
-            // State variables
             state: SubscriptionState::Creating,
-            lifetime_counter,
-            keep_alive_counter,
+            lifetime_counter: spec.lifetime_counter,
+            keep_alive_counter: spec.keep_alive_counter,
             first_message_sent: false,
             resend_data: false,
-            publishing_enabled,
-            // Counters for new items
+            publishing_enabled: spec.publishing_enabled,
             sequence_number: Handle::new(1),
             last_time_publishing_interval_elapsed: Instant::now(),
-            notifications: VecDeque::new(),
-            max_queued_notifications,
-            max_notifications_per_publish: max_notifications_per_publish as usize,
-        }
+            notifications,
+            control_notification: None,
+            publication_backlog: false,
+            max_queued_notifications: spec.max_queued_notifications,
+            max_notifications_per_publish,
+            budget: budget.clone(),
+            resend_cursor: None,
+        })
     }
 
     /// Get the number of monitored items in this subscription.
@@ -208,10 +267,28 @@ impl Subscription {
     /// monitored items, whether or not they have produced any new data.
     pub fn set_resend_data(&mut self) {
         self.resend_data = true;
+        self.resend_cursor = None;
     }
 
     pub(super) fn remove(&mut self, id: &u32) -> Option<MonitoredItem> {
-        self.monitored_items.remove(id)
+        let removed = self.monitored_items.remove(id);
+        if removed.is_some() {
+            self.notified_monitored_items.remove(id);
+            for item in self.monitored_items.values_mut() {
+                item.set_triggering(&[], std::slice::from_ref(id));
+            }
+        }
+        removed
+    }
+
+    /// Prepare both actual runtime indexes before publishing a staged monitored-item batch.
+    pub(super) fn reserve_monitored(&mut self, additional: usize) -> Result<(), StatusCode> {
+        self.monitored_items
+            .try_reserve(additional)
+            .map_err(|_| StatusCode::BadOutOfMemory)?;
+        self.notified_monitored_items
+            .try_reserve(additional)
+            .map_err(|_| StatusCode::BadOutOfMemory)
     }
 
     pub(super) fn insert(&mut self, id: u32, item: MonitoredItem) {
@@ -220,21 +297,37 @@ impl Subscription {
     }
 
     /// Notify the given monitored item of a new data value.
-    pub fn notify_data_value(&mut self, id: &u32, value: DataValue, now: &DateTime) {
-        if let Some(item) = self.monitored_items.get_mut(id) {
-            if item.notify_data_value(value, now, false) {
-                self.notified_monitored_items.insert(*id);
-            }
+    pub fn notify_data_value(
+        &mut self,
+        id: &u32,
+        value: SharedDecoded<DataValue>,
+        now: Instant,
+    ) -> EncodingResult<bool> {
+        let Some(item) = self.monitored_items.get_mut(id) else {
+            return Ok(false);
+        };
+        let changed = item.notify_data_value(value, now)?;
+        if changed || item.has_pending_work() {
+            self.notified_monitored_items.insert(*id);
         }
+        Ok(changed)
     }
 
-    /// Notify the given monitored item of a new event.
-    pub fn notify_event(&mut self, id: &u32, event: &dyn Event, type_tree: &dyn TypeTree) {
-        if let Some(item) = self.monitored_items.get_mut(id) {
-            if item.notify_event(event, type_tree) {
-                self.notified_monitored_items.insert(*id);
-            }
+    /// Evaluate and queue an actual event while retaining any resource failure for future work.
+    pub fn notify_event(
+        &mut self,
+        id: &u32,
+        event: &dyn Event,
+        tree: &dyn TypeTree,
+    ) -> EncodingResult<bool> {
+        let Some(item) = self.monitored_items.get_mut(id) else {
+            return Ok(false);
+        };
+        let result = item.notify_event(event, tree);
+        if result.as_ref().is_ok_and(|changed| *changed) || item.has_pending_work() {
+            self.notified_monitored_items.insert(*id);
         }
+        result
     }
 
     /// Tests if the publishing interval has elapsed since the last time this function in which case
@@ -262,9 +355,14 @@ impl Subscription {
         // it should be as one-to-one with the original document as possible.
         #[allow(clippy::nonminimal_bool)]
         match (self.state, tick_reason) {
+            // Expiry is a distinct event; an ordinary timer transition cannot mask it.
+            (
+                SubscriptionState::Normal | SubscriptionState::Late | SubscriptionState::KeepAlive,
+                TickReason::TickTimerFired,
+            ) if !p.publishing_req_queued && self.lifetime_counter <= 1 => HandledState::Closed27,
             (SubscriptionState::Creating, _) => HandledState::Create3,
             (SubscriptionState::Normal, TickReason::ReceivePublishRequest)
-                if self.publishing_enabled || !self.publishing_enabled && !p.more_notifications =>
+                if !self.publishing_enabled || self.publishing_enabled && !p.more_notifications =>
             {
                 HandledState::Normal4
             }
@@ -284,7 +382,7 @@ impl Subscription {
                 if p.publishing_req_queued
                     && !self.first_message_sent
                     && (!self.publishing_enabled
-                        || self.publishing_enabled && !p.more_notifications) =>
+                        || self.publishing_enabled && !p.notifications_available) =>
             {
                 HandledState::IntervalElapsed7
             }
@@ -298,7 +396,7 @@ impl Subscription {
             (SubscriptionState::Normal, TickReason::TickTimerFired)
                 if self.first_message_sent
                     && (!self.publishing_enabled
-                        || self.publishing_enabled && !p.more_notifications) =>
+                        || self.publishing_enabled && !p.notifications_available) =>
             {
                 HandledState::IntervalElapsed9
             }
@@ -355,11 +453,6 @@ impl Subscription {
             {
                 HandledState::KeepAlive17
             }
-            // Late is unreachable in the next state.
-            (
-                SubscriptionState::Normal | SubscriptionState::Late | SubscriptionState::KeepAlive,
-                TickReason::TickTimerFired,
-            ) if self.lifetime_counter <= 1 => HandledState::Closed27,
             _ => HandledState::None0,
         }
     }
@@ -377,6 +470,7 @@ impl Subscription {
                 UpdateStateAction::None
             }
             HandledState::Normal5 => {
+                self.first_message_sent = true;
                 self.reset_lifetime_counter();
                 UpdateStateAction::ReturnNotifications
             }
@@ -454,13 +548,22 @@ impl Subscription {
     }
 
     fn notifications_available(&self, resend_data: bool) -> bool {
-        if !self.notified_monitored_items.is_empty() {
-            true
-        } else if resend_data {
-            self.monitored_items.iter().any(|it| it.1.has_last_value())
-        } else {
-            false
+        if !self.notifications.is_empty() {
+            return true;
         }
+        self.monitored_items.iter().any(|(id, item)| {
+            item.reportable_count() > 0
+                || resend_data
+                    && item.is_reporting()
+                    && item.has_last_value()
+                    && self.resend_cursor.is_none_or(|cursor| *id > cursor)
+                || item.is_sampling()
+                    && item.pending_trigger_targets().any(|target| {
+                        self.monitored_items.get(&target).is_some_and(|target| {
+                            target.is_sampling() && target.has_notifications()
+                        })
+                    })
+        })
     }
 
     pub(super) fn tick(
@@ -470,6 +573,16 @@ impl Subscription {
         tick_reason: TickReason,
         publishing_req_queued: bool,
     ) -> TickResult {
+        let before = (
+            self.state,
+            self.lifetime_counter,
+            self.keep_alive_counter,
+            self.first_message_sent,
+            self.last_time_publishing_interval_elapsed,
+            self.resend_data,
+            self.resend_cursor,
+            self.publication_backlog,
+        );
         let publishing_interval_elapsed = match tick_reason {
             TickReason::ReceivePublishRequest => false,
             TickReason::TickTimerFired => {
@@ -481,7 +594,13 @@ impl Subscription {
             }
         };
 
-        // We're not actually doing anything in this case.
+        // Sampling deadlines are independent of publication cadence, including after a modify.
+        for item in self.monitored_items.values_mut() {
+            if let Err(error) = item.sample_pending(now_instant) {
+                self.last_time_publishing_interval_elapsed = before.4;
+                return TickResult::AdmissionFailed(error.status());
+            }
+        }
         if matches!(tick_reason, TickReason::TickTimerFired) && !publishing_interval_elapsed {
             return TickResult::None;
         }
@@ -490,218 +609,459 @@ impl Subscription {
             tick_reason,
             SubscriptionStateParams {
                 notifications_available: self.notifications_available(self.resend_data),
-                more_notifications: !self.notifications.is_empty(),
+                more_notifications: self.more_notifications(),
                 publishing_req_queued,
             },
         );
         let action = self.handle_state_transition(transition);
 
-        match action {
-            UpdateStateAction::None => TickResult::None,
-            UpdateStateAction::ReturnKeepAlive => {
-                let notification = NotificationMessage::keep_alive(
-                    // OPC-UA part 4 5.13.1.1
-                    // "Each keep-alive Message is a response to a Publish request in which the notificationMessage parameter does not
-                    // contain any Notifications and that contains the sequence number of the next NotificationMessage that is to be sent."
-                    // Very vague, but the correct interpretation appears to be to not increment the sequence number.
-                    self.sequence_number.peek_next(),
-                    DateTime::from(*now),
-                );
-                self.enqueue_notification(notification);
-                TickResult::Enqueued
-            }
-            UpdateStateAction::ReturnNotifications => {
-                let resend_data = std::mem::take(&mut self.resend_data);
-                let messages = self.tick_monitored_items(now, resend_data);
-                for msg in messages {
-                    self.enqueue_notification(msg);
+        let result = (|| -> EncodingResult<TickResult> {
+            match action {
+                UpdateStateAction::None | UpdateStateAction::SubscriptionCreated => {
+                    Ok(TickResult::None)
                 }
-                TickResult::Enqueued
+                UpdateStateAction::ReturnKeepAlive => {
+                    if self.control_notification.is_none() {
+                        let sequence = self.notifications.front().map_or_else(
+                            || self.sequence_number.peek_next(),
+                            |message| message.sequence_number,
+                        );
+                        let notification =
+                            SharedDecoded::build(DecodeScope::new(&self.budget), |_| {
+                                Ok(NotificationMessage::keep_alive(
+                                    sequence,
+                                    DateTime::from(*now),
+                                ))
+                            })?;
+                        self.set_control_notification(notification)?;
+                    }
+                    Ok(TickResult::Enqueued)
+                }
+                UpdateStateAction::ReturnNotifications => {
+                    if self.notifications.is_empty() {
+                        self.tick_monitored_items(now)?;
+                    }
+                    Ok(if self.notifications.is_empty() {
+                        TickResult::None
+                    } else {
+                        TickResult::Enqueued
+                    })
+                }
+                UpdateStateAction::SubscriptionExpired => {
+                    let notification = self.status_message(
+                        self.sequence_number.peek_next(),
+                        now,
+                        StatusCode::BadTimeout,
+                    )?;
+                    self.set_control_notification(notification)?;
+                    while self.notifications.pop_front().is_some() {}
+                    self.publication_backlog = false;
+                    self.sequence_number.next();
+                    // The session drains actual monitored owners and invokes their cleanup callbacks.
+                    Ok(TickResult::Expired)
+                }
             }
-            UpdateStateAction::SubscriptionCreated => TickResult::None,
-            UpdateStateAction::SubscriptionExpired => {
-                debug!("Subscription status change to closed / timeout");
-                self.monitored_items.clear();
-                let notification = NotificationMessage::status_change(
-                    self.sequence_number.next(),
-                    DateTime::from(*now),
-                    StatusCode::BadTimeout,
-                );
-                self.enqueue_notification(notification);
-                TickResult::Expired
+        })();
+        match result {
+            Ok(result) => result,
+            Err(error) => {
+                (
+                    self.state,
+                    self.lifetime_counter,
+                    self.keep_alive_counter,
+                    self.first_message_sent,
+                    self.last_time_publishing_interval_elapsed,
+                    self.resend_data,
+                    self.resend_cursor,
+                    self.publication_backlog,
+                ) = before;
+                TickResult::AdmissionFailed(error.status())
             }
         }
     }
 
-    fn enqueue_notification(&mut self, notification: NotificationMessage) {
-        if self.notifications.len() >= self.max_queued_notifications {
-            warn!("Maximum number of queued notifications exceeded, dropping oldest. Subscription ID: {}", self.id);
-            self.notifications.pop_front();
+    fn set_control_notification(
+        &mut self,
+        notification: SharedDecoded<NotificationMessage>,
+    ) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            notification.allocation_budget(),
+            &self.budget,
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Subscription message belongs to another byte domain",
+            ));
         }
-
-        // debug!("Enqueuing notification {:?}", notification);
-        self.notifications.push_back(notification);
+        self.control_notification = Some(notification);
+        Ok(())
     }
 
-    pub(super) fn take_notification(&mut self) -> Option<NotificationMessage> {
-        self.notifications.pop_front()
+    pub(super) fn next_notification(&self) -> Option<&SharedDecoded<NotificationMessage>> {
+        self.control_notification.as_ref().or_else(|| {
+            self.publishing_enabled
+                .then(|| self.notifications.front())
+                .flatten()
+        })
+    }
+
+    pub(super) fn take_notification(&mut self) -> Option<SharedDecoded<NotificationMessage>> {
+        self.control_notification.take().or_else(|| {
+            self.publishing_enabled
+                .then(|| self.notifications.pop_front())
+                .flatten()
+        })
+    }
+
+    pub(super) fn restore_notification(
+        &mut self,
+        notification: SharedDecoded<NotificationMessage>,
+    ) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            notification.allocation_budget(),
+            &self.budget,
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Cannot restore a foreign notification owner",
+            ));
+        }
+        let control = notification
+            .notification_data
+            .as_ref()
+            .is_none_or(Vec::is_empty)
+            || notification
+                .notification_data
+                .as_deref()
+                .is_some_and(|bodies| {
+                    bodies
+                        .iter()
+                        .any(|body| body.inner_as::<StatusChangeNotification>().is_some())
+                });
+        if control && self.control_notification.is_none() {
+            self.control_notification = Some(notification);
+            Ok(())
+        } else {
+            self.notifications.push_front(notification).map_err(|_| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Cannot restore a prepared subscription notification",
+                )
+            })
+        }
     }
 
     pub(super) fn more_notifications(&self) -> bool {
-        !self.notifications.is_empty()
+        self.control_notification.is_some()
+            || self.publishing_enabled
+                && (!self.notifications.is_empty() || self.publication_backlog)
+    }
+
+    pub(super) fn notifications_after_front(&self) -> bool {
+        self.publishing_enabled
+            && (self.publication_backlog
+                || self.notifications.len() > usize::from(self.control_notification.is_none()))
     }
 
     pub(super) fn ready_to_remove(&self) -> bool {
-        self.state == SubscriptionState::Closed && self.notifications.is_empty()
+        self.state == SubscriptionState::Closed
+            && self.control_notification.is_none()
+            && self.notifications.is_empty()
     }
 
-    fn handle_triggers(
-        &mut self,
-        now: &DateTimeUtc,
-        triggers: Vec<(u32, u32)>,
-        notifications: &mut Vec<Notification>,
-        messages: &mut Vec<NotificationMessage>,
-    ) {
-        for (triggering_item, item_id) in triggers {
-            let Some(item) = self.monitored_items.get_mut(&item_id) else {
-                if let Some(item) = self.monitored_items.get_mut(&triggering_item) {
-                    item.remove_dead_trigger(item_id);
-                }
-                continue;
-            };
-
-            while let Some(notif) = item.pop_notification() {
-                notifications.push(notif);
-                if notifications.len() >= self.max_notifications_per_publish
-                    && self.max_notifications_per_publish > 0
-                {
-                    messages.push(Self::make_notification_message(
-                        self.sequence_number.next(),
-                        std::mem::take(notifications),
-                        now,
-                    ));
-                }
-            }
-        }
-    }
-
+    /// Build actual standard notification bodies while transferring every prepared field owner.
     fn make_notification_message(
-        next_sequence_number: u32,
-        notifications: Vec<Notification>,
+        budget: &ByteBudget,
+        sequence: u32,
+        notifications: StagedVec<Notification>,
         now: &DateTimeUtc,
-    ) -> NotificationMessage {
-        let mut data_change_notifications = Vec::new();
-        let mut event_notifications = Vec::new();
-
-        for notif in notifications {
-            match notif {
-                Notification::MonitoredItemNotification(n) => data_change_notifications.push(n),
-                Notification::Event(n) => event_notifications.push(n),
+    ) -> EncodingResult<SharedDecoded<NotificationMessage>> {
+        let data_count = notifications
+            .as_slice()
+            .iter()
+            .filter(|value| matches!(value, Notification::MonitoredItemNotification(_)))
+            .count();
+        let event_count = notifications.as_slice().len() - data_count;
+        let mut data = if data_count == 0 {
+            None
+        } else {
+            let scope = DecodeScope::new(budget);
+            scope.reserve_array::<DataChangeNotification>(1)?;
+            let values = scope.vector::<MonitoredItemNotification>(data_count)?;
+            Some(scope.finish(DataChangeNotification {
+                monitored_items: Some(values),
+                diagnostic_infos: None,
+            }))
+        };
+        let mut events = if event_count == 0 {
+            None
+        } else {
+            let scope = DecodeScope::new(budget);
+            scope.reserve_array::<EventNotificationList>(1)?;
+            let values = scope.vector::<EventFieldList>(event_count)?;
+            Some(scope.finish(EventNotificationList {
+                events: Some(values),
+            }))
+        };
+        for notification in notifications {
+            match notification {
+                Notification::MonitoredItemNotification(value) => {
+                    let value = value.materialize()?;
+                    let target = data.as_mut().ok_or_else(|| {
+                        Error::new(
+                            StatusCode::BadInternalError,
+                            "Missing prepared data-change body",
+                        )
+                    })?;
+                    target
+                        .append(value, |body, value| {
+                            if let Some(values) = body.monitored_items.as_mut() {
+                                values.push(value);
+                            }
+                        })
+                        .map_err(|status| {
+                            Error::new(status, "Cannot retain prepared data-change field")
+                        })?;
+                }
+                Notification::Event(value) => {
+                    let target = events.as_mut().ok_or_else(|| {
+                        Error::new(StatusCode::BadInternalError, "Missing prepared event body")
+                    })?;
+                    target
+                        .append(value, |body, value| {
+                            if let Some(values) = body.events.as_mut() {
+                                values.push(value);
+                            }
+                        })
+                        .map_err(|status| {
+                            Error::new(status, "Cannot retain prepared event field")
+                        })?;
+                }
             }
         }
-
-        NotificationMessage::data_change(
-            next_sequence_number,
-            DateTime::from(*now),
-            data_change_notifications,
-            event_notifications,
-        )
+        let scope = DecodeScope::new(budget);
+        let count = usize::from(data.is_some()) + usize::from(events.is_some());
+        let mut bodies = scope.vector::<ExtensionObject>(count)?;
+        if let Some(data) = data {
+            bodies.push(ExtensionObject::from(
+                ExtensionBody::<DataChangeNotification>::from(data.map(Box::new)),
+            ));
+        }
+        if let Some(events) = events {
+            bodies.push(ExtensionObject::from(
+                ExtensionBody::<EventNotificationList>::from(events.map(Box::new)),
+            ));
+        }
+        Ok(SharedDecoded::from(scope.finish(NotificationMessage {
+            sequence_number: sequence,
+            publish_time: DateTime::from(*now),
+            notification_data: Some(bodies),
+        })))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn tick_monitored_item(
-        monitored_item: &mut MonitoredItem,
+    fn status_message(
+        &self,
+        sequence: u32,
         now: &DateTimeUtc,
-        resend_data: bool,
-        max_notifications: usize,
-        triggers: &mut Vec<(u32, u32)>,
-        notifications: &mut Vec<Notification>,
-        messages: &mut Vec<NotificationMessage>,
-        sequence_numbers: &mut Handle,
-    ) {
-        monitored_item.maybe_enqueue_skipped_value(&(*now).into());
+        status: StatusCode,
+    ) -> EncodingResult<SharedDecoded<NotificationMessage>> {
+        let scope = DecodeScope::new(&self.budget);
+        let mut bodies = scope.vector::<ExtensionObject>(1)?;
+        bodies.push(ExtensionObject::build(
+            DecodeScope::new(&self.budget),
+            |_| {
+                Ok(StatusChangeNotification {
+                    status,
+                    diagnostic_info: Default::default(),
+                })
+            },
+        )?);
+        Ok(SharedDecoded::from(scope.finish(NotificationMessage {
+            sequence_number: sequence,
+            publish_time: DateTime::from(*now),
+            notification_data: Some(bodies),
+        })))
+    }
 
-        if monitored_item.is_sampling() && monitored_item.has_new_notifications() {
-            triggers.extend(
-                monitored_item
-                    .triggered_items()
-                    .iter()
-                    .copied()
-                    .map(|id| (monitored_item.id(), id)),
-            );
-        }
-
-        if monitored_item.is_reporting() {
-            if resend_data {
-                monitored_item.add_current_value_to_queue();
-            }
-            if monitored_item.has_notifications() {
-                while let Some(notif) = monitored_item.pop_notification() {
-                    notifications.push(notif);
-                    if notifications.len() >= max_notifications && max_notifications > 0 {
-                        messages.push(Self::make_notification_message(
-                            sequence_numbers.next(),
-                            std::mem::take(notifications),
-                            now,
-                        ));
+    /// Prepare all message ownership first; source FIFO entries and sequence advance commit last.
+    fn tick_monitored_items(&mut self, now: &DateTimeUtc) -> EncodingResult<()> {
+        let scope = DecodeScope::new(&self.budget);
+        let mut ids = scope.vector::<u32>(self.monitored_items.len())?;
+        ids.extend(self.monitored_items.keys().copied());
+        ids.sort_unstable();
+        let mut triggered = scope.vector::<bool>(ids.len())?;
+        triggered.resize(ids.len(), false);
+        for source in self.monitored_items.values() {
+            if source.is_sampling() {
+                for target in source.pending_trigger_targets() {
+                    if let Ok(index) = ids.binary_search(&target) {
+                        if self
+                            .monitored_items
+                            .get(&target)
+                            .is_some_and(MonitoredItem::is_sampling)
+                        {
+                            triggered[index] = true;
+                        }
                     }
                 }
             }
         }
-    }
-
-    fn tick_monitored_items(
-        &mut self,
-        now: &DateTimeUtc,
-        resend_data: bool,
-    ) -> Vec<NotificationMessage> {
-        let mut notifications = Vec::new();
-        let mut messages = Vec::new();
-        let mut triggers = Vec::new();
-
-        // If resend data is true, we must visit ever monitored item
-        if resend_data {
-            for monitored_item in self.monitored_items.values_mut() {
-                Self::tick_monitored_item(
-                    monitored_item,
-                    now,
-                    resend_data,
-                    self.max_notifications_per_publish,
-                    &mut triggers,
-                    &mut notifications,
-                    &mut messages,
-                    &mut self.sequence_number,
-                );
-            }
-        } else {
-            for item_id in self.notified_monitored_items.drain() {
-                let Some(monitored_item) = self.monitored_items.get_mut(&item_id) else {
-                    continue;
-                };
-                Self::tick_monitored_item(
-                    monitored_item,
-                    now,
-                    resend_data,
-                    self.max_notifications_per_publish,
-                    &mut triggers,
-                    &mut notifications,
-                    &mut messages,
-                    &mut self.sequence_number,
-                );
+        let mut drains = scope.vector::<PreparedDrain>(ids.len())?;
+        let mut total = 0usize;
+        for (index, id) in ids.iter().enumerate() {
+            let Some(item) = self.monitored_items.get(id) else {
+                continue;
+            };
+            let released = (triggered[index]
+                && item.monitoring_mode() == opcua_types::MonitoringMode::Sampling)
+                .then_some(item.notification_count());
+            let limit = if released.is_some() {
+                item.notification_count()
+            } else {
+                item.reportable_count()
+            };
+            let resend = self.resend_data
+                && item.is_reporting()
+                && self.resend_cursor.is_none_or(|cursor| *id > cursor)
+                && item.prepare_current_value().is_some();
+            total = total
+                .checked_add(limit)
+                .and_then(|count| count.checked_add(usize::from(resend)))
+                .ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadEncodingLimitsExceeded,
+                        "Publication count overflow",
+                    )
+                })?;
+            drains.push(PreparedDrain {
+                id: *id,
+                count: 0,
+                limit,
+                released,
+            });
+        }
+        if total == 0 {
+            self.commit_monitored_batch(drains);
+            self.resend_data = false;
+            self.resend_cursor = None;
+            self.publication_backlog = false;
+            return Ok(());
+        }
+        if self.max_queued_notifications == 0 {
+            let per_message = self.max_notifications_per_publish.max(1);
+            let messages = if self.max_notifications_per_publish == 0 {
+                1
+            } else {
+                (total - 1) / per_message + 1
+            };
+            let count_limit = self.budget.limit()
+                / std::mem::size_of::<Option<SharedDecoded<NotificationMessage>>>().max(1);
+            let desired = self
+                .notifications
+                .len()
+                .saturating_add(messages)
+                .min(count_limit);
+            if desired > self.notifications.capacity() {
+                self.notifications.resize(desired, true)?;
             }
         }
-
-        self.handle_triggers(now, triggers, &mut notifications, &mut messages);
-
-        if !notifications.is_empty() {
-            messages.push(Self::make_notification_message(
-                self.sequence_number.next(),
-                notifications,
-                now,
+        let free = self.notifications.capacity() - self.notifications.len();
+        if free == 0 {
+            return Err(Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "Subscription publication FIFO has no free message slot",
             ));
         }
-
+        let per_message = if self.max_notifications_per_publish == 0 {
+            total
+        } else {
+            self.max_notifications_per_publish
+        };
+        let maximum = per_message.saturating_mul(free).min(total);
+        let message_count = (maximum - 1) / per_message + 1;
+        let mut messages = StagedVec::new(&scope, message_count)?;
         messages
+            .reserve(message_count)
+            .map_err(|status| Error::new(status, "Publication message slots refused"))?;
+        let mut selected = StagedVec::new(&scope, per_message.min(maximum))?;
+        let mut cursor = self.sequence_number.clone();
+        let mut prepared = 0usize;
+        let mut resend_cursor = self.resend_cursor;
+        let mut complete = true;
+        for drain in &mut drains {
+            let id = drain.id;
+            let Some(item) = self.monitored_items.get(&id) else {
+                continue;
+            };
+            let mut taken = 0;
+            while taken < drain.limit && prepared < maximum {
+                selected.push_with(|| item.prepare_notification(taken))?;
+                taken += 1;
+                prepared += 1;
+                if selected.as_slice().len() == per_message {
+                    let next = StagedVec::new(&scope, per_message.min(maximum - prepared))?;
+                    let batch = std::mem::replace(&mut selected, next);
+                    messages.push_with(|| {
+                        Self::make_notification_message(&self.budget, cursor.next(), batch, now)
+                    })?;
+                }
+            }
+            drain.count = taken;
+            if taken != drain.limit {
+                complete = false;
+                break;
+            }
+            let wants_resend = self.resend_data
+                && item.is_reporting()
+                && self.resend_cursor.is_none_or(|value| id > value);
+            if wants_resend {
+                if let Some(value) = item.prepare_current_value() {
+                    if prepared == maximum {
+                        complete = false;
+                        break;
+                    }
+                    selected.push_with(|| Ok(value))?;
+                    prepared += 1;
+                    if selected.as_slice().len() == per_message {
+                        let next = StagedVec::new(&scope, per_message.min(maximum - prepared))?;
+                        let batch = std::mem::replace(&mut selected, next);
+                        messages.push_with(|| {
+                            Self::make_notification_message(&self.budget, cursor.next(), batch, now)
+                        })?;
+                    }
+                }
+                resend_cursor = Some(id);
+            }
+        }
+        if !selected.as_slice().is_empty() {
+            messages.push_with(|| {
+                Self::make_notification_message(&self.budget, cursor.next(), selected, now)
+            })?;
+        }
+        self.notifications.append_staged(messages)?;
+        self.commit_monitored_batch(drains);
+        self.sequence_number = cursor;
+        self.resend_cursor = resend_cursor;
+        self.publication_backlog = !complete;
+        if complete {
+            self.resend_data = false;
+            self.resend_cursor = None;
+        }
+        Ok(())
+    }
+
+    fn commit_monitored_batch(&mut self, drains: Vec<PreparedDrain>) {
+        for drain in drains {
+            if let Some(item) = self.monitored_items.get_mut(&drain.id) {
+                item.commit_publication(drain.count, drain.released);
+                item.commit_triggers();
+            }
+        }
+        self.notified_monitored_items.retain(|id| {
+            self.monitored_items
+                .get(id)
+                .is_some_and(|item| item.has_pending_work() || item.has_notifications())
+        });
     }
 
     /// Reset the keep-alive counter to the maximum keep-alive count of the Subscription.
@@ -756,6 +1116,9 @@ impl Subscription {
 
     pub(super) fn set_publishing_enabled(&mut self, publishing_enabled: bool) {
         self.publishing_enabled = publishing_enabled;
+        if !publishing_enabled {
+            self.publication_backlog = false;
+        }
     }
 
     /// The publishing interval of this subscription.
@@ -789,41 +1152,33 @@ impl Subscription {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use chrono::{TimeDelta, Utc};
+    use chrono::Utc;
+    use ng_gateway_runtime::admission::ByteBudget;
 
     use crate::{
         subscriptions::monitored_item::{
-            tests::new_monitored_item, FilterType, Notification, SamplingInterval,
+            tests::MonitoredItemFixture, FilterType, SamplingInterval,
         },
         SubscriptionState,
     };
     use opcua_types::{
-        match_extension_object_owned, AttributeId, DataChangeNotification, DataValue, DateTime,
-        DateTimeUtc, EventNotificationList, MonitoringMode, NodeId, NotificationMessage,
-        ReadValueId, StatusChangeNotification, StatusCode, Variant,
+        admission::{shared::SharedDecoded, DecodeScope},
+        AttributeId, DataChangeNotification, DataValue, DateTime, DateTimeUtc, EncodingResult,
+        MonitoredItemNotification, MonitoringMode, NodeId, NotificationMessage, ReadValueId,
+        StatusChangeNotification, StatusCode, Variant,
     };
 
-    use super::{Subscription, TickReason};
+    use super::{Subscription, SubscriptionSpecification, TickReason};
 
-    fn get_notifications(message: &NotificationMessage) -> Vec<Notification> {
-        let mut res = Vec::new();
-        for it in message.notification_data.iter().flatten() {
-            let it = it.clone();
-            match_extension_object_owned!(it,
-                notif: DataChangeNotification => {
-                    for n in notif.monitored_items.into_iter().flatten() {
-                        res.push(Notification::MonitoredItemNotification(n));
-                    }
-                },
-                notif: EventNotificationList => {
-                    for n in notif.events.into_iter().flatten() {
-                        res.push(Notification::Event(n));
-                    }
-                },
-                _ => panic!("Wrong message type"),
-            )
+    fn data_notifications(message: &NotificationMessage) -> Vec<&MonitoredItemNotification> {
+        let mut result = Vec::new();
+        for body in message.notification_data.iter().flatten() {
+            let notification = body
+                .inner_as::<DataChangeNotification>()
+                .expect("Expected a typed data-change notification body");
+            result.extend(notification.monitored_items.iter().flatten());
         }
-        res
+        result
     }
 
     fn offset(time: DateTimeUtc, time_inst: Instant, ms: u64) -> (DateTimeUtc, Instant) {
@@ -834,8 +1189,25 @@ mod tests {
     }
 
     #[test]
-    fn tick() {
-        let mut sub = Subscription::new(1, true, Duration::from_millis(100), 100, 20, 1, 100, 1000);
+    fn tick() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let mut sub = Subscription::new(
+            SubscriptionSpecification {
+                id: 1,
+                publishing_enabled: true,
+                publishing_interval: Duration::from_millis(100),
+                lifetime_counter: 100,
+                keep_alive_counter: 20,
+                priority: 1,
+                max_queued_notifications: 100,
+                max_notifications_per_publish: 1000,
+            },
+            &budget,
+        )?;
         let start = Instant::now();
         let start_dt = Utc::now();
 
@@ -855,19 +1227,20 @@ mod tests {
         // Add a monitored item
         sub.insert(
             1,
-            new_monitored_item(
-                1,
-                ReadValueId {
+            MonitoredItemFixture {
+                id: 1,
+                item_to_monitor: ReadValueId {
                     node_id: NodeId::null(),
                     attribute_id: AttributeId::Value as u32,
                     ..Default::default()
                 },
-                MonitoringMode::Reporting,
-                FilterType::None,
-                SamplingInterval::NonZero(TimeDelta::milliseconds(100)),
-                false,
-                Some(DataValue::new_now(123)),
-            ),
+                monitoring_mode: MonitoringMode::Reporting,
+                filter: FilterType::None,
+                sampling_interval: SamplingInterval::NonZero(Duration::from_millis(100)),
+                discard_oldest: false,
+                initial_value: Some(DataValue::new_now(123)),
+            }
+            .build(&budget, start)?,
         );
         // New tick at next publishing interval should produce something
         let (time, time_inst) = offset(start_dt, start, 100);
@@ -875,12 +1248,10 @@ mod tests {
         assert_eq!(sub.state, SubscriptionState::Normal);
         assert!(sub.first_message_sent);
         let notif = sub.take_notification().unwrap();
-        let its = get_notifications(&notif);
+        let its = data_notifications(&notif);
         assert_eq!(its.len(), 1);
         assert_eq!(notif.sequence_number, 1);
-        let Notification::MonitoredItemNotification(m) = &its[0] else {
-            panic!("Wrong notification type");
-        };
+        let m = its[0];
         assert_eq!(m.value.value, Some(Variant::Int32(123)));
 
         // Next tick produces nothing
@@ -896,12 +1267,14 @@ mod tests {
         // Enqueue a new notification
         sub.notify_data_value(
             &1,
-            DataValue::new_at(
-                321,
-                DateTime::from(start_dt + chrono::Duration::try_milliseconds(300).unwrap()),
-            ),
-            &DateTime::now(),
-        );
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(
+                    321,
+                    DateTime::from(start_dt + chrono::Duration::milliseconds(300)),
+                ))
+            })?,
+            start + Duration::from_millis(300),
+        )?;
         let (time, time_inst) = offset(start_dt, start, 300);
         sub.tick(&time, time_inst, TickReason::TickTimerFired, true);
         // State transitions back to normal.
@@ -909,12 +1282,10 @@ mod tests {
         assert!(sub.first_message_sent);
         assert_eq!(sub.lifetime_counter, 99);
         let notif = sub.take_notification().unwrap();
-        let its = get_notifications(&notif);
+        let its = data_notifications(&notif);
         assert_eq!(notif.sequence_number, 2);
         assert_eq!(its.len(), 1);
-        let Notification::MonitoredItemNotification(m) = &its[0] else {
-            panic!("Wrong notification type");
-        };
+        let m = its[0];
         assert_eq!(m.value.value, Some(Variant::Int32(321)));
 
         for i in 0..20 {
@@ -935,7 +1306,7 @@ mod tests {
         assert_eq!(sub.lifetime_counter, 78);
         assert_eq!(sub.keep_alive_counter, 20);
         let notif = sub.take_notification().unwrap();
-        let its = get_notifications(&notif);
+        let its = data_notifications(&notif);
         assert!(its.is_empty());
         // The next sequence number...
         assert_eq!(notif.sequence_number, 3);
@@ -967,11 +1338,29 @@ mod tests {
             .inner_as::<StatusChangeNotification>()
             .unwrap();
         assert_eq!(status_change.status, StatusCode::BadTimeout);
+        Ok(())
     }
 
     #[test]
-    fn monitored_item_triggers() {
-        let mut sub = Subscription::new(1, true, Duration::from_millis(100), 100, 20, 1, 100, 1000);
+    fn monitored_item_triggers() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let mut sub = Subscription::new(
+            SubscriptionSpecification {
+                id: 1,
+                publishing_enabled: true,
+                publishing_interval: Duration::from_millis(100),
+                lifetime_counter: 100,
+                keep_alive_counter: 20,
+                priority: 1,
+                max_queued_notifications: 100,
+                max_notifications_per_publish: 1000,
+            },
+            &budget,
+        )?;
         let start = Instant::now();
         let start_dt = Utc::now();
 
@@ -979,50 +1368,530 @@ mod tests {
         for i in 0..4 {
             sub.insert(
                 i + 1,
-                new_monitored_item(
-                    i + 1,
-                    ReadValueId {
+                MonitoredItemFixture {
+                    id: i + 1,
+                    item_to_monitor: ReadValueId {
                         node_id: NodeId::null(),
                         attribute_id: AttributeId::Value as u32,
                         ..Default::default()
                     },
-                    if i == 0 {
+                    monitoring_mode: if i == 0 {
                         MonitoringMode::Reporting
                     } else if i == 3 {
                         MonitoringMode::Disabled
                     } else {
                         MonitoringMode::Sampling
                     },
-                    FilterType::None,
-                    SamplingInterval::NonZero(TimeDelta::milliseconds(100)),
-                    false,
-                    Some(DataValue::new_at(0, start_dt.into())),
-                ),
+                    filter: FilterType::None,
+                    sampling_interval: SamplingInterval::NonZero(Duration::from_millis(100)),
+                    discard_oldest: false,
+                    initial_value: Some(DataValue::new_at(0, start_dt.into())),
+                }
+                .build(&budget, start)?,
             );
         }
         sub.get_mut(&1).unwrap().set_triggering(&[1, 2, 3, 4], &[]);
         // Notify the two sampling items and the disabled item
         let (otime, time_inst) = offset(start_dt, start, 100);
         let time = otime.into();
-        sub.notify_data_value(&2, DataValue::new_at(1, time), &time);
-        sub.notify_data_value(&3, DataValue::new_at(1, time), &time);
-        sub.notify_data_value(&4, DataValue::new_at(1, time), &time);
+        sub.notify_data_value(
+            &2,
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(1, time))
+            })?,
+            time_inst,
+        )?;
+        sub.notify_data_value(
+            &3,
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(1, time))
+            })?,
+            time_inst,
+        )?;
+        sub.notify_data_value(
+            &4,
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(1, time))
+            })?,
+            time_inst,
+        )?;
 
         // Should not cause a notification
         sub.tick(&otime, time_inst, TickReason::TickTimerFired, true);
         assert!(sub.take_notification().is_none());
 
         // Notify the first item
-        sub.notify_data_value(&1, DataValue::new_at(1, time), &time);
+        sub.notify_data_value(
+            &1,
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(1, time))
+            })?,
+            time_inst,
+        )?;
         let (time, time_inst) = offset(start_dt, start, 200);
         sub.tick(&time, time_inst, TickReason::TickTimerFired, true);
         let notif = sub.take_notification().unwrap();
-        let its = get_notifications(&notif);
+        let its = data_notifications(&notif);
         assert_eq!(its.len(), 6);
-        for it in its {
-            let Notification::MonitoredItemNotification(_m) = it else {
-                panic!("Wrong notification type");
-            };
+        assert!(its.iter().all(|item| item.value.value.is_some()));
+        Ok(())
+    }
+    #[test]
+    fn future_pending_sample_preserves_keepalive_and_source_time() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let start = Instant::now();
+        let wall = Utc::now();
+        let source = DateTime::from(wall - chrono::Duration::hours(1));
+        let mut sub = Subscription::new(
+            SubscriptionSpecification {
+                id: 1,
+                publishing_enabled: true,
+                publishing_interval: Duration::from_millis(100),
+                lifetime_counter: 100,
+                keep_alive_counter: 2,
+                priority: 1,
+                max_queued_notifications: 8,
+                max_notifications_per_publish: 8,
+            },
+            &budget,
+        )?;
+        sub.last_time_publishing_interval_elapsed = start;
+        sub.insert(
+            1,
+            MonitoredItemFixture {
+                id: 1,
+                item_to_monitor: ReadValueId {
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                monitoring_mode: MonitoringMode::Reporting,
+                filter: FilterType::None,
+                sampling_interval: SamplingInterval::NonZero(Duration::from_secs(1)),
+                discard_oldest: true,
+                initial_value: Some(DataValue::new_at(0, source)),
+            }
+            .build(&budget, start)?,
+        );
+        sub.tick(&wall, start, TickReason::ReceivePublishRequest, true);
+        let (time, clock) = offset(wall, start, 100);
+        assert_eq!(
+            sub.tick(&time, clock, TickReason::TickTimerFired, true),
+            super::TickResult::Enqueued
+        );
+        assert_eq!(
+            sub.take_notification()
+                .expect("initial publication")
+                .sequence_number,
+            1
+        );
+        sub.notify_data_value(
+            &1,
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(1, source))
+            })?,
+            start + Duration::from_millis(150),
+        )?;
+        for millis in [200, 300] {
+            let (time, clock) = offset(wall, start, millis);
+            sub.tick(&time, clock, TickReason::TickTimerFired, true);
+            assert!(sub.take_notification().is_none());
         }
+        let (time, clock) = offset(wall, start, 400);
+        assert_eq!(
+            sub.tick(&time, clock, TickReason::TickTimerFired, true),
+            super::TickResult::Enqueued
+        );
+        let keepalive = sub
+            .take_notification()
+            .expect("future sample must not suppress keepalive");
+        assert_eq!(keepalive.sequence_number, 2);
+        assert!(data_notifications(&keepalive).is_empty());
+        assert!(sub.get(&1).expect("monitored item").has_pending_work());
+        let (time, clock) = offset(wall, start, 1000);
+        assert_eq!(
+            sub.tick(&time, clock, TickReason::TickTimerFired, true),
+            super::TickResult::Enqueued
+        );
+        let notification = sub.take_notification().expect("due sample publication");
+        assert_eq!(notification.sequence_number, 2);
+        let values = data_notifications(&notification);
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].value.value, Some(Variant::Int32(1)));
+        assert_eq!(values[0].value.source_timestamp, Some(source));
+        Ok(())
+    }
+
+    #[test]
+    fn captured_sampling_period_waits_for_source_deadline() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let start = Instant::now();
+        let wall = Utc::now();
+        let source = DateTime::from(wall);
+        let mut sub = Subscription::new(
+            SubscriptionSpecification {
+                id: 1,
+                publishing_enabled: true,
+                publishing_interval: Duration::from_millis(100),
+                lifetime_counter: 100,
+                keep_alive_counter: 2,
+                priority: 1,
+                max_queued_notifications: 8,
+                max_notifications_per_publish: 8,
+            },
+            &budget,
+        )?;
+        sub.last_time_publishing_interval_elapsed = start;
+        sub.insert(
+            1,
+            MonitoredItemFixture {
+                id: 1,
+                item_to_monitor: ReadValueId {
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                monitoring_mode: MonitoringMode::Reporting,
+                filter: FilterType::None,
+                sampling_interval: SamplingInterval::NonZero(Duration::from_millis(100)),
+                discard_oldest: true,
+                initial_value: Some(DataValue::new_at(0, source)),
+            }
+            .build(&budget, start)?,
+        );
+        sub.tick(&wall, start, TickReason::ReceivePublishRequest, true);
+        let (time, clock) = offset(wall, start, 100);
+        sub.tick(&time, clock, TickReason::TickTimerFired, true);
+        sub.take_notification().expect("initial notification");
+        // A real unchanged source poll at100ms advances the sampling phase to200ms.
+        // Publishing by itself no longer samples the source or changes its period.
+        sub.notify_data_value(
+            &1,
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(0, source))
+            })?,
+            start + Duration::from_millis(100),
+        )?;
+        sub.notify_data_value(
+            &1,
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(1, source))
+            })?,
+            start + Duration::from_millis(150),
+        )?;
+        for millis in [160, 170, 190] {
+            let (time, clock) = offset(wall, start, millis);
+            assert_eq!(
+                sub.tick(&time, clock, TickReason::ReceivePublishRequest, true),
+                super::TickResult::None
+            );
+            assert!(sub.take_notification().is_none());
+            assert!(sub.get(&1).expect("monitored item").has_pending_work());
+            assert_eq!(sub.get(&1).expect("monitored item").notification_count(), 0);
+        }
+        let (time, clock) = offset(wall, start, 200);
+        assert_eq!(
+            sub.tick(&time, clock, TickReason::TickTimerFired, true),
+            super::TickResult::Enqueued
+        );
+        let notification = sub.take_notification().expect("publication cycle sample");
+        let values = data_notifications(&notification);
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].value.value, Some(Variant::Int32(1)));
+        assert_eq!(values[0].value.source_timestamp, Some(source));
+        Ok(())
+    }
+
+    #[test]
+    fn sampling_trigger_starts_after_link_and_releases_only_the_prepared_prefix(
+    ) -> EncodingResult<()> {
+        for message_slots in [1, 8] {
+            let budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                    .expect("test budget admission")
+            };
+            let start = Instant::now();
+            let wall = Utc::now();
+            let source = DateTime::from(wall);
+            let mut sub = Subscription::new(
+                SubscriptionSpecification {
+                    id: 1,
+                    publishing_enabled: true,
+                    publishing_interval: Duration::from_millis(100),
+                    lifetime_counter: 100,
+                    keep_alive_counter: 2,
+                    priority: 1,
+                    max_queued_notifications: message_slots,
+                    max_notifications_per_publish: 1,
+                },
+                &budget,
+            )?;
+            sub.last_time_publishing_interval_elapsed = start;
+            for (id, initial) in [(1, 0), (2, 10)] {
+                sub.insert(
+                    id,
+                    MonitoredItemFixture {
+                        id,
+                        item_to_monitor: ReadValueId {
+                            attribute_id: AttributeId::Value as u32,
+                            ..Default::default()
+                        },
+                        monitoring_mode: MonitoringMode::Sampling,
+                        filter: FilterType::None,
+                        sampling_interval: SamplingInterval::Zero,
+                        discard_oldest: false,
+                        initial_value: Some(DataValue::new_at(initial, source)),
+                    }
+                    .build(&budget, start)?,
+                );
+            }
+            sub.get_mut(&1)
+                .expect("triggering item")
+                .set_triggering(&[2], &[]);
+            sub.tick(&wall, start, TickReason::ReceivePublishRequest, true);
+            let (time, clock) = offset(wall, start, 100);
+            assert_eq!(
+                sub.tick(&time, clock, TickReason::TickTimerFired, true),
+                super::TickResult::Enqueued
+            );
+            let keepalive = sub
+                .take_notification()
+                .expect("pre-link samples are not a trigger");
+            assert!(data_notifications(&keepalive).is_empty());
+            for (id, value) in [(1, 1), (2, 11)] {
+                sub.notify_data_value(
+                    &id,
+                    SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                        Ok(DataValue::new_at(value, source))
+                    })?,
+                    start + Duration::from_millis(150),
+                )?;
+            }
+            let (time, clock) = offset(wall, start, 200);
+            let occupied = budget
+                .reserve(budget.limit() - budget.used_bytes())
+                .expect("test quota fill");
+            assert_eq!(
+                sub.tick(&time, clock, TickReason::TickTimerFired, true),
+                super::TickResult::AdmissionFailed(StatusCode::BadEncodingLimitsExceeded)
+            );
+            assert_eq!(sub.get(&2).expect("target item").notification_count(), 2);
+            assert_eq!(
+                sub.get(&1)
+                    .expect("triggering item")
+                    .pending_trigger_targets()
+                    .collect::<Vec<_>>(),
+                [2]
+            );
+            drop(occupied);
+            assert_eq!(
+                sub.tick(&time, clock, TickReason::TickTimerFired, true),
+                super::TickResult::Enqueued
+            );
+            let first = sub.take_notification().expect("triggered target prefix");
+            assert_eq!(
+                data_notifications(&first)[0].value.value,
+                Some(Variant::Int32(10))
+            );
+            sub.notify_data_value(
+                &2,
+                SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                    Ok(DataValue::new_at(12, source))
+                })?,
+                start + Duration::from_millis(250),
+            )?;
+            let second = if message_slots == 1 {
+                let (time, clock) = offset(wall, start, 260);
+                assert_eq!(
+                    sub.tick(&time, clock, TickReason::ReceivePublishRequest, true),
+                    super::TickResult::Enqueued
+                );
+                sub.take_notification().expect("retained triggered prefix")
+            } else {
+                sub.take_notification()
+                    .expect("second prepared triggered message")
+            };
+            assert_eq!(
+                data_notifications(&second)[0].value.value,
+                Some(Variant::Int32(11))
+            );
+            assert_eq!(sub.get(&2).expect("target item").notification_count(), 1);
+            assert_eq!(sub.get(&2).expect("target item").reportable_count(), 0);
+            assert!(!sub.notifications_available(false));
+            sub.remove(&2).expect("deleted trigger target");
+            sub.notify_data_value(
+                &1,
+                SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                    Ok(DataValue::new_at(2, source))
+                })?,
+                start + Duration::from_millis(350),
+            )?;
+            assert_eq!(
+                sub.get(&1)
+                    .expect("triggering item")
+                    .pending_trigger_targets()
+                    .count(),
+                0
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn disabled_full_data_fifo_does_not_block_keepalive_or_timeout_control() -> EncodingResult<()> {
+        for count_limit in [0, 1] {
+            let budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                    .expect("test budget admission")
+            };
+            let start = Instant::now();
+            let wall = Utc::now();
+            let mut sub = Subscription::new(
+                SubscriptionSpecification {
+                    id: 1,
+                    publishing_enabled: true,
+                    publishing_interval: Duration::from_millis(100),
+                    lifetime_counter: 100,
+                    keep_alive_counter: 1,
+                    priority: 1,
+                    max_queued_notifications: count_limit,
+                    max_notifications_per_publish: 1,
+                },
+                &budget,
+            )?;
+            sub.last_time_publishing_interval_elapsed = start;
+            sub.insert(
+                1,
+                MonitoredItemFixture {
+                    id: 1,
+                    item_to_monitor: ReadValueId {
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    filter: FilterType::None,
+                    sampling_interval: SamplingInterval::Zero,
+                    discard_oldest: true,
+                    initial_value: Some(DataValue::value_only(Variant::Int32(123))),
+                }
+                .build(&budget, start)?,
+            );
+            sub.tick(&wall, start, TickReason::ReceivePublishRequest, true);
+            let (time, clock) = offset(wall, start, 100);
+            assert_eq!(
+                sub.tick(&time, clock, TickReason::TickTimerFired, true),
+                super::TickResult::Enqueued
+            );
+            assert_eq!(sub.notifications.len(), 1);
+            sub.set_publishing_enabled(false);
+            let (time, clock) = offset(wall, start, 200);
+            sub.tick(&time, clock, TickReason::TickTimerFired, true);
+            let (time, clock) = offset(wall, start, 300);
+            assert_eq!(
+                sub.tick(&time, clock, TickReason::TickTimerFired, true),
+                super::TickResult::Enqueued
+            );
+            let keepalive = sub
+                .take_notification()
+                .expect("control response bypasses disabled data FIFO");
+            assert_eq!(keepalive.sequence_number, 1);
+            assert!(data_notifications(&keepalive).is_empty());
+            assert!(sub.take_notification().is_none());
+            assert_eq!(sub.notifications.len(), 1);
+            sub.set_publishing_enabled(true);
+            let notification = sub
+                .take_notification()
+                .expect("reenabled retained notification");
+            assert_eq!(notification.sequence_number, 1);
+            assert_eq!(
+                data_notifications(&notification)[0].value.value,
+                Some(Variant::Int32(123))
+            );
+            sub.notify_data_value(
+                &1,
+                SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                    Ok(DataValue::value_only(Variant::Int32(456)))
+                })?,
+                start + Duration::from_millis(350),
+            )?;
+            let (time, clock) = offset(wall, start, 400);
+            sub.tick(&time, clock, TickReason::TickTimerFired, true);
+            assert_eq!(sub.notifications.len(), 1);
+            sub.set_publishing_enabled(false);
+            sub.lifetime_counter = 1;
+            let (time, clock) = offset(wall, start, 500);
+            assert_eq!(
+                sub.tick(&time, clock, TickReason::TickTimerFired, false),
+                super::TickResult::Expired
+            );
+            let expired = sub.take_notification().expect("timeout control response");
+            assert_eq!(
+                expired.notification_data.as_ref().expect("status body")[0]
+                    .inner_as::<StatusChangeNotification>()
+                    .expect("typed status")
+                    .status,
+                StatusCode::BadTimeout
+            );
+            assert!(sub.notifications.is_empty());
+        }
+        Ok(())
+    }
+    #[test]
+    fn lifetime_expiry_precedes_each_ordinary_timer_transition() -> EncodingResult<()> {
+        for state in [
+            SubscriptionState::Normal,
+            SubscriptionState::Late,
+            SubscriptionState::KeepAlive,
+        ] {
+            for publishing_enabled in [true, false] {
+                let budget = {
+                    let root = ByteBudget::control_bytes().expect("test root layout");
+                    ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                        .expect("test budget admission")
+                };
+                let start = Instant::now();
+                let wall = Utc::now();
+                let mut sub = Subscription::new(
+                    SubscriptionSpecification {
+                        id: 1,
+                        publishing_enabled,
+                        publishing_interval: Duration::from_millis(100),
+                        lifetime_counter: 100,
+                        keep_alive_counter: 3,
+                        priority: 1,
+                        max_queued_notifications: 1,
+                        max_notifications_per_publish: 1,
+                    },
+                    &budget,
+                )?;
+                sub.last_time_publishing_interval_elapsed = start;
+                sub.state = state;
+                sub.first_message_sent = true;
+                sub.lifetime_counter = 1;
+                let (time, clock) = offset(wall, start, 100);
+                assert_eq!(
+                    sub.tick(&time, clock, TickReason::TickTimerFired, false),
+                    super::TickResult::Expired
+                );
+                assert_eq!(sub.state(), SubscriptionState::Closed);
+                let message = sub.take_notification().expect("expiry control response");
+                assert_eq!(
+                    message.notification_data.as_ref().expect("status body")[0]
+                        .inner_as::<StatusChangeNotification>()
+                        .expect("typed status")
+                        .status,
+                    StatusCode::BadTimeout
+                );
+                assert!(sub.take_notification().is_none());
+            }
+        }
+        Ok(())
     }
 }

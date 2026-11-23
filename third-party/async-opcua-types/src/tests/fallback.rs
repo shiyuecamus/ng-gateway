@@ -1,38 +1,36 @@
 //! Tests for the fallback type loader, in various combinations.
 
-use std::io::{Cursor, Seek, SeekFrom};
+#[cfg(feature = "json")]
+use std::io::Read;
 #[cfg(any(feature = "json", feature = "xml"))]
-use std::io::{Read, Write};
+use std::io::Write;
+use std::io::{Cursor, Seek, SeekFrom};
 
-use opcua_macros::ua_encodable;
-#[cfg(feature = "xml")]
-use opcua_xml::{XmlStreamReader, XmlStreamWriter};
 #[cfg(feature = "json")]
 use struson::{
     reader::JsonStreamReader,
     writer::{JsonStreamWriter, JsonWriter},
 };
 
-mod opcua {
-    pub(super) use crate as types;
-}
 use crate::{
-    binary_decode_to_enc, BinaryDecodable, BinaryEncodable, ByteStringBody, ContextOwned,
-    ExpandedMessageInfo, ExtensionObject, Identifier, KeyValuePair, NodeId, TypeLoader,
+    admission::Decoded,
+    extension_object::{body::ExtensionBody, ExtensionObject},
 };
 #[cfg(feature = "json")]
 use crate::{
     json::{JsonDecodable, JsonEncodable},
-    json_decode_to_enc, JsonBody,
+    JsonBody,
+};
+use crate::{
+    BinaryDecodable, BinaryEncodable, ByteStringBody, ContextOwned, ExpandedMessageInfo,
+    Identifier, KeyValuePair, NodeId, TypeLoader,
 };
 #[cfg(feature = "xml")]
-use crate::{
-    xml::{XmlDecodable, XmlEncodable},
-    xml_decode_to_enc, XmlBody,
-};
+use {crate::xml::encoding::XmlEncodable, crate::XmlBody};
 
-#[ua_encodable]
-#[derive(Debug, Clone, PartialEq)]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone, Debug, Clone, PartialEq)]
+#[opcua(types = crate)]
 struct CustomType {
     data: KeyValuePair,
     foo: i32,
@@ -77,17 +75,19 @@ impl TypeLoader for MyTypeLoader {
     fn load_from_xml(
         &self,
         node_id: &crate::NodeId,
-        stream: &mut crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
         ctx: &crate::Context<'_>,
         _name: &str,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
+    ) -> Option<crate::EncodingResult<crate::extension_object::ExtensionObject>> {
         let Identifier::String(s) = &node_id.identifier else {
             return None;
         };
         if !s.as_ref().contains("customtype") {
             return None;
         }
-        Some(xml_decode_to_enc::<CustomType>(stream, ctx))
+        Some(crate::extension_object::ExtensionObject::decode_xml::<
+            CustomType,
+        >(stream, ctx))
     }
 
     #[cfg(feature = "json")]
@@ -96,14 +96,16 @@ impl TypeLoader for MyTypeLoader {
         node_id: &crate::NodeId,
         stream: &mut crate::json::JsonStreamReader<&mut dyn std::io::Read>,
         ctx: &crate::Context<'_>,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
+    ) -> Option<crate::EncodingResult<crate::extension_object::ExtensionObject>> {
         let Identifier::String(s) = &node_id.identifier else {
             return None;
         };
         if !s.as_ref().contains("customtype") {
             return None;
         }
-        Some(json_decode_to_enc::<CustomType>(stream, ctx))
+        Some(crate::extension_object::ExtensionObject::decode_json::<
+            CustomType,
+        >(stream, ctx))
     }
 
     fn load_from_binary(
@@ -112,34 +114,42 @@ impl TypeLoader for MyTypeLoader {
         stream: &mut dyn std::io::Read,
         ctx: &crate::Context<'_>,
         _length: Option<usize>,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
+    ) -> Option<crate::EncodingResult<crate::extension_object::ExtensionObject>> {
         let Identifier::String(s) = &node_id.identifier else {
             return None;
         };
         if !s.as_ref().contains("customtype") {
             return None;
         }
-        Some(binary_decode_to_enc::<CustomType>(stream, ctx))
+        Some(crate::extension_object::ExtensionObject::decode_binary::<
+            CustomType,
+        >(stream, ctx))
     }
 }
 
 #[test]
 fn test_fallback_binary() {
     let v = CustomType::default();
-    let to_encode = ExtensionObject::new(v.clone());
+    let mut ctx = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let to_encode = crate::fixtures::body(&v, &ctx.context());
     let buf = Vec::<u8>::new();
     let mut cursor = Cursor::new(buf);
-    let mut ctx = ContextOwned::default();
     BinaryEncodable::encode(&to_encode, &mut cursor, &ctx.context()).unwrap();
 
     cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
     let decoded =
         <ExtensionObject as BinaryDecodable>::decode(&mut cursor, &ctx.context()).unwrap();
-    let elem = decoded.into_inner_as::<ByteStringBody>().unwrap();
+    let view = ExtensionBody::<ByteStringBody>::try_from(decoded)
+        .expect("decoded fixture must keep its concrete type");
+    let elem: Decoded<Box<ByteStringBody>> =
+        Decoded::try_from(view).expect("fixture extraction must retain the actual Box");
     assert_eq!(elem.encoding_id(), &v.full_type_id().node_id);
 
     // Serialize it back, then decode it with the real type loader.
-    let to_encode = ExtensionObject::new(*elem);
+    let to_encode = ExtensionObject::from(ExtensionBody::from(elem));
     cursor.seek(SeekFrom::Start(0)).unwrap();
     cursor.get_mut().clear();
     BinaryEncodable::encode(&to_encode, &mut cursor, &ctx.context()).unwrap();
@@ -148,50 +158,69 @@ fn test_fallback_binary() {
     cursor.seek(SeekFrom::Start(0)).unwrap();
     let decoded =
         <ExtensionObject as BinaryDecodable>::decode(&mut cursor, &ctx.context()).unwrap();
-    let elem = decoded.into_inner_as::<CustomType>().unwrap();
-    assert_eq!(*elem, v);
+    let view = ExtensionBody::<CustomType>::try_from(decoded)
+        .expect("decoded fixture must keep its concrete type");
+    let elem: Decoded<Box<CustomType>> =
+        Decoded::try_from(view).expect("fixture extraction must retain the actual Box");
+    assert_eq!(**elem, v);
 }
 
 #[test]
 #[cfg(feature = "xml")]
 fn test_fallback_xml() {
     let v = CustomType::default();
-    let to_encode = ExtensionObject::new(v.clone());
+    let mut ctx = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let to_encode = crate::fixtures::body(&v, &ctx.context());
     let buf = Vec::<u8>::new();
     let mut cursor = Cursor::new(buf);
-    let mut ctx = ContextOwned::default();
-    let mut writer = XmlStreamWriter::new(&mut cursor as &mut dyn Write);
+    let mut writer =
+        opcua_xml::encoding::writer::XmlStreamWriter::new(&mut cursor as &mut dyn Write);
     XmlEncodable::encode(&to_encode, &mut writer, &ctx.context()).unwrap();
 
     cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
-    let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-    let decoded = <ExtensionObject as XmlDecodable>::decode(&mut reader, &ctx.context()).unwrap();
-    let elem = decoded.into_inner_as::<XmlBody>().unwrap();
+    let decoded: ExtensionObject =
+        crate::fixtures::decode_xml_body(cursor.get_ref(), &ctx.context())
+            .expect("valid current fallback XML fixture");
+    let view = ExtensionBody::<XmlBody>::try_from(decoded)
+        .expect("decoded fixture must keep its concrete type");
+    let elem: Decoded<Box<XmlBody>> =
+        Decoded::try_from(view).expect("fixture extraction must retain the actual Box");
     assert_eq!(elem.encoding_id(), &v.full_xml_type_id().node_id);
 
     // Serialize it back, then decode it with the real type loader.
-    let to_encode = ExtensionObject::new(*elem);
+    let to_encode = ExtensionObject::from(ExtensionBody::from(elem));
     cursor.seek(SeekFrom::Start(0)).unwrap();
     cursor.get_mut().clear();
-    let mut writer = XmlStreamWriter::new(&mut cursor as &mut dyn Write);
+    let mut writer =
+        opcua_xml::encoding::writer::XmlStreamWriter::new(&mut cursor as &mut dyn Write);
     XmlEncodable::encode(&to_encode, &mut writer, &ctx.context()).unwrap();
 
     ctx.loaders_mut().add_type_loader(MyTypeLoader);
     cursor.seek(SeekFrom::Start(0)).unwrap();
-    let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-    let decoded = <ExtensionObject as XmlDecodable>::decode(&mut reader, &ctx.context()).unwrap();
-    let elem = decoded.into_inner_as::<CustomType>().unwrap();
-    assert_eq!(*elem, v);
+    let decoded: ExtensionObject =
+        crate::fixtures::decode_xml_body(cursor.get_ref(), &ctx.context())
+            .expect("valid current fallback XML fixture");
+    let view = ExtensionBody::<CustomType>::try_from(decoded)
+        .expect("decoded fixture must keep its concrete type");
+    let elem: Decoded<Box<CustomType>> =
+        Decoded::try_from(view).expect("fixture extraction must retain the actual Box");
+    assert_eq!(**elem, v);
 }
 
 #[test]
 #[cfg(feature = "json")]
 fn test_fallback_json() {
     let v = CustomType::default();
-    let to_encode = ExtensionObject::new(v.clone());
+    let mut ctx = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let to_encode = crate::fixtures::body(&v, &ctx.context());
     let buf = Vec::<u8>::new();
     let mut cursor = Cursor::new(buf);
-    let mut ctx = ContextOwned::default();
     let mut writer = JsonStreamWriter::new(&mut cursor as &mut dyn Write);
     JsonEncodable::encode(&to_encode, &mut writer, &ctx.context()).unwrap();
     writer.finish_document().unwrap();
@@ -199,11 +228,14 @@ fn test_fallback_json() {
     cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
     let mut reader = JsonStreamReader::new(&mut cursor as &mut dyn Read);
     let decoded = <ExtensionObject as JsonDecodable>::decode(&mut reader, &ctx.context()).unwrap();
-    let elem = decoded.into_inner_as::<JsonBody>().unwrap();
+    let view = ExtensionBody::<JsonBody>::try_from(decoded)
+        .expect("decoded fixture must keep its concrete type");
+    let elem: Decoded<Box<JsonBody>> =
+        Decoded::try_from(view).expect("fixture extraction must retain the actual Box");
     assert_eq!(elem.encoding_id(), &v.full_json_type_id().node_id);
 
     // Serialize it back, then decode it with the real type loader.
-    let to_encode = ExtensionObject::new(*elem);
+    let to_encode = ExtensionObject::from(ExtensionBody::from(elem));
     cursor.seek(SeekFrom::Start(0)).unwrap();
     cursor.get_mut().clear();
     let mut writer = JsonStreamWriter::new(&mut cursor as &mut dyn Write);
@@ -214,6 +246,9 @@ fn test_fallback_json() {
     cursor.seek(SeekFrom::Start(0)).unwrap();
     let mut reader = JsonStreamReader::new(&mut cursor as &mut dyn Read);
     let decoded = <ExtensionObject as JsonDecodable>::decode(&mut reader, &ctx.context()).unwrap();
-    let elem = decoded.into_inner_as::<CustomType>().unwrap();
-    assert_eq!(*elem, v);
+    let view = ExtensionBody::<CustomType>::try_from(decoded)
+        .expect("decoded fixture must keep its concrete type");
+    let elem: Decoded<Box<CustomType>> =
+        Decoded::try_from(view).expect("fixture extraction must retain the actual Box");
+    assert_eq!(**elem, v);
 }

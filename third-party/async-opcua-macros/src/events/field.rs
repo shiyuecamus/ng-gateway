@@ -1,99 +1,113 @@
+//! Namespace-exact event selection emitted against the real trait owner.
+use super::parse::EventFieldAttribute;
+use crate::utils::{expect_struct, EmptyAttribute, StructField, StructItem};
 use convert_case::{Case, Casing};
 use proc_macro2::TokenStream;
+use quote::quote;
+use std::collections::HashSet;
 use syn::DeriveInput;
 
-use crate::utils::{expect_struct, EmptyAttribute, StructItem};
-
-use super::parse::EventFieldAttribute;
-
-use quote::quote;
-
 pub(crate) type EventFieldStruct = StructItem<EventFieldAttribute, EmptyAttribute>;
-
 pub(crate) fn parse_event_field_struct(input: DeriveInput) -> syn::Result<EventFieldStruct> {
-    EventFieldStruct::from_input(expect_struct(input.data)?, input.attrs, input.ident)
+    let event = EventFieldStruct::from_input(expect_struct(input.data)?, input.attrs, input.ident)?;
+    for field in &event.fields {
+        field.attr.validate(&field.ident)?;
+    }
+    Ok(event)
 }
 
-pub(crate) fn generate_event_field_impls(event: EventFieldStruct) -> syn::Result<TokenStream> {
-    let ident = event.ident;
-    let mut get_arms = quote! {};
-    let mut final_arm = quote! {
-        opcua::types::Variant::Empty
-    };
-    let mut pre_check_block = quote! {};
-    let mut placeholder_fields = quote! {};
-    for field in event.fields {
+/// One selector body for root events and nested object/variable fields.
+pub(super) fn selector_body(
+    fields: &[StructField<EventFieldAttribute>],
+) -> syn::Result<TokenStream> {
+    let mut arms = TokenStream::new();
+    let mut empty = TokenStream::new();
+    let mut placeholders = TokenStream::new();
+    let mut seen = HashSet::new();
+    let mut fallback = quote! {Ok(::opcua_types::admission::DecodeScope::new(namespaces.allocation_budget()).finish(::opcua_types::variant::Variant::Empty))};
+    for field in fields {
         if field.attr.ignore {
             continue;
         }
-
-        let has_rename = field.attr.rename.is_some();
-
+        let ident = &field.ident;
+        if field.attr.placeholder {
+            placeholders.extend(quote! {
+                if let Some(value)=self.#ident.field(namespaces,field){
+                    if selected.is_some(){return Ok(::opcua_types::admission::DecodeScope::new(namespaces.allocation_budget()).finish(::opcua_types::variant::Variant::Empty));}
+                    selected=Some(value);
+                }
+            });
+            continue;
+        }
+        if field.attr.is_implicit() {
+            match ident.to_string().as_str() {
+                "base" => {
+                    fallback = quote! {::opcua_types::event_field::EventField::select_value(&self.base,namespaces,attribute_id,index_range,browse_path)};
+                    continue;
+                }
+                "node_id" => {
+                    empty.extend(quote!{if attribute_id==::opcua_types::attribute::AttributeId::NodeId{return ::opcua_types::event_field::EventField::select_value(&self.node_id,namespaces,::opcua_types::attribute::AttributeId::Value,index_range,browse_path);}});
+                    continue;
+                }
+                "value" => {
+                    empty.extend(quote!{if attribute_id==::opcua_types::attribute::AttributeId::Value{return ::opcua_types::event_field::EventField::select_value(&self.value,namespaces,attribute_id,index_range,browse_path);}});
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let raw = ident.to_string();
         let name = field
             .attr
             .rename
-            .unwrap_or_else(|| field.ident.to_string().to_case(Case::Pascal));
-        let ident = field.ident;
-
-        if field.attr.placeholder {
-            placeholder_fields.extend(quote! {
-                if let Some(value) = self.#ident.try_get_value(field, attribute_id, index_range, browse_path.get(1..).unwrap_or(&[])) {
-                    return value;
-                }
-            })
-        } else if !has_rename {
-            match ident.to_string().as_str() {
-                "base" => {
-                    final_arm = quote! {
-                        self.base.get_value(attribute_id, index_range, browse_path)
-                    }
-                }
-                "node_id" => pre_check_block.extend(quote! {
-                    if browse_path.is_empty() && attribute_id == opcua::types::AttributeId::NodeId {
-                        let val: opcua::types::Variant = self.node_id.clone().into();
-                        return val.range_of_owned(index_range).unwrap_or(opcua::types::Variant::Empty);
-                    }
-                }),
-                "value" => pre_check_block.extend(quote! {
-                    if browse_path.is_empty() && attribute_id == opcua::types::AttributeId::Value {
-                        return self.value.get_value(attribute_id, index_range, browse_path);
-                    }
-                }),
-                _ => get_arms.extend(quote! {
-                    #name => self.#ident.get_value(attribute_id, index_range, browse_path.get(1..).unwrap_or(&[])),
-                })
-            }
-        } else {
-            get_arms.extend(quote! {
-                #name => self.#ident.get_value(attribute_id, index_range, browse_path.get(1..).unwrap_or(&[])),
-            });
+            .clone()
+            .unwrap_or_else(|| raw.strip_prefix("r#").unwrap_or(&raw).to_case(Case::Pascal));
+        let namespace = field
+            .attr
+            .namespace
+            .as_ref()
+            .map_or("http://opcfoundation.org/UA/", |v| v.as_str());
+        if !seen.insert((namespace.to_owned(), name.clone())) {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "duplicate event QualifiedName",
+            ));
         }
+        let guard = if namespace == "http://opcfoundation.org/UA/" {
+            quote! {field.namespace_index==0}
+        } else {
+            quote! {namespaces.get_index(#namespace)==Some(field.namespace_index)}
+        };
+        arms.extend(quote!{#name if #guard=>::opcua_types::event_field::EventField::select_value(&self.#ident,namespaces,attribute_id,index_range,remaining),});
     }
-    final_arm = quote! {
-        _ => {
-            #placeholder_fields
-            #final_arm
+    let pattern = if arms.is_empty() && placeholders.is_empty() {
+        quote! {(field,_)}
+    } else {
+        quote! {(field,remaining)}
+    };
+    let final_value = if placeholders.is_empty() {
+        fallback
+    } else {
+        quote! {
+            let mut selected:Option<&dyn ::opcua_types::event_field::EventField>=None;
+            #placeholders
+            if let Some(value)=selected{::opcua_types::event_field::EventField::select_value(value,namespaces,attribute_id,index_range,remaining)}else{#fallback}
         }
     };
-
     Ok(quote! {
-        impl opcua::nodes::EventField for #ident {
-            fn get_value(
-                &self,
-                attribute_id: opcua::types::AttributeId,
-                index_range: &opcua::types::numeric_range::NumericRange,
-                browse_path: &[opcua::types::QualifiedName],
-            ) -> opcua::types::Variant {
-                #pre_check_block
-                if browse_path.is_empty() {
-                    return opcua::types::Variant::Empty;
-                }
-                let field = &browse_path[0];
-                match field.name.as_ref() {
-                    #get_arms
-                    #final_arm
-                }
-            }
+        let Some(#pattern)=browse_path.split_first()else{#empty return Ok(::opcua_types::admission::DecodeScope::new(namespaces.allocation_budget()).finish(::opcua_types::variant::Variant::Empty));};
+        match field.name.as_ref(){
+            #arms
+            _=>{#final_value}
+        }
+    })
+}
+pub(crate) fn generate_event_field_impls(event: EventFieldStruct) -> syn::Result<TokenStream> {
+    let body = selector_body(&event.fields)?;
+    let ident = &event.ident;
+    Ok(quote! {
+        impl ::opcua_types::event_field::EventField for #ident{
+            fn select_value(&self,namespaces:&::opcua_types::namespaces::NamespaceMap,attribute_id: ::opcua_types::attribute::AttributeId,index_range:&::opcua_types::numeric_range::NumericRange,browse_path:&[::opcua_types::qualified_name::QualifiedName])->::opcua_types::encoding::EncodingResult<::opcua_types::admission::Decoded<::opcua_types::variant::Variant>>{#body}
         }
     })
 }

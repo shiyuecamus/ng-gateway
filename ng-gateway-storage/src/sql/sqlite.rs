@@ -1,5 +1,6 @@
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::settings::{NGDbConfig, Sqlite};
+use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use sea_orm::{
     sqlx::{
         self,
@@ -15,7 +16,12 @@ use tracing::{info, instrument, log::LevelFilter};
 
 /// Open SQLite with durability verified on every physical pool connection.
 #[instrument(name = "init_sqlite_db", skip_all)]
-pub async fn init_db(config: &Sqlite) -> NGResult<DatabaseConnection> {
+pub async fn init_db(
+    config: &Sqlite,
+    native: &NativeJoinScope,
+    row_data: &ByteBudget,
+) -> NGResult<DatabaseConnection> {
+    config.validate()?;
     info!(path = %config.db_path(), auto_create = config.auto_create,
         "Opening SQLite with DELETE journal and EXTRA synchronization");
     #[cfg(unix)]
@@ -46,13 +52,24 @@ pub async fn init_db(config: &Sqlite) -> NGResult<DatabaseConnection> {
                 ))
             })?;
     }
-    connect_database(&config.to_url(), config).await
+    connect_database(&config.to_url(), config, native, row_data).await
 }
 
-async fn connect_database(url: &str, config: &Sqlite) -> NGResult<DatabaseConnection> {
+async fn connect_database(
+    url: &str,
+    config: &Sqlite,
+    native: &NativeJoinScope,
+    row_data: &ByteBudget,
+) -> NGResult<DatabaseConnection> {
+    config.validate()?;
     let options = url
         .parse::<SqliteConnectOptions>()
         .map_err(|error| NGError::InitializationError(format!("Invalid SQLite options: {error}")))?
+        .admitted_on(native)
+        .max_value_bytes(config.max_value_bytes)
+        .max_result_rows(config.max_result_rows)
+        .max_result_bytes(config.max_result_bytes)
+        .row_data_budget(row_data)
         .journal_mode(SqliteJournalMode::Delete)
         .synchronous(SqliteSynchronous::Extra)
         .foreign_keys(true)
@@ -90,45 +107,176 @@ async fn connect_database(url: &str, config: &Sqlite) -> NGResult<DatabaseConnec
 
 #[cfg(test)]
 mod tests {
-    use super::connect_database;
+    use super::{connect_database, init_db};
+    use ng_gateway_error::NGError;
     use ng_gateway_models::settings::Sqlite;
-    use sea_orm::sqlx;
+    use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
+    use sea_orm::sqlx::{self, sqlite::SqliteConnection};
+    use std::time::Duration;
     use tempfile::TempDir;
 
+    /// Read the native PRAGMAs on one checked-out physical connection.
+    async fn verify_pragmas(
+        connection: &mut SqliteConnection,
+        expected_timeout: u64,
+        phase: &str,
+        member: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *connection)
+            .await?;
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut *connection)
+            .await?;
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *connection)
+            .await?;
+        let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&mut *connection)
+            .await?;
+        assert_eq!(
+            (journal.as_str(), synchronous, foreign_keys),
+            ("delete", 3, 1)
+        );
+        assert_eq!(timeout, i64::try_from(expected_timeout)?);
+        println!(
+            "NG_SQLITE_PRAGMAS phase={phase} member={member} journal={journal} synchronous={synchronous} foreign_keys={foreign_keys} busy_timeout_ms={timeout}"
+        );
+        Ok(())
+    }
+
+    /// Check every initial connection and one physical replacement at the real lifetime limit.
     #[tokio::test]
     async fn every_pool_connection_has_durable_settings() -> Result<(), Box<dyn std::error::Error>>
     {
         let directory = TempDir::new()?;
-        let url = format!(
-            "sqlite:{}?mode=rwc",
-            directory.path().join("durability.db").display()
-        );
+        let path = directory.path().join("durability.db");
         let config = Sqlite {
+            path: path
+                .to_str()
+                .ok_or("fixture database path must be UTF-8")?
+                .into(),
+            timeout: 1379,
+            max_lifetime: 200,
             max_connections: 4,
             ..Sqlite::default()
         };
-        let database = connect_database(&url, &config).await?;
+        let original = ByteBudget::try_new(16 * 1024 * 1024)?;
+        let runtime_baseline = original.used_bytes();
+        let native = NativeJoinScope::new(
+            &tokio::runtime::Handle::current(),
+            &original,
+            usize::try_from(config.max_connections)?,
+        )?;
+        let registry_bytes = original.used_bytes();
+        let row_data = ByteBudget::try_new(config.result_storage_bytes)?;
+        let row_baseline = row_data.used_bytes();
+        let database = init_db(&config, &native, &row_data).await?;
         let pool = database.get_sqlite_connection_pool();
         let mut held = Vec::new();
-        for _ in 0..config.max_connections {
-            held.push(pool.acquire().await?);
+        for member in 1..=config.max_connections {
+            let mut connection = pool.acquire().await?;
+            verify_pragmas(&mut connection, config.timeout, "initial", member).await?;
+            held.push(connection);
         }
-        for connection in &mut held {
-            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-                .fetch_one(&mut **connection)
-                .await?;
-            let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
-                .fetch_one(&mut **connection)
-                .await?;
-            let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
-                .fetch_one(&mut **connection)
-                .await?;
-            assert_eq!(mode, "delete");
-            assert_eq!(synchronous, 3);
-            assert_eq!(foreign_keys, 1);
-        }
-        drop(held);
+        assert_eq!(pool.size(), config.max_connections);
+        assert_eq!(pool.num_idle(), 0);
+        let active_bytes = original.used_bytes();
+        assert!(active_bytes > registry_bytes);
+
+        // This marker is local to the retiring physical connection. All other members stay held.
+        let mut retiring = held.pop().ok_or("physical connection to retire")?;
+        sqlx::query("CREATE TEMP TABLE connection_marker (marker INTEGER)")
+            .execute(&mut *retiring)
+            .await?;
+        let marker_query =
+            "SELECT COUNT(*) FROM sqlite_temp_schema WHERE name = 'connection_marker'";
+        let present: i64 = sqlx::query_scalar(marker_query)
+            .fetch_one(&mut *retiring)
+            .await?;
+        assert_eq!(present, 1);
+        tokio::time::sleep(Duration::from_millis(config.max_lifetime + 1)).await;
+        drop(retiring);
+        let mut replacement = pool.acquire().await?;
+        let remaining: i64 = sqlx::query_scalar(marker_query)
+            .fetch_one(&mut *replacement)
+            .await?;
+        assert_eq!(remaining, 0);
+        verify_pragmas(
+            &mut replacement,
+            config.timeout,
+            "replacement",
+            config.max_connections,
+        )
+        .await?;
+        assert_eq!(pool.size(), config.max_connections);
+        assert_eq!(pool.num_idle(), 0);
+        let sqlite_version: String = sqlx::query_scalar("SELECT sqlite_version()")
+            .fetch_one(&mut *replacement)
+            .await?;
+
+        drop((held, replacement));
         database.close().await?;
+        native.shutdown().await?;
+        drop(native);
+        assert_eq!(original.used_bytes(), runtime_baseline);
+        assert_eq!(row_data.used_bytes(), row_baseline);
+        println!(
+            "NG_SQLITE_POOL sqlite_version={sqlite_version} physical_connections={} max_lifetime_ms={} retired_marker={present} replacement_marker={remaining} registry_bytes={registry_bytes} active_bytes={active_bytes} runtime_before={runtime_baseline} runtime_after={} row_before={row_baseline} row_after={}",
+            config.max_connections,
+            config.max_lifetime,
+            original.used_bytes(),
+            row_data.used_bytes()
+        );
+        Ok(())
+    }
+
+    /// A timeout beyond SQLite's signed millisecond input must fail before file or worker startup.
+    #[tokio::test]
+    async fn out_of_range_busy_timeout_is_rejected_before_sqlite_io(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let path = directory.path().join("invalid-timeout.db");
+        let config = Sqlite {
+            path: path
+                .to_str()
+                .ok_or("fixture database path must be UTF-8")?
+                .into(),
+            timeout: u64::try_from(i32::MAX)? + 1,
+            max_connections: 1,
+            ..Sqlite::default()
+        };
+        let largest = Sqlite {
+            timeout: u64::try_from(i32::MAX)?,
+            ..config.clone()
+        };
+        largest.validate()?;
+        let original = ByteBudget::try_new(16 * 1024 * 1024)?;
+        let runtime_baseline = original.used_bytes();
+        let native = NativeJoinScope::new(&tokio::runtime::Handle::current(), &original, 1)?;
+        let row_data = ByteBudget::try_new(config.result_storage_bytes)?;
+        let error = match init_db(&config, &native, &row_data).await {
+            Err(error) => error,
+            Ok(database) => {
+                database.close().await?;
+                native.shutdown().await?;
+                return Err("out-of-range SQLite busy timeout was admitted".into());
+            }
+        };
+        let rejected = matches!(&error, NGError::ConfigurationError(reason) if reason.contains("SQLite busy timeout"));
+        let file_created = path.try_exists()?;
+        let shutdown = native.shutdown().await;
+        drop(native);
+        println!(
+            "NG_SQLITE_TIMEOUT_REJECTION timeout_ms={} configuration_error={rejected} file_created={file_created} native_shutdown_ok={} runtime_before={runtime_baseline} runtime_after={} error={error}",
+            config.timeout,
+            shutdown.is_ok(),
+            original.used_bytes()
+        );
+        assert!(rejected, "unexpected SQLite startup error: {error}");
+        assert!(!file_created);
+        shutdown?;
+        assert_eq!(original.used_bytes(), runtime_baseline);
         Ok(())
     }
 
@@ -141,7 +289,21 @@ mod tests {
             directory.path().join("operation.db").display()
         );
         let config = Sqlite::default();
-        let database = connect_database(&url, &config).await?;
+        let original = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let native = NativeJoinScope::new(
+            &tokio::runtime::Handle::current(),
+            &original,
+            usize::try_from(config.max_connections)?,
+        )?;
+        let row_data = ByteBudget::try_new(config.result_storage_bytes)?;
+        let database = connect_database(&url, &config, &native, &row_data).await?;
         let pool = database.get_sqlite_connection_pool();
         sqlx::query("CREATE TABLE operation_test (id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
             .execute(pool)
@@ -152,12 +314,74 @@ mod tests {
             .await?;
         transaction.commit().await?;
         database.close().await?;
-        let reopened = connect_database(&url, &config).await?;
+        let reopened = connect_database(&url, &config, &native, &row_data).await?;
         let state: String = sqlx::query_scalar("SELECT state FROM operation_test WHERE id = 1")
             .fetch_one(reopened.get_sqlite_connection_pool())
             .await?;
         assert_eq!(state, "dispatching");
         reopened.close().await?;
+        native.shutdown().await?;
+        Ok(())
+    }
+
+    /// The actual Gateway factory applies native/query limits and one shared row domain.
+    #[tokio::test]
+    async fn gateway_pool_refuses_oversize_and_retains_native_rows_until_release(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            directory.path().join("row-limits.db").display()
+        );
+        let config = Sqlite {
+            max_connections: 2,
+            max_value_bytes: 4096,
+            max_result_rows: 3,
+            max_result_bytes: 4096,
+            result_storage_bytes: 4096,
+            ..Sqlite::default()
+        };
+        let runtime_storage = ByteBudget::try_new(16 * 1024 * 1024)?;
+        let row_data = ByteBudget::try_new(config.result_storage_bytes)?;
+        let data_root = row_data.used_bytes();
+        let native = NativeJoinScope::new(&tokio::runtime::Handle::current(), &runtime_storage, 2)?;
+        let database = connect_database(&url, &config, &native, &row_data).await?;
+        let pool = database.get_sqlite_connection_pool();
+        let mut first = pool.acquire().await?;
+        let mut second = pool.acquire().await?;
+        let error = sqlx::query("SELECT zeroblob(4097)")
+            .fetch_one(&mut *first)
+            .await
+            .expect_err("Gateway options must reach the actual native connection");
+        assert!(matches!(error, sqlx::Error::Database(ref source)
+            if source.code().as_deref() == Some("18")));
+        let error = sqlx::query("SELECT zeroblob(2500), zeroblob(2500)")
+            .fetch_one(&mut *first)
+            .await
+            .expect_err("all native result columns must share the Gateway query cap");
+        assert!(matches!(error, sqlx::Error::Decode(ref source)
+            if matches!(source.downcast_ref::<sqlx::sqlite::SqliteResultLimitError>(),
+                Some(sqlx::sqlite::SqliteResultLimitError::Bytes { limit: 4096 }))));
+        let held = sqlx::query("SELECT zeroblob(3000)")
+            .fetch_one(&mut *first)
+            .await?;
+        let error = sqlx::query("SELECT zeroblob(3000)")
+            .fetch_one(&mut *second)
+            .await
+            .expect_err("two pool connections must not receive fresh equivalent budgets");
+        assert!(matches!(error, sqlx::Error::Decode(ref source)
+            if matches!(source.downcast_ref::<sqlx::sqlite::SqliteResultLimitError>(),
+                Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { limit: 4096 }))));
+        drop(held);
+        let held = sqlx::query("SELECT zeroblob(3000)")
+            .fetch_one(&mut *second)
+            .await?;
+        drop((first, second));
+        database.close().await?;
+        native.shutdown().await?;
+        assert!(row_data.used_bytes() >= data_root + 3000);
+        drop(held);
+        assert_eq!(row_data.used_bytes(), data_root);
         Ok(())
     }
 }

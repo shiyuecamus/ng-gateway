@@ -199,8 +199,22 @@ impl Opener {
         // Only qualified AF_PACKET (Linux) and modern Darwin BPF captures reach
         // this point. Both backends use their native capture fd as the selectable
         // fd; this is not a generic pcap_fileno portability claim.
-        let fd = AsyncFd::with_interest(capture, tokio::io::Interest::READABLE)
-            .map_err(capture_error)?;
+        // SAFETY: NativeCapture validated this uniquely owned, nonblocking
+        // AF_PACKET/BPF descriptor. Owner keeps the Capture private, only calls
+        // next_packet through mutable access, and never replaces/extracts it.
+        // Its fd therefore stays open and unchanged until AsyncFd retires it;
+        // both Owner's field order and close() retire it before the native lease.
+        let fd = match unsafe {
+            AsyncFd::register_with_interest(capture, tokio::io::Interest::READABLE)
+        } {
+            Ok(fd) => fd,
+            Err(error) => {
+                let (capture, cause) = error.into_parts();
+                // Physical retirement precedes release of the outer native lease.
+                drop(capture);
+                return Err(capture_error(cause));
+            }
+        };
         Ok(Owner {
             fd,
             lease,

@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.11.4/#5.11.4.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WriteRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
+    pub request_header: crate::request_header::RequestHeader,
     pub nodes_to_write: Option<Vec<super::write_value::WriteValue>>,
 }
-impl opcua::types::MessageInfo for WriteRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::WriteRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for WriteRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::WriteRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::WriteRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::WriteRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::WriteRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::WriteRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::WriteRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::WriteRequest
     }
 }

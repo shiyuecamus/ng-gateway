@@ -5,7 +5,6 @@ use crate::{
     entities::NGEntity,
     enums::common::{DataType, EntityType},
 };
-use ng_gateway_macros::IntoActiveValue;
 use ng_gateway_sdk::{southward::model::ActionModel, transform::Transform};
 use sea_orm::{entity::prelude::*, FromJsonQueryResult};
 use serde::{Deserialize, Serialize};
@@ -37,7 +36,7 @@ impl From<Model> for ActionModel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, IntoActiveValue, Deserialize, FromJsonQueryResult)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
 pub struct Parameters(pub Vec<Parameter>);
 
 impl From<Parameters> for Vec<ng_gateway_sdk::southward::model::Parameter> {

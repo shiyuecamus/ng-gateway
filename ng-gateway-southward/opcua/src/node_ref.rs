@@ -4,13 +4,15 @@
 //! intentionally rejected at configuration conversion: their URI cannot be safely
 //! inferred from a later connection to a potentially different namespace table.
 
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     control_binding::ControlFootprint,
     error::{DriverError, DriverResult},
 };
-use opcua::types::{
+use opcua_types::namespaces::NamespaceMap;
+use opcua_types::{
     array::{values::Values, Array},
-    Identifier, NamespaceMap, NodeId,
+    Identifier, NodeId, StatusCode,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
@@ -124,15 +126,21 @@ impl fmt::Display for OpcUaNodeRef {
 }
 
 /// Apply the product URI profile after native NamespaceArray validation.
-pub(crate) fn namespace_map(array: &Array) -> DriverResult<NamespaceMap> {
-    let map = NamespaceMap::try_from(array).map_err(|error| invalid(&error.to_string()))?;
+pub(crate) fn namespace_map(array: &Array, budget: &ByteBudget) -> DriverResult<NamespaceMap> {
     let Values::String(values) = array.values() else {
         return Err(invalid("NamespaceArray is not a String array"));
     };
     for uri in values {
         validate_uri(uri.as_ref())?;
     }
-    Ok(map)
+    NamespaceMap::from_array(array, budget).map_err(|error| match error.status() {
+        StatusCode::BadEncodingLimitsExceeded | StatusCode::BadOutOfMemory => {
+            DriverError::ResourceExhausted {
+                resource: "OPC UA namespace snapshot".into(),
+            }
+        }
+        _ => invalid(&error.to_string()),
+    })
 }
 
 fn validate_uri(uri: &str) -> DriverResult<()> {
@@ -202,18 +210,29 @@ mod tests {
     #[test]
     fn persisted_uri_survives_reindexing_without_rebinding_to_another_namespace() -> DriverResult<()>
     {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        };
         let reference: OpcUaNodeRef = "nsu=urn:factory:line-a;s=Setpoint".parse()?;
-        let map = namespace_map(&Array::from(vec![
-            STANDARD_NAMESPACE_URI,
-            "urn:server",
-            "urn:factory:line-a",
-        ]))?;
-        let changed = namespace_map(&Array::from(vec![
-            STANDARD_NAMESPACE_URI,
-            "urn:server",
-            "urn:factory:line-b",
-            "urn:factory:line-a",
-        ]))?;
+        let map = namespace_map(
+            &Array::from(vec![
+                STANDARD_NAMESPACE_URI,
+                "urn:server",
+                "urn:factory:line-a",
+            ]),
+            &budget,
+        )?;
+        let changed = namespace_map(
+            &Array::from(vec![
+                STANDARD_NAMESPACE_URI,
+                "urn:server",
+                "urn:factory:line-b",
+                "urn:factory:line-a",
+            ]),
+            &budget,
+        )?;
         assert_eq!(reference.resolve(&map)?.namespace, 2);
         assert_eq!(reference.resolve(&changed)?.namespace, 3);
         assert_eq!(
@@ -222,10 +241,10 @@ mod tests {
                 .parse::<OpcUaNodeRef>()?
                 .footprint()?
         );
-        let missing = namespace_map(&Array::from(vec![
-            STANDARD_NAMESPACE_URI,
-            "urn:factory:line-b",
-        ]))?;
+        let missing = namespace_map(
+            &Array::from(vec![STANDARD_NAMESPACE_URI, "urn:factory:line-b"]),
+            &budget,
+        )?;
         assert!(matches!(
             reference.resolve(&missing),
             Err(DriverError::ConfigurationError(_))
@@ -238,6 +257,11 @@ mod tests {
     }
     #[test]
     fn string_encoding_is_canonical_and_malformed_metadata_is_rejected() -> DriverResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        };
         let value: OpcUaNodeRef = "nsu=urn:factory:line%3ba;i=0007".parse()?;
         assert_eq!(value.to_string(), "nsu=urn:factory:line%3Ba;i=7");
         assert_eq!("ns=0;i=13".parse::<OpcUaNodeRef>()?.to_string(), "i=13");
@@ -255,9 +279,31 @@ mod tests {
             ));
         }
         assert!(matches!(
-            namespace_map(&Array::from(vec![STANDARD_NAMESPACE_URI, "urn:x", "urn:x"])),
+            namespace_map(
+                &Array::from(vec![STANDARD_NAMESPACE_URI, "urn:x", "urn:x"]),
+                &budget
+            ),
             Err(DriverError::ConfigurationError(_))
         ));
         Ok(())
+    }
+
+    /// Resource refusal is transient admission failure, not malformed engineering configuration.
+    #[test]
+    fn namespace_profile_preserves_resource_exhaustion_semantics() {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(0).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let array = Array::from(vec![STANDARD_NAMESPACE_URI, "urn:valid"]);
+        assert!(matches!(
+            namespace_map(&array, &budget),
+            Err(DriverError::ResourceExhausted { .. })
+        ));
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
     }
 }

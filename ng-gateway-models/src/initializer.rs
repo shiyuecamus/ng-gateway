@@ -30,12 +30,12 @@ pub trait NGInitializer: Send + Sync {
 /// Trait for types that can be seeded into the database
 pub trait SeedableTrait: Send + Sync + 'static {
     /// The active model type for database insertion
-    type ActiveModel: ActiveModelTrait<Entity = Self::Entity>;
+    type ActiveModel: ActiveModelTrait<Entity = Self::Entity> + Send;
     /// The entity type for database operations
     type Entity: EntityTrait;
 
     /// Convert self into an active model
-    fn get_active_model(&self) -> Self::ActiveModel;
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr>;
 }
 
 /// Trait for database initializers that can seed data
@@ -63,10 +63,9 @@ pub trait SeedableInitializerTrait<T: SeedableTrait + Clone>:
             }
 
             let active_models: Vec<T::ActiveModel> = seed_data
-                .clone()
-                .into_iter()
-                .map(|d| d.get_active_model())
-                .collect();
+                .iter()
+                .map(SeedableTrait::get_active_model)
+                .collect::<Result<_, _>>()?;
 
             T::Entity::insert_many(active_models)
                 .exec(transaction)

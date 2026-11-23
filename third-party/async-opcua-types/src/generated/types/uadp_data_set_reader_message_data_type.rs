@@ -5,35 +5,33 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.3.1/#6.3.1.4.10
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UadpDataSetReaderMessageDataType {
-    pub group_version: opcua::types::VersionTime,
+    pub group_version: crate::VersionTime,
     pub network_message_number: u16,
     pub data_set_offset: u16,
-    pub data_set_class_id: opcua::types::guid::Guid,
+    pub data_set_class_id: crate::guid::Guid,
     pub network_message_content_mask: super::enums::UadpNetworkMessageContentMask,
     pub data_set_message_content_mask: super::enums::UadpDataSetMessageContentMask,
-    pub publishing_interval: opcua::types::data_types::Duration,
-    pub receive_offset: opcua::types::data_types::Duration,
-    pub processing_offset: opcua::types::data_types::Duration,
+    pub publishing_interval: crate::data_types::Duration,
+    pub receive_offset: crate::data_types::Duration,
+    pub processing_offset: crate::data_types::Duration,
 }
-impl opcua::types::MessageInfo for UadpDataSetReaderMessageDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UadpDataSetReaderMessageDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for UadpDataSetReaderMessageDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UadpDataSetReaderMessageDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UadpDataSetReaderMessageDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UadpDataSetReaderMessageDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UadpDataSetReaderMessageDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UadpDataSetReaderMessageDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::UadpDataSetReaderMessageDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::UadpDataSetReaderMessageDataType
     }
 }

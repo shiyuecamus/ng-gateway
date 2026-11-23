@@ -1,4 +1,4 @@
-use crate::NGSouthwardManager;
+use crate::southward::NGSouthwardManager;
 #[path = "collector_concurrency.rs"]
 mod concurrency;
 use crate::southward::ingress::ChannelSampleIngress;
@@ -12,7 +12,7 @@ use ng_gateway_common::metrics::{
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{core::metrics::CollectorMetricsSnapshot, settings::Collector};
 use ng_gateway_sdk::{
-    collection::{CollectionPoint, CollectionReceipt},
+    collection::CollectionReceipt,
     retry::{RetryController, RetryDecision, RetryPolicy},
     southward::{CollectItem, CollectionGroupKey, Driver, RuntimeDevice, RuntimePoint},
 };
@@ -41,7 +41,10 @@ struct DeviceEntry {
 }
 
 /// A tuple containing the driver handle and a list of device entries.
-type DeviceEntries = (Option<Arc<dyn Driver>>, Vec<DeviceEntry>);
+type DeviceEntries = (
+    Option<ng_gateway_runtime::allocation::Shared<dyn Driver>>,
+    Vec<DeviceEntry>,
+);
 
 /// A single driver group call containing a batch of collect items.
 ///
@@ -269,7 +272,7 @@ impl NGCollector {
     /// Build device entries for one channel tick, ensuring a single driver instance.
     ///
     /// # Notes
-    /// Devices without points are skipped.
+    /// Devices without readable points are skipped.
     #[inline]
     fn build_device_entries(
         southward_manager: &Arc<NGSouthwardManager>,
@@ -286,18 +289,18 @@ impl NGCollector {
                 (dev.driver.clone(), dev.config.clone())
             };
 
-            let points = southward_manager.get_device_points(device_id);
+            let points = southward_manager.readable_device_points(device_id);
             if points.is_empty() {
                 continue;
             }
 
             if let Some(existing) = &driver_handle {
                 debug_assert!(
-                    Arc::ptr_eq(existing, &driver),
+                    ng_gateway_runtime::allocation::Shared::ptr_eq(existing, &driver),
                     "Collector observed multiple driver instances in one channel tick"
                 );
             } else {
-                driver_handle = Some(Arc::clone(&driver));
+                driver_handle = Some(driver.clone());
             }
 
             entries.push(DeviceEntry {
@@ -316,7 +319,10 @@ impl NGCollector {
     /// become singleton calls. Each key produces exactly one `GroupCall` — intra-group
     /// parallelism is the driver's responsibility inside `collect_data()`.
     #[inline]
-    fn build_group_calls(driver: &Arc<dyn Driver>, entries: Vec<DeviceEntry>) -> Vec<GroupCall> {
+    fn build_group_calls(
+        driver: &ng_gateway_runtime::allocation::Shared<dyn Driver>,
+        entries: Vec<DeviceEntry>,
+    ) -> Vec<GroupCall> {
         let mut keyed: HashMap<CollectionGroupKey, Vec<DeviceEntry>> = HashMap::new();
         let mut singles: Vec<DeviceEntry> = Vec::new();
 
@@ -369,17 +375,17 @@ impl NGCollector {
 
     /// Execute one driver group call with cancellation + semaphore bounding.
     async fn collect_one_group(
-        driver: Arc<dyn Driver>,
+        driver: ng_gateway_runtime::allocation::Shared<dyn Driver>,
         group: GroupCall,
         ctx: GroupCollectContext,
         initial: crate::southward::ingress::collection::CollectionAttempt,
     ) -> Result<CollectionReceipt, GroupCollectError> {
         let started = Instant::now();
+        let expected = Arc::clone(initial.context().plan());
         let mut attempt = Some(initial);
-        let mut retry = RetryController::new(&ctx.retry_policy);
-        let expected =
-            CollectionPoint::from_items(&group.items).map_err(|error| GroupCollectError {
-                error: NGError::DriverError(error.to_string()),
+        let mut retry =
+            RetryController::try_from(&ctx.retry_policy).map_err(|error| GroupCollectError {
+                error: NGError::ConfigurationError(error.to_string()),
                 is_timeout: false,
             })?;
         let sem = Arc::clone(&ctx.semaphore);
@@ -438,7 +444,7 @@ impl NGCollector {
                     CollectBatchOutcome {
                         ok,
                         is_timeout,
-                        points: expected.len() as u64,
+                        points: expected.points().len() as u64,
                         elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
                         elapsed_seconds: elapsed.as_secs_f64(),
                         now_ms,
@@ -578,7 +584,8 @@ impl NGCollector {
         let groups = groups
             .into_iter()
             .map(|group| {
-                let expected = CollectionPoint::from_items(&group.items)
+                let expected = ingress
+                    .collection_plan(&group.items)
                     .map_err(|error| NGError::DriverError(error.to_string()))?;
                 let attempt = ingress
                     .begin_collection(expected, deadline, cancellation_token.clone())
@@ -588,7 +595,7 @@ impl NGCollector {
             .collect::<NGResult<Vec<_>>>()?;
         let mut stream = futures::stream::iter(groups.into_iter())
             .map(|(group, attempt)| {
-                let driver = Arc::clone(&driver);
+                let driver = driver.clone();
                 let ctx = GroupCollectContext {
                     deadline,
                     ingress: Arc::clone(&ingress),
@@ -753,6 +760,15 @@ mod lifecycle_tests {
             Arc::new(Southward::default()),
             Arc::new(ng_gateway_sdk::revocation::Unavailable),
             Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            {
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(256 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            },
         )?);
         Ok(NGCollector::new(
             Collector::default(),

@@ -1,0 +1,32 @@
+{
+  "sources": [
+    {
+      "id": "model",
+      "format": "binary-schema",
+      "path": "types.bsd",
+      "sha256": "cbb9dde053d0a3eab6ac1136dfb3a94b837562923f516b445f62c1c9e8b3bf0d"
+    },
+    {
+      "id": "ids",
+      "format": "node-ids",
+      "path": "ids.csv",
+      "sha256": "82e266af0a03bef0b6161ba0e9913bc037eec1882dcd015428849fe3a95edd38"
+    }
+  ],
+  "targets": [
+    {
+      "type": "types",
+      "source": "model",
+      "output_dir": "third-party/async-opcua-types/src/generated/owner_model",
+      "types_path": "crate",
+      "macros_path": "::opcua_macros",
+      "id_path": "crate::generated::owner_model_ids"
+    },
+    {
+      "type": "ids",
+      "source": "ids",
+      "output_file": "third-party/async-opcua-types/src/generated/owner_model_ids.rs",
+      "types_path": "crate"
+    }
+  ]
+}

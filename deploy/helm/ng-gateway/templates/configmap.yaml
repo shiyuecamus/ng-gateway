@@ -14,18 +14,11 @@ data:
   {{- if $config.timezone }}
   TZ: {{ $config.timezone | quote }}
   {{- end }}
+  NG__GENERAL__SHUTDOWN_TIMEOUT_MS: {{ include "ng-gateway.shutdownTimeoutMs" . | quote }}
   {{- if $config.general }}
-  {{- if $config.general.caCertPath }}
-  NG__GENERAL__CA_CERT_PATH: {{ $config.general.caCertPath | quote }}
-  {{- end }}
+  {{- if or (hasKey $config.general "caCertPath") (hasKey $config.general "caKeyPath") }}{{ fail "general CA pair fields are obsolete; configure explicit TLS identity" }}{{- end }}
   {{- if $config.general.runtimeDir }}
   NG__GENERAL__RUNTIME_DIR: {{ $config.general.runtimeDir | quote }}
-  {{- end }}
-  {{- if $config.general.caKeyPath }}
-  NG__GENERAL__CA_KEY_PATH: {{ $config.general.caKeyPath | quote }}
-  {{- end }}
-  {{- if hasKey $config.general "shutdownTimeoutMs" }}
-  NG__GENERAL__SHUTDOWN_TIMEOUT_MS: {{ $config.general.shutdownTimeoutMs | quote }}
   {{- end }}
   {{- range $key, $value := $config.general.nativeLibraries }}
   NG__GENERAL__NATIVE_LIBRARIES__{{ $key | snakecase | upper }}: {{ $value | int64 | quote }}
@@ -187,21 +180,58 @@ data:
   {{- if hasKey $config.web "workers" }}
   NG__WEB__WORKERS: {{ $config.web.workers | quote }}
   {{- end }}
-  {{- if $config.web.ssl }}
-  {{- if hasKey $config.web.ssl "enabled" }}
-  NG__WEB__SSL__ENABLED: {{ $config.web.ssl.enabled | quote }}
+  {{- if hasKey $config.web "ssl" }}{{ fail "web.ssl is obsolete; configure explicit web.tls identity mode" }}{{- end }}
+  {{- if $config.web.tls }}
+  {{- $tls := $config.web.tls }}
+  {{- $mode := default "disabled" $tls.mode }}
+  {{- if not (has $mode (list "disabled" "provided" "managed")) }}{{ fail "web.tls.mode must be disabled, provided, or managed" }}{{- end }}
+  {{- range $field := list "store" "dnsNames" "ipAddresses" "certificate" "privateKey" "authorityValidSeconds" "leafValidSeconds" "renewBeforeSeconds" "checkIntervalMs" "operationTimeoutMs" }}
+  {{- if hasKey $tls $field }}{{ fail (printf "web.tls.%s is obsolete in chart values; use the explicit managed or provided map" $field) }}{{- end }}
   {{- end }}
-  {{- if $config.web.ssl.port }}
-  NG__WEB__SSL__PORT: {{ $config.web.ssl.port | quote }}
+  NG__WEB__TLS__MODE: {{ $mode | quote }}
+  {{- if ne $mode "disabled" }}
+  {{- $port := 5679 }}
+  {{- if hasKey $tls "port" }}{{- $port = int $tls.port }}{{- end }}
+  {{- if or (lt $port 1) (gt $port 65535) (eq $port (int (default 5678 $config.web.port))) }}{{ fail "TLS port must be nonzero, bounded, and distinct from HTTP" }}{{- end }}
+  NG__WEB__TLS__PORT: {{ $port | quote }}
+  {{- if eq $mode "provided" }}
+  {{- $provided := default (dict) $tls.provided }}
+  NG__WEB__TLS__CERTIFICATE: {{ required "provided TLS requires an explicit original certificate path" $provided.certificate | quote }}
+  NG__WEB__TLS__PRIVATE_KEY: {{ required "provided TLS requires an explicit original private key path" $provided.privateKey | quote }}
+  {{- else }}
+  {{- $managed := default (dict) $tls.managed }}
+  {{- $claim := required "managed TLS requires an explicit persistent managed.existingClaim" $managed.existingClaim }}
+  {{- if or (ne (int $.Values.gateway.replicaCount) 1) $.Values.gateway.autoscaling.enabled }}{{ fail "one managed TLS store requires replicaCount=1 and autoscaling disabled" }}{{- end }}
+  {{- $store := required "managed TLS requires a private managed.store" $managed.store }}
+  {{- if or (not (hasPrefix "/app/pki/" $store)) (contains "/../" (printf "%s/" $store)) }}{{ fail "managed.store must stay below the dedicated /app/pki persistent mount" }}{{- end }}
+  {{- if eq (add (len (default (list) $managed.dnsNames)) (len (default (list) $managed.ipAddresses))) 0 }}{{ fail "managed TLS requires explicit DNS or IP names" }}{{- end }}
+  NG__WEB__TLS__STORE: {{ $store | quote }}
+  {{- range $field, $env := dict "authorityValidSeconds" "AUTHORITY_VALID_SECONDS" "leafValidSeconds" "LEAF_VALID_SECONDS" "renewBeforeSeconds" "RENEW_BEFORE_SECONDS" "checkIntervalMs" "CHECK_INTERVAL_MS" "operationTimeoutMs" "OPERATION_TIMEOUT_MS" }}
+  {{- if hasKey $managed $field }}
+  NG__WEB__TLS__{{ $env }}: {{ index $managed $field | quote }}
   {{- end }}
-  {{- if $config.web.ssl.type }}
-  NG__WEB__SSL__TYPE: {{ $config.web.ssl.type | quote }}
   {{- end }}
-  {{- if $config.web.ssl.cert }}
-  NG__WEB__SSL__CERT: {{ $config.web.ssl.cert | quote }}
+  {{- if $managed.dnsNames }}
+  NG__WEB__TLS__DNS_NAMES: {{ join "," $managed.dnsNames | quote }}
   {{- end }}
-  {{- if $config.web.ssl.key }}
-  NG__WEB__SSL__KEY: {{ $config.web.ssl.key | quote }}
+  {{- if $managed.ipAddresses }}
+  NG__WEB__TLS__IP_ADDRESSES: {{ join "," $managed.ipAddresses | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if $tls.pemLimits }}
+  {{- range $field, $env := dict "maxEncodedBytes" "MAX_ENCODED_BYTES" "maxDerBlockBytes" "MAX_DER_BLOCK_BYTES" "maxDerTotalBytes" "MAX_DER_TOTAL_BYTES" "maxCertificates" "MAX_CERTIFICATES" }}
+  {{- if hasKey $tls.pemLimits $field }}
+  NG__WEB__TLS__PEM_LIMITS__{{ $env }}: {{ index $tls.pemLimits $field | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- if $tls.workLimits }}
+  {{- range $field, $env := dict "maxWorkBytes" "MAX_WORK_BYTES" "identityBytes" "IDENTITY_BYTES" "signerBytes" "SIGNER_BYTES" "maxRetainedBytes" "MAX_RETAINED_BYTES" }}
+  {{- if hasKey $tls.workLimits $field }}
+  NG__WEB__TLS__WORK_LIMITS__{{ $env }}: {{ index $tls.workLimits $field | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   {{- end }}
   {{- end }}
   {{- if $config.web.cors }}

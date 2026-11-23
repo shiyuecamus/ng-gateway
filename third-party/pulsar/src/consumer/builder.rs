@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 
@@ -8,14 +9,50 @@ use rand::{distributions::Alphanumeric, Rng};
 use regex::Regex;
 
 use crate::{
+    connection_manager::BrokerRoute,
     consumer::{
-        config::ConsumerConfig, data::DeadLetterPolicy, multi::MultiTopicConsumer,
-        options::ConsumerOptions, topic::TopicConsumer, InnerConsumer,
+        association::ExactConsumerBuild, config::ConsumerConfig, data::DeadLetterPolicy,
+        multi::MultiTopicConsumer, options::ConsumerOptions, topic::TopicConsumer, InnerConsumer,
     },
     message::proto::command_subscribe::SubType,
     reader::{Reader, State},
-    BrokerAddress, Consumer, DeserializeMessage, Error, Executor, Pulsar,
+    Consumer, DeserializeMessage, Error, Executor, Pulsar,
 };
+
+type TopicRoute = (String, Arc<BrokerRoute>);
+
+#[derive(Clone, Copy)]
+pub(super) enum TopicResolution {
+    Partitioned,
+    Exact,
+}
+
+impl TopicResolution {
+    pub(super) async fn resolve<Exe: Executor>(
+        self,
+        pulsar: &Pulsar<Exe>,
+        topics: impl IntoIterator<Item = String>,
+    ) -> Result<Vec<TopicRoute>, Error> {
+        match self {
+            Self::Partitioned => Ok(try_join_all(
+                topics
+                    .into_iter()
+                    .map(|topic| pulsar.lookup_partitioned_topic_routes(topic)),
+            )
+            .await?
+            .into_iter()
+            .flatten()
+            .collect()),
+            Self::Exact => {
+                try_join_all(topics.into_iter().map(|topic| async move {
+                    let route = pulsar.lookup_topic_route(topic.as_str()).await?;
+                    Ok((topic, route))
+                }))
+                .await
+            }
+        }
+    }
+}
 
 /// Builder structure for consumers
 ///
@@ -118,7 +155,8 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
         self
     }
 
-    /// Interval for refreshing the topics when using a topic regex. Unused otherwise.
+    /// Interval for refreshing the topics when using a topic regex or when errors occur with a
+    /// MultiTopicConsumer
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn with_topic_refresh(mut self, refresh_interval: Duration) -> Self {
         self.topic_refresh = Some(refresh_interval);
@@ -177,55 +215,39 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
     // Checks the builder for inconsistencies
     // returns a config and a list of topics with associated brokers
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn validate(self) -> Result<(ConsumerConfig, Vec<(String, BrokerAddress)>), Error> {
-        let ConsumerBuilder {
-            pulsar,
-            topics,
-            topic_regex,
-            subscription,
-            subscription_type,
-            consumer_id,
-            mut consumer_name,
-            batch_size,
-            unacked_message_resend_delay,
-            consumer_options,
-            dead_letter_policy,
-            namespace: _,
-            topic_refresh: _,
-        } = self;
-
-        if consumer_name.is_none() {
-            let s: String = (0..8)
-                .map(|_| rand::thread_rng().sample(Alphanumeric))
-                .map(|c| c as char)
-                .collect();
-            consumer_name = Some(format!("consumer_{s}"));
-        }
-
-        if topics.is_none() && topic_regex.is_none() {
+    async fn validate(
+        &mut self,
+        resolution: TopicResolution,
+    ) -> Result<(ConsumerConfig, Vec<TopicRoute>), Error> {
+        if self.topics.is_none() && self.topic_regex.is_none() {
             return Err(Error::Custom(
                 "Cannot create consumer with no topics and no topic regex".into(),
             ));
         }
 
-        let topics: Vec<(String, BrokerAddress)> = try_join_all(
-            topics
-                .into_iter()
-                .flatten()
-                .map(|topic| pulsar.lookup_partitioned_topic(topic)),
-        )
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut names = self.topics.take().unwrap_or_default();
+        if matches!(resolution, TopicResolution::Exact) {
+            if self.topic_regex.is_some() {
+                return Err(Error::Custom(
+                    "An exact-topic consumer requires a fixed list without a topic regex".into(),
+                ));
+            }
+            names.sort_unstable();
+            if names.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(Error::Custom(
+                    "An exact-topic consumer requires unique topic names".into(),
+                ));
+            }
+        }
+        let topics = resolution.resolve(&self.pulsar, names).await?;
 
-        if topics.is_empty() && topic_regex.is_none() {
+        if topics.is_empty() && self.topic_regex.is_none() {
             return Err(Error::Custom(
                 "Unable to create consumer - topic not found".to_string(),
             ));
         }
 
-        let consumer_id = match (consumer_id, topics.len()) {
+        let consumer_id = match (self.consumer_id, topics.len()) {
             (Some(consumer_id), 1) => Some(consumer_id),
             (Some(_), _) => {
                 warn!(
@@ -236,7 +258,7 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
             }
             _ => None,
         };
-        let subscription = subscription.unwrap_or_else(|| {
+        let subscription = self.subscription.take().unwrap_or_else(|| {
             let s: String = (0..8)
                 .map(|_| rand::thread_rng().sample(Alphanumeric))
                 .map(|c| c as char)
@@ -248,20 +270,27 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
             );
             subscription
         });
-        let sub_type = subscription_type.unwrap_or_else(|| {
+        let sub_type = self.subscription_type.unwrap_or_else(|| {
             warn!("Subscription Type not specified. Defaulting to `Shared`.");
             SubType::Shared
         });
 
+        let consumer_name = self.consumer_name.take().or_else(|| {
+            let suffix: String = (0..8)
+                .map(|_| rand::thread_rng().sample(Alphanumeric))
+                .map(|c| c as char)
+                .collect();
+            Some(format!("consumer_{suffix}"))
+        });
         let config = ConsumerConfig {
             subscription,
             sub_type,
-            batch_size,
+            batch_size: self.batch_size,
             consumer_name,
             consumer_id,
-            unacked_message_redelivery_delay: unacked_message_resend_delay,
-            options: consumer_options.unwrap_or_default(),
-            dead_letter_policy,
+            unacked_message_redelivery_delay: self.unacked_message_resend_delay,
+            options: self.consumer_options.take().unwrap_or_default(),
+            dead_letter_policy: self.dead_letter_policy.take(),
         };
         Ok((config, topics))
     }
@@ -269,13 +298,58 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
     /// creates a [Consumer] from this builder
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn build<T: DeserializeMessage>(self) -> Result<Consumer<T, Exe>, Error> {
-        // would this clone() consume too much memory?
-        let (config, joined_topics) = self.clone().validate().await?;
+        self.build_with_resolution(TopicResolution::Partitioned, None)
+            .await
+    }
 
-        let consumers = try_join_all(joined_topics.into_iter().map(|(topic, addr)| {
-            TopicConsumer::new(self.pulsar.clone(), topic, addr, config.clone())
-        }))
-        .await?;
+    /// Subscribe to the exact supplied topic names without querying partition metadata.
+    ///
+    /// The caller supplies a unique list of non-partitioned topics or physical partition names.
+    /// Multi-topic refresh and reconnect reuse this list. A topic regex is incompatible with an
+    /// exact list, and broker rejection is returned directly.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub async fn build_exact_topics<T: DeserializeMessage>(
+        self,
+    ) -> Result<Consumer<T, Exe>, Error> {
+        ExactConsumerBuild::default().build(self).await
+    }
+
+    async fn build_with_resolution<T: DeserializeMessage>(
+        mut self,
+        topic_resolution: TopicResolution,
+        mut build: Option<&mut ExactConsumerBuild>,
+    ) -> Result<Consumer<T, Exe>, Error> {
+        let (config, joined_topics) = self.validate(topic_resolution).await?;
+        if let Some(build) = build.as_deref_mut() {
+            build.reserve(
+                joined_topics.len(),
+                self.pulsar.executor.payload_admission(),
+            )?;
+        }
+        let constructions = try_join_all(joined_topics.into_iter().map(|(topic, addr)| {
+            let retirement = build.as_deref_mut().map(ExactConsumerBuild::register);
+            TopicConsumer::new(
+                self.pulsar.clone(),
+                topic,
+                addr,
+                config.clone(),
+                topic_resolution,
+                retirement,
+            )
+        }));
+        let outcome = constructions.await;
+        let mut consumers = match outcome {
+            Ok(consumers) => consumers,
+            Err(error) => {
+                if let Some(build) = build {
+                    build.retire().await?;
+                }
+                return Err(error);
+            }
+        };
+        for consumer in &mut consumers {
+            consumer.finish_build();
+        }
 
         let consumer = if consumers.len() == 1 {
             let consumer = consumers.into_iter().next().unwrap();
@@ -296,6 +370,7 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
                     .namespace
                     .unwrap_or_else(|| "public/default".to_string()),
                 topic_regex: self.topic_regex,
+                topic_resolution,
                 pulsar: self.pulsar,
                 consumers,
                 topics,
@@ -318,9 +393,8 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
 
     /// creates a [Reader] from this builder
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    pub async fn into_reader<T: DeserializeMessage>(self) -> Result<Reader<T, Exe>, Error> {
-        // would this clone() consume too much memory?
-        let (mut config, mut joined_topics) = self.clone().validate().await?;
+    pub async fn into_reader<T: DeserializeMessage>(mut self) -> Result<Reader<T, Exe>, Error> {
+        let (mut config, mut joined_topics) = self.validate(TopicResolution::Partitioned).await?;
 
         // Internally, the reader interface is implemented as a consumer using an exclusive,
         // non-durable subscription
@@ -331,18 +405,39 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
         warn!("Subscription Type for a reader is `Exclusive`. Resetting.");
         config.sub_type = SubType::Exclusive;
 
-        if self.topics.unwrap().len() > 1 {
+        if joined_topics.len() > 1 {
             return Err(Error::Custom(
-                "Unable to create a reader - one topic max".to_string(),
+                "Unable to create a reader - one topic partition max".to_string(),
             ));
         }
 
         let (topic, addr) = joined_topics.pop().unwrap();
-        let consumer = TopicConsumer::new(self.pulsar.clone(), topic, addr, config.clone()).await?;
+        let consumer = TopicConsumer::new(
+            self.pulsar.clone(),
+            topic,
+            addr,
+            config.clone(),
+            TopicResolution::Partitioned,
+            None,
+        )
+        .await?;
 
         Ok(Reader {
             consumer,
             state: Some(State::PollingConsumer),
         })
+    }
+}
+
+impl ExactConsumerBuild {
+    /// Build an exact consumer while this caller-owned scope retains rollback receipts.
+    /// After canceling the build, call [Self::retire] before shutting down its executor.
+    pub async fn build<T: DeserializeMessage, Exe: Executor>(
+        &mut self,
+        builder: ConsumerBuilder<Exe>,
+    ) -> Result<Consumer<T, Exe>, Error> {
+        builder
+            .build_with_resolution(TopicResolution::Exact, Some(self))
+            .await
     }
 }

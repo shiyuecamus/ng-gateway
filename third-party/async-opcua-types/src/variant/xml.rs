@@ -1,7 +1,10 @@
 use crate::array::values::Values;
-use crate::{
-    xml::*, Array, ByteString, DataValue, DateTime, DiagnosticInfo, ExpandedNodeId,
-    ExtensionObject, Guid, LocalizedText, NodeId, QualifiedName, StatusCode, UAString,
+use crate::extension_object::ExtensionObject;
+use {
+    crate::xml::encoding::*, crate::Array, crate::ByteString, crate::Context, crate::DataValue,
+    crate::DateTime, crate::DiagnosticInfo, crate::EncodingResult, crate::Error,
+    crate::ExpandedNodeId, crate::Guid, crate::LocalizedText, crate::NodeId, crate::QualifiedName,
+    crate::StatusCode, crate::UAString,
 };
 
 use super::{Variant, VariantScalarTypeId};
@@ -108,7 +111,7 @@ impl Variant {
 
     /// Decode an XML variant value from stream, consuming the rest of the current element.
     pub fn xml_decode_variant_value(
-        stream: &mut XmlStreamReader<&mut dyn std::io::Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
         context: &Context<'_>,
         key: &str,
     ) -> EncodingResult<Self> {
@@ -253,10 +256,15 @@ impl Variant {
 impl XmlEncodable for Variant {
     fn encode(
         &self,
-        stream: &mut XmlStreamWriter<&mut dyn std::io::Write>,
+        stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
         ctx: &Context<'_>,
     ) -> EncodingResult<()> {
         match self {
+            Variant::Reserved(_) => {
+                return Err(crate::Error::encoding(
+                    "reserved Variant IDs cannot be encoded",
+                ))
+            }
             Variant::Empty => return Ok(()),
             Variant::Boolean(v) => stream.encode_child(bool::TAG, v, ctx)?,
             Variant::SByte(v) => stream.encode_child(i8::TAG, v, ctx)?,
@@ -317,7 +325,7 @@ impl XmlEncodable for Variant {
 
 impl XmlDecodable for Variant {
     fn decode(
-        stream: &mut XmlStreamReader<&mut dyn std::io::Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
         context: &Context<'_>,
     ) -> Result<Self, Error> {
         stream
@@ -330,7 +338,7 @@ impl XmlDecodable for Variant {
 }
 
 fn read_xml_array<T>(
-    stream: &mut XmlStreamReader<&mut dyn std::io::Read>,
+    stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
     context: &Context<'_>,
 ) -> EncodingResult<Values>
 where

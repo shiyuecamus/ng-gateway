@@ -2,60 +2,65 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock
 
-use opcua_types::numeric_range::NumericRange;
+//! Common node properties retain each mutable backing through its actual replacement.
+
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::{
-    status_code::StatusCode, AttributeId, DataEncoding, DataValue, LocalizedText, NodeClass,
-    NodeId, QualifiedName, TimestampsToReturn, Variant, WriteMask,
+    admission::{DecodeScope, Decoded},
+    numeric_range::NumericRange,
+    AttributeId, DataEncoding, DataValue, EncodingResult, Error, LocalizedText, NodeClass, NodeId,
+    QualifiedName, StatusCode, TimestampsToReturn, Variant, WriteMask,
 };
 
 use super::node::{Node, NodeBase};
 
-/// Base node class contains the attributes that all other kinds of nodes need. Part 3, diagram B.4
+/// Common address-space properties and their real independent allocation owners.
 #[derive(Debug)]
 pub struct Base {
-    /// The node id of this node
-    pub(super) node_id: NodeId,
-    /// The node class of this node
+    pub(super) node_id: Decoded<NodeId>,
     pub(super) node_class: NodeClass,
-    /// The node's browse name which must be unique amongst its siblings
-    pub(super) browse_name: QualifiedName,
-    /// The human readable display name
-    pub(super) display_name: LocalizedText,
-    /// The description of the node (optional)
-    pub(super) description: Option<LocalizedText>,
-    /// Write mask bits (optional)
+    pub(super) browse_name: Decoded<QualifiedName>,
+    pub(super) display_name: Decoded<LocalizedText>,
+    pub(super) description: Option<Decoded<LocalizedText>>,
     pub(super) write_mask: Option<u32>,
-    /// User write mask bits (optional)
     pub(super) user_write_mask: Option<u32>,
 }
 
 impl NodeBase for Base {
+    fn allocation_budget(&self) -> &ByteBudget {
+        self.node_id.allocation_budget()
+    }
+
     fn node_class(&self) -> NodeClass {
         self.node_class
     }
 
     fn node_id(&self) -> &NodeId {
-        &self.node_id
+        self.node_id.as_ref()
     }
 
     fn browse_name(&self) -> &QualifiedName {
-        &self.browse_name
+        self.browse_name.as_ref()
     }
 
     fn display_name(&self) -> &LocalizedText {
-        &self.display_name
+        self.display_name.as_ref()
     }
 
-    fn set_display_name(&mut self, display_name: LocalizedText) {
+    fn set_display_name(&mut self, display_name: Decoded<LocalizedText>) -> EncodingResult<()> {
+        self.require_domain(&display_name)?;
         self.display_name = display_name;
+        Ok(())
     }
 
     fn description(&self) -> Option<&LocalizedText> {
-        self.description.as_ref()
+        self.description.as_ref().map(AsRef::as_ref)
     }
 
-    fn set_description(&mut self, description: LocalizedText) {
-        self.description = Some(description)
+    fn set_description(&mut self, description: Decoded<LocalizedText>) -> EncodingResult<()> {
+        self.require_domain(&description)?;
+        self.description = Some(description);
+        Ok(())
     }
 
     fn write_mask(&self) -> Option<WriteMask> {
@@ -83,134 +88,135 @@ impl Node for Base {
         _index_range: &NumericRange,
         _data_encoding: &DataEncoding,
         _max_age: f64,
-    ) -> Option<DataValue> {
-        match attribute_id {
-            AttributeId::NodeClass => Some((self.node_class as i32).into()),
-            AttributeId::NodeId => Some(self.node_id().clone().into()),
-            AttributeId::BrowseName => Some(self.browse_name().clone().into()),
-            AttributeId::DisplayName => Some(self.display_name().clone().into()),
-            AttributeId::Description => self
-                .description()
-                .cloned()
-                .map(|description| description.into()),
-            AttributeId::WriteMask => self.write_mask.map(|v| v.into()),
-            AttributeId::UserWriteMask => self.user_write_mask.map(|v| v.into()),
-            _ => None,
-        }
+    ) -> EncodingResult<Option<Decoded<DataValue>>> {
+        let result = match attribute_id {
+            AttributeId::NodeClass => {
+                Decoded::<Variant>::from(self.allocation_scope().finish(self.node_class as i32))
+                    .into()
+            }
+            AttributeId::NodeId => Decoded::<DataValue>::try_from(&self.node_id)?,
+            AttributeId::BrowseName => Decoded::<DataValue>::try_from(&self.browse_name)?,
+            AttributeId::DisplayName => Decoded::<DataValue>::try_from(&self.display_name)?,
+            AttributeId::Description => {
+                let Some(value) = &self.description else {
+                    return Ok(None);
+                };
+                Decoded::<DataValue>::try_from(value)?
+            }
+            AttributeId::WriteMask => {
+                let Some(value) = self.write_mask else {
+                    return Ok(None);
+                };
+                Decoded::<Variant>::from(self.allocation_scope().finish(value)).into()
+            }
+            AttributeId::UserWriteMask => {
+                let Some(value) = self.user_write_mask else {
+                    return Ok(None);
+                };
+                Decoded::<Variant>::from(self.allocation_scope().finish(value)).into()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
     }
 
-    /// Tries to set the attribute if its one of the common attribute, otherwise it returns the value
-    /// for the subclass to handle.
     fn set_attribute(
         &mut self,
         attribute_id: AttributeId,
-        value: Variant,
+        value: &Variant,
     ) -> Result<(), StatusCode> {
-        match attribute_id {
-            AttributeId::NodeClass => {
-                if let Variant::Int32(v) = value {
-                    self.node_class = match v {
-                        1 => NodeClass::Object,
-                        2 => NodeClass::Variable,
-                        4 => NodeClass::Method,
-                        8 => NodeClass::ObjectType,
-                        16 => NodeClass::VariableType,
-                        32 => NodeClass::ReferenceType,
-                        64 => NodeClass::DataType,
-                        128 => NodeClass::View,
-                        _ => {
-                            return Ok(());
-                        }
-                    };
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+        match (attribute_id, value) {
+            (AttributeId::NodeClass, Variant::Int32(value)) => {
+                let node_class = match *value {
+                    1 => NodeClass::Object,
+                    2 => NodeClass::Variable,
+                    4 => NodeClass::Method,
+                    8 => NodeClass::ObjectType,
+                    16 => NodeClass::VariableType,
+                    32 => NodeClass::ReferenceType,
+                    64 => NodeClass::DataType,
+                    128 => NodeClass::View,
+                    _ => return Err(StatusCode::BadNodeClassInvalid),
+                };
+                self.node_class = node_class;
+                Ok(())
             }
-            AttributeId::NodeId => {
-                if let Variant::NodeId(v) = value {
-                    self.node_id = *v;
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::NodeId, Variant::NodeId(value)) => {
+                let copy = Decoded::cloned(value.as_ref(), self.allocation_scope())
+                    .map_err(|error| error.status())?;
+                self.set_node_id(copy).map_err(|error| error.status())
             }
-            AttributeId::BrowseName => {
-                if let Variant::QualifiedName(v) = value {
-                    self.browse_name = *v;
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::BrowseName, Variant::QualifiedName(value)) => {
+                let copy = Decoded::cloned(value.as_ref(), self.allocation_scope())
+                    .map_err(|error| error.status())?;
+                self.set_browse_name(copy).map_err(|error| error.status())
             }
-            AttributeId::DisplayName => {
-                if let Variant::LocalizedText(v) = value {
-                    self.display_name = *v;
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::DisplayName, Variant::LocalizedText(value)) => {
+                let copy = Decoded::cloned(value.as_ref(), self.allocation_scope())
+                    .map_err(|error| error.status())?;
+                self.set_display_name(copy).map_err(|error| error.status())
             }
-            AttributeId::Description => {
-                if let Variant::LocalizedText(v) = value {
-                    self.description = Some(*v);
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::Description, Variant::LocalizedText(value)) => {
+                let copy = Decoded::cloned(value.as_ref(), self.allocation_scope())
+                    .map_err(|error| error.status())?;
+                self.set_description(copy).map_err(|error| error.status())
             }
-            AttributeId::WriteMask => {
-                if let Variant::UInt32(v) = value {
-                    self.write_mask = Some(v);
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::WriteMask, Variant::UInt32(value)) => {
+                self.write_mask = Some(*value);
+                Ok(())
             }
-            AttributeId::UserWriteMask => {
-                if let Variant::UInt32(v) = value {
-                    self.user_write_mask = Some(v);
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+            (AttributeId::UserWriteMask, Variant::UInt32(value)) => {
+                self.user_write_mask = Some(*value);
+                Ok(())
             }
+            (
+                AttributeId::NodeClass
+                | AttributeId::NodeId
+                | AttributeId::BrowseName
+                | AttributeId::DisplayName
+                | AttributeId::Description
+                | AttributeId::WriteMask
+                | AttributeId::UserWriteMask,
+                _,
+            ) => Err(StatusCode::BadTypeMismatch),
             _ => Err(StatusCode::BadAttributeIdInvalid),
         }
     }
 }
 
 impl Base {
-    /// Create a new base node.
-    pub fn new(
-        node_class: NodeClass,
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        display_name: impl Into<LocalizedText>,
-    ) -> Base {
-        Base {
-            node_id: node_id.clone(),
-            node_class,
-            browse_name: browse_name.into(),
-            display_name: display_name.into(),
-            description: None,
-            write_mask: None,
-            user_write_mask: None,
-        }
-    }
-
-    /// Create a new base node with all attributes, may change if
-    /// new attributes are added to the OPC-UA standard.
+    /// Accept already admitted properties from one original domain before any publication.
     pub fn new_full(
-        node_id: NodeId,
+        node_id: Decoded<NodeId>,
         node_class: NodeClass,
-        browse_name: QualifiedName,
-        display_name: LocalizedText,
-        description: Option<LocalizedText>,
+        browse_name: Decoded<QualifiedName>,
+        display_name: Decoded<LocalizedText>,
+        description: Option<Decoded<LocalizedText>>,
         write_mask: Option<u32>,
         user_write_mask: Option<u32>,
-    ) -> Self {
-        Self {
+    ) -> EncodingResult<Self> {
+        let budget = node_id.allocation_budget();
+        let same = |other: &ByteBudget| {
+            ng_gateway_runtime::admission::ByteBudget::is_same_domain(budget, other)
+        };
+        if !same(browse_name.allocation_budget())
+            || !same(display_name.allocation_budget())
+            || description
+                .as_ref()
+                .is_some_and(|value| !same(value.allocation_budget()))
+        {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Node properties belong to different allocation domains",
+            ));
+        }
+        if node_id.is_null() || browse_name.is_null() || node_class == NodeClass::Unspecified {
+            return Err(Error::new(
+                StatusCode::BadNodeAttributesInvalid,
+                "Node identity or browse name is invalid",
+            ));
+        }
+        Ok(Self {
             node_id,
             node_class,
             browse_name,
@@ -218,22 +224,57 @@ impl Base {
             description,
             write_mask,
             user_write_mask,
+        })
+    }
+
+    /// Create one real result scope in this node's existing original allocation domain.
+    pub fn allocation_scope(&self) -> DecodeScope {
+        DecodeScope::new(self.allocation_budget())
+    }
+
+    pub(super) fn require_domain<T>(&self, value: &Decoded<T>) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            self.allocation_budget(),
+            value.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Node property belongs to another allocation domain",
+            ));
         }
+        Ok(())
     }
 
-    /// Get whether this base node is valid.
+    /// Validate the common properties before the address-space publication transaction.
     pub fn is_valid(&self) -> bool {
-        let invalid = self.node_id().is_null() || self.browse_name.is_null();
-        !invalid
+        !self.node_id.is_null()
+            && !self.browse_name.is_null()
+            && self.node_class != NodeClass::Unspecified
     }
 
-    /// Set the node ID of this node.
-    pub fn set_node_id(&mut self, node_id: NodeId) {
+    /// Replace an identity property; the address-space owner must update its indexes atomically.
+    pub fn set_node_id(&mut self, node_id: Decoded<NodeId>) -> EncodingResult<()> {
+        self.require_domain(&node_id)?;
+        if node_id.is_null() {
+            return Err(Error::new(
+                StatusCode::BadNodeIdInvalid,
+                "Node identity is null",
+            ));
+        }
         self.node_id = node_id;
+        Ok(())
     }
 
-    /// Set the browse name of this node.
-    pub fn set_browse_name(&mut self, browse_name: impl Into<QualifiedName>) {
-        self.browse_name = browse_name.into();
+    /// Replace a browse name without retaining the retired property's allocation credit.
+    pub fn set_browse_name(&mut self, browse_name: Decoded<QualifiedName>) -> EncodingResult<()> {
+        self.require_domain(&browse_name)?;
+        if browse_name.is_null() {
+            return Err(Error::new(
+                StatusCode::BadBrowseNameInvalid,
+                "Node browse name is null",
+            ));
+        }
+        self.browse_name = browse_name;
+        Ok(())
     }
 }

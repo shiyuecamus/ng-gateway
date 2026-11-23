@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.2.12/#12.2.12.7
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EnumField {
     pub value: i64,
-    pub display_name: opcua::types::localized_text::LocalizedText,
-    pub description: opcua::types::localized_text::LocalizedText,
-    pub name: opcua::types::string::UAString,
+    pub display_name: crate::localized_text::LocalizedText,
+    pub description: crate::localized_text::LocalizedText,
+    pub name: crate::string::UAString,
 }
-impl opcua::types::MessageInfo for EnumField {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EnumField_Encoding_DefaultBinary
+impl crate::MessageInfo for EnumField {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EnumFieldEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EnumField_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EnumFieldEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EnumField_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EnumFieldEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::EnumField
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::EnumField
     }
 }

@@ -7,16 +7,14 @@
 //! - Topology initialization from DB models
 
 use super::{
-    super::{
-        lifecycle::StartPolicy,
-        northward::{NorthwardEventsBus, NorthwardRegistry},
-        southward::NGSouthwardManager,
-    },
+    super::{lifecycle::StartPolicy, southward::NGSouthwardManager},
     actor::AppActor,
+    alarm_monitor::QuotaAlarmMonitor,
     extension::HostExtensionStoreHub,
-    router::SubscriptionRouter,
+    router::{SubscriptionInfo, SubscriptionRouter},
     subscription_sync::{compute_sync_plan, DeviceSyncStatus, SubscriptionSyncTracker, SyncPlan},
 };
+use crate::northward::{bus::NorthwardEventsBus, loader::NorthwardRegistry};
 use crate::southward::snapshot_cache::SnapshotDispatch;
 use dashmap::DashMap;
 use futures::future::join_all;
@@ -24,10 +22,18 @@ use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
     core::metrics::{AppActorState, NorthwardAppStatsSnapshot, NorthwardManagerMetricsSnapshot},
-    entities::prelude::{AppModel, AppSubModel},
+    domain::{
+        resource_alarm::{AppAlarmClock, QuotaAlarmHealth, QuotaAlarmResource},
+        resource_quota::{
+            web_http_ingress::{QuotaManagementSnapshot, QuotaManagementSource},
+            ExtensionStoreQuotaSnapshot,
+        },
+    },
+    entities::{app::Model as AppModel, app_sub::Model as AppSubModel},
     settings::ExtensionStoreSettings,
     NorthwardManager,
 };
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     ingress::SampleIngress,
     northward::{
@@ -41,7 +47,7 @@ use ng_gateway_sdk::{
 use sea_orm::DatabaseConnection;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -49,6 +55,8 @@ use tracing::{debug, error, info, warn};
 /// Northward manager for all apps and plugins
 #[derive(Clone)]
 pub struct NGNorthwardManager {
+    /// The same process original already retained by the actual southward manager.
+    pub(super) allocation_budget: ng_gateway_runtime::admission::ByteBudget,
     pub(super) host_runtime: tokio::runtime::Handle,
     /// Plugin registry: plugin_id -> Factory (passed from Gateway)
     pub(super) plugin_registry: NorthwardRegistry,
@@ -74,9 +82,30 @@ pub struct NGNorthwardManager {
 
     /// Host-owned extension store hub (actor-backed).
     pub(super) extension_store_hub: HostExtensionStoreHub,
+    /// Original Web management admission identity, installed once after startup.
+    pub(super) quota_management: Arc<OnceLock<Shared<dyn QuotaManagementSource>>>,
+    /// A single sampling task retained through the original northward shutdown.
+    pub(super) quota_alarms: Arc<QuotaAlarmMonitor>,
 }
 
 impl NGNorthwardManager {
+    /// Bind the actual management source once for both direct readback and alarm observations.
+    pub(crate) fn bind_quota_management(
+        &self,
+        source: Shared<dyn QuotaManagementSource>,
+    ) -> NGResult<()> {
+        self.quota_management.set(source).map_err(|_| {
+            NGError::InvalidStateError(
+                "The independent resource quota management owner is already bound".into(),
+            )
+        })
+    }
+
+    /// Read the same source used by the durable sampler, regardless of journal health.
+    pub(crate) fn quota_management_usage(&self) -> Option<QuotaManagementSnapshot> {
+        self.quota_management.get()?.sample_quota_management()
+    }
+
     /// Validate a candidate before the host commits or stops the active app.
     /// The plugin factory owns protocol-specific certificate identity rules.
     pub(crate) fn validate_app_config_transition(
@@ -88,7 +117,7 @@ impl NGNorthwardManager {
         let factory = self
             .plugin_registry
             .get(&plugin_id)
-            .map(|entry| Arc::clone(entry.value().factory()))
+            .map(|entry| entry.value().factory().clone())
             .ok_or_else(|| {
                 NGError::ConfigurationError(format!(
                     "northward plugin {plugin_id} is unavailable for configuration validation"
@@ -129,17 +158,28 @@ impl NGNorthwardManager {
         host_runtime: tokio::runtime::Handle,
         extension_store: ExtensionStoreSettings,
     ) -> NGResult<Arc<Self>> {
+        let quota_management = Arc::new(OnceLock::new());
+        let app_actors = Arc::new(DashMap::new());
+        let quota_alarms = Arc::new(QuotaAlarmMonitor::new(
+            Arc::clone(&quota_management),
+            Arc::clone(&app_actors),
+        ));
         Ok(Arc::new(Self {
+            allocation_budget: southward_manager.allocation_budget.clone(),
             host_runtime: host_runtime.clone(),
             plugin_registry,
-            app_actors: Arc::new(DashMap::new()),
-            router: Arc::new(SubscriptionRouter::new()),
+            app_actors,
+            router: Arc::new(SubscriptionRouter::new(
+                southward_manager.allocation_budget.clone(),
+            )),
             metrics_hub,
             southward_manager,
             subscription_tracker: Arc::new(SubscriptionSyncTracker::new()),
             subscription_sync_locks: Arc::new(DashMap::new()),
             app_lifecycle_locks: Arc::new(DashMap::new()),
             extension_store_hub: HostExtensionStoreHub::new(db, host_runtime, extension_store)?,
+            quota_management,
+            quota_alarms,
         }))
     }
 
@@ -249,7 +289,7 @@ impl NGNorthwardManager {
                     .collect()
             } else {
                 subscription
-                    .device_ids
+                    .device_ids()
                     .iter()
                     .copied()
                     .filter(|id| {
@@ -271,11 +311,29 @@ impl NGNorthwardManager {
                     warn!(app_id, device_id, %error, "Unable to prune latest delivery points");
                 }
             }
-            let current = self.southward_manager.list_connected_devices(
-                crate::southward::SubscriptionFilter::DeviceIds(allowed.iter().copied().collect()),
-            );
+            let ids = match SyncPlan::ids(
+                &self.allocation_budget,
+                allowed.len(),
+                allowed.iter().copied(),
+            ) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    debug!(app_id, %error, "Lifecycle ID admission will be retried");
+                    continue;
+                }
+            };
+            let current = match self
+                .southward_manager
+                .list_connected_devices(crate::southward::SubscriptionFilter::DeviceIds(ids))
+            {
+                Ok(current) => current,
+                Err(error) => {
+                    debug!(app_id, %error, "Lifecycle snapshot admission will be retried");
+                    continue;
+                }
+            };
             let mut generations = HashMap::new();
-            for device in &current {
+            for device in current.iter() {
                 let ingress = self
                     .southward_manager
                     .get_channel(device.channel_id)
@@ -284,16 +342,17 @@ impl NGNorthwardManager {
                     generations.insert(device.device_id, generation);
                 }
             }
-            let disconnect_ids = self
-                .subscription_tracker
-                .connected_device_ids(app_id)
-                .into_iter()
-                .filter(|id| {
-                    self.subscription_tracker
-                        .get_state(app_id, *id)
-                        .is_some_and(|state| generations.get(id) != Some(&state.generation))
-                })
-                .collect::<Vec<_>>();
+            let disconnect_ids = match self.subscription_tracker.connected_device_ids(
+                &self.allocation_budget,
+                app_id,
+                |id, state| generations.get(&id) != Some(&state.generation),
+            ) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    debug!(app_id, %error, "Lifecycle disconnection ID admission will be retried");
+                    continue;
+                }
+            };
             let disconnect = SyncPlan {
                 connect_filter: None,
                 disconnect_ids,
@@ -302,11 +361,20 @@ impl NGNorthwardManager {
                 debug!(app_id, %error, "Lifecycle disconnection admission will be retried");
                 continue;
             }
+            let ids = match SyncPlan::ids(
+                &self.allocation_budget,
+                generations.len(),
+                generations.keys().copied(),
+            ) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    debug!(app_id, %error, "Lifecycle connection ID admission will be retried");
+                    continue;
+                }
+            };
             let connect = SyncPlan {
-                connect_filter: Some(crate::southward::SubscriptionFilter::DeviceIds(
-                    generations.into_keys().collect(),
-                )),
-                disconnect_ids: Vec::new(),
+                connect_filter: Some(crate::southward::SubscriptionFilter::DeviceIds(ids)),
+                disconnect_ids: None,
             };
             if let Err(error) = self.execute_subscription_sync(app_id, connect).await {
                 debug!(app_id, %error, "Lifecycle connection admission will be retried");
@@ -548,7 +616,7 @@ impl NGNorthwardManager {
         }
 
         if let Some(filter) = connect_filter {
-            let snapshots = self.southward_manager.list_connected_devices(filter);
+            let snapshots = self.southward_manager.list_connected_devices(filter)?;
             for snapshot in snapshots.into_iter() {
                 let ingress = self
                     .southward_manager
@@ -619,7 +687,12 @@ impl NGNorthwardManager {
             }
         }
 
-        for device_id in disconnect_ids.into_iter() {
+        for device_id in disconnect_ids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+        {
             let Some(state) = self.subscription_tracker.get_state(app_id, device_id) else {
                 continue;
             };
@@ -812,17 +885,19 @@ impl NGNorthwardManager {
     ///
     /// This replaces the previous subscription for this app in the router.
     /// The subscription should already be persisted in the database.
-    pub async fn update_subscription(&self, app_id: i32, sub: AppSubModel) -> NGResult<()> {
+    pub async fn update_subscription(&self, sub: Shared<SubscriptionInfo>) -> NGResult<()> {
+        let app_id = sub.app_id;
         let previous = self.router.get_subscription_info(app_id);
-        self.router.update(app_id, sub);
+        self.router.update(sub)?;
 
         if let Some(current) = self.router.get_subscription_info(app_id) {
             if let Some(plan) = compute_sync_plan(
+                &self.allocation_budget,
                 &self.subscription_tracker,
                 app_id,
                 previous.as_ref(),
                 &current,
-            ) {
+            )? {
                 self.execute_subscription_sync(app_id, plan).await?;
             }
         }
@@ -863,6 +938,9 @@ impl NGNorthwardManager {
             }
         }
         self.router.clear();
+        if let Err(error) = self.quota_alarms.stop().await {
+            failures.push(format!("extension storage alarms: {error}"));
+        }
         if let Err(error) = self.extension_store_hub.shutdown().await {
             failures.push(format!("extension storage: {error}"));
         }
@@ -887,24 +965,32 @@ impl NorthwardManager for NGNorthwardManager {
             .map(|actor| actor.value().get_connection_state())
     }
 
-    async fn invoke_app_capability(
+    fn extension_store_quota(&self) -> NGResult<ExtensionStoreQuotaSnapshot> {
+        Ok(self.extension_store_hub.quota_snapshot())
+    }
+
+    fn quota_alarm_health(&self, resource: QuotaAlarmResource) -> QuotaAlarmHealth {
+        self.quota_alarms.health(resource)
+    }
+
+    fn app_quota_alarm_clock(&self) -> Option<AppAlarmClock> {
+        self.quota_alarms.app_clock()
+    }
+
+    fn publish_extension_store_quota(
         &self,
-        app_id: i32,
-        capability_id: &str,
-        request: serde_json::Value,
-    ) -> NGResult<serde_json::Value> {
-        let actor = self.get_app(app_id).ok_or_else(|| {
-            NGError::Error(format!(
-                "northward app {app_id} is not running; cannot invoke capability '{capability_id}'"
-            ))
-        })?;
-        actor.invoke_capability(capability_id, request).await
+        expected_owner: uuid::Uuid,
+        expected_revision: u64,
+        policy: ExtensionStoreSettings,
+    ) -> NGResult<u64> {
+        self.extension_store_hub
+            .publish_quota(expected_owner, expected_revision, policy)
     }
 }
 
 #[cfg(test)]
 mod shutdown_tests {
-    use super::NGNorthwardManager;
+    use crate::northward::manager::NGNorthwardManager;
     use crate::{
         northward::{bus::NorthwardEventsBus, loader::NorthwardRegistration},
         southward::NGSouthwardManager,
@@ -914,10 +1000,11 @@ mod shutdown_tests {
     use ng_gateway_common::metrics::{channel::bounded, NGMetricsHub};
     use ng_gateway_error::{NGError, NGResult};
     use ng_gateway_models::{
-        entities::prelude::AppModel,
+        entities::app::Model as AppModel,
         enums::common::Status,
         settings::{ExtensionStoreSettings, Northward, Southward},
     };
+    use ng_gateway_runtime::allocation::Shared;
     use ng_gateway_sdk::{
         bin_inspect::{BinaryArch, BinaryOsType},
         delivery::{DeliveryRequest, DeliveryTicket},
@@ -969,13 +1056,31 @@ mod shutdown_tests {
     }
     #[async_trait]
     impl PluginFactory for CountingFactory {
-        async fn create_plugin(&self, _: NorthwardInitContext) -> NorthwardResult<Box<dyn Plugin>> {
+        async fn create_plugin(
+            &self,
+            context: NorthwardInitContext,
+        ) -> NorthwardResult<ng_gateway_runtime::allocation::Shared<dyn Plugin>> {
+            let output_storage =
+                ng_gateway_runtime::allocation::PreparedShared::try_new(&context.allocation_budget)
+                    .map_err(
+                        |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
+                            reason: format!("fixture plugin output admission refused: {error}"),
+                        },
+                    )?;
+
             self.creates.fetch_add(1, Ordering::AcqRel);
             let (state, _) = watch::channel(ConnectionState::arc_now(Phase::Connected, 1));
-            Ok(Box::new(StopFailurePlugin {
-                state,
-                stops: Arc::clone(&self.stops),
-            }))
+            Ok(output_storage
+                .initialize(StopFailurePlugin {
+                    state,
+                    stops: Arc::clone(&self.stops),
+                })
+                .map_err(
+                    |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
+                        reason: format!("plugin output initialization failed: {error}"),
+                    },
+                )?
+                .map(|value| value as &dyn ng_gateway_sdk::northward::Plugin))
         }
         fn convert_plugin_config(
             &self,
@@ -1009,14 +1114,30 @@ mod shutdown_tests {
             Arc::new(Southward::default()),
             Arc::new(ng_gateway_sdk::revocation::Unavailable),
             Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            {
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(256 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            },
         )?);
         let creates = Arc::new(AtomicUsize::new(0));
         let stops = Arc::new(AtomicUsize::new(0));
         let plugins = Arc::new(DashMap::new());
-        let factory: Arc<dyn PluginFactory + Send + Sync> = Arc::new(CountingFactory {
-            creates: Arc::clone(&creates),
-            stops: Arc::clone(&stops),
-        });
+        let factory: Shared<dyn PluginFactory> =
+            Shared::try_new(&southward.allocation_budget, || CountingFactory {
+                creates: Arc::clone(&creates),
+                stops: Arc::clone(&stops),
+            })
+            .map_err(|error| {
+                ng_gateway_error::NGError::Error(format!(
+                    "fixture factory admission refused: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn PluginFactory);
         plugins.insert(
             3,
             NorthwardRegistration::fixture(
@@ -1051,8 +1172,8 @@ mod shutdown_tests {
             name: "shutdown-test".into(),
             description: None,
             config: serde_json::json!({}),
-            retry_policy: RetryPolicy::default(),
-            queue_policy: QueuePolicy::default(),
+            retry_policy: serde_json::to_value(RetryPolicy::default())?,
+            queue_policy: serde_json::to_value(QueuePolicy::default())?,
             status: Status::Enabled,
             created_at: None,
             updated_at: None,

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    consumer::initial_position::InitialPosition,
+    consumer::{initial_position::InitialPosition, message_limits::ConsumerMessageLimits},
     message::proto::{MessageIdData, Schema},
 };
 
@@ -22,6 +22,8 @@ pub struct ConsumerOptions {
     pub schema: Option<Schema>,
     /// size of the receiver queue
     pub receiver_queue_size: Option<u32>,
+    /// Optional decoded payload and batch expansion bounds.
+    pub message_limits: Option<ConsumerMessageLimits>,
     /// Signal whether the subscription will initialize on latest
     /// or earliest message (default on latest)
     ///
@@ -33,9 +35,23 @@ pub struct ConsumerOptions {
     /// }
     /// ```
     pub initial_position: InitialPosition,
+    /// Opaque caller-owned capacity responsibility retained by native config and returned messages.
+    pub data_owner: Option<bytes::Bytes>,
 }
 
 impl ConsumerOptions {
+    /// Retain the caller's original data responsibility without introducing native quota policy.
+    pub fn with_data_owner(mut self, owner: bytes::Bytes) -> Self {
+        self.data_owner = Some(owner);
+        self
+    }
+
+    /// Apply caller-owned numeric expansion bounds before native decoding and batching.
+    pub fn with_message_limits(mut self, limits: ConsumerMessageLimits) -> Self {
+        self.message_limits = Some(limits);
+        self
+    }
+
     /// within options, sets the priority level
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn with_priority_level(mut self, priority_level: i32) -> Self {

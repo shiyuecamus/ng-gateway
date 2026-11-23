@@ -7,20 +7,24 @@
 //! Notes:
 //! - Connection governance (retry/backoff/state publication/handle publish) is handled by SDK
 //!   `SupervisorLoop`.
-//! - This connector MUST NOT spawn long-lived tasks in `new(ctx)`; all attempt-scoped tasks
-//!   belong to `KafkaSession::run`.
+//! - `new(ctx)` starts no I/O. The producer starts at connect under the native
+//!   join owner, which is moved into the session for shutdown.
 
 use super::{
-    config::{DownlinkConfig, KafkaPluginConfig},
+    config::KafkaPluginConfig,
+    consumer::ConsumerPlan,
+    error::classify,
     handle::KafkaHandle,
-    session::{connect_kafka_producer, KafkaSession, KafkaSessionArgs},
+    producer::{build_producer_config, ProducerOwner},
+    session::{KafkaSession, KafkaSessionArgs},
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{
-        downlink::{build_route_table, DownlinkKind, DownlinkRoute, DownlinkRouteTable},
+        downlink::{DownlinkKind, DownlinkRouteTable},
         runtime_api::NorthwardRuntimeApi,
-        NorthwardEvent, NorthwardInitContext,
+        NorthwardIngress, NorthwardInitContext,
     },
     retry::RetryPolicy,
     supervision::{
@@ -39,9 +43,10 @@ pub struct KafkaConnector {
     app_id: i32,
     app_name: String,
     runtime: Arc<dyn NorthwardRuntimeApi>,
-    events_tx: mpsc::Sender<NorthwardEvent>,
+    events_tx: mpsc::Sender<NorthwardIngress>,
+    original: ByteBudget,
     retry_policy: RetryPolicy,
-    downlink_routes: Option<Arc<DownlinkRouteTable>>,
+    downlink: Option<ConsumerPlan>,
 }
 
 impl KafkaConnector {
@@ -55,8 +60,23 @@ impl KafkaConnector {
             })?;
 
         config.validate()?;
-        let downlink_routes = build_downlink_routes(&config.downlink)
-            .map_err(|e| NorthwardError::ConfigurationError { message: e })?;
+        let routes = &config.downlink;
+        let downlink = DownlinkRouteTable::compile(
+            routes.enabled,
+            &[
+                (DownlinkKind::WritePoint, &routes.write_point),
+                (DownlinkKind::CommandReceived, &routes.command_received),
+                (
+                    DownlinkKind::RpcResponseReceived,
+                    &routes.rpc_response_received,
+                ),
+            ],
+            &ctx.allocation_budget,
+        )?
+        .map(|table| ConsumerPlan {
+            routes: table,
+            headers: routes.header_limits,
+        });
 
         Ok(Self {
             config,
@@ -64,8 +84,9 @@ impl KafkaConnector {
             app_name: ctx.app_name,
             runtime: ctx.runtime,
             events_tx: ctx.events_tx,
+            original: ctx.allocation_budget,
             retry_policy: ctx.retry_policy,
-            downlink_routes,
+            downlink,
         })
     }
 }
@@ -86,18 +107,8 @@ impl Connector for KafkaConnector {
 
     async fn connect(
         &self,
-        _ctx: SessionContext,
+        ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
-        let producer = connect_kafka_producer(
-            self.app_id,
-            &self.config.connection,
-            &self.config.uplink.producer,
-        )
-        .await
-        .map_err(|e| NorthwardError::RuntimeError {
-            reason: format!("kafka producer create failed: {e}"),
-        })?;
-
         // Attempt-scoped bounded queue for send-path side effects.
         // Keep this bounded to apply backpressure and avoid unbounded memory growth.
         const MAX_OUTBOUND_QUEUE_CAPACITY: u32 = 1_000_000;
@@ -115,6 +126,16 @@ impl Connector for KafkaConnector {
             outbound_capacity = MAX_OUTBOUND_QUEUE_CAPACITY;
         }
         let (outbound_tx, outbound_rx) = mpsc::channel(outbound_capacity as usize);
+        let producer_config = &self.config.uplink.producer;
+        let producer = ProducerOwner::start(
+            &self.original,
+            self.app_id,
+            build_producer_config(self.app_id, &self.config.connection, producer_config),
+            outbound_rx,
+            std::time::Duration::from_millis(producer_config.close_timeout_ms),
+            &ctx,
+        )
+        .await?;
 
         Ok(KafkaSession::new(KafkaSessionArgs {
             handle: Arc::new(KafkaHandle::new(
@@ -123,15 +144,15 @@ impl Connector for KafkaConnector {
                 self.app_name.clone(),
                 Arc::clone(&self.runtime),
                 outbound_tx,
+                ng_gateway_runtime::cancellation::Cancellation::from(&ctx.cancel),
+                self.original.clone(),
             )),
             producer,
-            producer_close_timeout: std::time::Duration::from_millis(
-                self.config.uplink.producer.close_timeout_ms,
-            ),
-            outbound_rx,
+            cancel: ctx.cancel.clone(),
             conn: self.config.connection.clone(),
-            downlink_routes: self.downlink_routes.clone(),
+            downlink: self.downlink.clone(),
             events_tx: self.events_tx.clone(),
+            original: self.original.clone(),
             retry_policy: self.retry_policy,
             app_id: self.app_id,
         }))
@@ -142,43 +163,6 @@ impl Connector for KafkaConnector {
         _phase: FailurePhase,
         err: &<Self::Session as Session>::Error,
     ) -> FailureKind {
-        match err {
-            NorthwardError::ShutdownIncomplete { .. } => FailureKind::ShutdownIncomplete,
-            NorthwardError::ConfigurationError { .. } => FailureKind::Fatal,
-            _ => FailureKind::Retryable,
-        }
+        classify(err)
     }
-}
-
-fn build_downlink_routes(cfg: &DownlinkConfig) -> Result<Option<Arc<DownlinkRouteTable>>, String> {
-    if !cfg.enabled {
-        return Ok(None);
-    }
-
-    let mut routes = Vec::new();
-    if cfg.write_point.enabled {
-        routes.push(DownlinkRoute {
-            kind: DownlinkKind::WritePoint,
-            mapping: cfg.write_point.clone(),
-        });
-    }
-    if cfg.command_received.enabled {
-        routes.push(DownlinkRoute {
-            kind: DownlinkKind::CommandReceived,
-            mapping: cfg.command_received.clone(),
-        });
-    }
-    if cfg.rpc_response_received.enabled {
-        routes.push(DownlinkRoute {
-            kind: DownlinkKind::RpcResponseReceived,
-            mapping: cfg.rpc_response_received.clone(),
-        });
-    }
-
-    if routes.is_empty() {
-        return Ok(None);
-    }
-
-    let table = build_route_table(routes)?;
-    Ok(Some(Arc::new(table)))
 }

@@ -8,7 +8,6 @@
 //! - The sink is **per dynamic library**, not per plugin instance.
 //! - We MUST propagate `app_id` via span inheritance so app-level overrides work reliably.
 
-use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -16,7 +15,7 @@ use std::{
     error, fmt,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Once, OnceLock,
     },
     time::Duration,
 };
@@ -68,7 +67,8 @@ struct PluginLogState {
     flush_started: AtomicBool,
 }
 
-static PLUGIN_LOG_STATE: OnceCell<Arc<PluginLogState>> = OnceCell::new();
+static PLUGIN_LOG_STATE: OnceLock<Arc<PluginLogState>> = OnceLock::new();
+static PLUGIN_SUBSCRIBER_SETUP: Once = Once::new();
 
 fn plugin_state(cfg: PluginLogBridgeConfig) -> Arc<PluginLogState> {
     PLUGIN_LOG_STATE
@@ -121,13 +121,15 @@ pub fn init_plugin_tracing(handle: Handle, debug: bool) {
     st.max_level
         .store(level_to_u8(&init_level), Ordering::Relaxed);
 
-    // Bridge `log` crate into `tracing`.
-    let _ = LogTracer::init();
-
-    // Install a lightweight subscriber that only captures and bridges events.
-    let layer = PluginBridgeLayer { st: st.clone() };
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _ = tracing::subscriber::set_global_default(subscriber);
+    PLUGIN_SUBSCRIBER_SETUP.call_once(|| {
+        // Keep subscriber construction with its sole library initialization owner.
+        let _ = LogTracer::init();
+        let layer = PluginBridgeLayer {
+            st: Arc::clone(&st),
+        };
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
 
     // Start the flush task once.
     if !st.flush_started.swap(true, Ordering::SeqCst) {

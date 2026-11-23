@@ -7,12 +7,27 @@
 //!
 //! All files are written to `/etc/ng-gateway/` (or a configurable base directory).
 
+pub(super) mod current;
+mod target;
+#[cfg(unix)]
+pub(super) mod transaction;
+pub(super) mod update;
+
 use crate::network::capability::ApUsableChannel;
-use ng_gateway_error::{network::NetworkError, NGResult};
-use ng_gateway_models::domain::prelude::WifiBand;
-use std::path::{Path, PathBuf};
-use tokio::fs;
-use tracing::{debug, info};
+use ng_gateway_error::{network::ApChangeFailure, NGResult};
+use ng_gateway_models::{
+    domain::network::{ApMode, WifiBand},
+    web::input::RequestInput,
+};
+use ng_gateway_runtime::admission::{
+    output::{Buffer, Output},
+    ByteBudget, ByteLease,
+};
+#[cfg(all(test, unix))]
+use ng_gateway_runtime::allocation::Shared;
+#[cfg(all(test, unix))]
+use std::path::Path;
+use std::{io, path::PathBuf};
 
 /// Default configuration directory for AP files.
 pub const AP_CONFIG_DIR: &str = "/etc/ng-gateway";
@@ -30,28 +45,34 @@ pub const DNSMASQ_AP_CONF_FILE: &str = "dnsmasq-ap.conf";
 /// making the hotspot invisible to nearby devices.
 pub const DEFAULT_COUNTRY_CODE: &str = "CN";
 
-/// Resolved AP configuration ready for rendering.
-pub struct ApRenderContext {
-    pub interface: String,
-    pub ssid: String,
-    pub password: String,
+/// Borrowed AP rendering fields remain inside the one accepted native operation.
+pub struct ApRenderContext<'a> {
+    /// Exact native AP interface selected by the existing configuration.
+    pub interface: &'a str,
+    /// User override or borrowed original SSID, without another owned intermediate.
+    pub ssid: &'a str,
+    /// Credentials never need a second String or diagnostic copy.
+    pub password: &'a str,
+    /// Explicit channel; zero retains the documented static first-boot fallback.
     pub channel: u32,
-    pub ip: String,
+    /// Existing management address is borrowed from the original snapshot.
+    pub ip: &'a str,
+    /// Parsed native prefix keeps the existing fallback semantics.
     pub prefix_length: u8,
-    pub dhcp_range_start: String,
-    pub dhcp_range_end: String,
-    pub dhcp_lease_time: String,
-    /// The primary Wi-Fi STA interface (used for NAT uplink in concurrent mode).
-    pub sta_iface: String,
-    /// The detected uplink interface (interface with default route).
-    pub uplink_iface: String,
-    /// Whether AP and STA are mutually exclusive (single card, no concurrency).
-    pub exclusive: bool,
-    /// ISO 3166-1 alpha-2 country code for Wi-Fi regulatory domain (e.g. "CN", "US").
-    pub country_code: String,
-    /// Frequency bands supported by the hardware. Used to select the best default
-    /// channel when `channel == 0` and to validate user-specified channels.
-    pub supported_bands: Vec<WifiBand>,
+    /// Existing DHCP lower bound.
+    pub dhcp_range_start: &'a str,
+    /// Existing DHCP upper bound.
+    pub dhcp_range_end: &'a str,
+    /// Native lease duration.
+    pub dhcp_lease_time: &'a str,
+    /// Configured management STA, preserved during the entire operation lock.
+    pub sta_iface: &'a str,
+    /// Original uplink falls back to the configured STA.
+    pub uplink_iface: &'a str,
+    /// File and script consumers share one explicit physical/virtual operating mode.
+    pub mode: ApMode,
+    /// Country override or borrowed/default native regulatory code.
+    pub country_code: &'a str,
 }
 
 /// Determine the 802.11 hw_mode for hostapd based on the channel number.
@@ -95,41 +116,41 @@ pub fn select_best_ap_channel(usable_channels: &[ApUsableChannel]) -> Option<u32
         return None;
     }
 
-    // Priority 1: Non-DFS 5 GHz UNII-3 band (149-165) — least DFS globally.
-    let unii3: Vec<_> = usable_channels
+    // Borrow candidates directly; selecting one channel requires no receiving array.
+    if let Some(channel) = usable_channels
         .iter()
-        .filter(|c| c.band == WifiBand::Band5Ghz && c.channel >= 149)
-        .collect();
-    if !unii3.is_empty() {
-        return Some(unii3.iter().min_by_key(|c| c.channel).unwrap().channel);
+        .filter(|channel| channel.band == WifiBand::Band5Ghz && channel.channel >= 149)
+        .map(|channel| channel.channel)
+        .min()
+    {
+        return Some(channel);
     }
-
-    // Priority 2: Non-DFS 5 GHz UNII-1 band (36-48).
-    let unii1: Vec<_> = usable_channels
+    if let Some(channel) = usable_channels
         .iter()
-        .filter(|c| c.band == WifiBand::Band5Ghz && c.channel <= 48)
-        .collect();
-    if !unii1.is_empty() {
-        return Some(unii1.iter().min_by_key(|c| c.channel).unwrap().channel);
+        .filter(|channel| channel.band == WifiBand::Band5Ghz && channel.channel <= 48)
+        .map(|channel| channel.channel)
+        .min()
+    {
+        return Some(channel);
     }
-
-    // Priority 3: 2.4 GHz channel 6 (preferred non-overlapping channel).
-    if usable_channels.iter().any(|c| c.channel == 6) {
+    if usable_channels.iter().any(|channel| channel.channel == 6) {
         return Some(6);
     }
-
-    // Priority 4: Any 2.4 GHz channel (prefer 1, then 11, then lowest).
-    let two_g: Vec<_> = usable_channels
-        .iter()
-        .filter(|c| c.band == WifiBand::Band2_4Ghz)
-        .collect();
-    if !two_g.is_empty() {
-        for preferred in [1, 11] {
-            if two_g.iter().any(|c| c.channel == preferred) {
-                return Some(preferred);
-            }
+    for preferred in [1, 11] {
+        if usable_channels
+            .iter()
+            .any(|channel| channel.band == WifiBand::Band2_4Ghz && channel.channel == preferred)
+        {
+            return Some(preferred);
         }
-        return Some(two_g.iter().min_by_key(|c| c.channel).unwrap().channel);
+    }
+    if let Some(channel) = usable_channels
+        .iter()
+        .filter(|channel| channel.band == WifiBand::Band2_4Ghz)
+        .map(|channel| channel.channel)
+        .min()
+    {
+        return Some(channel);
     }
 
     None
@@ -140,87 +161,238 @@ pub fn is_5ghz_channel(channel: u32) -> bool {
     channel >= 32
 }
 
-/// Render and write all three AP configuration files atomically.
-///
-/// Returns the list of written file paths.
-pub async fn render_and_write_ap_config(
-    ctx: &ApRenderContext,
-    config_dir: &str,
-) -> NGResult<Vec<PathBuf>> {
-    let dir = Path::new(config_dir);
-    fs::create_dir_all(dir).await.map_err(|e| {
-        NetworkError::ApError(format!("Failed to create config dir {config_dir}: {e}"))
-    })?;
-
-    let ap_env = render_ap_env(ctx);
-    let hostapd = render_hostapd_conf(ctx);
-    let dnsmasq = render_dnsmasq_conf(ctx);
-
-    let mut written = Vec::with_capacity(3);
-
-    for (name, content) in [
-        (AP_ENV_FILE, &ap_env),
-        (HOSTAPD_CONF_FILE, &hostapd),
-        (DNSMASQ_AP_CONF_FILE, &dnsmasq),
-    ] {
-        let path = dir.join(name);
-        // Write to a temp file first, then rename for atomicity.
-        let tmp_path = dir.join(format!(".{name}.tmp"));
-        fs::write(&tmp_path, content).await.map_err(|e| {
-            NetworkError::ApError(format!("Failed to write {}: {e}", tmp_path.display()))
-        })?;
-        fs::rename(&tmp_path, &path).await.map_err(|e| {
-            NetworkError::ApError(format!("Failed to rename to {}: {e}", path.display()))
-        })?;
-        written.push(path);
-    }
-
-    info!(dir = config_dir, "AP configuration files rendered");
-    debug!(ssid = %ctx.ssid, channel = ctx.channel, iface = %ctx.interface);
-
-    Ok(written)
+/// A file path and its actual native backing retire together.
+struct FundedPath {
+    value: PathBuf,
+    _credit: ByteLease,
 }
 
-/// Backup existing AP configuration files for rollback.
-pub async fn backup_ap_config(config_dir: &str) -> NGResult<()> {
-    let dir = Path::new(config_dir);
-    for name in [AP_ENV_FILE, HOSTAPD_CONF_FILE, DNSMASQ_AP_CONF_FILE] {
-        let src = dir.join(name);
-        let dst = dir.join(format!("{name}.bak"));
-        if src.exists() {
-            fs::copy(&src, &dst).await.map_err(|e| {
-                NetworkError::ApError(format!("Failed to backup {}: {e}", src.display()))
-            })?;
+impl FundedPath {
+    fn new(original: &ByteBudget, directory: &str, name: Option<&str>) -> io::Result<Self> {
+        let capacity = directory
+            .len()
+            .checked_add(name.map_or(0, |name| name.len() + 1))
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let credit = original
+            .reserve(capacity)
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut value = PathBuf::new();
+        value
+            .try_reserve_exact(capacity)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        if value.capacity() != capacity {
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
+        value.push(directory);
+        if let Some(name) = name {
+            value.push(name);
+        }
+        Ok(Self {
+            value,
+            _credit: credit,
+        })
     }
-    Ok(())
 }
 
-/// Restore AP configuration files from backup.
-pub async fn restore_ap_config(config_dir: &str) -> NGResult<()> {
-    let dir = Path::new(config_dir);
-    for name in [AP_ENV_FILE, HOSTAPD_CONF_FILE, DNSMASQ_AP_CONF_FILE] {
-        let bak = dir.join(format!("{name}.bak"));
-        let dst = dir.join(name);
-        if bak.exists() {
-            fs::rename(&bak, &dst).await.map_err(|e| {
-                NetworkError::ApError(format!("Failed to restore {}: {e}", bak.display()))
-            })?;
+/// One candidate and its unique preimage/staging names are owned before effects.
+struct ApFile {
+    /// Stable daemon-consumed target selected by this candidate.
+    path: FundedPath,
+    /// Unique complete staging body; another transaction's path is never reused.
+    temporary: FundedPath,
+    /// Unique exact original inode retained until explicit commit or restoration.
+    backup: FundedPath,
+    /// An unchanged optional daemon file is absent from the publication mask.
+    content: Option<Buffer>,
+}
+
+/// Complete candidate data, native paths and failure storage are admitted before mutation.
+pub struct PreparedApConfig {
+    /// Native scope for all target, staging, preimage and durable intent paths.
+    directory: FundedPath,
+    /// One unresolved mutation fences new file reads and publication attempts.
+    intent: FundedPath,
+    /// Transaction identity is a small copied value, never heap-shared.
+    nonce: uuid::Uuid,
+    /// At most the three canonical AP daemon files can be selected.
+    files: [ApFile; 3],
+    /// Original authority fences every new business effect without renewing its clock.
+    owner: Output,
+    /// Complete original/cleanup/reload evidence is admitted before any file mutation.
+    failure: ApChangeFailure,
+    /// Local native publication fault injection is absent from production targets.
+    #[cfg(test)]
+    fail_after_publish: Option<u8>,
+    /// Fault-injection control is absent from every production target.
+    #[cfg(test)]
+    cancel_after_publish: Option<(u8, crate::request_input_fixture::InputControl)>,
+    /// Native path/syscall overlap stays admitted through every target/staging retirement.
+    _native: ByteLease,
+}
+
+impl PreparedApConfig {
+    /// The candidate's original authority and process domain cannot be renewed by another input.
+    pub(in crate::network) fn check_input(&self, context: &RequestInput<()>) -> NGResult<()> {
+        context
+            .check()
+            .and_then(|()| self.owner.check_output())
+            .map_err(crate::network::platform::input_failure)?;
+        if !context
+            .origin()
+            .allocation_budget()
+            .is_same_domain(self.owner.allocation_budget())
+        {
+            return Err(crate::network::platform::input_failure(
+                io::ErrorKind::InvalidInput.into(),
+            ));
         }
+        Ok(())
     }
-    info!(dir = config_dir, "AP configuration restored from backup");
-    Ok(())
+    /// Receive the actual renderer without reconstructing its original authority.
+    pub fn receive(ctx: &RequestInput<ApRenderContext<'_>>, config_dir: &str) -> NGResult<Self> {
+        ctx.check()
+            .map_err(crate::network::platform::input_failure)?;
+        let owner = ctx
+            .origin()
+            .output_owner()
+            .map_err(crate::network::platform::input_failure)?;
+        Self::render(ctx, owner, config_dir).map_err(crate::network::platform::input_failure)
+    }
+
+    /// Render all three bodies before any destination or transaction file is created.
+    fn render(ctx: &ApRenderContext<'_>, owner: Output, config_dir: &str) -> io::Result<Self> {
+        let mut env = Buffer::new(owner.clone())?;
+        let mut hostapd = Buffer::new(owner.clone())?;
+        let mut dnsmasq = Buffer::new(owner.clone())?;
+        render_ap_env(ctx, &mut env)?;
+        render_hostapd_conf(ctx, &mut hostapd)?;
+        render_dnsmasq_conf(ctx, &mut dnsmasq)?;
+        Self::with_contents(owner, config_dir, [Some(env), Some(hostapd), Some(dnsmasq)])
+    }
+
+    /// A real renderer or transformation transfers its already admitted complete candidate bodies.
+    fn with_contents(
+        owner: Output,
+        config_dir: &str,
+        content: [Option<Buffer>; 3],
+    ) -> io::Result<Self> {
+        owner.check_output()?;
+        if content
+            .iter()
+            .flatten()
+            .any(|value| !Output::ptr_eq(value.owner(), &owner))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let original = owner.allocation_budget();
+        let directory = FundedPath::new(original, config_dir, None)?;
+        let intent = FundedPath::new(original, config_dir, Some(".ap-config.intent"))?;
+        let nonce = uuid::Uuid::new_v4();
+        let mut encoded = [0u8; 32];
+        let token = nonce.simple().encode_lower(&mut encoded);
+        let unique = |index, suffix| -> io::Result<FundedPath> {
+            let mut credit = ByteLease::new(original.clone());
+            let name = crate::network::platform::settings_data::formatted(
+                &mut credit,
+                format_args!(".ngg-ap-{token}-{index}.{suffix}"),
+            )?;
+            let path = FundedPath::new(original, config_dir, Some(&name));
+            drop(name);
+            drop(credit);
+            path
+        };
+        let [env, hostapd, dnsmasq] = content;
+        let files = [
+            ApFile {
+                path: FundedPath::new(original, config_dir, Some(AP_ENV_FILE))?,
+                temporary: unique(0, "new")?,
+                backup: unique(0, "old")?,
+                content: env,
+            },
+            ApFile {
+                path: FundedPath::new(original, config_dir, Some(HOSTAPD_CONF_FILE))?,
+                temporary: unique(1, "new")?,
+                backup: unique(1, "old")?,
+                content: hostapd,
+            },
+            ApFile {
+                path: FundedPath::new(original, config_dir, Some(DNSMASQ_AP_CONF_FILE))?,
+                temporary: unique(2, "new")?,
+                backup: unique(2, "old")?,
+                content: dnsmasq,
+            },
+        ];
+        let copies = files
+            .iter()
+            .try_fold(
+                directory.value.as_os_str().len() + intent.value.as_os_str().len(),
+                |total, file| {
+                    total
+                        .checked_add(file.path.value.as_os_str().len())?
+                        .checked_add(file.temporary.value.as_os_str().len())?
+                        .checked_add(file.backup.value.as_os_str().len())
+                },
+            )
+            .and_then(|value| value.checked_mul(2))
+            .and_then(|value| value.checked_add(256))
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let native = original.reserve(copies).ok_or(io::ErrorKind::OutOfMemory)?;
+        let failure = ApChangeFailure::reserve(original)?;
+        Ok(Self {
+            directory,
+            intent,
+            nonce,
+            files,
+            owner,
+            failure,
+            #[cfg(test)]
+            fail_after_publish: None,
+            #[cfg(test)]
+            cancel_after_publish: None,
+            _native: native,
+        })
+    }
+
+    /// The actual native callback owns this transaction and every possible recovery operation.
+    #[cfg(unix)]
+    pub(in crate::network) fn apply<'a>(
+        &'a self,
+        context: &'a RequestInput<()>,
+    ) -> NGResult<transaction::Applied<'a>> {
+        transaction::Applied::begin(self, context)
+    }
+
+    /// Existing host registration keeps the real file work alive through actual join.
+    #[cfg(all(test, unix))]
+    pub async fn write(self, context: RequestInput<()>) -> NGResult<()> {
+        let original = context.origin().allocation_budget().clone();
+        let input = Shared::try_new(&original, move || context.map(|()| self))
+            .map_err(crate::network::platform::input_failure)?;
+        let completed = crate::network::platform::native_input(input, |input| {
+            let context = input.context();
+            let applied = input.apply(&context)?;
+            if let Err(primary) = input.check_input(&context) {
+                return Err(applied.fail(primary));
+            }
+            applied.commit()
+        })
+        .await?;
+        drop(completed);
+        Ok(())
+    }
 }
 
 /// Render `ap-env` — shell variables sourced by the setup service.
-fn render_ap_env(ctx: &ApRenderContext) -> String {
-    format!(
+fn render_ap_env(ctx: &ApRenderContext<'_>, output: &mut impl io::Write) -> io::Result<()> {
+    write!(
+        output,
         r#"# Auto-generated by ng-gateway — do not edit manually.
 # Sourced by ng-gateway-ap-setup.service.
 
 AP_IFACE="{iface}"
 STA_IFACE="{sta_iface}"
 UPLINK_IFACE="{uplink_iface}"
+AP_MODE="{mode}"
 AP_EXCLUSIVE="{exclusive}"
 AP_IP="{ip}"
 AP_PREFIX="{prefix}"
@@ -230,7 +402,8 @@ AP_DHCP_END="{dhcp_end}"
         iface = ctx.interface,
         sta_iface = ctx.sta_iface,
         uplink_iface = ctx.uplink_iface,
-        exclusive = ctx.exclusive,
+        mode = ctx.mode,
+        exclusive = ctx.mode == ApMode::Exclusive,
         ip = ctx.ip,
         prefix = ctx.prefix_length,
         dhcp_start = ctx.dhcp_range_start,
@@ -244,10 +417,11 @@ AP_DHCP_END="{dhcp_end}"
 /// - 2.4 GHz (ch 1–14): `hw_mode=g` with 802.11n (HT)
 /// - 5 GHz (ch 36–177): `hw_mode=a` with 802.11n (HT) + 802.11ac (VHT)
 ///
-/// When channel is 0 (auto), picks the best default based on `supported_bands`.
-fn render_hostapd_conf(ctx: &ApRenderContext) -> String {
+/// Channel zero retains the explicit static first-boot fallback; runtime synchronization selects
+/// from the actual target phy before AP startup.
+fn render_hostapd_conf(ctx: &ApRenderContext<'_>, output: &mut impl io::Write) -> io::Result<()> {
     let channel = if ctx.channel == 0 {
-        default_channel_for_bands(&ctx.supported_bands)
+        default_channel_for_bands(&[])
     } else {
         ctx.channel
     };
@@ -264,7 +438,8 @@ fn render_hostapd_conf(ctx: &ApRenderContext) -> String {
         "ieee80211n=1\nwmm_enabled=0"
     };
 
-    format!(
+    write!(
+        output,
         r#"# Auto-generated by ng-gateway — do not edit manually.
 interface={iface}
 driver=nl80211
@@ -302,8 +477,9 @@ ctrl_interface_group=0
 /// the AP interface address. `bind-dynamic` (vs `bind-interfaces`) avoids
 /// conflicts with `systemd-resolved` (127.0.0.53:53) and allows the AP
 /// interface to appear after dnsmasq starts.
-fn render_dnsmasq_conf(ctx: &ApRenderContext) -> String {
-    format!(
+fn render_dnsmasq_conf(ctx: &ApRenderContext<'_>, output: &mut impl io::Write) -> io::Result<()> {
+    write!(
+        output,
         r#"# Auto-generated by ng-gateway — do not edit manually.
 # DHCP + DNS for AP clients only.
 
@@ -330,29 +506,36 @@ server=1.1.1.1
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn rendered(
+        render: impl FnOnce(&ApRenderContext<'_>, &mut Vec<u8>) -> io::Result<()>,
+        ctx: &ApRenderContext<'_>,
+    ) -> String {
+        let mut bytes = Vec::new();
+        render(ctx, &mut bytes).expect("AP native text fixture render");
+        String::from_utf8(bytes).expect("AP fixture output is UTF-8")
+    }
 
-    fn test_ctx() -> ApRenderContext {
+    pub(super) fn test_ctx() -> ApRenderContext<'static> {
         ApRenderContext {
-            interface: "wlan0_ap".to_string(),
-            ssid: "NG-Gateway-ABCD".to_string(),
-            password: "ng-gateway".to_string(),
+            interface: "wlan0_ap",
+            ssid: "NG-Gateway-ABCD",
+            password: "ng-gateway",
             channel: 6,
-            ip: "10.47.0.1".to_string(),
+            ip: "10.47.0.1",
             prefix_length: 24,
-            dhcp_range_start: "10.47.0.10".to_string(),
-            dhcp_range_end: "10.47.0.200".to_string(),
-            dhcp_lease_time: "12h".to_string(),
-            sta_iface: "wlan0".to_string(),
-            uplink_iface: "wlan0".to_string(),
-            exclusive: false,
-            country_code: DEFAULT_COUNTRY_CODE.to_string(),
-            supported_bands: vec![WifiBand::Band2_4Ghz, WifiBand::Band5Ghz],
+            dhcp_range_start: "10.47.0.10",
+            dhcp_range_end: "10.47.0.200",
+            dhcp_lease_time: "12h",
+            sta_iface: "wlan0",
+            uplink_iface: "wlan0",
+            mode: ApMode::Concurrent,
+            country_code: DEFAULT_COUNTRY_CODE,
         }
     }
 
     #[test]
     fn test_render_hostapd_2g_channel() {
-        let conf = render_hostapd_conf(&test_ctx());
+        let conf = rendered(render_hostapd_conf, &test_ctx());
         assert!(conf.contains("interface=wlan0_ap"));
         assert!(conf.contains("ssid=NG-Gateway-ABCD"));
         assert!(conf.contains("hw_mode=g"));
@@ -368,7 +551,7 @@ mod tests {
     fn test_render_hostapd_5g_channel() {
         let mut ctx = test_ctx();
         ctx.channel = 36;
-        let conf = render_hostapd_conf(&ctx);
+        let conf = rendered(render_hostapd_conf, &ctx);
         assert!(conf.contains("hw_mode=a"));
         assert!(conf.contains("channel=36"));
         assert!(conf.contains("ieee80211n=1"));
@@ -380,8 +563,7 @@ mod tests {
     fn test_render_hostapd_auto_channel_fallback_2g() {
         let mut ctx = test_ctx();
         ctx.channel = 0;
-        ctx.supported_bands = vec![WifiBand::Band2_4Ghz, WifiBand::Band5Ghz];
-        let conf = render_hostapd_conf(&ctx);
+        let conf = rendered(render_hostapd_conf, &ctx);
         assert!(conf.contains("hw_mode=g"));
         assert!(conf.contains("channel=6"));
     }
@@ -390,15 +572,14 @@ mod tests {
     fn test_render_hostapd_auto_channel_2g_only() {
         let mut ctx = test_ctx();
         ctx.channel = 0;
-        ctx.supported_bands = vec![WifiBand::Band2_4Ghz];
-        let conf = render_hostapd_conf(&ctx);
+        let conf = rendered(render_hostapd_conf, &ctx);
         assert!(conf.contains("hw_mode=g"));
         assert!(conf.contains("channel=6"));
     }
 
     #[test]
     fn test_render_dnsmasq_conf() {
-        let conf = render_dnsmasq_conf(&test_ctx());
+        let conf = rendered(render_dnsmasq_conf, &test_ctx());
         assert!(conf.contains("interface=wlan0_ap"));
         assert!(conf.contains("dhcp-range=10.47.0.10,10.47.0.200,12h"));
         assert!(conf.contains("bind-dynamic"));
@@ -407,7 +588,7 @@ mod tests {
 
     #[test]
     fn test_render_ap_env() {
-        let env = render_ap_env(&test_ctx());
+        let env = rendered(render_ap_env, &test_ctx());
         assert!(env.contains("AP_IFACE=\"wlan0_ap\""));
         assert!(env.contains("AP_IP=\"10.47.0.1\""));
         assert!(env.contains("STA_IFACE=\"wlan0\""));
@@ -419,10 +600,10 @@ mod tests {
     #[test]
     fn test_render_ap_env_exclusive() {
         let mut ctx = test_ctx();
-        ctx.exclusive = true;
-        ctx.interface = "wlP2p33s0".to_string();
-        ctx.sta_iface = "wlP2p33s0".to_string();
-        let env = render_ap_env(&ctx);
+        ctx.mode = ApMode::Exclusive;
+        ctx.interface = "wlP2p33s0";
+        ctx.sta_iface = "wlP2p33s0";
+        let env = rendered(render_ap_env, &ctx);
         assert!(env.contains("AP_EXCLUSIVE=\"true\""));
         assert!(env.contains("AP_IFACE=\"wlP2p33s0\""));
         assert!(!env.contains("DEFER_NM_HANDOFF"));
@@ -504,3 +685,7 @@ mod tests {
         assert_eq!(select_best_ap_channel(&[]), None);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "ap_config/native_tests.rs"]
+mod native_input_tests;

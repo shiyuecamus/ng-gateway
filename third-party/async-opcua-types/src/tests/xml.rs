@@ -1,21 +1,98 @@
 use std::io::{Cursor, Read, Write};
 use std::str::FromStr;
 
-use opcua_macros::{XmlDecodable, XmlEncodable, XmlType};
-use opcua_xml::XmlStreamReader;
-
-use crate::xml::{XmlDecodable, XmlEncodable};
 use crate::{
-    Argument, Array, ByteString, DataTypeId, DataValue, DateTime, EUInformation, ExpandedNodeId,
-    ExtensionObject, Guid, LocalizedText, NodeId, QualifiedName, StatusCode, UAString, UaNullable,
-    Variant, XmlElement,
+    argument::Argument, Array, ByteString, DataTypeId, DataValue, DateTime, EUInformation,
+    ExpandedNodeId, Guid, LocalizedText, NodeId, QualifiedName, StatusCode, UAString, Variant,
+    XmlElement,
 };
 use crate::{Context, ContextOwned, DecodingOptions, EncodingResult};
+use {crate::xml::encoding::XmlDecodable, crate::xml::encoding::XmlEncodable};
 
-use crate::{NamespaceMap, NodeSetNamespaceMapper};
+use crate::namespaces::mapper::NodeSetNamespaceMapper;
+use crate::namespaces::NamespaceMap;
+
+#[test]
+fn nodeset_native_value_owns_backing_preserves_lexical_content_and_recovers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let budget = context.allocation_budget().clone();
+    let baseline = budget.used_bytes();
+    let input = opcua_xml::schema::opc_ua_types::Variant::ListOfString(vec![
+        "  水abc  ".to_owned(),
+        "".to_owned(),
+    ]);
+    let selected = Variant::from_nodeset(&input, &context.context())?;
+    assert_eq!(selected.as_ref(), &Variant::from(vec!["  水abc  ", ""]));
+    assert!(budget.used_bytes() > baseline);
+    let held = budget.used_bytes();
+    let mut pressure = ng_gateway_runtime::admission::ByteLease::new(budget.clone());
+    assert!(pressure.grow(budget.limit() - held));
+    assert!(
+        matches!(Variant::from_nodeset(&input, &context.context()), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+    );
+    drop(pressure);
+    assert_eq!(budget.used_bytes(), held);
+    drop(selected);
+    assert_eq!(budget.used_bytes(), baseline);
+    drop(Variant::from_nodeset(&input, &context.context())?);
+    assert_eq!(budget.used_bytes(), baseline);
+    for invalid in ["AB==", "%%%", "AAA"] {
+        let input = opcua_xml::schema::opc_ua_types::Variant::ByteString(invalid.to_owned());
+        assert!(Variant::from_nodeset(&input, &context.context()).is_err());
+        assert_eq!(budget.used_bytes(), baseline);
+    }
+    drop(context);
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    Ok(())
+}
+
+#[test]
+fn nodeset_argument_value_retains_original_scope_for_nonempty_dimensions(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let budget = context.allocation_budget().clone();
+    let baseline = budget.used_bytes();
+    let input = opcua_xml::schema::opc_ua_types::Variant::ExtensionObject(
+        opcua_xml::schema::opc_ua_types::ExtensionObject {
+            type_id: Some(opcua_xml::schema::opc_ua_types::NodeId { identifier: Some("i=297".to_owned()) }),
+            body: Some(opcua_xml::schema::opc_ua_types::ExtensionObjectBody { data: Some(
+                "<Argument><Name>Rows</Name><DataType><Identifier>i=6</Identifier></DataType><ValueRank>2</ValueRank><ArrayDimensions><UInt32>2</UInt32><UInt32>3</UInt32></ArrayDimensions></Argument>".parse()?) }),
+        });
+    let value = Variant::from_nodeset(&input, &context.context())?;
+    let Variant::ExtensionObject(body) = value.as_ref() else {
+        return Err("missing Argument ExtensionObject".into());
+    };
+    let argument = body
+        .inner_as::<Argument>()
+        .ok_or("missing typed Argument")?;
+    assert_eq!(argument.name.as_ref(), "Rows");
+    assert_eq!(argument.value_rank, 2);
+    assert_eq!(
+        argument.array_dimensions.as_deref(),
+        Some([2, 3].as_slice())
+    );
+    let body = crate::extension_object::body::ExtensionBody::<Argument>::try_from(body.clone())
+        .map_err(|_| "Argument body type mismatch")?;
+    drop(value);
+    assert!(budget.used_bytes() > baseline);
+    assert_eq!(body.array_dimensions.as_deref(), Some([2, 3].as_slice()));
+    drop(body);
+    assert_eq!(budget.used_bytes(), baseline);
+    Ok(())
+}
 
 fn namespaces() -> NamespaceMap {
-    NamespaceMap::new()
+    NamespaceMap::try_default().expect("test namespace root admission")
 }
 
 fn mapper(ns: &mut NamespaceMap) -> NodeSetNamespaceMapper<'_> {
@@ -28,15 +105,9 @@ fn context<'a>(mapper: &'a NodeSetNamespaceMapper<'a>, owned: &'a ContextOwned) 
     ctx
 }
 
-fn from_xml_str_ctx<T: XmlDecodable>(data: &str, ctx: &Context<'_>) -> EncodingResult<T> {
-    let mut cursor = Cursor::new(data.as_bytes());
-    let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-    T::decode(&mut reader, ctx)
-}
-
 fn encode_xml_ctx<T: XmlEncodable>(data: &T, ctx: &Context<'_>) -> EncodingResult<String> {
     let mut buf = Vec::new();
-    let mut writer = opcua_xml::XmlStreamWriter::new(&mut buf as &mut dyn Write);
+    let mut writer = opcua_xml::encoding::writer::XmlStreamWriter::new(&mut buf as &mut dyn Write);
     data.encode(&mut writer, ctx)?;
     Ok(String::from_utf8(buf).unwrap())
 }
@@ -46,12 +117,17 @@ fn xml_round_trip_ctx<T: XmlDecodable + XmlEncodable + PartialEq + std::fmt::Deb
     data: &str,
     ctx: &Context<'_>,
 ) {
-    let decoded = from_xml_str_ctx::<T>(data, ctx).unwrap();
-    let encoded = encode_xml_ctx(&decoded, ctx).unwrap();
-    println!("{encoded}");
-    let decoded2 = from_xml_str_ctx::<T>(&encoded, ctx).unwrap();
+    let scope = crate::admission::DecodeScope::new(ctx.namespaces().allocation_budget());
+    let ctx = ctx.with_decode_scope(&scope);
+    let decoded = crate::fixtures::decode_xml_body::<T>(data.as_bytes(), &ctx)
+        .expect("valid admitted XML fixture");
+    let encoded = encode_xml_ctx(&decoded, &ctx).expect("valid encoded XML fixture");
+    let decoded2 = crate::fixtures::decode_xml_body::<T>(encoded.as_bytes(), &ctx)
+        .expect("valid repeated admitted XML fixture");
+    let owned = scope.finish((decoded, decoded2));
+    let (decoded, decoded2) = owned.as_ref();
     assert_eq!(decoded, decoded2);
-    assert_eq!(&decoded, cmp);
+    assert_eq!(decoded, cmp);
 }
 
 fn xml_round_trip<T: XmlDecodable + XmlEncodable + PartialEq + std::fmt::Debug>(
@@ -145,9 +221,11 @@ fn from_xml_node_id() {
     xml_round_trip(&NodeId::new(0, "test"), "<Identifier>s=test</Identifier>");
     let mut ns = namespaces();
     let ctx_owned = ContextOwned::new_default(ns.clone(), DecodingOptions::default());
-    ns.add_namespace("opc.tcp://my-server.server");
+    ns.add_namespace("opc.tcp://my-server.server")
+        .expect("valid native namespace fixture");
     let mut mp = mapper(&mut ns);
-    mp.add_namespace("opc.tcp://my-server.server", 2);
+    mp.add_namespace("opc.tcp://my-server.server", 2)
+        .expect("valid native namespace fixture");
     let ctx = context(&mp, &ctx_owned);
 
     xml_round_trip_ctx(
@@ -185,14 +263,21 @@ fn from_xml_status_code() {
 
 #[test]
 fn from_xml_extension_object() {
+    let prototype_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     xml_round_trip(
-        &ExtensionObject::from_message(Argument {
-            name: "Some name".into(),
-            data_type: DataTypeId::Double.into(),
-            value_rank: 1,
-            array_dimensions: Some(vec![3]),
-            description: LocalizedText::new("en", "Some desc"),
-        }),
+        &crate::fixtures::body(
+            &(Argument {
+                name: "Some name".into(),
+                data_type: DataTypeId::Double.into(),
+                value_rank: 1,
+                array_dimensions: Some(vec![3]),
+                description: LocalizedText::new("en", "Some desc"),
+            }),
+            &prototype_context.context(),
+        ),
         r#"
     
         <TypeId><Identifier>i=297</Identifier></TypeId>
@@ -237,10 +322,12 @@ fn from_xml_qualified_name() {
     "#,
     );
     let mut ns = namespaces();
-    ns.add_namespace("opc.tcp://my-server.server");
+    ns.add_namespace("opc.tcp://my-server.server")
+        .expect("valid native namespace fixture");
     let ctx_owned = ContextOwned::new_default(ns.clone(), DecodingOptions::default());
     let mut mp = mapper(&mut ns);
-    mp.add_namespace("opc.tcp://my-server.server", 2);
+    mp.add_namespace("opc.tcp://my-server.server", 2)
+        .expect("valid native namespace fixture");
     let ctx = context(&mp, &ctx_owned);
 
     xml_round_trip_ctx(
@@ -285,6 +372,10 @@ fn from_xml_xml_element() {
 
 #[test]
 fn from_xml_variant() {
+    let prototype_context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     xml_round_trip(&Variant::from(1u8), "<Byte>1</Byte>");
     xml_round_trip(
         &Variant::from(vec![1u8, 2u8]),
@@ -350,11 +441,11 @@ fn from_xml_variant() {
     );
     let guid = Guid::from_str("f6aae0c0-455f-4285-82a7-d492ea4ef434").unwrap();
     xml_round_trip(
-        &Variant::from(guid.clone()),
+        &Variant::from(guid),
         "<Guid><String>f6aae0c0-455f-4285-82a7-d492ea4ef434</String></Guid>",
     );
     xml_round_trip(
-        &Variant::from(vec![guid.clone(), guid.clone()]),
+        &Variant::from(vec![guid, guid]),
         "<ListOfGuid><Guid><String>f6aae0c0-455f-4285-82a7-d492ea4ef434</String></Guid>
         <Guid><String>f6aae0c0-455f-4285-82a7-d492ea4ef434</String></Guid></ListOfGuid>",
     );
@@ -378,12 +469,15 @@ fn from_xml_variant() {
         &format!("<ListOfXmlElement><XmlElement>{data}</XmlElement><XmlElement>{data}</XmlElement></ListOfXmlElement>"),
     );
     xml_round_trip(
-        &Variant::from(EUInformation {
-            namespace_uri: "https://my.namespace.uri".into(),
-            unit_id: 1,
-            display_name: LocalizedText::from("MyUnit"),
-            description: LocalizedText::new("en", "MyDesc"),
-        }),
+        &Variant::from(crate::fixtures::body(
+            &(EUInformation {
+                namespace_uri: "https://my.namespace.uri".into(),
+                unit_id: 1,
+                display_name: LocalizedText::from("MyUnit"),
+                description: LocalizedText::new("en", "MyDesc"),
+            }),
+            &prototype_context.context(),
+        )),
         r#"
         <ExtensionObject>
             <TypeId><Identifier>i=888</Identifier></TypeId>
@@ -421,11 +515,16 @@ fn from_xml_variant() {
 
 #[test]
 fn test_custom_union() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, XmlDecodable, XmlEncodable, UaNullable, XmlType)]
+    #[derive(
+        Debug,
+        PartialEq,
+        Clone,
+        ::opcua_macros::XmlDecodable,
+        ::opcua_macros::XmlEncodable,
+        ::opcua_macros::UaNullable,
+        ::opcua_macros::XmlType,
+    )]
+    #[opcua(types = crate)]
     enum MyUnion {
         Var1(i32),
         #[opcua(rename = "EUInfo")]
@@ -464,11 +563,16 @@ fn test_custom_union() {
 
 #[test]
 fn test_custom_union_nullable() {
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
-    #[derive(Debug, PartialEq, Clone, XmlDecodable, XmlEncodable, UaNullable, XmlType)]
+    #[derive(
+        Debug,
+        PartialEq,
+        Clone,
+        ::opcua_macros::XmlDecodable,
+        ::opcua_macros::XmlEncodable,
+        ::opcua_macros::UaNullable,
+        ::opcua_macros::XmlType,
+    )]
+    #[opcua(types = crate)]
     enum MyUnion {
         Var1(i32),
         Null,
@@ -479,4 +583,143 @@ fn test_custom_union_nullable() {
         r#"<SwitchField>1</SwitchField><Var1>123</Var1>"#,
     );
     xml_round_trip(&MyUnion::Null, r#"<SwitchField>0</SwitchField>"#);
+}
+
+#[test]
+fn nodeset_opaque_header_scratch_retires_before_the_final_empty_outer_owner(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let mut namespaces = context.namespaces().clone();
+    let namespace = namespaces.add_namespace("urn:opaque:owner:test")?;
+    context.set_namespaces(namespaces)?;
+    let budget = context.allocation_budget().clone();
+    let baseline = budget.used_bytes();
+    let input = opcua_xml::schema::opc_ua_types::Variant::ExtensionObject(
+        opcua_xml::schema::opc_ua_types::ExtensionObject {
+            type_id: Some(opcua_xml::schema::opc_ua_types::NodeId {
+                identifier: Some(format!("ns={namespace};s=UnknownEncoding")),
+            }),
+            body: Some(opcua_xml::schema::opc_ua_types::ExtensionObjectBody {
+                data: Some("<UnknownBody><Value>42</Value></UnknownBody>".parse()?),
+            }),
+        },
+    );
+    let value = Variant::from_nodeset(&input, &context.context())?;
+    assert!(budget.used_bytes() > baseline);
+    let empty = value.map(drop);
+    assert_eq!(
+        budget.used_bytes(),
+        baseline,
+        "retired XML type/name scratch still occupies the outer value credit"
+    );
+    drop(empty);
+    assert_eq!(budget.used_bytes(), baseline);
+    drop(context);
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    Ok(())
+}
+
+/// Even an empty/defaultable structure requires the closing boundary of its current element.
+#[test]
+fn structured_xml_rejects_truncated_current_element() -> Result<(), Box<dyn std::error::Error>> {
+    let owned = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let scope = crate::admission::DecodeScope::new(owned.allocation_budget());
+    let original_context = owned.context();
+    let context = original_context.with_decode_scope(&scope);
+    let mut input = Cursor::new(b"<LocalizedText>".as_slice());
+    let mut reader = opcua_xml::encoding::reader::XmlStreamReader::new(&mut input as &mut dyn Read);
+    assert!(matches!(
+        reader.next_event()?,
+        quick_xml::events::Event::Start(_)
+    ));
+    let error = <LocalizedText as XmlDecodable>::decode(&mut reader, &context)
+        .expect_err("a missing current end cannot produce a default value");
+    assert_eq!(error.status(), StatusCode::BadDecodingError);
+    Ok(())
+}
+
+/// The optional-child adapter must obey the same current-element end requirement.
+#[test]
+fn optional_xml_child_iteration_rejects_truncated_current_element(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owned = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let mut input = Cursor::new(b"<Container>".as_slice());
+    let mut reader = opcua_xml::encoding::reader::XmlStreamReader::new(&mut input as &mut dyn Read);
+    assert!(matches!(
+        reader.next_event()?,
+        quick_xml::events::Event::Start(_)
+    ));
+    let error = crate::xml::encoding::XmlReadExt::iter_children_include_empty(
+        &mut reader,
+        |_, _, _| Ok(()),
+        &owned.context(),
+    )
+    .expect_err("EOF cannot end an optional child sequence");
+    assert_eq!(error.status(), StatusCode::BadDecodingError);
+    Ok(())
+}
+
+/// Runtime XML booleans use the complete XMLSchema lexical set.
+#[test]
+fn xml_boolean_accepts_numeric_lexical_forms() {
+    xml_round_trip(&true, "1");
+    xml_round_trip(&false, "0");
+}
+
+/// String content keeps its value whitespace while entities and CDATA remain decoded values.
+#[test]
+fn xml_string_preserves_whitespace_entity_and_cdata_content() {
+    xml_round_trip(&UAString::from("  A& B C  "), "  A&amp;<![CDATA[ B]]> C  ");
+}
+
+/// EOF inside a declared Body must terminate instead of spinning while searching for its value.
+#[test]
+fn xml_extension_object_body_rejects_eof_before_its_value() -> Result<(), Box<dyn std::error::Error>>
+{
+    let owned = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let original = owned.context();
+    let scope = crate::admission::DecodeScope::new(owned.allocation_budget());
+    let context = original.with_decode_scope(&scope);
+    let mut input = Cursor::new(b"<ExtensionObject><Body>".as_slice());
+    let mut reader = opcua_xml::encoding::reader::XmlStreamReader::new(&mut input as &mut dyn Read);
+    assert!(matches!(
+        reader.next_event()?,
+        quick_xml::events::Event::Start(_)
+    ));
+    let error =
+        <crate::extension_object::ExtensionObject as XmlDecodable>::decode(&mut reader, &context)
+            .expect_err("EOF in Body must terminate with a typed decode error");
+    assert_eq!(error.status(), StatusCode::BadDecodingError);
+    Ok(())
+}
+
+/// Scalar String decoding must not silently remove nested elements from an invalid value.
+#[test]
+fn xml_scalar_string_rejects_child_markup() -> Result<(), Box<dyn std::error::Error>> {
+    let owned = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
+    let original = owned.context();
+    let scope = crate::admission::DecodeScope::new(owned.allocation_budget());
+    let context = original.with_decode_scope(&scope);
+    let error = crate::fixtures::decode_xml_body::<UAString>(b"<Child>hidden</Child>", &context)
+        .expect_err("nested markup is not a scalar String value");
+    assert_eq!(error.status(), StatusCode::BadDecodingError);
+    Ok(())
 }

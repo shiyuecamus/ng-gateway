@@ -1,17 +1,22 @@
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::EncodingResult;
+use std::iter::FusedIterator;
+
+use opcua_types::admission::Decoded;
 use opcua_types::NodeId;
 
 use super::NodeType;
 
-pub use opcua_types::NodeSetNamespaceMapper;
+use opcua_types::namespaces::mapper::NodeSetNamespaceMapper;
 
 #[derive(Debug)]
 /// A reference produced by a type implementing [`NodeSetImport`].
 /// Note that the source of this reference is given by the node in the outer [`ImportedItem`]
 pub struct ImportedReference {
     /// Reference target ID.
-    pub target_id: NodeId,
+    pub target_id: Decoded<NodeId>,
     /// Reference type ID.
-    pub type_id: NodeId,
+    pub type_id: Decoded<NodeId>,
     /// Whether this is a forward or inverse reference.
     pub is_forward: bool,
 }
@@ -22,8 +27,80 @@ pub struct ImportedItem {
     /// The imported node.
     pub node: NodeType,
     /// The list of imported references.
-    pub references: Vec<ImportedReference>,
+    pub references: Decoded<Vec<ImportedReference>>,
 }
+
+/// A lazy import preserves the original domain and every intrinsic captured data owner.
+/// The private iterator Box is outside application data accounting.
+pub struct NodeSetItems<'a> {
+    iterator: Box<dyn Iterator<Item = EncodingResult<ImportedItem>> + 'a>,
+    domain: ByteBudget,
+}
+
+impl<'a> NodeSetItems<'a> {
+    /// Bind a complete iterator to its original publication domain without a metadata factory.
+    pub fn new<I: Iterator<Item = EncodingResult<ImportedItem>> + 'a>(
+        budget: &ByteBudget,
+        iterator: I,
+    ) -> Self {
+        Self {
+            iterator: Box::new(iterator),
+            domain: budget.clone(),
+        }
+    }
+
+    /// Borrow the original domain checked before address-space staging or publication.
+    pub fn allocation_budget(&self) -> &ByteBudget {
+        &self.domain
+    }
+}
+
+impl Iterator for NodeSetItems<'_> {
+    type Item = EncodingResult<ImportedItem>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iterator.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iterator.size_hint()
+    }
+}
+
+/// Namespace declarations borrow their actual input/static owner without allocating copies.
+#[derive(Clone)]
+pub enum NodeSetNamespaces<'a> {
+    /// Declarations retained in the input model.
+    Input(std::slice::Iter<'a, String>),
+    /// Declarations compiled into a generated model.
+    Static(std::slice::Iter<'a, &'static str>),
+}
+
+impl<'a> From<&'a [String]> for NodeSetNamespaces<'a> {
+    fn from(value: &'a [String]) -> Self {
+        Self::Input(value.iter())
+    }
+}
+impl<'a> From<&'a [&'static str]> for NodeSetNamespaces<'a> {
+    fn from(value: &'a [&'static str]) -> Self {
+        Self::Static(value.iter())
+    }
+}
+impl<'a> Iterator for NodeSetNamespaces<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Input(values) => values.next().map(String::as_str),
+            Self::Static(values) => values.next().copied(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Input(values) => values.size_hint(),
+            Self::Static(values) => values.size_hint(),
+        }
+    }
+}
+impl ExactSizeIterator for NodeSetNamespaces<'_> {}
+impl FusedIterator for NodeSetNamespaces<'_> {}
 
 /// Trait for a type that wraps a nodeset import.
 /// Currently this is implemeneted by the [`crate::xml::NodeSet2Import`] type
@@ -31,16 +108,105 @@ pub struct ImportedItem {
 /// `async-opcua-codegen`
 pub trait NodeSetImport {
     /// Register all namespaces used by this importer in a node set map.
-    fn register_namespaces(&self, namespaces: &mut NodeSetNamespaceMapper);
+    fn register_namespaces(
+        &self,
+        namespaces: &mut NodeSetNamespaceMapper,
+    ) -> opcua_types::EncodingResult<()>;
 
     /// Get a list of namespaces that this import _owns_. This must be a subset of the
     /// namespaces it uses, registered in `register_namespaces`
-    fn get_own_namespaces(&self) -> Vec<String>;
+    fn owned_namespaces(&self) -> NodeSetNamespaces<'_>;
 
     /// Create an iterator over items imported from the nodeset.
-    /// This will usually be lazy.
+    /// Setup and every node are fallible; callers validate the complete batch before publishing.
     fn load<'a>(
         &'a self,
-        namespaces: &'a NodeSetNamespaceMapper,
-    ) -> Box<dyn Iterator<Item = ImportedItem> + 'a>;
+        namespaces: &'a NodeSetNamespaceMapper<'_>,
+    ) -> EncodingResult<NodeSetItems<'a>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct ProbeIterator {
+        domain: ByteBudget,
+        retired: Arc<AtomicUsize>,
+        payload: Decoded<Vec<u8>>,
+    }
+    impl Iterator for ProbeIterator {
+        type Item = EncodingResult<ImportedItem>;
+        fn next(&mut self) -> Option<Self::Item> {
+            None
+        }
+    }
+    impl Drop for ProbeIterator {
+        fn drop(&mut self) {
+            assert_eq!(self.payload[0], 42);
+            assert!(
+                self.domain.used_bytes()
+                    >= self.payload.len() + ByteBudget::control_bytes().expect("root layout")
+            );
+            self.retired.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn iterator_domain_and_intrinsic_payload_survive_private_metadata_retirement(
+    ) -> EncodingResult<()> {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        let metadata_only = ByteBudget::try_new(root).expect("test domain admission");
+        let items = NodeSetItems::new(&metadata_only, std::iter::empty());
+        assert!(ByteBudget::is_same_domain(
+            items.allocation_budget(),
+            &metadata_only
+        ));
+        drop(items);
+        assert_eq!(metadata_only.used_bytes(), root);
+
+        let budget = ByteBudget::try_new(root.checked_add(128).expect("test quota total"))
+            .expect("test payload domain admission");
+        let scope = opcua_types::admission::DecodeScope::new(&budget);
+        scope.reserve_array::<u8>(128)?;
+        let payload = scope.finish(vec![42; 128]);
+        let retired = Arc::new(AtomicUsize::new(0));
+        let mut items = NodeSetItems::new(
+            &budget,
+            ProbeIterator {
+                domain: budget.clone(),
+                retired: Arc::clone(&retired),
+                payload,
+            },
+        );
+        assert!(items.next().is_none());
+        assert!(ByteBudget::is_same_domain(
+            items.allocation_budget(),
+            &budget
+        ));
+        assert_eq!(budget.used_bytes(), root + 128);
+        assert!(budget.reserve(1).is_none());
+        assert_eq!(retired.load(Ordering::SeqCst), 0);
+        drop(items);
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.used_bytes(), root);
+        Ok(())
+    }
+
+    #[test]
+    fn owned_namespace_views_borrow_actual_declarations_without_string_copies() {
+        let names = ["urn:A".to_owned(), "urn:B".to_owned()];
+        let mut view = NodeSetNamespaces::from(names.as_slice());
+        assert_eq!(view.len(), 2);
+        let first = view.next().expect("first borrowed namespace fixture");
+        assert_eq!(first.as_ptr(), names[0].as_ptr());
+        assert_eq!(view.next(), Some("urn:B"));
+        assert_eq!(view.next(), None);
+        let names = ["urn:static:A", "urn:static:B"];
+        let view = NodeSetNamespaces::from(names.as_slice());
+        assert_eq!(view.collect::<Vec<_>>(), names);
+    }
 }

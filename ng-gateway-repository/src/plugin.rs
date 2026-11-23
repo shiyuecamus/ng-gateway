@@ -1,13 +1,19 @@
+pub mod read;
+
 use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{PageResult, PluginInfo, PluginPageParams},
-    entities::prelude::{Plugin, PluginActiveModel, PluginColumn, PluginModel},
+    domain::plugin::PluginPageParams,
+    entities::plugin::{
+        ActiveModel as PluginActiveModel, Column as PluginColumn, Entity as Plugin,
+        Model as PluginModel,
+    },
     enums::common::{OsArch, OsType},
 };
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QueryTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder,
 };
 
 /// Repository for northward plugin operations
@@ -59,74 +65,33 @@ impl PluginRepository {
         Ok(())
     }
 
-    /// Paginate northward plugins with optional filters
-    pub async fn page(params: PluginPageParams) -> StorageResult<PageResult<PluginInfo>> {
-        let db = get_db_connection().await?;
+    /// Receive complete plugin pages in the caller's original byte domain.
+    pub async fn page(
+        params: PluginPageParams,
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::PluginSnapshot, read::ReadError> {
+        read::PluginSnapshot::page(get_db_connection().await?, params, receiving).await
+    }
 
-        let query = Plugin::find()
-            .apply_if(params.name.as_ref(), |q, name| {
-                q.filter(PluginColumn::Name.like(format!("%{name}%")))
-            })
-            .apply_if(params.plugin_type.as_ref(), |q, plugin_type| {
-                q.filter(PluginColumn::PluginType.like(format!("%{plugin_type}%")))
-            })
-            .apply_if(params.version.as_ref(), |q, version| {
-                q.filter(PluginColumn::Version.eq(version.clone()))
-            })
-            .apply_if(params.sdk_version.as_ref(), |q, sdk_version| {
-                q.filter(PluginColumn::SdkVersion.eq(sdk_version.clone()))
-            })
-            .apply_if(params.os_type, |q, os_type| {
-                q.filter(PluginColumn::OsType.eq(os_type))
-            })
-            .apply_if(params.os_arch, |q, os_arch| {
-                q.filter(PluginColumn::OsArch.eq(os_arch))
-            })
-            .apply_if(params.source, |q, source| {
-                q.filter(PluginColumn::Source.eq(source))
-            })
-            .order_by(PluginColumn::Id, Order::Asc);
+    /// Receive the complete original id-ordered plugin list.
+    pub async fn list(
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::PluginSnapshot, read::ReadError> {
+        read::PluginSnapshot::list(get_db_connection().await?, receiving).await
+    }
 
-        let (page, page_size) = (params.page.page.unwrap(), params.page.page_size.unwrap());
-        let total = query.clone().count(&db).await?;
-        let records = query
-            .into_partial_model::<PluginInfo>()
-            .paginate(&db, page_size as u64)
-            .fetch_page((page - 1) as u64)
-            .await?;
-
-        Ok(PageResult {
-            records,
-            total,
-            pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-            page,
-            page_size,
-        })
+    /// Capture a complete plugin projection without conflating absent ids with decode errors.
+    pub async fn detail(
+        id: i32,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Option<read::PluginSnapshot>, read::ReadError> {
+        read::PluginSnapshot::detail(get_db_connection().await?, id, receiving).await
     }
 
     /// Find northward plugin by ID
     pub async fn find_by_id(id: i32) -> StorageResult<Option<PluginModel>> {
         let db = get_db_connection().await?;
         Ok(Plugin::find_by_id(id).one(&db).await?)
-    }
-
-    /// Find northward plugin info by ID (partial projection)
-    pub async fn find_info_by_id(id: i32) -> StorageResult<Option<PluginInfo>> {
-        let db = get_db_connection().await?;
-        Ok(Plugin::find_by_id(id)
-            .into_partial_model::<PluginInfo>()
-            .one(&db)
-            .await?)
-    }
-
-    /// Find all northward plugins (as info projection)
-    pub async fn find_all() -> StorageResult<Vec<PluginInfo>> {
-        let db = get_db_connection().await?;
-        Ok(Plugin::find()
-            .order_by_asc(PluginColumn::Id)
-            .into_partial_model::<PluginInfo>()
-            .all(&db)
-            .await?)
     }
 
     /// Find northward plugins by plugin type

@@ -146,7 +146,10 @@ fn coalesced_reads_preserve_original_positions_and_missing_batches_are_never_suc
     assert_eq!(plan.batches.len(), 1);
     assert_eq!(plan.batches[0].len(), 1);
     let payload = Bytes::from_static(&[0xff, 4, 0, 32, 0x11, 0x22, 0x33, 0x44]);
-    let merged = plan.merge_typed(&[ReadBatch::Payload(payload)]);
+    let results = plan
+        .clone()
+        .merge_typed(&[ReadBatch::Payload(payload)], |item, _| item);
+    let merged: Vec<_> = results.iter().collect();
     assert_eq!(merged[0].value, Some(Value::Word(0x3344)));
     assert_eq!(merged[1].value, Some(Value::Word(0x1122)));
     for responses in [
@@ -154,20 +157,133 @@ fn coalesced_reads_preserve_original_positions_and_missing_batches_are_never_suc
         vec![ReadBatch::Unavailable],
         vec![ReadBatch::Payload(Bytes::new())],
     ] {
-        let merged = plan.merge_typed(&responses);
-        assert_eq!(merged.len(), originals.len());
+        let merged = plan.clone().merge_typed(&responses, |item, _| item);
+        assert_eq!(merged.iter().len(), originals.len());
         assert!(merged.iter().all(
             |item| item.value.is_none() && item.status != ReadStatus::Peer(ReturnCode::Success)
         ));
     }
-    let rejected = plan.merge_typed(&[ReadBatch::Payload(Bytes::from_static(&[0xe1, 0, 0, 4]))]);
-    let header = plan.merge_typed(&[ReadBatch::HeaderRejected(0xabcd)]);
-    assert_eq!(header[0].status, ReadStatus::HeaderRejected(0xabcd));
-    assert!(header[0].value.is_none());
+    let rejected = plan.clone().merge_typed(
+        &[ReadBatch::Payload(Bytes::from_static(&[0xe1, 0, 0, 4]))],
+        |item, _| item,
+    );
+    let header = plan.merge_typed(&[ReadBatch::HeaderRejected(0xabcd)], |item, _| item);
+    let header = header.iter().next().ok_or("missing header result")?;
+    assert_eq!(header.status, ReadStatus::HeaderRejected(0xabcd));
+    assert!(header.value.is_none());
     assert_eq!(
-        rejected[0].status,
+        rejected
+            .iter()
+            .next()
+            .ok_or("missing rejected result")?
+            .status,
         ReadStatus::Peer(ReturnCode::Unknown(0xe1))
     );
+    Ok(())
+}
+
+/// Logical aliases observe one peer value and share the complete response provenance.
+#[test]
+fn same_address_aliases_share_one_planned_observation() -> TestResult {
+    let address = variable("DB1.W10")?;
+    let mut limits = config(960);
+    limits.max_items_per_request = Some(20);
+    let originals = [address; 21];
+    let plan = ReadPlan::new(&limits, &originals)?;
+    assert_eq!(plan.batches.iter().map(Vec::len).sum::<usize>(), 1);
+    let value = ReadBatch::Payload(Bytes::from_static(&[0xff, 4, 0, 16, 0, 7]));
+    let merged = plan.merge_typed(&[value], |item, sources| {
+        (item, sources.batches().collect::<Vec<_>>())
+    });
+    assert_eq!(merged.iter().len(), originals.len());
+    let first = merged.iter().next().ok_or("missing projected alias")?;
+    assert_eq!(first.0.value, Some(Value::Word(7)));
+    assert_eq!(first.1, [0]);
+    assert!(merged.iter().all(|alias| std::ptr::eq(first, alias)));
+    limits.maximum_items = 20;
+    assert!(matches!(
+        ReadPlan::new(&limits, &originals),
+        Err(Error::Capacity {
+            resource: "operation variables",
+            ..
+        })
+    ));
+    limits.maximum_items = 21;
+    limits.maximum_result_bytes = 41;
+    assert!(matches!(
+        ReadPlan::new(&limits, &originals),
+        Err(Error::Capacity {
+            resource: "operation memory",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+/// Overlapping aligned views share a range and split aliases share failures.
+#[test]
+fn overlapping_reads_and_split_aliases_keep_exact_projection() -> TestResult {
+    let start = variable("DB1.W0")?;
+    let plan = ReadPlan::new(
+        &config(240),
+        &[
+            Variable { count: 2, ..start },
+            Variable {
+                count: 2,
+                byte_address: 2,
+                ..start
+            },
+        ],
+    )?;
+    assert_eq!(plan.batches[0].len(), 1);
+    let merged = plan.merge(&[ReadBatch::Payload(Bytes::from_static(&[
+        0xff, 4, 0, 48, 1, 2, 3, 4, 5, 6,
+    ]))]);
+    assert_eq!(
+        merged
+            .iter()
+            .map(|item| item.data.as_ref())
+            .collect::<Vec<_>>(),
+        [&[1, 2, 3, 4][..], &[3, 4, 5, 6][..]],
+    );
+
+    let wide = variable("DB1.WSTRING512")?;
+    let plan = ReadPlan::new(&config(240), &[wide; 2])?;
+    assert_eq!(
+        plan.batches
+            .iter()
+            .flatten()
+            .map(|item| item.byte_len())
+            .sum::<usize>(),
+        wide.byte_len()
+    );
+    let mut memory = BytesMut::new();
+    Value::WString("😀".into()).encode(&mut memory)?;
+    memory.resize(wide.byte_len(), 0);
+    let mut responses = Vec::new();
+    for batch in &plan.batches {
+        let mut raw = Vec::new();
+        for (index, item) in batch.iter().enumerate() {
+            let offset = (item.byte_address - wide.byte_address) as usize;
+            let bytes = item.byte_len();
+            raw.extend_from_slice(&[0xff, 4]);
+            raw.extend_from_slice(&((bytes * 8) as u16).to_be_bytes());
+            raw.extend_from_slice(&memory[offset..offset + bytes]);
+            if bytes % 2 != 0 && index + 1 < batch.len() {
+                raw.push(0);
+            }
+        }
+        responses.push(ReadBatch::Payload(Bytes::from(raw)));
+    }
+    let decoded = plan.clone().merge_typed(&responses, |item, _| item);
+    assert!(decoded
+        .iter()
+        .all(|item| item.value == Some(Value::WString("😀".into()))));
+    responses.pop();
+    let missing = plan.merge_typed(&responses, |item, _| item);
+    assert!(missing
+        .iter()
+        .all(|item| item.value.is_none() && item.status == ReadStatus::Missing));
     Ok(())
 }
 

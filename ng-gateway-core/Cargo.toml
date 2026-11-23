@@ -35,7 +35,7 @@ workspace = true
 
 
 [dev-dependencies.socket2]
-version = "0.6"
+version = "0.6.5"
 
 # Exercise the real IEC sample adapter against Core ingress; never a production dependency.
 [dev-dependencies.ng-driver-iec61850]
@@ -46,11 +46,7 @@ path = "../ng-gateway-southward/iec61850"
 workspace = true
 [dependencies.tokio-util]
 workspace = true
-[dependencies.tokio-stream]
-workspace = true
 [dependencies.futures]
-workspace = true
-[dependencies.futures-util]
 workspace = true
 [dependencies.async-trait]
 workspace = true
@@ -62,24 +58,18 @@ workspace = true
 workspace = true
 [dependencies.thiserror]
 workspace = true
-[dependencies.anyhow]
-workspace = true
 [dependencies.serde]
 workspace = true
 [dependencies.serde_json]
 workspace = true
 features = ["raw_value"]
-[dependencies.serde_repr]
-workspace = true
 [dependencies.bytes]
-workspace = true
-[dependencies.downcast-rs]
 workspace = true
 [dependencies.dashmap]
 workspace = true
 [dependencies.parking_lot]
 workspace = true
-[dependencies.moka]
+[dependencies.maitake-sync]
 workspace = true
 [dependencies.sea-orm]
 workspace = true
@@ -89,14 +79,6 @@ workspace = true
 workspace = true
 [dependencies.base64]
 workspace = true
-[dependencies.once_cell]
-workspace = true
-[dependencies.byteorder]
-workspace = true
-[dependencies.url]
-workspace = true
-[dependencies.tracing-subscriber]
-workspace = true
 [dependencies.sha2]
 workspace = true
 [dependencies.hex]
@@ -104,36 +86,32 @@ workspace = true
 
 # Reuse the resolved safe Unix signal API for owned validator process groups.
 [target.'cfg(unix)'.dependencies.nix]
-version = "=0.29.0"
+version = "0.31.3"
 default-features = false
-features = ["signal", "process"]
+features = ["signal", "process", "net", "socket"]
 
-# Backoff with async/tokio support for unified retry policies
-[dependencies.backoff]
-workspace = true
+# Reuse the locked safe ancillary-data API; received descriptors never need from_raw_fd.
+[target.'cfg(unix)'.dependencies.rustix]
+version = "=1.1.5"
+default-features = false
+features = ["std", "net"]
+
 # arc-swap for lock-free atomic Arc swapping
 [dependencies.arc-swap]
 workspace = true
-[dependencies.sysinfo]
-workspace = true
-
-# Cross-platform network interface enumeration
-[dependencies.network-interface]
+[dev-dependencies.network-interface]
 workspace = true
 
 # Cross-platform Wi-Fi scanning (CoreWLAN on macOS, win32-wlan on Windows, nl80211 on Linux)
-[dependencies.wifi_scan]
-workspace = true
-
-# D-Bus (Linux only) — NetworkManager integration for Wi-Fi/AP/interface management
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
 workspace = true
+features = ["proxy"]
 # Config loading (Linux only) — for AP hotspot default config generation from gateway.toml
 [target.'cfg(target_os = "linux")'.dependencies.config]
 workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62"
+version = "0.62.2"
 features = [
     "Win32_NetworkManagement_WiFi",
     "Win32_NetworkManagement_IpHelper",
@@ -143,7 +121,7 @@ features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # CoreWLAN: Wi-Fi STA status, connect, disconnect, scan, saved networks, power management
-objc2-core-wlan = { version = "0.3", features = [
+objc2-core-wlan = { version = "0.3.2", features = [
     "CWWiFiClient",
     "CWInterface",
     "CWNetwork",
@@ -153,7 +131,7 @@ objc2-core-wlan = { version = "0.3", features = [
     "CoreWLANTypes",
 ] }
 # Foundation: NSString, NSArray, NSSet, NSData, NSError interop for ObjC bridge
-objc2-foundation = { version = "0.3", features = [
+objc2-foundation = { version = "0.3.2", features = [
     "NSString",
     "NSArray",
     "NSSet",
@@ -165,16 +143,29 @@ objc2-foundation = { version = "0.3", features = [
     "NSOrderedSet",
 ] }
 # objc2 runtime: core ObjC messaging, memory management
-objc2 = "0.6"
+objc2 = "0.6.5"
 # SystemConfiguration: BSD-interface → network-service mapping, IP/DNS/Gateway reading
 # NOTE: system-configuration 0.7 re-exports core-foundation 0.9 types.
 # Do NOT add an explicit core-foundation dep — use the re-export to avoid version conflicts.
-system-configuration = "0.7"
+system-configuration = "0.8.0"
 
 [dependencies.jsonwebtoken]
 workspace = true
 [dependencies.bcrypt]
 workspace = true
 
-[dependencies.fs2]
+
+[dependencies]
+ng-gateway-runtime = { workspace = true }
+
+[dependencies.fallible_collections]
+version = "=0.5.2"
+default-features = false
+
+[dev-dependencies.actix-web]
 workspace = true
+
+# Exercise the exact locked Linux wire codec on the host without connecting to a bus.
+[dev-dependencies.zbus]
+workspace = true
+features = ["proxy"]

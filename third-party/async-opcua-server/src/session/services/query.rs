@@ -1,11 +1,11 @@
-use opcua_core::trace_write_lock;
-use opcua_nodes::ParsedContentFilter;
+use opcua_nodes::events::validation::ParsedContentFilter;
+use opcua_types::{admission::DecodeScope, ParsingResult};
 use tracing::{debug_span, info};
 use tracing_futures::Instrument;
 
 use crate::{
     node_manager::{NodeManagers, ParsedNodeTypeDescription, QueryRequest},
-    session::{controller::Response, message_handler::Request},
+    session::{message_handler::Request, response::Response},
 };
 use opcua_types::{
     ByteString, FilterOperator, QueryFirstRequest, QueryFirstResponse, QueryNextRequest,
@@ -15,7 +15,7 @@ use opcua_types::{
 pub(crate) async fn query_first(
     node_managers: NodeManagers,
     request: Request<QueryFirstRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let mut context = request.context();
     let node_types = take_service_items!(
         request,
@@ -41,174 +41,237 @@ pub(crate) async fn query_first(
 
     let mut status_code = StatusCode::Good;
 
-    let mut parsing_results = Vec::with_capacity(node_types.len());
-    let mut final_node_types = Vec::with_capacity(node_types.len());
-    for node_type in node_types {
-        let (res, parsed) = ParsedNodeTypeDescription::parse(node_type);
-        if let Ok(parsed) = parsed {
-            final_node_types.push(parsed);
-        } else {
-            status_code = StatusCode::BadInvalidArgument;
+    let diagnostics = DecodeScope::new(request.encoding.allocation_budget());
+    let values = match diagnostics.vector::<ParsingResult>(node_types.len()) {
+        Ok(values) => values,
+        Err(error) => return service_fault!(request, error.status()),
+    };
+    let mut parsing_results = diagnostics.finish(values);
+    let parameters = DecodeScope::new(request.encoding.allocation_budget());
+    let values = match parameters.vector::<ParsedNodeTypeDescription>(node_types.len()) {
+        Ok(values) => values,
+        Err(error) => return service_fault!(request, error.status()),
+    };
+    let mut final_node_types = parameters.finish(values);
+    for node_type in &node_types {
+        let outcome =
+            match ParsedNodeTypeDescription::parse(node_type, request.encoding.allocation_budget())
+            {
+                Ok(parsed) => parsed,
+                Err(error) => return service_fault!(request, error.status()),
+            };
+        match outcome.parameters {
+            Ok(parsed) => {
+                if let Err(status) =
+                    final_node_types.append(parsed, |values, parsed| values.push(parsed))
+                {
+                    return service_fault!(request, status);
+                }
+            }
+            Err(_) => status_code = StatusCode::BadInvalidArgument,
         }
-        parsing_results.push(res);
+        if let Err(status) =
+            parsing_results.append(outcome.report, |values, report| values.push(report))
+        {
+            return service_fault!(request, status);
+        }
     }
 
-    let (filter_result, filter) = {
-        let type_tree = context.get_type_tree_for_user();
+    let parsed_filter = {
+        let tree = context.get_type_tree_for_user();
         ParsedContentFilter::parse(
-            request.request.filter,
-            type_tree.get(),
+            &request.request.filter,
+            tree.get(),
             false,
             &[FilterOperator::RelatedTo, FilterOperator::InView],
         )
     };
-
+    let (filter_result, filter) = match parsed_filter {
+        Ok(parsed) => parsed,
+        Err(error) => return service_fault!(request, error.status()),
+    };
     let content_filter = match filter {
-        Ok(r) => r,
-        Err(e) => {
-            status_code = e;
-            ParsedContentFilter::empty()
-        }
-    };
-
-    if status_code.is_bad() {
-        return Response {
-            message: QueryFirstResponse {
-                response_header: ResponseHeader::new_service_result(
-                    request.request_handle,
-                    status_code,
-                ),
-                query_data_sets: None,
-                continuation_point: ByteString::null(),
-                parsing_results: Some(parsing_results),
-                filter_result,
-                diagnostic_infos: None,
+        Ok(filter) if status_code.is_good() => filter,
+        outcome => {
+            if let Err(status) = outcome {
+                status_code = status;
             }
-            .into(),
-            request_id: request.request_id,
-        };
-    }
-
-    let mut query_request = QueryRequest::new(
-        final_node_types,
-        content_filter,
-        max_data_sets_to_return,
-        max_references_to_return,
-    );
-
-    for (index, node_manager) in node_managers.iter().enumerate() {
-        context.current_node_manager_index = index;
-        // All node managers must succeed. Partial success is really
-        // hard to quantify for query...
-        // TODO: This is pretty much impossible to implement
-        // until we actually implement this in the core node manager.
-        if let Err(e) = node_manager
-            .query(&context, &mut query_request)
-            .instrument(debug_span!("Query", node_manager = %node_manager.name()))
-            .await
-        {
-            return Response {
-                message: QueryFirstResponse {
-                    response_header: ResponseHeader::new_service_result(request.request_handle, e),
-                    query_data_sets: None,
-                    continuation_point: ByteString::null(),
-                    parsing_results: Some(parsing_results),
-                    filter_result,
-                    diagnostic_infos: None,
-                }
-                .into(),
-                request_id: request.request_id,
-            };
+            let response =
+                match parsing_results.merge(filter_result, |parsing_results, filter_result| {
+                    QueryFirstResponse {
+                        response_header: ResponseHeader::new_service_result(
+                            request.request_handle,
+                            status_code,
+                        ),
+                        query_data_sets: None,
+                        continuation_point: ByteString::null(),
+                        parsing_results: Some(parsing_results),
+                        filter_result,
+                        diagnostic_infos: None,
+                    }
+                }) {
+                    Ok(response) => response,
+                    Err(status) => return service_fault!(request, status),
+                };
+            return Response::encode(response.as_ref(), request.request_id, &request.encoding);
         }
-
-        if query_request.is_completed() {
-            break;
-        }
-    }
-    let (result, continuation_point, status) = {
-        let mut session = trace_write_lock!(request.session);
-        query_request.into_result(
-            context.current_node_manager_index,
-            node_managers.len(),
-            &mut session,
-        )
     };
 
-    Response {
-        message: QueryFirstResponse {
-            response_header: ResponseHeader::new_service_result(request.request_handle, status),
-            query_data_sets: Some(result),
-            continuation_point,
+    let outcome = async {
+        let budget = request.encoding.allocation_budget().clone();
+        let mut rollback = crate::session::continuation_rollback::ContinuationRollback::new(
+            &request.session,
+            &budget,
+            1,
+        )?;
+        let mut query_request = QueryRequest::new(
+            final_node_types,
+            content_filter,
+            max_data_sets_to_return,
+            max_references_to_return,
+        );
+
+        for (index, node_manager) in node_managers.iter().enumerate() {
+            context.current_node_manager_index = index;
+            // All node managers must succeed. Partial success is really
+            // hard to quantify for query...
+            // TODO: This is pretty much impossible to implement
+            // until we actually implement this in the core node manager.
+            if let Err(e) = node_manager
+                .query(&context, &mut query_request)
+                .instrument(debug_span!("Query", node_manager = %node_manager.name()))
+                .await
+            {
+                let response =
+                    match parsing_results.merge(filter_result, |parsing_results, filter_result| {
+                        QueryFirstResponse {
+                            response_header: ResponseHeader::new_service_result(
+                                request.request_handle,
+                                e,
+                            ),
+                            query_data_sets: None,
+                            continuation_point: ByteString::null(),
+                            parsing_results: Some(parsing_results),
+                            filter_result,
+                            diagnostic_infos: None,
+                        }
+                    }) {
+                        Ok(response) => response,
+                        Err(status) => return Ok(service_fault!(request, status)),
+                    };
+                return Ok(Response::encode(
+                    response.as_ref(),
+                    request.request_id,
+                    &request.encoding,
+                ));
+            }
+
+            if query_request.is_completed() {
+                break;
+            }
+        }
+        let fields = query_request
+            .prepare_result(context.current_node_manager_index, node_managers.len())?
+            .register(&request.session, &mut rollback)?;
+        drop(parsing_results);
+        let message = fields.merge(filter_result, |fields, filter_result| QueryFirstResponse {
+            response_header: ResponseHeader::new_service_result(
+                request.request_handle,
+                fields.status,
+            ),
+            query_data_sets: Some(fields.data_sets),
+            continuation_point: fields.continuation_point,
             parsing_results: None,
             diagnostic_infos: None,
             filter_result,
+        })?;
+        let response = Response::encode(message.as_ref(), request.request_id, &request.encoding);
+        if response.encoding_error().is_none() {
+            rollback.commit();
         }
-        .into(),
-        request_id: request.request_id,
+        Ok::<_, opcua_types::Error>(response)
+    }
+    .await;
+    match outcome {
+        Ok(response) => response,
+        Err(error) => service_fault!(request, error.status()),
     }
 }
 
 pub(crate) async fn query_next(
     node_managers: NodeManagers,
     request: Request<QueryNextRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let mut context = request.context();
-    let mut query_request = {
-        let mut session = trace_write_lock!(request.session);
-        let Some(p) = session.remove_query_continuation_point(&request.request.continuation_point)
-        else {
-            return service_fault!(request, StatusCode::BadContinuationPointInvalid);
-        };
-        QueryRequest::from_continuation_point(p)
+    let point = {
+        request
+            .session
+            .write()
+            .query_continuation_points
+            .remove(request.request.continuation_point.as_ref())
     };
-
+    let Some(point) = point else {
+        return service_fault!(request, StatusCode::BadContinuationPointInvalid);
+    };
     if request.request.release_continuation_point {
-        return Response {
-            message: QueryNextResponse {
+        drop(point);
+        return Response::encode(
+            &QueryNextResponse {
                 response_header: ResponseHeader::new_good(request.request_handle),
                 query_data_sets: None,
                 revised_continuation_point: ByteString::null(),
+            },
+            request.request_id,
+            &request.encoding,
+        );
+    }
+    let outcome = async {
+        let budget = request.encoding.allocation_budget().clone();
+        let mut rollback = crate::session::continuation_rollback::ContinuationRollback::new(
+            &request.session,
+            &budget,
+            1,
+        )?;
+        let mut query_request = QueryRequest::from_continuation_point(point);
+        for (index, node_manager) in node_managers.iter().enumerate() {
+            if index < query_request.node_manager_index() {
+                continue;
             }
-            .into(),
-            request_id: request.request_id,
-        };
+            context.current_node_manager_index = index;
+
+            if let Err(e) = node_manager
+                .query(&context, &mut query_request)
+                .instrument(debug_span!("QueryNext", node_manager = %node_manager.name()))
+                .await
+            {
+                return Ok(service_fault!(request, e));
+            }
+
+            if query_request.is_completed() {
+                break;
+            }
+        }
+
+        let fields = query_request
+            .prepare_result(context.current_node_manager_index, node_managers.len())?
+            .register(&request.session, &mut rollback)?;
+        let message = fields.map(|fields| QueryNextResponse {
+            response_header: ResponseHeader::new_service_result(
+                request.request_handle,
+                fields.status,
+            ),
+            query_data_sets: Some(fields.data_sets),
+            revised_continuation_point: fields.continuation_point,
+        });
+        let response = Response::encode(message.as_ref(), request.request_id, &request.encoding);
+        if response.encoding_error().is_none() {
+            rollback.commit();
+        }
+        Ok::<_, opcua_types::Error>(response)
     }
-
-    for (index, node_manager) in node_managers.iter().enumerate() {
-        if index < query_request.node_manager_index() {
-            continue;
-        }
-        context.current_node_manager_index = index;
-
-        if let Err(e) = node_manager
-            .query(&context, &mut query_request)
-            .instrument(debug_span!("QueryNext", node_manager = %node_manager.name()))
-            .await
-        {
-            return service_fault!(request, e);
-        }
-
-        if query_request.is_completed() {
-            break;
-        }
-    }
-
-    let (result, continuation_point, status) = {
-        let mut session = trace_write_lock!(request.session);
-        query_request.into_result(
-            context.current_node_manager_index,
-            node_managers.len(),
-            &mut session,
-        )
-    };
-
-    Response {
-        message: QueryNextResponse {
-            response_header: ResponseHeader::new_service_result(request.request_handle, status),
-            query_data_sets: Some(result),
-            revised_continuation_point: continuation_point,
-        }
-        .into(),
-        request_id: request.request_id,
+    .await;
+    match outcome {
+        Ok(response) => response,
+        Err(error) => service_fault!(request, error.status()),
     }
 }

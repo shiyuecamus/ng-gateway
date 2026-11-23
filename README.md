@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.rust-lang.org">Rust 1.70+</a> · Tokio runtime · Runtime-pluggable Southward drivers & Northward plugins
+  <a href="https://www.rust-lang.org">Rust 1.99.1</a> · Tokio runtime · Runtime-pluggable Southward drivers & Northward plugins
 </p>
 
 <p align="center">
@@ -66,6 +66,7 @@ Typical scenarios:
 docker run -d --name ng-gateway \
   --privileged=true \
   --restart unless-stopped \
+  --stop-timeout 301 \
   -p 8978:5678 \
   -p 8979:5679 \
   -v gateway-data:/app/data \
@@ -76,7 +77,7 @@ docker run -d --name ng-gateway \
 
 - **Web UI**: `http://localhost:8978/`
 - **API**: `http://localhost:8978/api`
-- **Default credentials**: `system_admin` / `system_admin` (change it after first login)
+- **Initial administrator credentials**: first boot generates one-time credentials in the protected identity directory; use the `bootstrap-admin.json` location reported by startup
 
 ## 🛠️ Run from source
 
@@ -98,7 +99,8 @@ This is the existing environment override for `[general.engineering].validator_p
 cargo xtask build --profile debug --without-ui
 
 # Run (default config file: gateway.toml)
-./target/debug/ng-gateway-bin --config ./gateway.toml
+cohort="$(cargo xtask cohort-dir --profile debug)" &&
+  "$cohort/ng-gateway-bin" --config ./gateway.toml
 ```
 
 Start Web UI (recommended: dev server with HMR):
@@ -108,6 +110,18 @@ cd ng-gateway-ui
 pnpm install
 pnpm dev:antd
 ```
+
+## API JSON ingress
+
+API JSON contracts are fixed when the server is created. `[web].management_json_bytes` defaults to `32768` (valid `1024..=1048576`), and `json_body_timeout_ms` defaults to `15000` (valid `1..=300000`). Their environment overrides are `NG__WEB__MANAGEMENT_JSON_BYTES` and `NG__WEB__JSON_BODY_TIMEOUT_MS`. Authentication and body decoding share the original API arrival time. A late parse cannot invoke its handler.
+
+Physical control resources use `general.control.max_request_bytes`; only northward app configuration create/update uses `general.northward.app_configuration.max_request_bytes`. Identity and IEC engineering retain their own resource limits and count owners. Size rejection is `413`, unsupported JSON content type is `415`, malformed JSON is `400`, and the original JSON read deadline is `408`. Native input text is omitted from error diagnostics. These limits do not by themselves certify decoder allocation peaks or aggregate retained-memory admission.
+
+## Process activation and retirement
+
+The process retains one supervisor before activating background work. `[general].startup_timeout_ms` defaults to `120000` (valid `1..=900000`); `shutdown_timeout_ms` defaults to `60000` (valid `1..=300000`). The environment overrides are `NG__GENERAL__STARTUP_TIMEOUT_MS` and `NG__GENERAL__SHUTDOWN_TIMEOUT_MS`. Initialization and rollback keep the original monotonic deadlines; cancellation never starts a replacement attempt. HTTP ingress becomes available only after the complete process is ready.
+
+Shutdown preserves original failures independently of database-user retirement. The database closes only after its actual HTTP/stream and Gateway users have retired and before the first stop deadline expires. Unconfirmed retirement remains a failed process exit.
 
 ## 🧩 Driver / Plugin Customization
 
@@ -127,3 +141,28 @@ This repo provides `ng-gateway-bench` for benchmarking and regression checks (co
 
 - **Bug reports**: include (1) version (2) minimal repro (3) logs/metrics (4) expected vs actual
 - **New protocol / platform support**: prefer adding a driver/plugin to keep the core stable
+
+## TLS material admission
+
+TLS certificate, CRL and private-key files use complete role/count admission. Private-key files must contain exactly one unencrypted PKCS#1, PKCS#8 or SEC1 key. Mixed roles, unknown blocks and surrounding non-whitespace content are rejected. Configure Web material bounds independently of HTTP body limits:
+
+```toml
+[web.tls]
+mode = "managed"
+port = 5679
+store = "./pki/web"
+dns_names = ["localhost", "ng.local"]
+ip_addresses = ["127.0.0.1"]
+
+[web.tls.pem_limits]
+max_encoded_bytes = 262144
+max_der_block_bytes = 65536
+max_der_total_bytes = 262144
+max_certificates = 16
+```
+
+The encoded-file limit is 1 KiB–1 MiB; the DER block limit is at least 64 bytes and no larger than the encoded limit. The aggregate DER limit must be between the block and encoded limits; certificate count is 1–64. Environment overrides use `NG__WEB__TLS__PEM_LIMITS__MAX_ENCODED_BYTES`, `NG__WEB__TLS__PEM_LIMITS__MAX_DER_BLOCK_BYTES`, `NG__WEB__TLS__PEM_LIMITS__MAX_DER_TOTAL_BYTES` and `NG__WEB__TLS__PEM_LIMITS__MAX_CERTIFICATES`. The private-key count remains one.
+
+A busy identity lock, partial identity pair or unreadable/empty original fails TLS preparation and preserves existing material. Restore the original complete identity before retrying; startup does not replace its CA as a recovery shortcut.
+
+TLS configuration uses `web.tls.mode = "disabled" | "provided" | "managed"`. `provided` requires `certificate` and `private_key` original paths and never writes them. `managed` uses a new private store; it never imports old CA/leaf pairs. To preserve an existing legacy identity, explicitly choose `provided` with the original pair before enabling a managed store through a separately governed trust change. Old `web.ssl` and `general.ca_cert_path` / `general.ca_key_path` fields are rejected. HTTP `web.port` remains an independent listener; TLS identity selection does not disable it.

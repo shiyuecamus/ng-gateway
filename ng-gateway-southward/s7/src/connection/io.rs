@@ -15,6 +15,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_proto_s7::{
     error::Error as NativeError,
     reassembly::Assembly,
@@ -93,13 +94,21 @@ struct WriteJob {
     reference: u16,
     packets: Bytes,
     deadline: Instant,
-    cancel: CancellationToken,
+    cancel: Cancellation,
+}
+
+/// A queued native request can be refused without inventing a deadline expiry.
+enum UnsentReason {
+    /// Cancellation was observed before the original deadline.
+    Cancelled,
+    /// The original deadline elapsed before I/O was attempted.
+    Expired,
 }
 
 /// Actual writer events; queue admission alone cannot become application acceptance.
 enum WriteReceipt {
     Sent(u16),
-    NotAttempted(u16),
+    NotAttempted(u16, UnsentReason),
     Failed(u16),
 }
 
@@ -194,9 +203,16 @@ async fn write_loop<T: AsyncRead + AsyncWrite + Unpin>(
         let Some(job) = job else {
             return Ok(());
         };
-        if job.cancel.is_cancelled() || Instant::now() >= job.deadline {
+        let refusal = if Instant::now() >= job.deadline {
+            Some(UnsentReason::Expired)
+        } else if job.cancel.is_cancelled() {
+            Some(UnsentReason::Cancelled)
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
             receipts
-                .send(WriteReceipt::NotAttempted(job.reference))
+                .send(WriteReceipt::NotAttempted(job.reference, reason))
                 .await
                 .map_err(|_| Error::ErrUseClosedConnection)?;
             continue;
@@ -297,10 +313,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> ReadOwner<'_, T> {
                                 if transactions.receive(&raw.bytes, received_at)?.is_some() { complete_reply(session, &mut inflight, reference, raw); }
                             }
                         }
-                        WriteReceipt::NotAttempted(reference) => {
+                        WriteReceipt::NotAttempted(reference, reason) => {
                             transactions.remove(reference);
                             if let Some(entry) = inflight.remove(&reference) {
-                                let _ = entry.tx.send(Err(Error::NotDispatched(NativeError::Deadline { operation: "writer admission" })));
+                                let error = match reason {
+                                    UnsentReason::Cancelled => Error::ErrRequestCancelledBeforeDispatch,
+                                    UnsentReason::Expired => Error::NotDispatched(NativeError::Deadline { operation: "writer admission" }),
+                                };
+                                let _ = entry.tx.send(Err(error));
                                 session.inflight_gauge.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
@@ -361,10 +381,19 @@ pub(super) fn register_inflight_request(
     transactions: &mut Transactions,
     inflight: &mut HashMap<u16, InflightEntry>,
     inflight_gauge: &AtomicUsize,
-) -> Option<(u16, Bytes, Instant, CancellationToken)> {
+) -> Option<(u16, Bytes, Instant, Cancellation)> {
     let now = Instant::now();
-    if request.cancel.is_cancelled() || now >= request.deadline || request.response_tx.is_closed() {
-        let _ = request.response_tx.send(Err(Error::ErrRequestTimeout));
+    let refusal = if now >= request.deadline {
+        Some(Error::NotDispatched(NativeError::Deadline {
+            operation: "queued request admission",
+        }))
+    } else if request.cancel.is_cancelled() || request.response_tx.is_closed() {
+        Some(Error::ErrRequestCancelledBeforeDispatch)
+    } else {
+        None
+    };
+    if let Some(error) = refusal {
+        let _ = request.response_tx.send(Err(error));
         return None;
     }
     let (reference, payload) = match transactions.prepare(request.payload, now, request.deadline) {

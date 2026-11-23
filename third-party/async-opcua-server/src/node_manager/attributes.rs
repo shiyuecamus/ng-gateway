@@ -1,4 +1,9 @@
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::numeric_range::NumericRange;
+use opcua_types::{
+    admission::{cloning::AdmittedClone, DecodeScope, Decoded},
+    EncodingResult, Error,
+};
 use opcua_types::{
     AttributeId, DataEncoding, DataValue, DateTime, DiagnosticBits, DiagnosticInfo, NodeId,
     ReadValueId, StatusCode, WriteValue,
@@ -6,7 +11,7 @@ use opcua_types::{
 
 use super::IntoResult;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 /// Parsed and validated version of a raw ReadValueId from OPC-UA.
 pub struct ParsedReadValueId {
     /// ID of the node to read from.
@@ -19,22 +24,19 @@ pub struct ParsedReadValueId {
     pub data_encoding: DataEncoding,
 }
 
-impl TryFrom<ReadValueId> for ParsedReadValueId {
-    type Error = StatusCode;
-    /// Try to parse from a `ReadValueId`.
-    fn try_from(val: ReadValueId) -> Result<Self, Self::Error> {
+impl ParsedReadValueId {
+    /// Parse request range metadata in the scope retained by the actual work owner.
+    pub(crate) fn parse(val: &ReadValueId, scope: &DecodeScope) -> Result<Self, StatusCode> {
         let attribute_id = AttributeId::from_u32(val.attribute_id)
             .map_err(|_| StatusCode::BadAttributeIdInvalid)?;
 
         Ok(Self {
-            node_id: val.node_id,
+            node_id: val.node_id.try_clone(scope).map_err(StatusCode::from)?,
             attribute_id,
-            index_range: val
-                .index_range
-                .as_ref()
-                .parse::<NumericRange>()
+            index_range: NumericRange::parse_scoped(val.index_range.as_ref(), scope)
                 .map_err(StatusCode::from)?,
-            data_encoding: DataEncoding::from_browse_name(val.data_encoding)?,
+            data_encoding: DataEncoding::try_from((&val.data_encoding, scope))
+                .map_err(StatusCode::from)?,
         })
     }
 }
@@ -43,6 +45,17 @@ impl ParsedReadValueId {
     /// Check whether this `ParsedReadValueId` is null.
     pub fn is_null(&self) -> bool {
         self.node_id.is_null()
+    }
+}
+
+impl AdmittedClone for ParsedReadValueId {
+    fn try_clone(&self, scope: &DecodeScope) -> EncodingResult<Self> {
+        Ok(Self {
+            node_id: self.node_id.try_clone(scope)?,
+            attribute_id: self.attribute_id,
+            index_range: self.index_range.try_clone(scope)?,
+            data_encoding: self.data_encoding.try_clone(scope)?,
+        })
     }
 }
 
@@ -61,35 +74,48 @@ impl Default for ParsedReadValueId {
 /// Container for a single item in a `Read` service call.
 pub struct ReadNode {
     node: ParsedReadValueId,
-    pub(crate) result: DataValue,
+    pub(crate) result: Decoded<DataValue>,
     diagnostic_bits: DiagnosticBits,
 
-    diagnostic_info: Option<DiagnosticInfo>,
+    diagnostic_info: Option<Decoded<DiagnosticInfo>>,
 }
 
 impl ReadNode {
     /// Create a `ReadNode` from a `ReadValueId`.
-    pub(crate) fn new(node: ReadValueId, diagnostic_bits: DiagnosticBits) -> Self {
+    pub(crate) fn new(
+        node: &ReadValueId,
+        diagnostic_bits: DiagnosticBits,
+        budget: &ByteBudget,
+    ) -> EncodingResult<Decoded<Self>> {
+        let scope = DecodeScope::new(budget);
         let mut status = StatusCode::BadNodeIdUnknown;
 
-        let node = match ParsedReadValueId::try_from(node) {
+        let node = match ParsedReadValueId::parse(node, &scope) {
             Ok(r) => r,
             Err(e) => {
+                if matches!(
+                    e,
+                    StatusCode::BadEncodingLimitsExceeded
+                        | StatusCode::BadOutOfMemory
+                        | StatusCode::BadInternalError
+                ) {
+                    return Err(Error::new(e, "Read request metadata admission failed"));
+                }
                 status = e;
                 ParsedReadValueId::default()
             }
         };
 
-        Self {
+        Ok(scope.finish(Self {
             node,
-            result: DataValue {
+            result: DecodeScope::new(budget).finish(DataValue {
                 status: Some(status),
                 server_timestamp: Some(DateTime::now()),
                 ..Default::default()
-            },
+            }),
             diagnostic_bits,
             diagnostic_info: None,
-        }
+        }))
     }
 
     /// Get the current result status code.
@@ -103,19 +129,26 @@ impl ReadNode {
     }
 
     /// Set the result of this read operation.
-    pub fn set_result(&mut self, result: DataValue) {
+    pub fn set_result(&mut self, result: Decoded<DataValue>) -> Result<(), StatusCode> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            result.allocation_budget(),
+            self.result.allocation_budget(),
+        ) {
+            return Err(StatusCode::BadInvalidArgument);
+        }
         self.result = result;
+        Ok(())
     }
 
     /// Set the result of this read operation to an error with no value or
     /// timestamp. Use this not if the value is an error, but if the read
     /// failed.
     pub fn set_error(&mut self, status: StatusCode) {
-        self.result = DataValue {
+        self.result = DecodeScope::new(self.result.allocation_budget()).finish(DataValue {
             status: Some(status),
             server_timestamp: Some(DateTime::now()),
             ..Default::default()
-        }
+        });
     }
 
     /// Header diagnostic bits for requesting operation-level diagnostics.
@@ -125,16 +158,41 @@ impl ReadNode {
 
     /// Set diagnostic infos, you don't need to do this if
     /// `diagnostic_bits` are not set.
-    pub fn set_diagnostic_info(&mut self, diagnostic_info: DiagnosticInfo) {
+    pub fn set_diagnostic_info(
+        &mut self,
+        diagnostic_info: Decoded<DiagnosticInfo>,
+    ) -> Result<(), StatusCode> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            diagnostic_info.allocation_budget(),
+            self.result.allocation_budget(),
+        ) {
+            return Err(StatusCode::BadInvalidArgument);
+        }
         self.diagnostic_info = Some(diagnostic_info);
+        Ok(())
     }
-}
 
-impl IntoResult for ReadNode {
-    type Result = DataValue;
-
-    fn into_result(self) -> (Self::Result, Option<DiagnosticInfo>) {
-        (self.result, self.diagnostic_info)
+    /// Transfer actual operation output owners into the admitted typed response.
+    pub(crate) fn into_result(self) -> (Decoded<DataValue>, Option<Decoded<DiagnosticInfo>>) {
+        let diagnostic = if self.diagnostic_bits.is_empty() {
+            None
+        } else {
+            Some(
+                self.diagnostic_info
+                    .unwrap_or_else(|| {
+                        DecodeScope::new(self.result.allocation_budget())
+                            .finish(DiagnosticInfo::default())
+                    })
+                    .map(|mut info| {
+                        super::utils::result::filter_diagnostic_info(
+                            self.diagnostic_bits,
+                            &mut info,
+                        );
+                        info
+                    }),
+            )
+        };
+        (self.result, diagnostic)
     }
 }
 
@@ -269,7 +327,13 @@ mod tests {
                 index_range: input.into(),
                 ..Default::default()
             };
-            let read = ReadNode::new(raw, DiagnosticBits::empty());
+            let budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+                    .expect("test budget admission")
+            };
+            let read = ReadNode::new(&raw, DiagnosticBits::empty(), &budget)
+                .expect("read operation fixture");
             assert_eq!(read.status(), StatusCode::BadIndexRangeInvalid);
             assert!(read.node().is_null());
             let raw = WriteValue {
@@ -281,12 +345,21 @@ mod tests {
             let write = WriteNode::new(raw, DiagnosticBits::empty());
             assert_eq!(write.status(), StatusCode::BadIndexRangeInvalid);
         }
-        let parsed = ParsedReadValueId::try_from(ReadValueId {
-            node_id: NodeId::new(1, 42),
-            attribute_id: AttributeId::Value as u32,
-            index_range: "1:2,0:1".into(),
-            ..Default::default()
-        })
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let scope = DecodeScope::new(&budget);
+        let parsed = ParsedReadValueId::parse(
+            &ReadValueId {
+                node_id: NodeId::new(1, 42),
+                attribute_id: AttributeId::Value as u32,
+                index_range: "1:2,0:1".into(),
+                ..Default::default()
+            },
+            &scope,
+        )
         .expect("valid range parameter fixture");
         assert_eq!(parsed.index_range.to_string(), "1:2,0:1");
     }

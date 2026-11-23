@@ -7,14 +7,15 @@ use super::{
     ChannelInstance, ConnectedDeviceSnapshot, DeviceBasicSnapshot, DeviceInstance,
     NGSouthwardManager, SubscriptionFilter,
 };
-use chrono::{DateTime, Utc};
 use dashmap::mapref::one::Ref;
+use ng_gateway_error::NGResult;
 use ng_gateway_models::core::metrics::DeviceStatsSnapshot;
+use ng_gateway_runtime::allocation::{Buffer, Shared};
 use ng_gateway_sdk::{
     northward::model::PointMeta,
     southward::{types::Status, RuntimePoint},
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{io, sync::Arc};
 
 impl NGSouthwardManager {
     /// Get enabled channel instances that are configured for polling collection.
@@ -39,10 +40,13 @@ impl NGSouthwardManager {
     pub fn list_connected_devices(
         &self,
         filter: SubscriptionFilter,
-    ) -> Vec<ConnectedDeviceSnapshot> {
+    ) -> NGResult<Buffer<ConnectedDeviceSnapshot>> {
         match filter {
             SubscriptionFilter::AllDevices => self.collect_all_connected_devices(),
             SubscriptionFilter::DeviceIds(device_ids) => {
+                if !device_ids.is_admitted_by(&self.allocation_budget) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+                }
                 self.collect_specific_connected_devices(device_ids)
             }
         }
@@ -147,17 +151,29 @@ impl NGSouthwardManager {
         })
     }
 
-    /// Build per-device stats snapshots for a channel, intended for WS/observability UIs.
+    /// Build device statistics from one immutable association set if it fits the caller's limit.
     ///
-    /// This follows the same style as `get_channel_snapshot`: acquire DashMap guard, copy fields,
-    /// drop guard, then build fully-serializable DTOs.
+    /// An oversized set is rejected before allocating DTOs. Release the map guard before
+    /// looking up devices individually.
     #[inline]
-    pub fn get_channel_device_snapshots(&self, channel_id: i32) -> Vec<DeviceStatsSnapshot> {
+    pub fn get_channel_device_snapshots(
+        &self,
+        channel_id: i32,
+        max_entries: usize,
+    ) -> Option<Vec<DeviceStatsSnapshot>> {
+        let device_ids = {
+            let Some(ids) = self.runtime.index.channel_devices.get(&channel_id) else {
+                return Some(Vec::new());
+            };
+            if ids.len() > max_entries {
+                return None;
+            }
+            Arc::clone(ids.value())
+        };
         let prom = self.get_channel_metric_handles(channel_id);
-        let device_ids = self.channel_device_ids(channel_id);
         let mut out = Vec::with_capacity(device_ids.len());
 
-        for device_id in device_ids {
+        for &device_id in device_ids.iter() {
             let Some(dev) = self.snapshot_device_basic(device_id) else {
                 continue;
             };
@@ -178,7 +194,7 @@ impl NGSouthwardManager {
             });
         }
 
-        out
+        Some(out)
     }
 
     /// Get the channel id for a specific device, if present in the index.
@@ -268,23 +284,39 @@ impl NGSouthwardManager {
     }
 
     /// Collect connected devices for all channels that are currently online.
-    fn collect_all_connected_devices(&self) -> Vec<ConnectedDeviceSnapshot> {
-        let connected_channels: Vec<(i32, Arc<str>, DateTime<Utc>)> = self
-            .runtime
-            .index
-            .channels
-            .iter()
-            .filter(|entry| entry.value().state.is_connected())
-            .map(|entry| {
+    fn collect_all_connected_devices(&self) -> NGResult<Buffer<ConnectedDeviceSnapshot>> {
+        let channels = || {
+            self.runtime
+                .index
+                .channels
+                .iter()
+                .filter(|entry| entry.state.is_connected())
+        };
+        let mut connected_channels =
+            Buffer::try_with_capacity(&self.allocation_budget, channels().count())?;
+        for entry in channels() {
+            connected_channels.try_push_with(|| {
                 (
                     *entry.key(),
                     Arc::<str>::from(entry.value().config.name()),
                     entry.value().last_activity,
                 )
-            })
-            .collect();
+            })?;
+        }
 
-        let mut snapshots = Vec::with_capacity(connected_channels.len().saturating_mul(4));
+        let capacity = connected_channels
+            .iter()
+            .try_fold(0usize, |count, (id, ..)| {
+                count.checked_add(
+                    self.runtime
+                        .index
+                        .channel_devices
+                        .get(id)
+                        .map_or(0, |ids| ids.len()),
+                )
+            })
+            .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+        let mut snapshots = Buffer::try_with_capacity(&self.allocation_budget, capacity)?;
 
         for (channel_id, channel_name, last_activity) in connected_channels.into_iter() {
             let Some(device_ids) = self.runtime.index.channel_devices.get(&channel_id) else {
@@ -295,18 +327,18 @@ impl NGSouthwardManager {
                 let Some(device) = self.runtime.index.devices.get(&device_id) else {
                     continue;
                 };
-                snapshots.push(ConnectedDeviceSnapshot {
+                snapshots.try_push_with(|| ConnectedDeviceSnapshot {
                     device_id,
                     device_name: Arc::<str>::from(device.config.device_name()),
                     device_type: Arc::<str>::from(device.config.device_type()),
                     channel_id,
                     channel_name: Arc::clone(&channel_name),
                     last_activity,
-                });
+                })?;
             }
         }
 
-        snapshots
+        Ok(snapshots)
     }
 
     /// Collect connected devices matching the supplied identifiers.
@@ -314,18 +346,24 @@ impl NGSouthwardManager {
     /// The function deduplicates identifiers and filters out devices whose channels are not currently connected.
     fn collect_specific_connected_devices(
         &self,
-        device_ids: Vec<i32>,
-    ) -> Vec<ConnectedDeviceSnapshot> {
+        device_ids: Shared<[i32]>,
+    ) -> NGResult<Buffer<ConnectedDeviceSnapshot>> {
         if device_ids.is_empty() {
-            return Vec::new();
+            return Ok(Buffer::default());
         }
 
-        let mut unique_ids = HashSet::with_capacity(device_ids.len());
-        unique_ids.extend(device_ids);
+        let mut unique_ids = Buffer::try_new(&self.allocation_budget, device_ids.len(), |index| {
+            device_ids[index]
+        })?;
+        unique_ids.sort_unstable();
 
-        let mut snapshots = Vec::with_capacity(unique_ids.len());
+        let mut snapshots = Buffer::try_with_capacity(&self.allocation_budget, unique_ids.len())?;
 
+        let mut previous = None;
         for device_id in unique_ids.into_iter() {
+            if previous.replace(device_id) == Some(device_id) {
+                continue;
+            }
             let Some(device) = self.runtime.index.devices.get(&device_id) else {
                 continue;
             };
@@ -337,16 +375,16 @@ impl NGSouthwardManager {
                 continue;
             }
 
-            snapshots.push(ConnectedDeviceSnapshot {
+            snapshots.try_push_with(|| ConnectedDeviceSnapshot {
                 device_id,
                 device_name: Arc::<str>::from(device.config.device_name()),
                 device_type: Arc::<str>::from(device.config.device_type()),
                 channel_id,
                 channel_name: Arc::<str>::from(channel.config.name()),
                 last_activity: channel.last_activity,
-            });
+            })?;
         }
 
-        snapshots
+        Ok(snapshots)
     }
 }

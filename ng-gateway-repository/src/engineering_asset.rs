@@ -48,7 +48,7 @@ impl EngineeringAssetRepository {
 
     /// Read aggregate durable quota usage in the caller's transaction snapshot.
     pub async fn usage<C: ConnectionTrait>(db: &C) -> Result<(u64, u64), DbErr> {
-        let row = db.query_one(Statement::from_string(db.get_database_backend(), "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes),0) AS bytes FROM engineering_asset"))
+        let row = db.query_one_raw(Statement::from_string(db.get_database_backend(), "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes),0) AS bytes FROM engineering_asset"))
             .await?.ok_or_else(|| DbErr::Type("engineering usage returned no row".into()))?;
         let count: i64 = row.try_get("", "count")?;
         let bytes: i64 = row.try_get("", "bytes")?;

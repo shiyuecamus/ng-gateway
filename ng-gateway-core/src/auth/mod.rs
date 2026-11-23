@@ -2,7 +2,9 @@
 
 mod bootstrap;
 mod policy;
+mod quota;
 mod rate;
+mod session_quota;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -10,6 +12,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use ng_gateway_error::auth::AuthError;
+use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     authentication::{
         AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority,
@@ -20,12 +23,19 @@ use ng_gateway_models::{
         auth::{Claims, LoginRequest, LoginResponse},
         auth_session::{SessionLimits, SessionRegistration},
     },
-    settings::{Authentication, Jwt, NGDbConfig, Settings},
+    settings::{
+        Authentication, AuthorizationPolicyQuotaLimits, Jwt, NGDbConfig,
+        SessionAdmissionQuotaLimits, Settings,
+    },
 };
 use ng_gateway_repository::{
     auth_identity::AuthIdentityRepository, auth_session::AuthSessionRepository as Sessions,
 };
-use policy::PolicySnapshot;
+use ng_gateway_runtime::{
+    admission::{task::TaskSet, ByteBudget},
+    cancellation::Authority,
+};
+use policy::{PolicyLimit, PolicyQuota, PolicySnapshot};
 use sea_orm::DatabaseConnection;
 use std::{
     collections::HashMap,
@@ -39,11 +49,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    runtime::Handle,
+    runtime::{Handle, PreparedBlockingTask},
     sync::{oneshot, watch, Mutex, Semaphore},
-    task::JoinSet,
 };
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct Keys {
@@ -59,9 +67,21 @@ impl Drop for Keys {
     }
 }
 
+use self::quota::{AuthPermit, AuthQuota, Lane};
+use self::session_quota::SessionQuota;
+use ng_gateway_models::domain::resource_quota::{
+    auth_admission::AuthAdmissionQuotaSnapshot,
+    authorization_policy::AuthorizationPolicyQuotaSnapshot,
+    login_admission::LoginAdmissionQuotaSnapshot,
+    session_admission::{ActiveSessionQuotaSample, SessionAdmissionQuotaSnapshot},
+    QuotaAmount,
+};
+
 struct Inner {
     db: DatabaseConnection,
     host_runtime: Handle,
+    /// Existing process admission owns each registered session cancellation root.
+    original_runtime: ByteBudget,
     jwt: Jwt,
     limits: Authentication,
     keys: OnceLock<Keys>,
@@ -69,14 +89,16 @@ struct Inner {
     login_admission: StdMutex<rate::LoginAdmission>,
     pending: Arc<Semaphore>,
     crypto: Arc<Semaphore>,
-    jobs: Mutex<JoinSet<()>>,
+    quota: Arc<AuthQuota>,
+    jobs: Mutex<TaskSet<()>>,
     closing: AtomicBool,
     stop_failure: StdMutex<Option<String>>,
     session_gate: Mutex<()>,
     sessions: StdMutex<HashMap<Uuid, Weak<AuthenticatedSessionLease>>>,
+    session_quota: SessionQuota,
     policy: Mutex<Option<Arc<PolicySnapshot>>>,
+    policy_quota: PolicyQuota,
     controls: StdMutex<Vec<Weak<ControlAuthorizationLease>>>,
-    max_control_leases: usize,
     policy_events: watch::Sender<i64>,
     control_ready: AtomicBool,
 }
@@ -92,6 +114,7 @@ impl AuthenticationService {
         db: DatabaseConnection,
         settings: &Settings,
         host_runtime: Handle,
+        original_runtime: ByteBudget,
     ) -> Result<Arc<Self>, AuthError> {
         settings.web.authentication.validate(&settings.web.jwt)?;
         let database_path =
@@ -111,30 +134,35 @@ impl AuthenticationService {
             .as_ref()
             .map(PathBuf::from);
         let (events, _) = watch::channel(0);
+        let jobs = TaskSet::new(&original_runtime, settings.web.authentication.max_pending)
+            .map_err(|_| AuthError::Capacity)?;
         let service = Arc::new(Self {
             inner: Arc::new(Inner {
                 db,
                 host_runtime,
+                original_runtime,
                 jwt: settings.web.jwt.clone(),
                 limits: settings.web.authentication.clone(),
                 keys: OnceLock::new(),
                 bootstrap_file: directory.join("bootstrap-admin.json"),
                 login_admission: StdMutex::new(rate::LoginAdmission::new(
-                    &settings.web.authentication,
+                    (&settings.web.authentication).into(),
                     Instant::now(),
                 )),
                 pending: Arc::new(Semaphore::new(settings.web.authentication.max_pending)),
                 crypto: Arc::new(Semaphore::new(
                     settings.web.authentication.max_crypto_workers,
                 )),
-                jobs: Mutex::new(JoinSet::new()),
+                jobs: Mutex::new(jobs),
+                quota: Arc::new(AuthQuota::new()),
                 closing: AtomicBool::new(false),
                 stop_failure: StdMutex::new(None),
                 session_gate: Mutex::new(()),
                 sessions: StdMutex::new(HashMap::new()),
+                session_quota: SessionQuota::default(),
                 policy: Mutex::new(None),
+                policy_quota: PolicyQuota::default(),
                 controls: StdMutex::new(Vec::new()),
-                max_control_leases: settings.general.control.max_pending,
                 policy_events: events,
                 control_ready: AtomicBool::new(false),
             }),
@@ -152,7 +180,7 @@ impl AuthenticationService {
                 }
                 tracing::info!(path = %material.bootstrap_file.display(), "One-time administrator credentials are stored in the private identity directory");
             }
-            Sessions::bind_signing_identity(&initialize.inner.db, &ng_gateway_utils::hash::sha256_bytes(&material.key)).await?;
+            Sessions::bind_signing_identity(&initialize.inner.db, &ng_gateway_utils::hash::sha256_hex(&material.key)).await?;
             initialize.inner.keys.set(Keys { ownership: Some(material.ownership), encoding: EncodingKey::from_secret(&material.key), decoding: DecodingKey::from_secret(&material.key), dummy_hash: material.dummy_hash })
                 .map_err(|_| AuthError::Unavailable("identity was initialized more than once".into()))?;
             initialize.refresh().await
@@ -169,7 +197,11 @@ impl AuthenticationService {
         }
         let permit = Arc::clone(&self.inner.pending)
             .try_acquire_owned()
-            .map_err(|_| AuthError::Capacity)?;
+            .map_err(|_| {
+                self.inner.quota.refuse(Lane::Request);
+                AuthError::Capacity
+            })?;
+        let permit = self.inner.quota.admit(Lane::Request, permit);
         let (reply, receive) = oneshot::channel();
         let mut jobs = self.inner.jobs.lock().await;
         if self.inner.closing.load(Ordering::Acquire) {
@@ -187,17 +219,153 @@ impl AuthenticationService {
                 return Err(unavailable());
             }
         }
-        jobs.spawn_on(
-            async move {
-                let operation_permit = permit;
-                let result = operation.await;
-                drop(operation_permit);
-                let _ = reply.send(result);
-            },
-            &self.inner.host_runtime,
-        );
+        jobs.try_spawn_on(&self.inner.host_runtime, move || async move {
+            let operation_permit = permit;
+            let result = operation.await;
+            drop(operation_permit);
+            drop(reply.send(result));
+        })
+        .map_err(|_| AuthError::Capacity)?;
         drop(jobs);
         receive.await.map_err(|_| unavailable())?
+    }
+
+    /// The registered authentication task retains typed input and both result branches.
+    async fn owned_input<T, U, Make, Work>(
+        &self,
+        input: RequestInput<T>,
+        make: Make,
+    ) -> RequestInput<Result<U, AuthError>>
+    where
+        T: Send + 'static,
+        U: Send + 'static,
+        Make: FnOnce(T, RequestInput<()>, Instant) -> Work + Send + 'static,
+        Work: Future<Output = Result<U, AuthError>> + Send + 'static,
+    {
+        let deadline = input
+            .origin()
+            .received_at()
+            .checked_add(Duration::from_millis(self.inner.limits.request_timeout_ms))
+            .map(|deadline| {
+                input
+                    .origin()
+                    .deadline()
+                    .map_or(deadline, |resource| resource.min(deadline))
+            });
+        let Some(deadline) = deadline else {
+            return input.map(|_| Err(AuthError::InvalidRequest));
+        };
+        if !input
+            .origin()
+            .allocation_budget()
+            .is_same_domain(&self.inner.original_runtime)
+            || input.check().is_err()
+            || Instant::now() >= deadline
+        {
+            return input.map(|_| Err(AuthError::Capacity));
+        }
+        let failed = input.context();
+        let retained = input.context();
+        match self
+            .owned(async move { Ok(input.then(|value| make(value, retained, deadline)).await) })
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => failed.map(|()| Err(error)),
+        }
+    }
+
+    async fn crypto_slot(&self, deadline: Instant) -> Result<AuthPermit, AuthError> {
+        let permit = tokio::time::timeout_at(
+            deadline.into(),
+            Arc::clone(&self.inner.crypto).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            self.inner.quota.refuse(Lane::Crypto);
+            AuthError::Capacity
+        })?
+        .map_err(|_| unavailable())?;
+        Ok(self.inner.quota.admit(Lane::Crypto, permit))
+    }
+
+    /// Fail before a file edit when even an idle startup cannot have enough backing.
+    pub(crate) fn validate_registry_capacity(
+        &self,
+        max_pending: usize,
+    ) -> ng_gateway_error::NGResult<()> {
+        let slots = TaskSet::<()>::storage_bytes(max_pending)?;
+        if slots.saturating_add(ByteBudget::control_bytes()?) > self.inner.original_runtime.limit()
+        {
+            return Err(ng_gateway_error::NGError::ConfigurationError(
+                "Authentication job registry cannot fit the process runtime storage limit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read the original accepted request and native credential work lanes.
+    pub(crate) fn quota_snapshot(&self) -> AuthAdmissionQuotaSnapshot {
+        let counts = self.inner.quota.sample();
+        AuthAdmissionQuotaSnapshot {
+            owner_id: self.inner.quota.id,
+            policy_revision: QuotaAmount(1),
+            sampled_at: std::time::SystemTime::now().into(),
+            accepting: !self.inner.closing.load(Ordering::Acquire)
+                && self.inner.keys.get().is_some(),
+            requests: counts.requests.usage(self.inner.limits.max_pending),
+            crypto: counts.crypto.usage(self.inner.limits.max_crypto_workers),
+            request_timeout_ms: QuotaAmount(self.inner.limits.request_timeout_ms),
+            refused_requests: QuotaAmount(counts.requests.refused()),
+            refused_crypto_waits: QuotaAmount(counts.crypto.refused()),
+        }
+    }
+
+    /// Sample login capacity without waiting behind an account table sweep.
+    pub(crate) fn login_quota_snapshot(&self) -> Option<LoginAdmissionQuotaSnapshot> {
+        let limiter = self.inner.login_admission.try_lock().ok()?;
+        Some(limiter.sample(
+            self.inner.quota.id,
+            !self.inner.closing.load(Ordering::Acquire) && self.inner.keys.get().is_some(),
+            Instant::now(),
+        ))
+    }
+
+    /// Read the installed session policy and actual in-process registry.
+    pub(crate) fn session_quota_snapshot(&self) -> SessionAdmissionQuotaSnapshot {
+        self.inner.session_quota.installed(
+            self.inner.quota.id,
+            !self.inner.closing.load(Ordering::Acquire) && self.inner.keys.get().is_some(),
+            SessionAdmissionQuotaLimits::from(&self.inner.limits),
+            self.inner
+                .sessions
+                .try_lock()
+                .ok()
+                .map(|leases| leases.len()),
+        )
+    }
+
+    /// Sample the actual persisted session count under the original quota predicate.
+    pub(crate) async fn active_session_usage(&self) -> Option<ActiveSessionQuotaSample> {
+        if self.inner.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner
+            .session_quota
+            .active_sessions(&self.inner.db, self.inner.limits.max_sessions)
+            .await
+    }
+
+    /// Observe the currently installed original authorization graph.
+    pub(crate) fn authorization_policy_snapshot(&self) -> Option<AuthorizationPolicyQuotaSnapshot> {
+        let policy = self.inner.policy.try_lock().ok()?;
+        self.inner.policy_quota.sample(
+            self.inner.quota.id,
+            !self.inner.closing.load(Ordering::Acquire)
+                && self.inner.control_ready.load(Ordering::Acquire),
+            policy.as_ref()?,
+            AuthorizationPolicyQuotaLimits::from(&self.inner.limits),
+        )
     }
 
     async fn verify_password(
@@ -205,6 +373,7 @@ impl AuthenticationService {
         password: String,
         hash: String,
         deadline: Instant,
+        retained: RequestInput<()>,
     ) -> Result<bool, AuthError> {
         let parts = bcrypt::HashParts::from_str(&hash).map_err(|_| unavailable())?;
         if parts.get_cost() > 15 {
@@ -212,23 +381,25 @@ impl AuthenticationService {
                 "password verification cost exceeds the work budget".into(),
             ));
         }
-        let permit = tokio::time::timeout_at(
-            deadline.into(),
-            Arc::clone(&self.inner.crypto).acquire_owned(),
-        )
-        .await
-        .map_err(|_| AuthError::Capacity)?
-        .map_err(|_| unavailable())?;
+        let permit = self.crypto_slot(deadline).await?;
         if Instant::now() >= deadline {
             return Err(AuthError::Capacity);
         }
-        let verified = tokio::task::spawn_blocking(move || {
+        retained.check().map_err(|_| AuthError::Capacity)?;
+        let verified = PreparedBlockingTask::new(&self.inner.host_runtime, move || {
             let crypto_permit = permit;
             let result = bcrypt::verify(password, &hash)
                 .map_err(|_| AuthError::Unavailable("credential verifier failed".into()));
+            drop(hash);
             drop(crypto_permit);
+            drop(retained);
             result
         })
+        .try_spawn()
+        .map_err(|(_error, refused)| {
+            drop(refused);
+            AuthError::Capacity
+        })?
         .await
         .map_err(|error| {
             AuthError::Unavailable(format!("credential verifier did not complete: {error}"))
@@ -243,6 +414,7 @@ impl AuthenticationService {
         &self,
         password: String,
         deadline: Instant,
+        retained: RequestInput<()>,
     ) -> Result<String, AuthError> {
         if password.chars().count() < 15
             || password.len() > 72
@@ -250,22 +422,23 @@ impl AuthenticationService {
         {
             return Err(AuthError::InvalidRequest);
         }
-        let permit = tokio::time::timeout_at(
-            deadline.into(),
-            Arc::clone(&self.inner.crypto).acquire_owned(),
-        )
-        .await
-        .map_err(|_| AuthError::Capacity)?
-        .map_err(|_| unavailable())?;
+        let permit = self.crypto_slot(deadline).await?;
         if Instant::now() >= deadline {
             return Err(AuthError::Capacity);
         }
-        let hash = tokio::task::spawn_blocking(move || {
+        retained.check().map_err(|_| AuthError::Capacity)?;
+        let hash = PreparedBlockingTask::new(&self.inner.host_runtime, move || {
             let crypto_permit = permit;
             let result = bcrypt::hash(password, 12).map_err(|_| unavailable());
             drop(crypto_permit);
+            drop(retained);
             result
         })
+        .try_spawn()
+        .map_err(|(_error, refused)| {
+            drop(refused);
+            AuthError::Capacity
+        })?
         .await
         .map_err(|_| unavailable())??;
         if Instant::now() >= deadline {
@@ -278,6 +451,7 @@ impl AuthenticationService {
         &self,
         mutation: &mut IdentityMutation,
         deadline: Instant,
+        retained: &RequestInput<()>,
     ) -> Result<(), AuthError> {
         match mutation {
             IdentityMutation::CreateUser(user) => {
@@ -289,12 +463,16 @@ impl AuthenticationService {
                     return Err(AuthError::InvalidRequest);
                 }
                 user.password = self
-                    .hash_password(std::mem::take(&mut user.password), deadline)
+                    .hash_password(
+                        std::mem::take(&mut user.password),
+                        deadline,
+                        retained.context(),
+                    )
                     .await?;
             }
             IdentityMutation::ResetPassword { password, .. } => {
                 *password = self
-                    .hash_password(std::mem::take(password), deadline)
+                    .hash_password(std::mem::take(password), deadline, retained.context())
                     .await?
             }
             IdentityMutation::CreateRole(role)
@@ -312,9 +490,11 @@ impl AuthenticationService {
                 return Err(AuthError::InvalidRequest)
             }
             IdentityMutation::SetUserRoles { role_ids, .. } => {
-                if role_ids.len() > self.inner.limits.max_policy_entries
-                    || role_ids.iter().any(|id| *id <= 0)
-                {
+                if role_ids.len() > self.inner.limits.max_policy_entries {
+                    self.inner.policy_quota.refuse(PolicyLimit::Input);
+                    return Err(AuthError::InvalidRequest);
+                }
+                if role_ids.iter().any(|id| *id <= 0) {
                     return Err(AuthError::InvalidRequest);
                 }
                 role_ids.sort_unstable();
@@ -322,6 +502,7 @@ impl AuthenticationService {
             }
             IdentityMutation::SetRolePermissions { permissions, .. } => {
                 if permissions.len() > self.inner.limits.max_policy_entries {
+                    self.inner.policy_quota.refuse(PolicyLimit::Input);
                     return Err(AuthError::Capacity);
                 }
                 let mut size = 0usize;
@@ -341,6 +522,7 @@ impl AuthenticationService {
                         .saturating_add(128);
                 }
                 if size > self.inner.limits.max_policy_bytes {
+                    self.inner.policy_quota.refuse(PolicyLimit::Input);
                     return Err(AuthError::Capacity);
                 }
             }
@@ -398,6 +580,13 @@ impl AuthenticationService {
     }
 
     async fn current_policy(&self) -> Result<Arc<PolicySnapshot>, AuthError> {
+        #[cfg(all(test, target_os = "macos"))]
+        let result = crate::capability::cold_allocation_tests::in_phase(
+            "Auth.policy.load",
+            self.load_policy(),
+        )
+        .await;
+        #[cfg(not(all(test, target_os = "macos")))]
         let result = self.load_policy().await;
         if result.is_err() {
             self.fail_closed();
@@ -419,7 +608,12 @@ impl AuthenticationService {
                     self.inner.limits.max_policy_entries,
                     self.inner.limits.max_policy_bytes,
                 )
-                .await?,
+                .await
+                .inspect_err(|error| {
+                    if matches!(error, AuthError::Capacity) {
+                        self.inner.policy_quota.refuse(PolicyLimit::GraphLoad);
+                    }
+                })?,
             )?),
         };
         let mut controls = self.inner.controls.lock().map_err(|_| unavailable())?;
@@ -437,6 +631,7 @@ impl AuthenticationService {
             self.inner.policy_events.send_replace(next.revision);
         }
         *current = Some(Arc::clone(&next));
+        self.inner.policy_quota.observe(&next);
         Ok(next)
     }
 
@@ -452,6 +647,7 @@ impl AuthenticationService {
         &self,
         request: LoginRequest,
         deadline: Instant,
+        retained: &RequestInput<()>,
     ) -> Result<LoginResponse, AuthError> {
         let username = request.username.ok_or(AuthError::InvalidRequest)?;
         let password = request.password.ok_or(AuthError::InvalidRequest)?;
@@ -471,7 +667,9 @@ impl AuthenticationService {
             |value| value.password_hash.clone(),
         );
         let demonstration = matches!(password.as_str(), "system_admin" | "admin" | "password");
-        let verified = self.verify_password(password, hash, deadline).await?;
+        let verified = self
+            .verify_password(password, hash, deadline, retained.context())
+            .await?;
         let credential = credential
             .filter(|_| verified && !demonstration)
             .ok_or(AuthError::InvalidCredentials)?;
@@ -479,7 +677,7 @@ impl AuthenticationService {
         let expires_at = now
             .checked_add(self.inner.jwt.ttl_seconds)
             .ok_or(AuthError::InvalidRequest)?;
-        let session = Sessions::issue(
+        let issued = Sessions::issue(
             &self.inner.db,
             SessionRegistration {
                 session_id: Uuid::new_v4(),
@@ -492,6 +690,7 @@ impl AuthenticationService {
             &self.session_limits(),
         )
         .await?;
+        let session = self.inner.session_quota.resolve(issued)?;
         if Instant::now() >= deadline {
             return Err(AuthError::Capacity);
         }
@@ -528,25 +727,32 @@ impl AuthenticationService {
 
 #[async_trait]
 impl AuthenticationAuthority for AuthenticationService {
-    async fn login(&self, request: LoginRequest) -> Result<LoginResponse, AuthError> {
-        self.inner
+    async fn login(
+        &self,
+        request: RequestInput<LoginRequest>,
+    ) -> RequestInput<Result<LoginResponse, AuthError>> {
+        let admission = self
+            .inner
             .login_admission
             .lock()
-            .map_err(|_| unavailable())?
-            .admit(
-                request
-                    .username
-                    .as_deref()
-                    .ok_or(AuthError::InvalidRequest)?,
-                &self.inner.limits,
-                Instant::now(),
-            )?;
+            .map_err(|_| unavailable())
+            .and_then(|mut admission| {
+                admission.admit(
+                    request
+                        .username
+                        .as_deref()
+                        .ok_or(AuthError::InvalidRequest)?,
+                    Instant::now(),
+                )
+            });
+        if let Err(error) = admission {
+            return request.map(|_| Err(error));
+        }
         let service = self.clone();
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.inner.limits.request_timeout_ms))
-            .ok_or(AuthError::InvalidRequest)?;
-        self.owned(async move { service.login_inner(request, deadline).await })
-            .await
+        self.owned_input(request, move |request, retained, deadline| async move {
+            service.login_inner(request, deadline, &retained).await
+        })
+        .await
     }
 
     async fn authenticate(&self, token: &str) -> Result<AuthenticatedPrincipal, AuthError> {
@@ -614,10 +820,10 @@ impl AuthenticationAuthority for AuthenticationService {
     async fn change_password(
         &self,
         principal: &AuthenticatedPrincipal,
-        old_password: String,
-        new_password: String,
-    ) -> Result<(), AuthError> {
+        passwords: RequestInput<(String, String)>,
+    ) -> RequestInput<Result<(), AuthError>> {
         let claims = &principal.claims;
+        let (old_password, new_password) = &*passwords;
         if old_password.is_empty()
             || old_password.len() > 72
             || new_password.chars().count() < 15
@@ -628,23 +834,24 @@ impl AuthenticationAuthority for AuthenticationService {
             )
             || old_password == new_password
         {
-            return Err(AuthError::InvalidRequest);
+            return passwords.map(|_| Err(AuthError::InvalidRequest));
         }
-        let user_id = principal_id(claims)?;
+        let user_id = match principal_id(claims) {
+            Ok(id) => id,
+            Err(error) => return passwords.map(|_| Err(error)),
+        };
         let generation = principal.credential_generation;
         let principal_copy = principal.clone();
         let username = claims.username.clone();
         let service = self.clone();
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.inner.limits.request_timeout_ms))
-            .ok_or(AuthError::InvalidRequest)?;
-        self.owned(async move {
+        self.owned_input(passwords, move |(old_password, new_password), retained, deadline| async move {
             let credential = Sessions::credential(&service.inner.db, &username).await?.filter(|credential| credential.user_id == user_id && credential.generation == generation).ok_or(AuthError::InvalidSession)?;
-            if !service.verify_password(old_password, credential.password_hash.clone(), deadline).await? { return Err(AuthError::InvalidCredentials); }
-            let hash = service.hash_password(new_password, deadline).await?;
+            if !service.verify_password(old_password, credential.password_hash.clone(), deadline, retained.context()).await? { return Err(AuthError::InvalidCredentials); }
+            let hash = service.hash_password(new_password, deadline, retained.context()).await?;
             let session_guard = service.inner.session_gate.lock().await;
             let session_id = Uuid::parse_str(&principal_copy.claims.jti).map_err(|_| AuthError::InvalidSession)?;
             Sessions::validate(&service.inner.db, session_id, user_id, principal_copy.claims.exp, Utc::now().timestamp()).await?.ok_or(AuthError::InvalidSession)?;
+            retained.check().map_err(|_| AuthError::Capacity)?;
             let result = Sessions::change_password(&service.inner.db, user_id, &credential.password_hash, &hash, generation).await;
             let refreshed = service.refresh_live().await;
             result?; refreshed?;
@@ -662,57 +869,65 @@ impl AuthenticationAuthority for AuthenticationService {
     async fn mutate(
         &self,
         principal: &AuthenticatedPrincipal,
-        mut mutation: IdentityMutation,
-    ) -> Result<(), AuthError> {
+        mutation: RequestInput<IdentityMutation>,
+    ) -> RequestInput<Result<(), AuthError>> {
         let service = self.clone();
         let principal = principal.clone();
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.inner.limits.request_timeout_ms))
-            .ok_or(AuthError::InvalidRequest)?;
-        self.owned(async move {
-            let permission = mutation.permission();
-            if !service
-                .authorize(
+        self.owned_input(
+            mutation,
+            move |mut mutation, retained, deadline| async move {
+                let permission = mutation.permission();
+                if !service
+                    .authorize(
+                        principal.user_id,
+                        principal.credential_generation,
+                        &permission,
+                    )
+                    .await?
+                    .allowed
+                {
+                    return Err(AuthError::Forbidden);
+                }
+                service
+                    .prepare_mutation(&mut mutation, deadline, &retained)
+                    .await?;
+                let session_guard =
+                    tokio::time::timeout_at(deadline.into(), service.inner.session_gate.lock())
+                        .await
+                        .map_err(|_| AuthError::Capacity)?;
+                let decision = service.current_policy().await?.authorize(
                     principal.user_id,
                     principal.credential_generation,
                     &permission,
+                )?;
+                if !decision.allowed {
+                    return Err(AuthError::Forbidden);
+                }
+                if Instant::now() >= deadline {
+                    return Err(AuthError::Capacity);
+                }
+                retained.check().map_err(|_| AuthError::Capacity)?;
+                let result = AuthIdentityRepository::apply(
+                    &service.inner.db,
+                    &principal,
+                    decision.policy_revision,
+                    mutation,
+                    service.inner.limits.max_policy_entries,
+                    service.inner.limits.max_policy_bytes,
                 )
-                .await?
-                .allowed
-            {
-                return Err(AuthError::Forbidden);
-            }
-            service.prepare_mutation(&mut mutation, deadline).await?;
-            let session_guard =
-                tokio::time::timeout_at(deadline.into(), service.inner.session_gate.lock())
-                    .await
-                    .map_err(|_| AuthError::Capacity)?;
-            let decision = service.current_policy().await?.authorize(
-                principal.user_id,
-                principal.credential_generation,
-                &permission,
-            )?;
-            if !decision.allowed {
-                return Err(AuthError::Forbidden);
-            }
-            if Instant::now() >= deadline {
-                return Err(AuthError::Capacity);
-            }
-            let result = AuthIdentityRepository::apply(
-                &service.inner.db,
-                &principal,
-                decision.policy_revision,
-                mutation,
-                service.inner.limits.max_policy_entries,
-                service.inner.limits.max_policy_bytes,
-            )
-            .await;
-            // Even an uncertain commit cannot leave live authority based on an old snapshot.
-            let refreshed = service.refresh_live().await;
-            result?;
-            drop(session_guard);
-            refreshed
-        })
+                .await
+                .inspect_err(|error| {
+                    if matches!(error, AuthError::Capacity) {
+                        service.inner.policy_quota.refuse(PolicyLimit::GraphWrite);
+                    }
+                });
+                // Even an uncertain commit cannot leave live authority based on an old snapshot.
+                let refreshed = service.refresh_live().await;
+                result?;
+                drop(session_guard);
+                refreshed
+            },
+        )
         .await
     }
 
@@ -737,21 +952,36 @@ impl AuthenticationAuthority for AuthenticationService {
         let claims = &principal.claims;
         let id = Uuid::parse_str(&claims.jti).map_err(|_| AuthError::InvalidSession)?;
         let user_id = principal_id(claims)?;
+        #[cfg(all(test, target_os = "macos"))]
+        let session_guard = crate::capability::cold_allocation_tests::in_phase(
+            "Auth.session.gate-lock",
+            self.inner.session_gate.lock(),
+        )
+        .await;
+        #[cfg(not(all(test, target_os = "macos")))]
         let session_guard = self.inner.session_gate.lock().await;
-        let current = Sessions::validate(
+        let validation = Sessions::validate(
             &self.inner.db,
             id,
             user_id,
             claims.exp,
             Utc::now().timestamp(),
-        )
-        .await?
-        .ok_or(AuthError::InvalidSession)?;
+        );
+        #[cfg(all(test, target_os = "macos"))]
+        let current =
+            crate::capability::cold_allocation_tests::in_phase("Auth.session.validate", validation)
+                .await?
+                .ok_or(AuthError::InvalidSession)?;
+        #[cfg(not(all(test, target_os = "macos")))]
+        let current = validation.await?.ok_or(AuthError::InvalidSession)?;
         if current.credential_generation != principal.credential_generation
             || current.bootstrap_required != principal.bootstrap_required
         {
             return Err(AuthError::InvalidSession);
         }
+        #[cfg(all(test, target_os = "macos"))]
+        let _phase =
+            crate::capability::cold_allocation_tests::phase("Auth.session.entries-and-release");
         let mut sessions = self.inner.sessions.lock().map_err(|_| unavailable())?;
         sessions.retain(|_, lease| lease.strong_count() != 0);
         if let Some(lease) = sessions
@@ -762,13 +992,19 @@ impl AuthenticationAuthority for AuthenticationService {
             return Ok(lease);
         }
         if sessions.len() >= self.inner.limits.max_sessions {
+            self.inner.session_quota.refuse_lease_slot();
             return Err(AuthError::Capacity);
         }
         let lease = Arc::new(AuthenticatedSessionLease {
             principal: principal.clone(),
-            cancellation: CancellationToken::new(),
+            cancellation: Authority::new(self.inner.original_runtime.clone())
+                .inspect_err(|_| self.inner.session_quota.refuse_lease_backing())
+                .map_err(|_| AuthError::Capacity)?,
         });
         sessions.insert(id, Arc::downgrade(&lease));
+        self.inner
+            .session_quota
+            .observe_lease_inserted(sessions.len());
         drop(sessions);
         drop(session_guard);
         Ok(lease)
@@ -778,6 +1014,7 @@ impl AuthenticationAuthority for AuthenticationService {
         &self,
         principal: &AuthenticatedPrincipal,
         permission: Permission,
+        execution: Box<dyn std::fmt::Debug + Send + Sync>,
     ) -> Result<Arc<ControlAuthorizationLease>, AuthError> {
         // The gate also orders credential mutations against lease registration.
         let session_guard = self.inner.session_gate.lock().await;
@@ -810,15 +1047,9 @@ impl AuthenticationAuthority for AuthenticationService {
         }
         let mut controls = self.inner.controls.lock().map_err(|_| unavailable())?;
         controls.retain(|lease| lease.strong_count() != 0);
-        if controls.len() >= self.inner.max_control_leases {
-            return Err(AuthError::Capacity);
-        }
-        let lease = Arc::new(ControlAuthorizationLease {
-            user_id: principal.user_id,
-            credential_generation: principal.credential_generation,
-            permission,
-            cancellation: CancellationToken::new(),
-        });
+        let lease = Arc::new(ControlAuthorizationLease::new(
+            principal, permission, execution,
+        ));
         controls.push(Arc::downgrade(&lease));
         drop(controls);
         drop(session_guard);
@@ -888,6 +1119,7 @@ impl AuthenticationAuthority for AuthenticationService {
                     .replace(error.to_string());
             }
         }
+        jobs.close().map_err(|_| unavailable())?;
         if let Some(reason) = self
             .inner
             .stop_failure

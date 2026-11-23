@@ -3,24 +3,10 @@ use crate::{
     enums::{common::EntityType, relation::RelationType},
     initializer::SeedableTrait,
 };
-use sea_orm::{
-    DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, IntoActiveModel, ModelTrait,
-};
-use serde::{Deserialize, Serialize};
+use sea_orm::{DeriveIntoActiveModel, IntoActiveModel};
+use serde::Deserialize;
 use serde_json::Value as Json;
 use validator::Validate;
-
-#[derive(Debug, Serialize, Deserialize, DerivePartialModel, FromQueryResult)]
-#[serde(rename_all = "camelCase")]
-#[sea_orm(entity = "<crate::entities::prelude::RelationModel as ModelTrait>::Entity")]
-pub struct RelationInfo {
-    pub from_id: i32,
-    pub from_type: EntityType,
-    pub to_id: i32,
-    pub to_type: EntityType,
-    pub r#type: RelationType,
-    pub additional_info: Option<Json>,
-}
 
 #[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Validate, Deserialize)]
 pub struct NewRelation {
@@ -36,8 +22,8 @@ impl SeedableTrait for NewRelation {
     type ActiveModel = ActiveModel;
     type Entity = RelationEntity;
 
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+        Ok(self.clone().into_active_model())
     }
 }
 

@@ -1,7 +1,7 @@
 mod common;
 #[path = "support/journal.rs"]
 mod journal;
-use journal::{context, Journal};
+use journal::Journal;
 
 use common::{
     build_init_context, build_test_actions, build_test_topology, init_tracing, CapturingIngress,
@@ -46,6 +46,7 @@ impl OutstationInformation for Information {}
 
 #[tokio::test]
 async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestResult {
+    let control_input = journal::Input::new().expect("original input/context receiving fixture");
     init_tracing();
     let mut server =
         Server::new_tcp_server(LinkErrorMode::Close, SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -113,7 +114,7 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
         Some(&json!(u8::from(ControlCode::PulseOffNul))),
         ActionInputLimits::new(64, 64 * 1024)?,
     )?
-    .resolve()?;
+    .resolve(control_input.receiving())?;
     let authority_id = PhysicalAuthorityId::try_from(Uuid::from_u128(7))?;
     let binding = driver.resolve_control_binding(
         authority_id,
@@ -124,12 +125,14 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
         },
     )?;
     let journal = Arc::new(Journal::default());
-    let sbo_context = context(binding, Arc::clone(&journal));
+    let sbo_context = control_input.context(binding, Arc::clone(&journal));
     let result = driver
         .execute_action(
             Arc::clone(&device),
             Arc::new(action),
-            parameters,
+            parameters
+                .transfer(control_input.receiving())
+                .expect("actual driver input receiving domain"),
             sbo_context,
         )
         .await?;
@@ -145,7 +148,7 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
         Some(&json!(u8::from(ControlCode::PulseOffNul))),
         ActionInputLimits::new(64, 64 * 1024)?,
     )?
-    .resolve()?;
+    .resolve(control_input.receiving())?;
     let direct_binding = driver.resolve_control_binding(
         authority_id,
         ControlBindingRequest::Action {
@@ -159,8 +162,10 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
         .execute_action(
             Arc::clone(&device),
             Arc::new(direct_action),
-            direct_parameters,
-            context(direct_binding, Arc::clone(&direct_journal)),
+            direct_parameters
+                .transfer(control_input.receiving())
+                .expect("actual driver input receiving domain"),
+            control_input.context(direct_binding, Arc::clone(&direct_journal)),
         )
         .await?;
     assert!(matches!(

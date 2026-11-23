@@ -32,6 +32,14 @@ mod control_context;
 #[test]
 fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation(
 ) -> ng_gateway_sdk::error::DriverResult<()> {
+    let original = ng_gateway_runtime::admission::ByteBudget::try_new(1024 * 1024)
+        .map_err(|_| DriverError::DataAdmission)?;
+    let receiving = ng_gateway_runtime::allocation::Shared::try_new(&original, || {
+        ng_gateway_runtime::admission::DataLease::from(
+            ng_gateway_runtime::admission::ByteLease::new(original.clone()),
+        )
+    })
+    .map_err(|_| DriverError::DataAdmission)?;
     let handle = Dl645Handle::new(Arc::new(Dl645Channel {
         id: 1,
         name: "owned fixture".into(),
@@ -104,7 +112,7 @@ fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation(
         ] {
             let resolved =
                 ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 1024)?)?
-                    .resolve();
+                    .resolve(&receiving);
             assert!(
                 matches!(resolved, Err(DriverError::ValidationError(_))),
                 "JSON numeric tokens must be refused before a physical clear can be prepared"
@@ -114,7 +122,7 @@ fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation(
             let source = serde_json::json!(execute);
             let resolved =
                 ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 1024)?)?
-                    .resolve()?;
+                    .resolve(&receiving)?;
             let value = &resolved
                 .first()
                 .ok_or_else(|| DriverError::ConfigurationError("missing execution input".into()))?
@@ -211,20 +219,22 @@ async fn accepted_meter_request_survives_later_exception_or_missing_response(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let context = control_context::context(
-            &device,
-            ControlBinding {
-                authority_id: control_context::authority_id(),
-                requires_termination: false,
-                requires_release: false,
-                footprints: vec![ControlFootprint::Object {
-                    space: "dlt645:di".into(),
-                    key: "00000001".into(),
-                }],
-            },
-            Duration::from_millis(150),
-            None,
-        );
+        let context = control_context::Input::new()
+            .expect("standalone original control input")
+            .context(
+                &device,
+                ControlBinding {
+                    authority_id: control_context::authority_id(),
+                    requires_termination: false,
+                    requires_release: false,
+                    footprints: vec![ControlFootprint::Object {
+                        space: "dlt645:di".into(),
+                        key: "00000001".into(),
+                    }],
+                },
+                Duration::from_millis(150),
+                None,
+            );
         let server = async {
             let first = peer.next().await.ok_or("missing first request")??;
             peer.send(Frame {

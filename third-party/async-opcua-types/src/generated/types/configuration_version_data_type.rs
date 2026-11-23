@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.3/#6.2.3.2.6
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConfigurationVersionDataType {
-    pub major_version: opcua::types::VersionTime,
-    pub minor_version: opcua::types::VersionTime,
+    pub major_version: crate::VersionTime,
+    pub minor_version: crate::VersionTime,
 }
-impl opcua::types::MessageInfo for ConfigurationVersionDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ConfigurationVersionDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for ConfigurationVersionDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ConfigurationVersionDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ConfigurationVersionDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ConfigurationVersionDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ConfigurationVersionDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ConfigurationVersionDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ConfigurationVersionDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ConfigurationVersionDataType
     }
 }

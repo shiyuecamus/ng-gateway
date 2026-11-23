@@ -2,7 +2,10 @@
 
 use super::{input::Source, validator::Dialect};
 use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::{domain::engineering::AssetInfo, settings::EngineeringSettings};
+use ng_gateway_models::{
+    domain::engineering::AssetInfo,
+    settings::{EngineeringAssetQuotaLimits, EngineeringSettings},
+};
 use ng_gateway_sdk::engineering::AssetDigest;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -20,8 +23,6 @@ pub(super) struct Assets {
     directory: PathBuf,
     /// Retained exclusive installation lock, released only with this owner.
     lock: File,
-    /// Startup-fixed filesystem and original-byte bounds.
-    settings: EngineeringSettings,
 }
 
 impl Assets {
@@ -51,12 +52,13 @@ impl Assets {
                 "engineering asset store already owned or unavailable: {error}"
             ))
         })?;
-        let assets = Self {
-            directory,
-            lock,
-            settings,
-        };
-        assets.recover(catalog)?;
+        let maximum_entries = settings
+            .max_assets
+            .max(catalog.len())
+            .saturating_mul(2)
+            .saturating_add(64);
+        let assets = Self { directory, lock };
+        assets.recover(catalog, maximum_entries)?;
         Ok(assets)
     }
 
@@ -122,10 +124,14 @@ impl Assets {
     }
 
     /// Bound recovery by catalog count, validate references, then reclaim known orphans.
-    fn recover(&self, catalog: &[AssetInfo]) -> Result<(), EngineeringError> {
+    fn recover(
+        &self,
+        catalog: &[AssetInfo],
+        maximum_entries: usize,
+    ) -> Result<(), EngineeringError> {
         let known: BTreeSet<_> = catalog.iter().map(|info| info.digest).collect();
         for info in catalog {
-            if info.size_bytes > self.settings.max_input_bytes as u64 {
+            if info.size_bytes > EngineeringAssetQuotaLimits::MAX_INPUT_BYTES as u64 {
                 return Err(EngineeringError::Integrity(
                     "catalog source exceeds its input budget",
                 ));
@@ -138,11 +144,6 @@ impl Assets {
                 ));
             }
         }
-        let maximum_entries = self
-            .settings
-            .max_assets
-            .saturating_mul(2)
-            .saturating_add(64);
         for (index, entry) in fs::read_dir(&self.directory)
             .map_err(|error| EngineeringError::io("scan source directory", error))?
             .enumerate()
@@ -313,7 +314,7 @@ impl Assets {
 
     /// Validate a regular original file before bounded read or verification.
     fn checked_file(&self, digest: AssetDigest, length: u64) -> Result<File, EngineeringError> {
-        if length == 0 || length > self.settings.max_input_bytes as u64 {
+        if length == 0 || length > EngineeringAssetQuotaLimits::MAX_INPUT_BYTES as u64 {
             return Err(EngineeringError::Integrity(
                 "source length is outside its stored budget",
             ));

@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part12/7.10.16
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TransactionErrorType {
-    pub target_id: opcua::types::node_id::NodeId,
-    pub error: opcua::types::status_code::StatusCode,
-    pub message: opcua::types::localized_text::LocalizedText,
+    pub target_id: crate::node_id::NodeId,
+    pub error: crate::status_code::StatusCode,
+    pub message: crate::localized_text::LocalizedText,
 }
-impl opcua::types::MessageInfo for TransactionErrorType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::TransactionErrorType_Encoding_DefaultBinary
+impl crate::MessageInfo for TransactionErrorType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::TransactionErrorTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::TransactionErrorType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::TransactionErrorTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::TransactionErrorType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::TransactionErrorTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::TransactionErrorType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::TransactionErrorType
     }
 }

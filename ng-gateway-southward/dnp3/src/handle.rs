@@ -22,6 +22,7 @@ use dnp3::{
     master::{control::ControlOptions, AssociationHandle, CommandBuilder, CommandSupport as _},
 };
 use ng_gateway_sdk::{
+    collection::output::CollectionOutput,
     control::{ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
@@ -265,16 +266,17 @@ impl SouthwardHandle for Dnp3Handle {
 
     async fn collect_data(
         &self,
-        _: &[CollectItem],
+        items: &[CollectItem],
         context: ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let data = context
-            .run(async {
-                // Report-driven; collector should not call this.
-                Ok(Vec::new())
-            })
-            .await?;
-        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+        CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?
+        .finish(chrono::Utc::now())
     }
 
     async fn execute_action(

@@ -54,6 +54,40 @@ struct FixtureConnector(Arc<Fixture>);
 struct FixtureSession(Arc<Fixture>);
 
 #[tokio::test]
+async fn invalid_retry_policy_fails_before_any_native_connect_and_joins_connector_cleanup(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(false, false);
+    let mut params = SupervisorParams::default();
+    params.retry_policy.multiplier = f64::NAN;
+    let (supervisor, mut state) =
+        SupervisorLoop::new_noop(FixtureConnector(Arc::clone(&fixture)), params, None);
+    let handle = Arc::new(supervisor).start();
+    timeout(Duration::from_secs(1), async {
+        while state.borrow().phase != crate::supervision::state::Phase::Failed {
+            state.changed().await?;
+        }
+        Ok::<_, tokio::sync::watch::error::RecvError>(())
+    })
+    .await??;
+    {
+        let current = state.borrow();
+        assert_eq!(current.attempt, 0);
+        let failure = current
+            .last_failure
+            .as_ref()
+            .ok_or("missing invalid-policy failure")?;
+        assert_eq!(failure.phase, FailurePhase::Connect);
+        assert_eq!(failure.kind, FailureKind::Fatal);
+        assert_eq!(failure.code.as_deref(), Some("invalid_retry_policy"));
+    }
+    handle.stop().await?;
+    assert_eq!(fixture.attempts.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.shutdown_calls.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.connector_shutdown_calls.load(Ordering::Acquire), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stopped_state_is_retained_after_all_subscribers_leave(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for failed in [false, true] {
@@ -355,6 +389,26 @@ impl SampleIngress for GenerationIngress {
     ) -> Result<crate::ingress::TimedIngressReceipt, IngressError> {
         Err(IngressError::UnsupportedEnvelope)
     }
+    fn accept_with_work(
+        &self,
+        generation: crate::ingress::IngressGeneration,
+        data: &[crate::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut crate::ingress::IngressWork,
+    ) -> Result<crate::ingress::TimedIngressReceipt, crate::ingress::IngressError> {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => {
+                self.accept(generation, data)
+                    .map(|receipt| crate::ingress::TimedIngressReceipt {
+                        receipt,
+                        admitted_at: std::time::Instant::now(),
+                    })
+            }
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,

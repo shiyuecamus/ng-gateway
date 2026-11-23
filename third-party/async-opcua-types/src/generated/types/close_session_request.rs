@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.7.4/#5.7.4.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CloseSessionRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
+    pub request_header: crate::request_header::RequestHeader,
     pub delete_subscriptions: bool,
 }
-impl opcua::types::MessageInfo for CloseSessionRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CloseSessionRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for CloseSessionRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CloseSessionRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CloseSessionRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CloseSessionRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CloseSessionRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CloseSessionRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::CloseSessionRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::CloseSessionRequest
     }
 }

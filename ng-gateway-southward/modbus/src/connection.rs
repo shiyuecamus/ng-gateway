@@ -1,8 +1,10 @@
 //! One bounded, attempt-scoped TCP connection or RTU bus over the external native ADU stack.
 
 use arc_swap::ArcSwapOption;
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
+    southward::transport::stream::MeteredStream,
     supervision::protocol::ReconnectHandle,
 };
 use std::{
@@ -12,19 +14,21 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore},
+    time::{interval, Interval, MissedTickBehavior},
 };
 use tokio_modbus::client::{rtu, tcp, Context as NativeContext};
+use tokio_serial::{SerialPort, SerialStream};
 use tokio_util::sync::CancellationToken;
 
 struct Authority {
     deadline: Instant,
-    cancel: CancellationToken,
+    cancel: Cancellation,
 }
 struct Fence {
     authority: ArcSwapOption<Authority>,
@@ -136,6 +140,61 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
     }
 }
 
+/// RTU checks the kernel transmit queue without blocking in the serial stream's drain.
+struct RtuTransport {
+    stream: MeteredStream<SerialStream>,
+    drain_poll: Interval,
+}
+
+impl RtuTransport {
+    fn new(stream: MeteredStream<SerialStream>) -> Self {
+        let mut drain_poll = interval(Duration::from_millis(1));
+        drain_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self { stream, drain_poll }
+    }
+}
+
+impl AsyncRead for RtuTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for RtuTransport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The surrounding Guarded transport rechecks the original deadline on every poll.
+        // An empty output queue is not service acceptance; the same lease still awaits the reply.
+        loop {
+            if self
+                .stream
+                .inner_mut()
+                .bytes_to_write()
+                .map_err(io::Error::from)?
+                == 0
+            {
+                return Poll::Ready(Ok(()));
+            }
+            ready!(self.drain_poll.poll_tick(cx));
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
 struct Slot {
     native: Option<NativeContext>,
     quiet_until: Option<Instant>,
@@ -171,15 +230,23 @@ impl Connection {
         )
     }
     /// Transfer an actual serial stream into the native RTU stack with an explicit t3.5 gap.
-    pub fn rtu<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
-        stream: T,
+    pub fn rtu(
+        stream: MeteredStream<SerialStream>,
         owner: CancellationToken,
         pending: usize,
         pending_bytes: usize,
         reconnect: Option<ReconnectHandle>,
         gap: Duration,
     ) -> Self {
-        Self::new(stream, owner, pending, pending_bytes, reconnect, gap, true)
+        Self::new(
+            RtuTransport::new(stream),
+            owner,
+            pending,
+            pending_bytes,
+            reconnect,
+            gap,
+            true,
+        )
     }
     fn new<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         stream: T,
@@ -245,10 +312,11 @@ impl Connection {
     pub async fn acquire(
         &self,
         deadline: Instant,
-        cancel: &CancellationToken,
+        cancel: impl Into<Cancellation>,
         bytes: usize,
     ) -> DriverResult<Lease<'_>> {
-        admit(deadline, cancel, &self.fence.owner)?;
+        let cancel: Cancellation = cancel.into();
+        admit(deadline, &cancel, &self.fence.owner)?;
         let permit = Arc::clone(&self.pending).try_acquire_owned().map_err(|_| {
             DriverError::ResourceExhausted {
                 resource: "Modbus active and waiting operations".into(),
@@ -272,7 +340,7 @@ impl Connection {
             _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             slot = self.slot.lock() => slot,
         };
-        admit(deadline, cancel, &self.fence.owner)?;
+        admit(deadline, &cancel, &self.fence.owner)?;
         let native = slot.native.take().ok_or(DriverError::ServiceUnavailable)?;
         Ok(Lease {
             connection: self,
@@ -311,9 +379,10 @@ impl Lease<'_> {
     pub async fn authorize(
         &mut self,
         deadline: Instant,
-        cancel: &CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> DriverResult<()> {
-        admit(deadline, cancel, &self.connection.fence.owner)?;
+        let cancel: Cancellation = cancel.into();
+        admit(deadline, &cancel, &self.connection.fence.owner)?;
         if let Some(quiet) = self.slot.quiet_until {
             tokio::select! {
                 biased;
@@ -323,7 +392,7 @@ impl Lease<'_> {
                 _ = tokio::time::sleep_until(quiet.into()) => {},
             }
         }
-        admit(deadline, cancel, &self.connection.fence.owner)?;
+        admit(deadline, &cancel, &self.connection.fence.owner)?;
         self.started = true;
         self.connection.fence.written.store(0, Ordering::Relaxed);
         self.connection.fence.received.store(0, Ordering::Relaxed);
@@ -381,11 +450,7 @@ impl Drop for Lease<'_> {
     }
 }
 
-fn admit(
-    deadline: Instant,
-    cancel: &CancellationToken,
-    owner: &CancellationToken,
-) -> DriverResult<()> {
+fn admit(deadline: Instant, cancel: &Cancellation, owner: &CancellationToken) -> DriverResult<()> {
     if cancel.is_cancelled() || owner.is_cancelled() {
         return Err(DriverError::ServiceUnavailable);
     }

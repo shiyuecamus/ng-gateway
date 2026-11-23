@@ -3,6 +3,20 @@
 {{- $gatewayDataHasSC := or (default "" .Values.persistence.gatewayData.storageClass) $globalStorageClass }}
 {{- $gatewayDriversHasSC := or (default "" .Values.persistence.gatewayDrivers.storageClass) $globalStorageClass }}
 {{- $gatewayPluginsHasSC := or (default "" .Values.persistence.gatewayPlugins.storageClass) $globalStorageClass }}
+{{- $gatewayDataClaim := and .Values.persistence.gatewayData.enabled $gatewayDataHasSC }}
+{{- $autoscaling := .Values.gateway.autoscaling }}
+{{- if $gatewayDataClaim }}
+{{- $replicaLimit := int .Values.gateway.replicaCount }}
+{{- if $autoscaling.enabled }}
+{{- $replicaLimit = int (max $autoscaling.minReplicas $autoscaling.maxReplicas) }}
+{{- end }}
+{{- if gt $replicaLimit 1 }}
+{{- fail "A shared gateway data PVC supports at most one replica, including the HPA bounds" }}
+{{- end }}
+{{- end }}
+{{- $web := default (dict) .Values.gateway.config.web }}
+{{- $tls := default (dict) $web.tls }}
+{{- $managedTls := eq (default "disabled" $tls.mode) "managed" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,7 +24,12 @@ metadata:
   labels:
     {{- include "ng-gateway.gateway.labels" . | nindent 4 }}
 spec:
-  {{- if not .Values.gateway.autoscaling.enabled }}
+  {{- if or $managedTls $gatewayDataClaim }}
+  strategy:
+    type: Recreate
+    rollingUpdate: null
+  {{- end }}
+  {{- if not $autoscaling.enabled }}
   replicas: {{ .Values.gateway.replicaCount }}
   {{- end }}
   selector:
@@ -28,6 +47,7 @@ spec:
       labels:
         {{- include "ng-gateway.gateway.selectorLabels" . | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ add 1 (div (include "ng-gateway.shutdownTimeoutMs" . | int64) 1000) }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -35,11 +55,9 @@ spec:
       serviceAccountName: {{ include "ng-gateway.serviceAccountName" . }}
       securityContext:
         {{- toYaml .Values.gateway.podSecurityContext | nindent 8 }}
-      {{- $web := default (dict) .Values.gateway.config.web }}
-      {{- $ssl := default (dict) $web.ssl }}
       {{- $httpPort := default .Values.gateway.service.httpPort $web.port }}
-      {{- $httpsPort := default .Values.gateway.service.httpsPort $ssl.port }}
-      {{- $sslEnabled := default false $ssl.enabled }}
+      {{- $httpsPort := default .Values.gateway.service.httpsPort $tls.port }}
+      {{- $tlsEnabled := ne (default "disabled" $tls.mode) "disabled" }}
       containers:
         - name: gateway
           securityContext:
@@ -50,11 +68,17 @@ spec:
             - name: http
               containerPort: {{ $httpPort }}
               protocol: TCP
-            {{- if $sslEnabled }}
+            {{- if $tlsEnabled }}
             - name: https
               containerPort: {{ $httpsPort }}
               protocol: TCP
             {{- end }}
+          env:
+            - name: NG__GENERAL__SHUTDOWN_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "ng-gateway.fullname" . }}-config
+                  key: NG__GENERAL__SHUTDOWN_TIMEOUT_MS
           envFrom:
             - configMapRef:
                 name: {{ include "ng-gateway.fullname" . }}-config
@@ -97,6 +121,10 @@ spec:
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
           volumeMounts:
+            {{- if $managedTls }}
+            - name: gateway-web-pki
+              mountPath: /app/pki
+            {{- end }}
             - name: gateway-data
               mountPath: /app/data
             - name: gateway-drivers
@@ -104,7 +132,12 @@ spec:
             - name: gateway-plugins
               mountPath: /app/plugins/custom
       volumes:
-        {{- if and .Values.persistence.gatewayData.enabled $gatewayDataHasSC }}
+        {{- if $managedTls }}
+        - name: gateway-web-pki
+          persistentVolumeClaim:
+            claimName: {{ required "managed TLS requires managed.existingClaim" $tls.managed.existingClaim | quote }}
+        {{- end }}
+        {{- if $gatewayDataClaim }}
         - name: gateway-data
           persistentVolumeClaim:
             claimName: {{ include "ng-gateway.fullname" . }}-data

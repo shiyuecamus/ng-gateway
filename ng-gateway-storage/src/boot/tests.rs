@@ -15,7 +15,7 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
     let db = database().await?;
     initialize(&db).await?;
     let tables = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('gateway_boot','seaql_migrations','channel_configuration','control_operation_discovery','auth_user_state') ORDER BY name",
         ))
@@ -34,7 +34,7 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
         ]
     );
     let app_columns = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "PRAGMA table_info(app)",
         ))
@@ -52,7 +52,7 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
         assert!(app_columns.iter().any(|name| name == column), "{column}");
     }
     let user = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT u.username,s.generation,s.bootstrap_required FROM user u JOIN auth_user_state s ON s.user_id=u.id WHERE u.id=1",
         ))
@@ -62,7 +62,7 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
     assert_eq!(user.try_get::<i64>("", "generation")?, 1);
     assert_eq!(user.try_get::<i64>("", "bootstrap_required")?, 1);
     let capacity = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT used_operations,used_bytes FROM control_operation_capacity WHERE singleton=1",
         ))
@@ -70,14 +70,14 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
         .ok_or_else(|| DbErr::RecordNotFound("boot control capacity".into()))?;
     assert_eq!(capacity.try_get::<i64>("", "used_operations")?, 0);
     assert_eq!(capacity.try_get::<i64>("", "used_bytes")?, 0);
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET nickname='Operator Changed' WHERE id=1",
     ))
     .await?;
     initialize(&db).await?;
     let nickname = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT nickname FROM user WHERE id=1",
         ))
@@ -91,14 +91,14 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
 #[tokio::test]
 async fn prior_database_is_rejected_without_mutation() -> Result<(), DbErr> {
     let db = database().await?;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "CREATE TABLE user(id INTEGER PRIMARY KEY)",
     ))
     .await?;
     assert!(initialize(&db).await.is_err());
     let tables = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         ))
@@ -109,15 +109,41 @@ async fn prior_database_is_rejected_without_mutation() -> Result<(), DbErr> {
 }
 
 #[tokio::test]
+async fn foreign_view_only_database_is_rejected_without_adoption() -> Result<(), DbErr> {
+    for name in ["local_fixture_view", "gateway_boot", "sqliteX_fixture"] {
+        let db = database().await?;
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!("CREATE VIEW {name} AS SELECT 7 AS value"),
+        ))
+        .await?;
+        assert!(matches!(initialize(&db).await, Err(DbErr::Custom(message))
+            if message.contains("not a boot installation")));
+        let objects = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT name,type FROM sqlite_schema",
+            ))
+            .await?;
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].try_get::<String>("", "name")?, name);
+        assert_eq!(objects[0].try_get::<String>("", "type")?, "view");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn schema_drift_is_rejected() -> Result<(), DbErr> {
-    let db = database().await?;
-    initialize(&db).await?;
-    db.execute(Statement::from_string(
-        DatabaseBackend::Sqlite,
+    for statement in [
         "CREATE TABLE unexpected_schema(id INTEGER PRIMARY KEY)",
-    ))
-    .await?;
-    assert!(initialize(&db).await.is_err());
+        "CREATE VIEW sqliteX_fixture AS SELECT 1 AS value",
+    ] {
+        let db = database().await?;
+        initialize(&db).await?;
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, statement))
+            .await?;
+        assert!(initialize(&db).await.is_err());
+    }
     Ok(())
 }
 
@@ -125,7 +151,7 @@ async fn schema_drift_is_rejected() -> Result<(), DbErr> {
 async fn a_different_build_identity_is_rejected() -> Result<(), DbErr> {
     let db = database().await?;
     initialize(&db).await?;
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "UPDATE gateway_boot SET build_id=? WHERE name='boot'",
         ["f".repeat(64).into()],
@@ -147,7 +173,7 @@ async fn file_backed_boot_reopens_without_reseeding() -> Result<(), Box<dyn std:
     let first = Database::connect(options).await?;
     initialize(&first).await?;
     first
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "UPDATE user SET nickname='Retained Operator' WHERE id=1",
         ))
@@ -159,7 +185,7 @@ async fn file_backed_boot_reopens_without_reseeding() -> Result<(), Box<dyn std:
     let reopened = Database::connect(options).await?;
     initialize(&reopened).await?;
     let nickname = reopened
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT nickname FROM user WHERE id=1",
         ))

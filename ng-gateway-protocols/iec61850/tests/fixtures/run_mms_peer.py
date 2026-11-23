@@ -17,6 +17,7 @@ import signal
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 
 PIN = 'a13961110b8238d2d8ea577c1fb7592ba3017ad8'
@@ -459,14 +460,20 @@ try:
                 mixed_server.wait(timeout=5)
     if requested_package == 'all':
         print('Building the complete release native cohort for real Core admission', flush=True)
-        subprocess.run(['cargo', 'xtask', 'build', '--profile', 'release', '--without-ui', '--no-deploy', '--', '--locked'], cwd=PRODUCT_ROOT, check=True, timeout=1800)
+        with TemporaryDirectory(prefix='ng-iec61850-cohort-') as temporary:
+            receipt = Path(temporary) / 'cohort'
+            subprocess.run([
+                'cargo', 'xtask', 'build', '--profile', 'release', '--without-ui', '--no-deploy',
+                '--cohort-path-file', str(receipt), '--', '--locked',
+            ], cwd=PRODUCT_ROOT, check=True, timeout=1800)
+            cohort = Path(receipt.read_text().removesuffix('\n'))
         metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--format-version=1', '--no-deps', '--locked'], cwd=PRODUCT_ROOT))
         packages = sorted(package['name'] for package in metadata['packages'] if package['name'] == 'ng-gateway-bin' or any('cdylib' in target['kind'] for target in package['targets']))
         context = {'schema': 1, 'packages': packages, 'profile': 'release', 'cargo_args': ['--locked']}
         extension = '.dylib' if sys.platform == 'darwin' else '.so' if sys.platform.startswith('linux') else None
         if extension is None:
             raise RuntimeError('Real Core native IEC acceptance requires Linux or macOS')
-        library = PRODUCT_ROOT / 'target' / 'release' / f'libng_driver_iec61850{extension}'
+        library = cohort / f'libng_driver_iec61850{extension}'
         if not library.is_file():
             raise RuntimeError('The native cohort lacks the IEC dynamic library')
         for edition in ('ed1', 'ed2', 'ed21'):

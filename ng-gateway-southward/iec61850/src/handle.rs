@@ -6,14 +6,13 @@ use crate::{
     session::VerifiedControl,
 };
 use arc_swap::ArcSwapOption;
-use chrono::Utc;
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    collection::{output::CollectionOutput, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
-    northward::{buffer::DeviceBuffers, NorthwardData},
-    sample::PointSample,
     southward::{
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
@@ -560,34 +559,14 @@ impl MmsCatalog {
         }
         Ok(result)
     }
-    pub fn envelopes(&self, samples: Vec<(usize, PointSample)>) -> Vec<NorthwardData> {
-        let mut buffers = BTreeMap::new();
-        for (index, sample) in samples {
-            let point = &self.points[index];
-            let name = self.devices[&point.device_id].name.as_str();
-            buffers
-                .entry(point.device_id)
-                .or_insert_with(|| DeviceBuffers::new(name))
-                .push(point.kind, sample);
-        }
-        let now = Utc::now();
-        buffers
-            .into_iter()
-            .flat_map(|(id, buffer)| buffer.into_northward(id, now))
-            .collect()
-    }
 }
 pub(crate) struct Job {
+    /// Actual SDK projection storage stays in the queued/running owner.
+    pub output: CollectionOutput,
     pub indices: Arc<[usize]>,
     pub context: ng_gateway_sdk::collection::CollectionContext,
     pub deadline: Instant,
-    pub reply: oneshot::Sender<DriverResult<PollReply>>,
-    pub point_quota: OwnedSemaphorePermit,
-}
-pub(crate) struct PollReply {
-    pub data: Vec<NorthwardData>,
-    pub point_quota: OwnedSemaphorePermit,
-    pub result_bytes: OwnedSemaphorePermit,
+    pub reply: oneshot::Sender<DriverResult<CollectionOutcome>>,
 }
 pub(crate) struct ControlJob {
     pub point: Arc<dyn RuntimePoint>,
@@ -617,6 +596,8 @@ pub struct MmsHandle {
     pub(crate) channel: Arc<MmsChannel>,
     pub(crate) catalog: Arc<MmsCatalog>,
     pub(crate) ingress: Arc<dyn SampleIngress>,
+    /// Actual gateway-wide report projection admission domain.
+    pub(crate) pending_ingress: ByteBudget,
     pub(crate) live: ArcSwapOption<Live>,
 }
 impl MmsHandle {
@@ -624,11 +605,13 @@ impl MmsHandle {
         channel: Arc<MmsChannel>,
         catalog: Arc<MmsCatalog>,
         ingress: Arc<dyn SampleIngress>,
+        pending_ingress: ByteBudget,
     ) -> Self {
         Self {
             channel,
             catalog,
             ingress,
+            pending_ingress,
             live: ArcSwapOption::empty(),
         }
     }
@@ -790,32 +773,34 @@ impl SouthwardHandle for MmsHandle {
                 .ok_or_else(|| config_error("Read deadline overflow"))?,
         );
         let context = context.with_deadline(deadline);
+        let output = CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            1,
+        )?;
         let count =
             u32::try_from(indices.len()).map_err(|_| config_error("Poll point quota overflow"))?;
         let (reply, receive) = oneshot::channel();
-        let received = context
+        context
             .run(async {
                 let permit = Arc::clone(&live.quota)
                     .try_acquire_many_owned(count)
                     .map_err(|_| DriverError::ServiceUnavailable)?;
                 live.tx
                     .send(Job {
+                        output: output.with_permit(permit)?,
                         indices: indices.into(),
                         context: context.clone(),
                         deadline,
                         reply,
-                        point_quota: permit,
                     })
                     .await
                     .map_err(|_| DriverError::ServiceUnavailable)?;
                 receive.await.map_err(|_| DriverError::ServiceUnavailable)?
             })
-            .await?;
-        let mut outcome =
-            ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, received.data)?;
-        outcome.retain_permit(received.point_quota);
-        outcome.retain_permit(received.result_bytes);
-        Ok(outcome)
+            .await
     }
     async fn execute_action(
         &self,
@@ -863,8 +848,16 @@ impl SouthwardHandle for MmsHandle {
         }
         context.remaining()?;
         let payload_bytes = match value {
-            NGValue::String(text) => text.len(),
-            NGValue::Binary(bytes) => bytes.len(),
+            NGValue::String(text) => std::alloc::Layout::new::<[usize; 2]>()
+                .extend(
+                    std::alloc::Layout::array::<u8>(text.len())
+                        .map_err(|_| config_error("IEC parameter string layout overflow"))?,
+                )
+                .map(|(layout, _)| layout.pad_to_align().size())
+                .map_err(|_| config_error("IEC parameter string owner layout overflow"))?,
+            NGValue::Binary(bytes) => bytes
+                .retained_heap_bytes()
+                .ok_or_else(|| config_error("IEC parameter binary owner layout overflow"))?,
             _ => 0,
         };
         let charge = std::mem::size_of::<ControlJob>()
@@ -878,10 +871,7 @@ impl SouthwardHandle for MmsHandle {
         let count_quota = Arc::clone(&live.control_count)
             .try_acquire_owned()
             .map_err(|_| DriverError::ServiceUnavailable)?;
-        let queued_value = match value {
-            NGValue::Binary(bytes) => NGValue::Binary(bytes::Bytes::copy_from_slice(bytes)),
-            _ => value.clone(),
-        };
+        let queued_value = value.clone();
         let deadline = context.deadline();
         let cancelled = context.cancellation().clone();
         let (reply, receive) = oneshot::channel();

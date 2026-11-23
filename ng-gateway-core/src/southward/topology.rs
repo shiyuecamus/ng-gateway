@@ -7,14 +7,17 @@
 use super::{
     bus::SouthwardDataBus,
     ingress::ChannelSampleIngress,
+    material_quota::{MaterialQuotaOwner, MaterialWork},
     observer::{ChannelBoundTransportMeter, SouthwardChannelObserverFactory},
     ChannelInstance, DeviceInitTriple, DeviceInstance, NGSouthwardManager,
 };
 use crate::lifecycle::StartPolicy;
 use chrono::Utc;
 use dashmap::{mapref::entry::Entry, DashMap};
+use ng_gateway_common::metrics::southward::devices::PreparedDeviceMetrics;
 use ng_gateway_error::{material::MaterialError, NGError, NGResult};
-use ng_gateway_models::entities::prelude::ChannelModel;
+use ng_gateway_models::entities::channel::Model as ChannelModel;
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     southward::{
         model::SouthwardInitContext,
@@ -22,7 +25,7 @@ use ng_gateway_sdk::{
         Driver, DriverFactory, RuntimeAction, RuntimeChannel, RuntimeDelta, RuntimeDevice,
         RuntimePoint,
     },
-    supervision::state::{ConnectionState, FailureKind, FailurePhase, FailureReport, Phase},
+    supervision::state::{ConnectionState, Phase},
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -106,7 +109,7 @@ struct ValidatedDeviceConfiguration {
 
 /// Purely converted configuration. No driver has been created or connected.
 pub(crate) struct ValidatedChannelConfiguration {
-    factory: Arc<dyn DriverFactory>,
+    factory: Shared<dyn DriverFactory>,
     prepared: Option<ng_gateway_sdk::southward::preparation::Prepared>,
     artifact: ng_gateway_models::domain::driver::DriverArtifactIdentity,
     channel: Arc<dyn RuntimeChannel>,
@@ -144,6 +147,7 @@ impl ValidatedChannelConfiguration {
 /// A new inactive binding, ready for installation after old sources stop.
 pub(crate) struct PreparedChannelActivation {
     instance: ChannelInstance,
+    device_metrics: PreparedDeviceMetrics,
     devices: Vec<ValidatedDeviceConfiguration>,
     reservation: CandidateReservation,
 }
@@ -190,10 +194,10 @@ impl NGSouthwardManager {
             .ok_or_else(|| {
                 NGError::DriverError(format!("Unknown driver id: {}", channel.driver_id))
             })?;
-        let factory = Arc::clone(registration.factory());
+        let factory = registration.factory().clone();
         let artifact = registration.identity().clone();
         let runtime_channel = factory
-            .convert_runtime_channel(channel.clone().into())
+            .convert_runtime_channel(channel.clone().try_into()?)
             .map_err(driver_error)?;
         if runtime_channel.id() != channel.id
             || runtime_channel.driver_id() != channel.driver_id
@@ -333,18 +337,10 @@ impl NGSouthwardManager {
         if bytes == 0 {
             return Ok(None);
         }
-        let _compiling = Arc::clone(&self.runtime.material_compiling)
-            .try_acquire_owned()
-            .map_err(|_| {
-                NGError::Material(MaterialError::Capacity("material compilation".into()))
-            })?;
-        let mut reservation = Arc::clone(&self.runtime.material_bytes)
-            .try_acquire_many_owned(
-                u32::try_from(bytes).map_err(|_| invalid("material byte reservation overflow"))?,
-            )
-            .map_err(|_| {
-                NGError::Material(MaterialError::Capacity("retained material bytes".into()))
-            })?;
+        let _compiling =
+            MaterialQuotaOwner::reserve_work(&self.runtime.material_quota, MaterialWork::Compile)?;
+        let mut reservation =
+            MaterialQuotaOwner::reserve_bytes(&self.runtime.material_quota, bytes)?;
         let context = ng_gateway_sdk::southward::preparation::Context {
             originals: Arc::clone(&self.runtime.originals),
             channel: Arc::clone(&validated.channel),
@@ -399,11 +395,8 @@ impl NGSouthwardManager {
                 "compiled resources do not match reviewed material policy",
             ));
         }
-        let _checking = Arc::clone(&self.runtime.material_compiling)
-            .try_acquire_owned()
-            .map_err(|_| {
-                NGError::Material(MaterialError::Capacity("material verification".into()))
-            })?;
+        let _checking =
+            MaterialQuotaOwner::reserve_work(&self.runtime.material_quota, MaterialWork::Verify)?;
         validated
             .factory
             .verify_configuration(
@@ -450,6 +443,10 @@ impl NGSouthwardManager {
         let prom = self
             .metrics_hub
             .register_southward_channel_metrics(channel_id, Arc::clone(&driver_label))?;
+        let device_metrics = PreparedDeviceMetrics::new(
+            validated.devices.iter().map(|device| device.device.id()),
+            self.runtime.pending_ingress_budget.clone(),
+        )?;
         let ingress = ChannelSampleIngress::new(
             &self.runtime,
             Arc::clone(bus),
@@ -458,7 +455,8 @@ impl NGSouthwardManager {
         )
         .map_err(ingress_error)?;
         let ctx = SouthwardInitContext {
-            pending_ingress: Arc::clone(&self.runtime.pending_ingress_budget),
+            allocation_budget: self.allocation_budget.clone(),
+            pending_ingress: self.runtime.pending_ingress_budget.clone(),
             prepared: validated.prepared,
             revocations: Arc::clone(&self.runtime.revocations),
             ethernet_captures: Arc::clone(&self.runtime.ethernet_captures),
@@ -483,13 +481,14 @@ impl NGSouthwardManager {
                 Arc::clone(&ingress),
             )),
         };
-        let driver: Arc<dyn Driver> = match validated.factory.create_driver(ctx).await {
-            Ok(driver) => Arc::from(driver),
-            Err(error) => {
-                self.unregister_candidate_metrics(channel_id, &driver_label);
-                return Err(driver_error(error));
-            }
-        };
+        let driver: ng_gateway_runtime::allocation::Shared<dyn Driver> =
+            match validated.factory.create_driver(ctx).await {
+                Ok(driver) => driver,
+                Err(error) => {
+                    self.unregister_candidate_metrics(channel_id, &driver_label);
+                    return Err(driver_error(error));
+                }
+            };
         let now = Utc::now();
         let instance = ChannelInstance {
             configuration_revision: desired_revision,
@@ -508,6 +507,7 @@ impl NGSouthwardManager {
         reservation.retain(&instance);
         Ok(PreparedChannelActivation {
             instance,
+            device_metrics,
             devices: validated.devices,
             reservation,
         })
@@ -523,7 +523,7 @@ impl NGSouthwardManager {
             .get(&channel_id)
             .map(|entry| Arc::clone(&entry.ingress));
         if let Some(ingress) = ingress {
-            if ingress.revoke().map_err(ingress_error)? {
+            if ingress.revoke(&self.metrics_hub).map_err(ingress_error)? {
                 self.metrics_hub.dec_southward_connected_channels();
             }
         }
@@ -538,7 +538,7 @@ impl NGSouthwardManager {
             .index
             .channels
             .get(&channel_id)
-            .map(|channel| (Arc::clone(&channel.driver), Arc::clone(&channel.ingress)))
+            .map(|channel| (channel.driver.clone(), Arc::clone(&channel.ingress)))
         else {
             return Ok(());
         };
@@ -553,6 +553,29 @@ impl NGSouthwardManager {
             return Err(invalid("previous driver did not finish stopping"));
         }
         ingress.confirm_shutdown().map_err(ingress_error)?;
+        Ok(())
+    }
+
+    /// Publish a terminal runtime state for a failed desired revision once the
+    /// matching installed generation, or the older replaced one, is fenced.
+    pub(crate) fn record_activation_failure(
+        &self,
+        channel_id: i32,
+        desired_revision: u64,
+        reason: &str,
+    ) -> NGResult<()> {
+        let ingress = self
+            .runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .filter(|channel| channel.configuration_revision <= desired_revision)
+            .map(|channel| Arc::clone(&channel.ingress));
+        if let Some(ingress) = ingress {
+            ingress
+                .record_activation_failure(reason)
+                .map_err(ingress_error)?;
+        }
         Ok(())
     }
 
@@ -572,7 +595,7 @@ impl NGSouthwardManager {
                 .index
                 .channels
                 .get(channel_id)
-                .map(|channel| (Arc::clone(&channel.ingress), Arc::clone(&channel.driver)));
+                .map(|channel| (Arc::clone(&channel.ingress), channel.driver.clone()));
             if let Some((ingress, driver)) = previous {
                 if !ingress.is_revoked().map_err(ingress_error)? {
                     return Err(invalid("channel removal requires revoked ingress"));
@@ -605,7 +628,7 @@ impl NGSouthwardManager {
                     .index
                     .device_name_index
                     .remove_if(device.config.device_name(), |_, id| *id == device_id);
-                if let Some((_, points)) = self.runtime.index.device_points.remove(&device_id) {
+                if let Some(points) = self.runtime.index.remove_device_points(device_id) {
                     for point in points.iter() {
                         self.runtime.index.remove_point_entry_by_id(point.id());
                     }
@@ -646,6 +669,7 @@ impl NGSouthwardManager {
                 channel.ingress.notify();
             }
         }
+        self.refresh_topology_metrics();
         let _ = self
             .runtime
             .index
@@ -682,7 +706,7 @@ impl NGSouthwardManager {
                 .index
                 .channels
                 .get(&channel_id)
-                .map(|channel| (Arc::clone(&channel.ingress), Arc::clone(&channel.driver)));
+                .map(|channel| (Arc::clone(&channel.ingress), channel.driver.clone()));
             if let Some((ingress, driver)) = previous {
                 if !ingress.is_revoked().map_err(ingress_error)? {
                     return Err(invalid("activation requires a revoked old ingress"));
@@ -769,7 +793,16 @@ impl NGSouthwardManager {
         let mut failures = Vec::new();
         for mut candidate in prepared {
             let channel_id = candidate.channel_id();
-            match stop_candidate(&candidate.instance).await {
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_millis(
+                    candidate
+                        .instance
+                        .config
+                        .connection_policy()
+                        .connect_timeout_ms
+                        .max(1),
+                );
+            match stop_candidate(&candidate.instance, deadline).await {
                 Ok(()) => {
                     candidate.reservation.release();
                     self.unregister_candidate_metrics(channel_id, &candidate.instance.driver_label);
@@ -786,7 +819,10 @@ impl NGSouthwardManager {
 
     /// Explicit shutdown retries only quarantined candidates. An active
     /// preparation remains owned by its coordinator and blocks full shutdown.
-    pub(super) async fn stop_quarantined_candidates(&self) -> NGResult<()> {
+    pub(super) async fn stop_quarantined_candidates(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> NGResult<()> {
         let mut failures = Vec::new();
         let mut candidates = Vec::new();
         for entry in self.runtime.candidates.iter() {
@@ -803,11 +839,11 @@ impl NGSouthwardManager {
         }
         for candidate in candidates {
             let channel_id = candidate.config.id();
-            match stop_candidate(&candidate).await {
+            match stop_candidate(&candidate, deadline).await {
                 Ok(()) => {
                     self.runtime.candidates.remove_if(&channel_id, |_, state| {
                         matches!(state, ChannelCandidateState::Owned { instance, quarantined: true }
-                            if Arc::ptr_eq(&instance.driver, &candidate.driver))
+                            if ng_gateway_runtime::allocation::Shared::ptr_eq(&instance.driver, &candidate.driver))
                     });
                     self.unregister_candidate_metrics(channel_id, &candidate.driver_label);
                 }
@@ -862,7 +898,7 @@ impl NGSouthwardManager {
                     .index
                     .device_name_index
                     .remove_if(old.config.device_name(), |_, id| *id == device_id);
-                if let Some((_, points)) = self.runtime.index.device_points.remove(&device_id) {
+                if let Some(points) = self.runtime.index.remove_device_points(device_id) {
                     for point in points.iter() {
                         self.runtime.index.remove_point_entry_by_id(point.id());
                     }
@@ -895,7 +931,7 @@ impl NGSouthwardManager {
         for mut prepared in prepared {
             let channel_id = prepared.channel_id();
             let channel_name = prepared.instance.config.name().to_string();
-            let driver = Arc::clone(&prepared.instance.driver);
+            let driver = prepared.instance.driver.clone();
             let notify = Arc::clone(&prepared.instance.ingress);
             for device in prepared.devices {
                 let id = device.device.id();
@@ -905,7 +941,7 @@ impl NGSouthwardManager {
                         status: device.device.status(),
                         config: Arc::clone(&device.device),
                         state: DeviceState::Inactive,
-                        driver: Arc::clone(&driver),
+                        driver: driver.clone(),
                         last_collection: None,
                         last_data_change: None,
                         created_at: Utc::now(),
@@ -940,6 +976,10 @@ impl NGSouthwardManager {
                 self.runtime.index.set_device_actions(id, device.actions);
                 added_devices.push(device.device);
             }
+            prepared
+                .instance
+                .prom
+                .install_devices(prepared.device_metrics);
             self.runtime
                 .index
                 .channels
@@ -948,6 +988,7 @@ impl NGSouthwardManager {
             installed.push(channel_id);
             notify.notify();
         }
+        self.refresh_topology_metrics();
         // RuntimeDelta now informs read-only northward model consumers only.
         // No old southward driver receives a mutable configuration delta.
         let _ = self
@@ -1007,18 +1048,9 @@ impl NGSouthwardManager {
         if let Err(error) = result {
             self.revoke_channel_ingress(channel_id)?;
             let stop_result = self.stop_revoked_channel(channel_id).await;
-            let failure = Arc::new(FailureReport {
-                phase: FailurePhase::Init,
-                kind: FailureKind::Fatal,
-                summary: Arc::from(error.to_string()),
-                code: Some(Arc::from("configuration_activation_failed")),
-            });
-            if let Some(mut channel) = self.runtime.index.channels.get_mut(&channel_id) {
-                channel.state =
-                    ConnectionState::arc_now_with_failure(Phase::Failed, 0, Some(failure));
-            }
-            ingress.mark_stale().map_err(ingress_error)?;
-            ingress.notify();
+            ingress
+                .record_activation_failure(&error.to_string())
+                .map_err(ingress_error)?;
             if let Err(stop_error) = stop_result {
                 return Err(NGError::DriverError(format!(
                     "activation failed: {error}; stopping candidate failed: {stop_error}"
@@ -1031,23 +1063,18 @@ impl NGSouthwardManager {
 }
 
 /// Bound candidate cleanup while retaining the owner if the future is cancelled.
-async fn stop_candidate(instance: &ChannelInstance) -> NGResult<()> {
-    let timeout_ms = instance
-        .config
-        .connection_policy()
-        .connect_timeout_ms
-        .max(1);
-    tokio::time::timeout(
-        std::time::Duration::from_millis(timeout_ms),
-        instance.driver.stop(),
-    )
-    .await
-    .map_err(|_| {
-        NGError::ShutdownError(format!(
-            "Candidate shutdown timed out after {timeout_ms} ms"
-        ))
-    })?
-    .map_err(|error| NGError::ShutdownError(error.to_string()))?;
+async fn stop_candidate(
+    instance: &ChannelInstance,
+    deadline: tokio::time::Instant,
+) -> NGResult<()> {
+    tokio::time::timeout_at(deadline, instance.driver.stop())
+        .await
+        .map_err(|_| {
+            NGError::ShutdownError(
+                "Candidate did not retire before its original shutdown deadline".into(),
+            )
+        })?
+        .map_err(|error| NGError::ShutdownError(error.to_string()))?;
     let state = instance.driver.subscribe_connection_state();
     if !matches!(state.borrow().phase, Phase::Disconnected | Phase::Failed) {
         return Err(NGError::ShutdownError(

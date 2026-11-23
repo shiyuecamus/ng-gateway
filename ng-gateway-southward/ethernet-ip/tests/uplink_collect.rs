@@ -1,12 +1,14 @@
 //! Explicit manual-device collection; every requested observation and shutdown must succeed.
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 mod common;
 use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
 use ng_driver_ethernet_ip::connector::EthernetIpConnector;
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
-    ingress::{IngressGeneration, PendingIngressBudget},
+    collection::{CollectionContext, CollectionIdentity},
+    ingress::IngressGeneration,
     northward::NorthwardData,
     southward::{
         supervised::SupervisedDriver,
@@ -57,10 +59,16 @@ async fn uplink_collect_data_once() -> anyhow::Result<()> {
                 },
                 attempt: 1,
             },
-            CollectionPoint::from_items(&items)?,
+            CollectionPlan::from_items(&items, {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(
+                    root.checked_add(16 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            })?,
             Instant::now() + Duration::from_secs(3),
             CancellationToken::new(),
-            Arc::new(PendingIngressBudget::new(16 * 1024 * 1024)),
         )?;
         let outcome = driver.collect_data(&items, context).await?;
         assert!(outcome.fully_observed());

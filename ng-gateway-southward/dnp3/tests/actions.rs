@@ -31,6 +31,8 @@ use std::{sync::Arc, time::Duration};
 #[tokio::test]
 #[ignore]
 async fn dnp3_execute_actions() -> anyhow::Result<()> {
+    let control_input =
+        control_context::Input::new().expect("original input/context receiving fixture");
     init_tracing();
 
     let host = std::env::var("NG_DNP3_MANUAL_HOST")
@@ -116,7 +118,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
         Some(&params_off),
         ActionInputLimits::new(64, 64 * 1024)?,
     )?
-    .resolve()?;
+    .resolve(control_input.receiving())?;
     let binding = driver.resolve_control_binding(
         control_context::authority_id(),
         ng_gateway_sdk::control::ControlBindingRequest::Action {
@@ -129,8 +131,10 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
         .execute_action(
             Arc::clone(&device_arc),
             Arc::new(crob_action.clone()),
-            typed,
-            control_context::context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
+            typed
+                .transfer(control_input.receiving())
+                .expect("actual driver input receiving domain"),
+            control_input.context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
         )
         .await;
 
@@ -151,7 +155,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
         Some(&ao_params),
         ActionInputLimits::new(64, 64 * 1024)?,
     )?
-    .resolve()?;
+    .resolve(control_input.receiving())?;
     let binding = driver.resolve_control_binding(
         control_context::authority_id(),
         ng_gateway_sdk::control::ControlBindingRequest::Action {
@@ -164,8 +168,10 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
         .execute_action(
             Arc::clone(&device_arc),
             Arc::new(ao_action),
-            typed,
-            control_context::context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
+            typed
+                .transfer(control_input.receiving())
+                .expect("actual driver input receiving domain"),
+            control_input.context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
         )
         .await;
 

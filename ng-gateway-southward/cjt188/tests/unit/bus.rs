@@ -5,9 +5,14 @@ use bytes::Bytes;
 use ng_proto_cjt188::{
     frame::{Control, Frame},
     identity::{Di, MeterType, Profile},
+    record::{FixedUnit, Value},
+    value::{Calendar, Decimal, State, Status, Unit},
 };
 use std::{error::Error as StdError, io};
-use tokio::io::{AsyncReadExt, DuplexStream};
+use tokio::{
+    io::{AsyncReadExt, DuplexStream},
+    net::{TcpListener, TcpStream},
+};
 
 type TestResult = Result<(), Box<dyn StdError>>;
 fn config() -> Config {
@@ -46,6 +51,210 @@ async fn response(peer: &mut DuplexStream, serial: u8, control: u8) -> TestResul
     peer.write_all(&frame.encode()?).await?;
     Ok(())
 }
+
+/// Admit complete original Table 10 records through the actual read-only TCP owner.
+#[tokio::test]
+async fn original_2018_heat_history_price_and_amount_round_trip_on_one_native_connection(
+) -> TestResult {
+    const CURRENT_HEAT: &[u8] = &[
+        0x34, 0x12, 0, 0, 0x06, // settlement heat
+        0x00, 0x05, 0, 0, 0x05, // current heat
+        0x00, 0x10, 0, 0, 0x17, // power
+        0x00, 0x25, 0x01, 0, 0x35, // flow rate
+        0x45, 0x23, 0x01, 0, 0x2c, // cumulative flow
+        0x25, 0x48, 0, 0x25, 0x01, 0xf0, // supply and signed return temperatures
+        0x34, 0x12, 0, // hours
+        0x56, 0x34, 0x12, 0x19, 0x11, 0x26, 0x20, // original meter calendar
+        0x20, 0xa5, // two status octets
+    ];
+    const EXTENDED_HEAT: &[u8] = &[
+        0x34, 0x12, 0, 0, 0x06, 0x50, 0x10, 0, 0, 0x0e, // settlement heat and cooling
+        0x00, 0x05, 0, 0, 0x05, 0x25, 0x03, 0, 0, 0x0e, // current heat and cooling
+        0x00, 0x10, 0, 0, 0x17, 0x00, 0x25, 0x01, 0, 0x35, // power and flow rate
+        0x45, 0x23, 0x01, 0, 0x2c, // cumulative flow
+        0x25, 0x48, 0, 0x25, 0x01, 0xf0, // temperatures
+        0x30, 0x12, 0, 0x12, 0x08, 0, // fixed pressure in kPa
+        0x34, 0x12, 0, // hours
+        0x56, 0x34, 0x12, 0x19, 0x11, 0x26, 0x20, 0x20, 0xa5,
+    ];
+    const HEAT_HISTORY: &[u8] = &[
+        0x34, 0x12, 0, 0, 0x06, 0x50, 0x10, 0, 0, 0x0e, 0x45, 0x23, 0x01, 0, 0x2c,
+    ];
+    const HEAT_FREEZE: &[u8] = &[
+        0x56, 0x34, 0x12, 0x19, 0x11, 0x26, 0x20, 0x34, 0x12, 0, 0, 0x06, 0x50, 0x10, 0, 0,
+        0x0e, // frozen heat and cooling
+        0x00, 0x10, 0, 0, 0x17, 0x00, 0x25, 0x01, 0, 0x35, 0x45, 0x23, 0x01, 0, 0x2c, 0x25, 0x48,
+        0, 0x25, 0x01, 0xf0, 0x30, 0x12, 0, 0x12, 0x08, 0,
+    ];
+    const PRICES: &[u8] = &[
+        0x34, 0x12, 0, 0x30, 0, 0, 0x67, 0x15, 0, 0x50, 0, 0, 0x01, 0x20, 0,
+    ];
+    const AMOUNTS: &[u8] = &[
+        0xff, 0x78, 0x56, 0x34, 0x12, 0x99, 0x99, 0x99, 0x99, 0x34, 0x12, 0, 0xf0, 0xff, 0xff,
+    ];
+    let cases = [
+        (MeterType::HEAT, 0x901fu16, 0x2e, CURRENT_HEAT, 10),
+        (MeterType::HEAT, 0x911f, 0x3e, EXTENDED_HEAT, 14),
+        (MeterType::HEAT, 0xd202, 0x12, HEAT_HISTORY, 3),
+        (MeterType::HEAT, 0xd302, 0x2f, HEAT_FREEZE, 10),
+        (MeterType::COLD_WATER, 0x8102, 0x12, PRICES, 5),
+        (MeterType::COLD_WATER, 0x8105, 0x12, AMOUNTS, 5),
+    ];
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let client = TcpStream::connect(listener.local_addr()?).await?;
+    let (mut peer, _) = listener.accept().await?;
+    let responder = tokio::spawn(async move {
+        for (meter, di, length, payload, _) in cases {
+            let mut request = [0u8; 16];
+            peer.read_exact(&mut request).await?;
+            let [low, high] = di.to_le_bytes();
+            if request[1] != u8::from(meter) || request[9..13] != [0x01, 0x03, low, high] {
+                return Err(io::Error::other("unexpected original meter Read request"));
+            }
+            // The peer forms the normal reply directly from the original wire table.
+            let mut frame = request[..9].to_vec();
+            frame.extend_from_slice(&[0x81, length, low, high, request[13]]);
+            frame.extend_from_slice(payload);
+            let checksum = frame.iter().copied().fold(0u8, u8::wrapping_add);
+            frame.extend_from_slice(&[checksum, 0x16]);
+            peer.write_all(&frame).await?;
+        }
+        if peer.read(&mut [0u8; 1]).await? != 0 {
+            return Err(io::Error::other(
+                "unexpected bytes after the original reads",
+            ));
+        }
+        Ok::<(), io::Error>(())
+    });
+
+    let owner = MeterBus::with_stream(client, config(), CancellationToken::new())?;
+    let mut records = Vec::with_capacity(cases.len());
+    for (meter, di, length, payload, fields) in cases {
+        assert_eq!(usize::from(length), payload.len() + 3);
+        let read = Read::new(
+            Profile::Standard2018,
+            meter,
+            "00000000000001".parse()?,
+            Di(di),
+        )?;
+        let observation = owner
+            .read(
+                read,
+                Instant::now() + Duration::from_secs(2),
+                CancellationToken::new().into(),
+            )
+            .await?;
+        assert_eq!(observation.record.schema().meter_type(), meter);
+        assert_eq!(observation.record.schema().di(), Di(di));
+        assert_eq!(observation.record.fields().len(), fields);
+        records.push(observation.record);
+    }
+    owner.close().await?;
+    tokio::time::timeout(Duration::from_secs(2), responder).await???;
+
+    let [heat, extended, history, freeze, prices, amounts] = records.as_slice() else {
+        return Err("the original six records were not admitted".into());
+    };
+    assert_eq!(
+        heat.field("return_temp")
+            .ok_or("missing return temperature")?
+            .state,
+        State::Present(Value::Decimal {
+            number: Decimal {
+                mantissa: -125,
+                decimals: 2
+            },
+            unit: None,
+        })
+    );
+    assert_eq!(
+        heat.field("datetime")
+            .ok_or("missing meter calendar")?
+            .state,
+        State::Present(Value::Calendar(Calendar {
+            year: 2026,
+            month: 11,
+            day: 19,
+            hour: 12,
+            minute: 34,
+            second: 56,
+        }))
+    );
+    let pressure = extended
+        .field("return_pressure")
+        .ok_or("missing return pressure")?;
+    assert_eq!(pressure.field.fixed_unit(), Some(FixedUnit::Kilopascal));
+    assert_eq!(
+        pressure.state,
+        State::Present(Value::Decimal {
+            number: Decimal {
+                mantissa: 812,
+                decimals: 2
+            },
+            unit: None,
+        })
+    );
+    let energy = history
+        .field("settlement_heat")
+        .ok_or("missing settlement heat")?;
+    let State::Present(Value::Decimal {
+        number,
+        unit: Some(unit),
+    }) = energy.state
+    else {
+        return Err("the historical energy lost its transmitted unit".into());
+    };
+    assert_eq!(number.to_string(), "12.34");
+    assert_eq!(unit, Unit::try_from(0x06)?);
+    assert_eq!(unit.basis_factor(), (36_000_000, 1));
+    let frozen = freeze
+        .field("frozen_cooling")
+        .ok_or("missing frozen cooling")?;
+    assert_eq!(
+        frozen.state,
+        State::Present(Value::Decimal {
+            number: Decimal {
+                mantissa: 1050,
+                decimals: 2
+            },
+            unit: Some(Unit::try_from(0x0e)?),
+        })
+    );
+    assert_eq!(
+        prices.field("price_3").ok_or("missing third price")?.state,
+        State::Present(Value::Money(Decimal {
+            mantissa: 2001,
+            decimals: 2
+        }))
+    );
+    assert_eq!(
+        amounts
+            .field("purchase_seq")
+            .ok_or("missing binary sequence")?
+            .state,
+        State::Present(Value::Octet(255))
+    );
+    assert_eq!(
+        amounts
+            .field("remaining_amount")
+            .ok_or("missing remaining amount")?
+            .state,
+        State::Present(Value::Money(Decimal {
+            mantissa: -1234,
+            decimals: 2
+        }))
+    );
+    assert_eq!(
+        amounts
+            .field("status")
+            .ok_or("missing two-octet status")?
+            .state,
+        State::Present(Value::Status(Status(65535)))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn bad_sequence_or_d5_function_never_becomes_a_valid_read() -> TestResult {
     for bad_d5 in [false, true] {
@@ -65,7 +274,7 @@ async fn bad_sequence_or_d5_function_never_becomes_a_valid_read() -> TestResult 
             bus.read(
                 read()?,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new()
+                CancellationToken::new().into()
             )
             .await,
             Err(Error::Native(NativeError::Field { .. }))
@@ -75,7 +284,7 @@ async fn bad_sequence_or_d5_function_never_becomes_a_valid_read() -> TestResult 
             bus.read(
                 read()?,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new()
+                CancellationToken::new().into()
             )
             .await,
             Err(Error::Retired)
@@ -97,7 +306,7 @@ async fn queued_read_expires_without_interleaving_or_getting_a_new_budget() -> T
             .read(
                 read().map_err(Error::from)?,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -107,7 +316,7 @@ async fn queued_read_expires_without_interleaving_or_getting_a_new_budget() -> T
         bus.read(
             read()?,
             Instant::now() + Duration::from_millis(20),
-            CancellationToken::new()
+            CancellationToken::new().into()
         )
         .await,
         Err(Error::AdmissionExpired)
@@ -125,7 +334,7 @@ async fn queued_read_expires_without_interleaving_or_getting_a_new_budget() -> T
             .read(
                 read().map_err(Error::from)?,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -152,7 +361,7 @@ async fn quiet_window_expiry_has_no_wire_effect_and_does_not_retire_idle_transpo
             .read(
                 read().map_err(Error::from)?,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -163,7 +372,7 @@ async fn quiet_window_expiry_has_no_wire_effect_and_does_not_retire_idle_transpo
         bus.read(
             read()?,
             Instant::now() + Duration::from_millis(5),
-            CancellationToken::new()
+            CancellationToken::new().into()
         )
         .await,
         Err(Error::AdmissionExpired)
@@ -179,7 +388,7 @@ async fn quiet_window_expiry_has_no_wire_effect_and_does_not_retire_idle_transpo
             .read(
                 read().map_err(Error::from)?,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -200,7 +409,7 @@ async fn owner_shutdown_cancels_active_read_and_join_closes_original_stream() ->
             .read(
                 read().map_err(Error::from)?,
                 Instant::now() + Duration::from_secs(10),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -226,7 +435,7 @@ async fn dropped_active_future_retires_native_stream_instead_of_accepting_stale_
             .read(
                 read().map_err(Error::from)?,
                 Instant::now() + Duration::from_secs(10),
-                CancellationToken::new(),
+                CancellationToken::new().into(),
             )
             .await
     });
@@ -238,7 +447,7 @@ async fn dropped_active_future_retires_native_stream_instead_of_accepting_stale_
         bus.read(
             read()?,
             Instant::now() + Duration::from_secs(1),
-            CancellationToken::new()
+            CancellationToken::new().into()
         )
         .await,
         Err(Error::Retired)

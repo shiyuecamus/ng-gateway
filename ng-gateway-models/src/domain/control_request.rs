@@ -2,6 +2,8 @@
 
 use super::control::{ControlOperation, ControlOperationEvent};
 use chrono::{DateTime, Utc};
+use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_runtime::admission::DataLease;
 use ng_gateway_sdk::{
     control_binding::PhysicalAuthorityId, control_operation::ControlOperationState,
     sample::PointSample, value::NGValue,
@@ -220,6 +222,28 @@ pub struct ControlServiceStatus {
     pub maximum_active_operations: usize,
 }
 
+impl ControlServiceStatus {
+    /// Apply credential readiness without replacing an earlier operational fault.
+    /// The original receiving owner retains any newly copied bootstrap diagnostic.
+    pub fn apply_credential_readiness(
+        &mut self,
+        credential_ready: bool,
+        receiving: &DataLease,
+    ) -> NGResult<()> {
+        if !credential_ready {
+            self.available = false;
+            if self.fault.is_none() {
+                self.fault = Some(
+                    receiving
+                        .format(format_args!("An enabled administrator must finish credential setup before new controls can be admitted"))
+                        .map_err(|_| NGError::DataAdmission)?,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Optional context that the client actually displayed; IDs are checked together with the revision.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,8 +253,12 @@ pub struct ControlTargetExpectation {
 }
 
 /// Identity-only lookup never uses the current form or current device configuration.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, validator::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControlIdentityQuery {
     pub idempotency_key: String,
 }
+
+#[cfg(test)]
+#[path = "control_request/status_tests.rs"]
+mod status_tests;

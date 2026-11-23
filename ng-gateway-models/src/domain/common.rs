@@ -110,3 +110,10 @@ pub struct PageResult<T> {
     pub page: u32,
     pub page_size: u32,
 }
+
+/// Path parameter for resources addressed by a signed database identifier.
+#[derive(Debug, Deserialize, Serialize, Validate)]
+pub struct PathId {
+    /// Original resource identifier.
+    pub id: i32,
+}

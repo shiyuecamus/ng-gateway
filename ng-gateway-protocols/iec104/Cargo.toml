@@ -8,3 +8,5 @@ publish = false
 [dependencies]
 bytes = { workspace = true }
 thiserror.workspace = true
+bitfield-struct.workspace = true
+num_enum.workspace = true

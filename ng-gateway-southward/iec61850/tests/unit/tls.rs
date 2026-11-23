@@ -1,19 +1,29 @@
 //! Exact material parsing and real TLS mutual authentication under local PKI fixtures.
 
 use super::*;
-use crate::config::{TlsFile, TlsLimits};
+use crate::{
+    association::Link,
+    config::{Association, Limits, MmsConfig, TlsFile, TlsLimits, Transport},
+    stream::Stream,
+};
 use ng_gateway_sdk::southward::transport::{
     noop::NoopSouthwardTransportMeter, stream::MeteredStream,
 };
 use ng_gateway_sdk::supervision::converter::SouthwardModelConverter;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
-    CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose,
+    CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose,
     RevokedCertParams,
 };
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::{error::Error, fs};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::{
+    error::Error,
+    fs,
+    io::{self, Read, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -58,6 +68,8 @@ impl Fixture {
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         let now = OffsetDateTime::now_utc();
         let mut root = CertificateParams::new(Vec::<String>::new())?;
+        root.distinguished_name
+            .push(DnType::CommonName, "IEC 61850 loopback test CA");
         root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         root.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
@@ -70,6 +82,7 @@ impl Fixture {
         let leaf =
             |name: &str, usage, serial: u64, expired: bool| -> Result<(Certificate, KeyPair)> {
                 let mut parameters = CertificateParams::new(vec![name.into()])?;
+                parameters.distinguished_name.push(DnType::CommonName, name);
                 parameters.extended_key_usages = vec![usage];
                 parameters.key_usages = vec![KeyUsagePurpose::DigitalSignature];
                 parameters.serial_number = Some(serial.into());
@@ -218,6 +231,99 @@ async fn roundtrip(fixture: &Fixture, prepared: &Arc<Prepared>, mutual: bool) ->
     }
 }
 
+/// Planned close reaches the peer as a TLS EOF. Incomplete writes and expired budgets abort.
+#[tokio::test]
+async fn planned_tls_close_preserves_unfinished_writes_and_the_deadline() -> Result<()> {
+    let fixture = Fixture::new(false, false)?;
+    let prepared = Prepared::load(
+        &fixture.policy,
+        Arc::new(TestAuthority::default()),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await?;
+    let acceptor = TlsAcceptor::from(Arc::new(fixture.server_config(true)?));
+    for (case, unfinished, poisoned, expired) in [
+        ("idle", false, false, false),
+        ("unfinished frame", true, false, false),
+        ("invalidated association", false, true, false),
+        ("elapsed deadline", false, false, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (config, authentication) = prepared.attempt();
+        let socket = TcpStream::connect(address).await?;
+        let connector = TlsConnector::from(config);
+        let (mut io, mut peer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(
+                connector.connect(
+                    prepared.server_name.clone(),
+                    MeteredStream::new(socket, Arc::new(NoopSouthwardTransportMeter)),
+                ),
+                async { acceptor.accept(listener.accept().await?.0).await },
+            )
+        })
+        .await??;
+        authentication.require_selected()?;
+        let security = prepared.peer(
+            io.get_ref()
+                .1
+                .peer_certificates()
+                .ok_or("peer certificate is absent")?,
+        )?;
+        if unfinished {
+            io.get_mut().1.writer().write_all(b"pending")?;
+            assert!(io.get_ref().1.wants_write());
+        }
+        let mut link = Link::new(
+            Stream::Tls {
+                io: Box::new(io),
+                security,
+            },
+            &MmsConfig {
+                transport: Transport::Tls {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                    security: Box::new(fixture.policy.clone()),
+                },
+                association: Association::default(),
+                report_sources: Vec::new(),
+                limits: Limits::default(),
+            },
+            1,
+            1000,
+        )?;
+        let writer = link.activate()?;
+        if poisoned {
+            link.invalidate();
+        }
+        let deadline = if expired {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_secs(1)
+        };
+        let result = link.close_tls(writer, unfinished, deadline).await;
+        if expired {
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        } else {
+            result?;
+        }
+        let mut bytes = [0; 8];
+        let result = tokio::time::timeout(Duration::from_secs(3), peer.read(&mut bytes)).await?;
+        if unfinished || poisoned || expired {
+            assert!(
+                matches!(&result, Err(error) if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                )),
+                "{case} must not send application data or a graceful close: {result:?}"
+            );
+        } else {
+            assert_eq!(result?, 0, "{case} must deliver a TLS close alert");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn revoked_server_wrong_name_and_wrong_trust_reject_real_tls_handshakes() -> Result<()> {
     let revoked = Fixture::new(true, false)?;
@@ -289,6 +395,123 @@ async fn complete_material_authenticates_both_peers_and_preserves_real_tls_io() 
     assert_eq!(public["mode"], "tls");
     assert!(public.get("private_key").is_none());
     assert!(!serde_json::to_string(&public)?.contains("PRIVATE KEY"));
+    Ok(())
+}
+
+/// A separate TLS provider must request the actual client identity on each connection.
+#[tokio::test]
+#[ignore = "requires an explicitly selected local OpenSSL 3 executable"]
+async fn independent_openssl_requires_client_identity_and_observes_both_tls_versions() -> Result<()>
+{
+    let openssl = PathBuf::from(
+        std::env::var_os("NG_IEC61850_OPENSSL")
+            .ok_or("select the independent OpenSSL executable")?,
+    );
+    if !openssl.is_absolute() || !openssl.is_file() {
+        return Err("the independent OpenSSL executable must be an absolute local path".into());
+    }
+
+    let fixture = Fixture::new(false, false)?;
+    let prepared = Prepared::load(
+        &fixture.policy,
+        Arc::new(TestAuthority::default()),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await?;
+    let server_certificate = fixture.directory.path().join("openssl-server.der");
+    fs::write(&server_certificate, fixture.server.as_ref())?;
+    let server_key = fixture.directory.path().join("openssl-server-key.der");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&server_key)?
+        .write_all(fixture.server_key.secret_der())?;
+
+    for (flag, version) in [
+        ("-tls1_2", rustls::ProtocolVersion::TLSv1_2),
+        ("-tls1_3", rustls::ProtocolVersion::TLSv1_3),
+    ] {
+        let reservation = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let address = reservation.local_addr()?;
+        drop(reservation);
+        let diagnostics = fixture.directory.path().join(format!("openssl{flag}.log"));
+        let mut peer = Command::new(&openssl)
+            .args(["s_server", "-accept", &address.to_string(), flag])
+            .args(["-quiet", "-rev", "-naccept", "1", "-Verify", "1"])
+            .args(["-verify_return_error", "-crl_check"])
+            .arg("-cert")
+            .arg(&server_certificate)
+            .arg("-key")
+            .arg(&server_key)
+            .arg("-CAfile")
+            .arg(&fixture.policy.trust_anchors[0].path)
+            .arg("-CRL")
+            .arg(&fixture.policy.revocation_lists[0].path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&diagnostics)?)
+            .spawn()?;
+
+        let exchange = tokio::time::timeout(Duration::from_secs(6), async {
+            let stream = loop {
+                match TcpStream::connect(address).await {
+                    Ok(socket) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        if peer.try_wait()?.is_some() {
+                            return Err("the independent OpenSSL peer exited before binding".into());
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            let (configuration, selection) = prepared.attempt();
+            let mut stream = TlsConnector::from(configuration)
+                .connect(
+                    prepared.server_name.clone(),
+                    MeteredStream::new(stream, Arc::new(NoopSouthwardTransportMeter)),
+                )
+                .await?;
+            selection.require_selected()?;
+            if stream.get_ref().1.protocol_version() != Some(version) {
+                return Err("the negotiated TLS version differs from the independent peer".into());
+            }
+            stream.write_all(b"MMS!\n").await?;
+            let mut echoed = [0; 5];
+            stream.read_exact(&mut echoed).await?;
+            if &echoed != b"!SMM\n" {
+                return Err("the encrypted echo returned unexpected bytes".into());
+            }
+            stream.shutdown().await?;
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await;
+
+        let joined = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = peer.try_wait()? {
+                    return Ok::<_, io::Error>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if joined.is_err() && peer.try_wait()?.is_none() {
+            peer.kill()?;
+            peer.wait()?;
+        }
+        if !matches!(exchange, Ok(Ok(()))) {
+            let mut output = String::new();
+            fs::File::open(diagnostics)?
+                .take(4096)
+                .read_to_string(&mut output)?;
+            return Err(format!("OpenSSL {flag} exchange failed: {exchange:?}\n{output}").into());
+        }
+        if !joined??.success() {
+            return Err("the independent OpenSSL peer did not exit cleanly".into());
+        }
+    }
     Ok(())
 }
 
@@ -373,7 +596,7 @@ async fn complete_material_limits_and_private_file_permissions_are_enforced() ->
 fn pem_roles_and_surrounding_content_do_not_cross_material_boundaries() -> Result<()> {
     let fixture = Fixture::new(false, false)?;
     let key = fs::read(&fixture.policy.private_key.path)?;
-    assert!(validate_pem_roles(&key, &["CERTIFICATE"], 16).is_err());
+    assert!(parse_certificates(&key, &fixture.policy, &mut 0).is_err());
     let mut certificate = fs::read(&fixture.policy.client_certificate.path)?;
     certificate.extend_from_slice(b"unexpected tail");
     assert!(parse_certificates(&certificate, &fixture.policy, &mut 0).is_err());
@@ -393,7 +616,7 @@ fn malformed_certificate_cannot_supply_a_validity_interval() {
 async fn cancelled_material_waiter_retains_one_task_and_shutdown_joins_real_completion(
 ) -> Result<()> {
     let mut work = Work::default();
-    let cancel = CancellationToken::new();
+    let cancel = ng_gateway_runtime::cancellation::Cancellation::from(CancellationToken::new());
     let (finish, completion) = tokio::sync::oneshot::channel();
     let original = Duration::from_millis(500);
     let caller = Instant::now() + Duration::from_millis(100);
@@ -767,7 +990,7 @@ async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse()
     let owner = Material::from_prepared(material.clone(), typed)?;
     owner
         .inspect(
-            &CancellationToken::new(),
+            &ng_gateway_runtime::cancellation::Cancellation::from(CancellationToken::new()),
             Instant::now() + Duration::from_secs(5),
         )
         .await?;

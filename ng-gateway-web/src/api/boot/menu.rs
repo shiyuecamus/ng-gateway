@@ -1,12 +1,19 @@
+mod forest;
+pub(super) mod receiver;
+
+use super::role::receiver as role_receiver;
+use crate::ingress::RequestArrival;
+use forest::MenuResponse;
+use ng_gateway_error::web::WebError;
+use ng_gateway_models::web::input::RequestInput;
+
 use actix_web::{http::Method, web};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE, domain::prelude::MenuTree, enums::common::Status,
-    rbac::PermRule, web::WebResponse, PermChecker, DEFAULT_ROOT_TREE_ID,
+    constants::SYSTEM_ADMIN_ROLE_CODE, enums::common::Status, rbac::PermRule, PermChecker,
 };
 use ng_gateway_repository::{menu::MenuRepository, role::RoleRepository};
-use ng_gateway_utils::tree::build_tree;
 use tracing::{info, instrument};
 
 use crate::{
@@ -16,14 +23,14 @@ use crate::{
 
 pub(super) const ROUTER_PREFIX: &str = "/menu";
 
-/// Configure user routes
+/// Configure menu routes
 ///
 /// # Description
 /// Registers all menu management endpoints with the Actix web service
 ///
 /// # Routes
-/// - GET `/all-tree`: Retrieve all menu tree
-/// - GET `/authorized`: Retrieve authorized menu tree for current user
+/// - GET `/all`: Retrieve all enabled menu trees
+/// - GET `/accessable`: Retrieve authorized menu trees for the current user
 pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.route("/all", web::get().to(all_tree))
         .route("/accessable", web::get().to(accessable_tree));
@@ -72,43 +79,59 @@ pub(crate) async fn init_rbac_rules(
 /// Retrieve all menu tree excluding specific paths
 ///
 /// # Description
-/// Returns all enabled menus excluding those with path '/system/tenant-package'
-async fn all_tree() -> WebResult<WebResponse<Vec<MenuTree>>> {
-    let menus = MenuRepository::find_all_with_status(Status::Enabled).await?;
-    // Filter out menus with path "/system/tenant-package"
-    let (_, filtered_menus) = menus.into_iter().partition(|menu| {
-        menu.path
-            .as_ref()
-            .is_none_or(|path| path.contains("tenant-package"))
-    });
-
-    Ok(WebResponse::ok(build_tree(
-        filtered_menus,
-        Some(DEFAULT_ROOT_TREE_ID),
-    )))
+/// Decodes every enabled row, then excludes missing paths and paths containing `tenant-package`.
+async fn all_tree(arrival: RequestArrival) -> WebResult<RequestInput<WebResult<MenuResponse>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match MenuRepository::with_status(Status::Enabled, input.storage_credit()).await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_all(snapshot, input))
 }
 
 /// Retrieve authorized menu tree for current user
 ///
 /// # Description
 /// Returns menu tree based on user's permissions and roles
-async fn accessable_tree(ctx: RequestContext) -> WebResult<WebResponse<Vec<MenuTree>>> {
-    let principal = ctx
-        .principal
-        .ok_or(ng_gateway_error::web::WebError::Unauthorized)?;
-    let roles = RoleRepository::find_user_role_infos(principal.user_id).await?;
-    match roles {
-        Some(roles) => {
-            let menus = MenuRepository::find_all_with_roles_and_status(
-                roles.iter().map(|role| role.id).collect(),
-                Status::Enabled,
-            )
-            .await?;
-            Ok(WebResponse::ok(build_tree(
-                menus,
-                Some(DEFAULT_ROOT_TREE_ID),
-            )))
-        }
-        None => Ok(WebResponse::ok(vec![])),
-    }
+async fn accessable_tree(
+    ctx: RequestContext,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<MenuResponse>>> {
+    let principal = ctx.principal.ok_or(WebError::Unauthorized)?;
+    let input = arrival.fixed(())?;
+    let snapshot = match RoleRepository::assigned(principal.user_id, input.storage_credit()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(input.map(|()| Err(role_receiver::failure(error)))),
+    };
+    let roles = match role_receiver::receive_records(snapshot, input).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(error.map(Err)),
+    };
+    let ids = match role_receiver::role_ids(roles).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(error.map(Err)),
+    };
+    let parts = ids.into_parts();
+    // Even empty IDs execute the original Menu query; native argument copies have
+    // their own original-domain receipt rather than borrowing this waiter's life.
+    let snapshot = match MenuRepository::assigned(
+        &parts.value,
+        Status::Enabled,
+        parts.retention.storage_credit(),
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(parts.retention.wrap(Err(receiver::failure(error)))),
+    };
+    drop(parts.value);
+    Ok(receiver::receive_accessible(
+        snapshot,
+        parts.retention.wrap(()),
+    ))
 }
+
+#[cfg(test)]
+#[path = "menu/menu_tests.rs"]
+mod receiving_tests;

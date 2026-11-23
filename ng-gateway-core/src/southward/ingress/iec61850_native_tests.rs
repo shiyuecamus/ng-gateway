@@ -1,5 +1,8 @@
 //! Real Core admission through the process-resident IEC 61850 dynamic library.
 
+#[path = "../../../../ng-gateway-sdk/tests/support/native_budget.rs"]
+mod native_budget;
+
 use super::*;
 use crate::southward::loader::SouthwardLoader;
 use ng_gateway_models::domain::driver::DriverArtifactIdentity;
@@ -90,12 +93,16 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
     });
 
     let fixture = Fixture::new(DataType::Binary, Southward::default())?;
-    let images = NativeImageRegistry::process(NativeImageLimits {
-        max_images: 1,
-        max_total_bytes: 128 * 1024 * 1024,
-        max_image_bytes: 128 * 1024 * 1024,
-        max_concurrent_loads: 1,
-    })?;
+    let images = NativeImageRegistry::process(
+        NativeImageLimits {
+            max_images: 1,
+            max_total_bytes: 128 * 1024 * 1024,
+            max_image_bytes: 128 * 1024 * 1024,
+            max_concurrent_loads: 1,
+        },
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let probe = probe_driver_library(Arc::clone(&images), &library).await?;
     if probe.driver_type != "iec61850" {
         return Err("native library is not the IEC driver".into());
@@ -268,7 +275,10 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
     .await;
     close.notify_one();
     let proxy_result = timeout(Duration::from_secs(3), proxy).await;
-    let shutdown = fixture.manager.shutdown().await;
+    let shutdown = fixture
+        .manager
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await;
     observed?;
     proxy_result???;
     shutdown?;
@@ -371,12 +381,16 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
     });
 
     let fixture = Fixture::new(DataType::Binary, Southward::default())?;
-    let images = NativeImageRegistry::process(NativeImageLimits {
-        max_images: 1,
-        max_total_bytes: 128 * 1024 * 1024,
-        max_image_bytes: 128 * 1024 * 1024,
-        max_concurrent_loads: 1,
-    })?;
+    let images = NativeImageRegistry::process(
+        NativeImageLimits {
+            max_images: 1,
+            max_total_bytes: 128 * 1024 * 1024,
+            max_image_bytes: 128 * 1024 * 1024,
+            max_concurrent_loads: 1,
+        },
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let probe = probe_driver_library(Arc::clone(&images), &library).await?;
     if probe.driver_type != "iec61850" {
         return Err("native library is not the IEC driver".into());
@@ -400,10 +414,12 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
 
     let (mut channel, mut topology) = desired_topology(9, Status::Enabled);
     channel.name = "IEC buffered overflow peer".into();
-    channel.connection_policy.backoff.max_attempts = Some(3);
-    channel.connection_policy.backoff.initial_interval_ms = 3000;
-    channel.connection_policy.backoff.max_interval_ms = 3000;
-    channel.connection_policy.backoff.randomization_factor = 0.0;
+    let mut policy: ConnectionPolicy = serde_json::from_value(channel.connection_policy)?;
+    policy.backoff.max_attempts = Some(3);
+    policy.backoff.initial_interval_ms = 3000;
+    policy.backoff.max_interval_ms = 3000;
+    policy.backoff.randomization_factor = 0.0;
+    channel.connection_policy = serde_json::to_value(policy)?;
     let reference = |item: &str| serde_json::json!({"domain":"SampleIEDDevice1","item":item});
     let members = std::iter::once("LLN0$ST$Mod$q".to_string())
         .chain((0..9).map(|index| format!("LLN0$ST$SegBlob$b{index}")))
@@ -595,7 +611,10 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
     }
     .await;
     let _ = signal_overflow_peer(pid, "-USR2");
-    let shutdown = fixture.manager.shutdown().await;
+    let shutdown = fixture
+        .manager
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await;
     stop_proxy.cancel();
     let proxy_result = timeout(Duration::from_secs(3), proxy).await;
     observed?;

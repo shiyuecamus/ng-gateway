@@ -7,13 +7,15 @@ use opcua_core::{
         chunker::Chunker,
         message_chunk::{MessageChunk, MessageIsFinalType},
         message_chunk_info::ChunkInfo,
+        received_chunk::ReceivedChunk,
+        received_chunks::ReceivedChunks,
         secure_channel::SecureChannel,
         sequence_number::SequenceNumberHandle,
         tcp_codec::Message,
     },
     RequestMessage,
 };
-use opcua_types::{Error, StatusCode};
+use opcua_types::{admission::Decoded, Error, StatusCode};
 
 /// A complete native request with its original transport correlation.
 #[derive(Debug)]
@@ -22,34 +24,40 @@ pub(crate) struct Request {
     pub message: RequestMessage,
     /// Original envelope metadata required by session and security processing.
     pub chunk_info: ChunkInfo,
+    /// Exact envelope credit to retire independently at service handoff.
+    pub envelope_bytes: usize,
     /// Native transport correlation for the resulting response.
     pub request_id: u32,
 }
 
 impl Request {
     /// Decode only after the receiver has admitted and validated every chunk.
-    fn decode(
-        chunks: &[MessageChunk],
-        first: ChunkInfo,
+    fn decode<'a>(
+        chunks: impl Clone + ExactSizeIterator<Item = &'a MessageChunk>,
+        first: Decoded<ChunkInfo>,
         channel: &SecureChannel,
-    ) -> Result<Self, Error> {
+    ) -> Result<Decoded<Self>, Error> {
         let request_id = first.sequence_header.request_id;
-        let message = Chunker::decode(chunks, channel, None)
+        let envelope_bytes = first.retained_bytes();
+        let message: Decoded<RequestMessage> = Chunker::decode(chunks, channel, None)
             .map_err(|error| error.with_request_id(request_id))?;
-        Ok(Self {
-            message,
-            chunk_info: first,
-            request_id,
-        })
+        message
+            .merge(first, |message, chunk_info| Self {
+                message,
+                chunk_info,
+                envelope_bytes,
+                request_id,
+            })
+            .map_err(Error::from)
     }
 }
 
 /// Only a genuinely fragmented message needs a chunk-vector allocation.
 struct PartialMessage {
     /// Keep the first envelope once; later chunks retain no metadata mirror.
-    first: ChunkInfo,
+    first: Decoded<ChunkInfo>,
     /// Authenticated fragments in their original receive order.
-    chunks: Vec<MessageChunk>,
+    chunks: ReceivedChunks,
     /// Unencrypted body bytes already retained by this exact owner.
     body_bytes: usize,
 }
@@ -82,7 +90,7 @@ impl RequestReceiver {
         &mut self,
         message: Message,
         channel: &mut SecureChannel,
-    ) -> Result<Option<Request>, Error> {
+    ) -> Result<Option<Decoded<Request>>, Error> {
         let result = match message {
             Message::Chunk(chunk) => self.receive_chunk(chunk, channel),
             _ => Err(Error::new(
@@ -112,23 +120,10 @@ impl RequestReceiver {
     /// Authenticate Abort exactly like every other chunk before changing message state.
     fn receive_chunk(
         &mut self,
-        chunk: MessageChunk,
+        chunk: ReceivedChunk,
         channel: &mut SecureChannel,
-    ) -> Result<Option<Request>, Error> {
-        let chunk = channel.verify_and_remove_security_server(chunk.data)?;
-        let info = chunk.chunk_info(channel)?;
-        let sequence = self.sequence_numbers.get_or_insert_with(|| {
-            SequenceNumberHandle::new(channel.security_policy().legacy_sequence_numbers())
-        });
-        sequence.validate_and_increment(info.sequence_header.sequence_number)?;
-        if channel.secure_channel_id() != 0
-            && info.message_header.secure_channel_id != channel.secure_channel_id()
-        {
-            return Err(Error::new(
-                StatusCode::BadSecureChannelIdInvalid,
-                "Incoming chunk has a different secure channel",
-            ));
-        }
+    ) -> Result<Option<Decoded<Request>>, Error> {
+        let (chunk, info) = channel.receive_chunk(chunk, &mut self.sequence_numbers)?;
         if let Some(partial) = &self.partial {
             if partial.first.sequence_header.request_id != info.sequence_header.request_id
                 || partial.first.message_header.message_type != info.message_header.message_type
@@ -168,20 +163,20 @@ impl RequestReceiver {
 
         let is_final = info.message_header.is_final == MessageIsFinalType::Final;
         if let Some(mut partial) = self.partial.take() {
-            partial.chunks.push(chunk);
+            partial.chunks.push(chunk)?;
             partial.body_bytes = body_bytes;
             if is_final {
-                Request::decode(&partial.chunks, partial.first, channel).map(Some)
+                Request::decode(partial.chunks.iter(), partial.first, channel).map(Some)
             } else {
                 self.partial = Some(partial);
                 Ok(None)
             }
         } else if is_final {
             // The overwhelmingly common single-frame path needs no extra vector.
-            Request::decode(std::slice::from_ref(&chunk), info, channel).map(Some)
+            Request::decode(std::iter::once(chunk.as_ref()), info, channel).map(Some)
         } else {
-            let mut chunks = Vec::with_capacity(2);
-            chunks.push(chunk);
+            let mut chunks = ReceivedChunks::new(channel.context().allocation_budget());
+            chunks.push(chunk)?;
             self.partial = Some(PartialMessage {
                 first: info,
                 chunks,

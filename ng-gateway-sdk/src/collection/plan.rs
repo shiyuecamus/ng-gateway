@@ -1,0 +1,198 @@
+//! One admitted immutable expected-point plan shared by requests and final results.
+
+use super::{invalid, CollectionPoint};
+use crate::{
+    error::{DriverError, DriverResult},
+    southward::{types::DataPointType, CollectItem},
+};
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use std::{alloc::Layout, fmt, sync::Arc};
+
+/// Borrowed configuration used to measure metadata before creating owned keys.
+#[derive(Clone, Copy, Debug)]
+pub struct CollectionPointSpec<'a> {
+    /// Configured device identity.
+    pub device_id: i32,
+    /// Globally unique configured point identity.
+    pub point_id: i32,
+    /// Key borrowed from configuration; no owned copy exists before admission.
+    pub point_key: &'a str,
+    /// Configured telemetry or attribute namespace.
+    pub kind: DataPointType,
+}
+
+impl<'a> From<&'a CollectionPoint> for CollectionPointSpec<'a> {
+    fn from(point: &'a CollectionPoint) -> Self {
+        Self {
+            device_id: point.device_id,
+            point_id: point.point_id,
+            point_key: &point.point_key,
+            kind: point.kind,
+        }
+    }
+}
+
+/// Validated coverage whose variable metadata has one aggregate admission owner.
+pub struct CollectionPlan {
+    /// Canonical point order is ascending point identity, independent of source order.
+    pub(super) points: Vec<CollectionPoint>,
+    /// Original domain, shared with output allocation rather than chosen by a driver.
+    pub(super) pending_budget: ByteBudget,
+    /// Last field: all point descriptors and owned keys retire before their credit.
+    lease: ByteLease,
+}
+
+impl fmt::Debug for CollectionPlan {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CollectionPlan")
+            .field("points", &self.points.len())
+            .field("retained_bytes", &self.lease.bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CollectionPlan {
+    /// Admit descriptors, immutable key backing and the shared owner before allocation.
+    /// The iterator must yield the same configured values on both passes.
+    pub fn new<'a, I>(configured: I, pending_budget: ByteBudget) -> DriverResult<Arc<Self>>
+    where
+        I: Clone + Iterator<Item = CollectionPointSpec<'a>>,
+    {
+        let mut count = 0usize;
+        let mut keys = 0usize;
+        for point in configured.clone() {
+            point.validate()?;
+            count = count.checked_add(1).ok_or_else(capacity)?;
+            keys = keys
+                .checked_add(arc_bytes(point.point_key.len())?)
+                .ok_or_else(capacity)?;
+        }
+        let descriptors = Layout::array::<CollectionPoint>(count)
+            .map_err(|_| capacity())?
+            .size();
+        let owner = Layout::new::<[usize; 2]>()
+            .extend(Layout::new::<Self>())
+            .map_err(|_| capacity())?
+            .0
+            .pad_to_align()
+            .size();
+        let bytes = owner
+            .checked_add(descriptors)
+            .and_then(|bytes| bytes.checked_add(keys))
+            .ok_or_else(capacity)?;
+        let lease = pending_budget.reserve(bytes).ok_or_else(capacity)?;
+        let mut plan = Self {
+            points: Vec::new(),
+            pending_budget,
+            lease,
+        };
+        plan.points
+            .try_reserve_exact(count)
+            .map_err(|_| capacity())?;
+        if plan.points.capacity() != count {
+            return Err(invalid(
+                "collection plan allocator capacity contract changed",
+            ));
+        }
+        let mut actual_keys = 0usize;
+        for point in configured {
+            point.validate()?;
+            if plan.points.len() == count {
+                return Err(invalid(
+                    "collection plan cardinality changed during admission",
+                ));
+            }
+            actual_keys = actual_keys
+                .checked_add(arc_bytes(point.point_key.len())?)
+                .filter(|actual| *actual <= keys)
+                .ok_or_else(capacity)?;
+            plan.points.push(CollectionPoint {
+                device_id: point.device_id,
+                point_id: point.point_id,
+                point_key: Arc::from(point.point_key),
+                kind: point.kind,
+            });
+        }
+        if plan.points.len() != count {
+            return Err(invalid(
+                "collection plan cardinality changed during admission",
+            ));
+        }
+        plan.points.sort_unstable_by_key(|point| point.point_id);
+        if plan
+            .points
+            .windows(2)
+            .any(|pair| pair[0].point_id == pair[1].point_id)
+        {
+            return Err(invalid("duplicate collection point"));
+        }
+        if !plan.lease.shrink_to(owner + descriptors + actual_keys) {
+            return Err(invalid("collection plan exceeded its admitted metadata"));
+        }
+        Ok(Arc::new(plan))
+    }
+
+    /// Validate the device boundary and compile directly from borrowed runtime items.
+    pub fn from_items(
+        items: &[CollectItem],
+        pending_budget: ByteBudget,
+    ) -> DriverResult<Arc<Self>> {
+        for (device, points) in items {
+            if points.iter().any(|point| point.device_id() != device.id()) {
+                return Err(invalid("collection point belongs to another device"));
+            }
+        }
+        Self::new(
+            items.iter().flat_map(|(device, points)| {
+                points.iter().map(move |point| CollectionPointSpec {
+                    device_id: device.id(),
+                    point_id: point.id(),
+                    point_key: point.key(),
+                    kind: point.r#type(),
+                })
+            }),
+            pending_budget,
+        )
+    }
+
+    /// Borrow canonical coverage without copying keys or revalidating uniqueness.
+    pub fn points(&self) -> &[CollectionPoint] {
+        &self.points
+    }
+
+    /// Metadata charge shared by all contexts and results retaining this plan.
+    pub fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
+    /// Reject a plan imported from an unrelated gateway admission domain.
+    pub fn is_admitted_by(&self, budget: &ByteBudget) -> bool {
+        ng_gateway_runtime::admission::ByteBudget::is_same_domain(&self.pending_budget, budget)
+    }
+}
+
+impl CollectionPointSpec<'_> {
+    /// Invalid identities never reach owned key allocation.
+    fn validate(self) -> DriverResult<()> {
+        if self.device_id <= 0 || self.point_id <= 0 {
+            return Err(invalid("invalid collection point identity"));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable Arc string layout under the supported Rust allocation contract.
+fn arc_bytes(length: usize) -> DriverResult<usize> {
+    Layout::new::<[usize; 2]>()
+        .extend(Layout::array::<u8>(length).map_err(|_| capacity())?)
+        .map(|(layout, _)| layout.pad_to_align().size())
+        .map_err(|_| capacity())
+}
+
+/// Failed metadata admission cannot authorize queued collection work.
+fn capacity() -> DriverError {
+    DriverError::ResourceExhausted {
+        resource: "collection plan metadata".into(),
+    }
+}

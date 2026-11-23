@@ -1,7 +1,8 @@
 use super::{
-    super::southward::{index::RuntimeIndex, SouthwardRegistry},
-    NGSouthwardManager, SnapshotGcRuntime, SouthwardRuntime,
+    super::southward::index::RuntimeIndex, ingress::capacity::RetainedStateQuotaOwner,
+    material_quota::MaterialQuotaOwner, NGSouthwardManager, SnapshotGcRuntime, SouthwardRuntime,
 };
+use crate::southward::loader::SouthwardRegistry;
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{
     southward::SouthwardChannelMetricHandles, NGMetricsHub, SouthwardChannelSnapshotParams,
@@ -13,14 +14,13 @@ use ng_gateway_models::{
     SouthwardManager,
 };
 use ng_gateway_sdk::{
-    southward::{types::DeviceState, RuntimeAction, RuntimePoint},
+    southward::{RuntimeAction, RuntimePoint},
     supervision::state::ConnectionState,
 };
 use std::sync::{atomic::AtomicUsize, Arc};
 use tokio_util::sync::CancellationToken;
 
 impl NGSouthwardManager {
-    #[inline]
     /// Create a new data manager
     pub fn new(
         southward_registry: SouthwardRegistry,
@@ -28,6 +28,7 @@ impl NGSouthwardManager {
         snapshot_gc_cfg: Arc<Southward>,
         revocations: Arc<dyn ng_gateway_sdk::revocation::Authority>,
         originals: Arc<dyn ng_gateway_sdk::engineering::Originals>,
+        allocation_budget: ng_gateway_runtime::admission::ByteBudget,
     ) -> NGResult<Self> {
         let index = Arc::new(RuntimeIndex::new());
         let snapshot_gc = Arc::new(SnapshotGcRuntime {
@@ -37,12 +38,7 @@ impl NGSouthwardManager {
         });
         let runtime = Arc::new(SouthwardRuntime {
             originals,
-            material_compiling: Arc::new(tokio::sync::Semaphore::new(
-                snapshot_gc.cfg.material_max_compiling(),
-            )),
-            material_bytes: Arc::new(tokio::sync::Semaphore::new(
-                snapshot_gc.cfg.material_max_bytes(),
-            )),
+            material_quota: Arc::new(MaterialQuotaOwner::new(snapshot_gc.cfg.as_ref().into())?),
 
             revocations,
             ethernet_captures:
@@ -53,14 +49,18 @@ impl NGSouthwardManager {
                 .map_err(|error| NGError::ConfigurationError(error.to_string()))?,
             candidates: Arc::new(DashMap::new()),
             ingress_bytes: Arc::new(AtomicUsize::new(0)),
-            pending_ingress_budget: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
+            retained_state_quota: Arc::new(RetainedStateQuotaOwner::new(
+                snapshot_gc.cfg.as_ref().into(),
+            )?),
+            pending_ingress_budget: ng_gateway_runtime::admission::ByteBudget::try_new(
                 snapshot_gc.cfg.ingress_max_pending_bytes(),
-            )),
+            )?,
             index,
             device_snapshots: Arc::new(DashMap::new()),
             snapshot_gc,
         });
         Ok(Self {
+            allocation_budget,
             runtime,
             southward_registry,
             metrics_hub,
@@ -107,6 +107,11 @@ impl NGSouthwardManager {
         self.runtime.index.get_device_points(device_id)
     }
 
+    /// Borrow the current topology's readable point snapshot for collection.
+    pub(crate) fn readable_device_points(&self, device_id: i32) -> Arc<[Arc<dyn RuntimePoint>]> {
+        self.runtime.index.readable_device_points(device_id)
+    }
+
     /// Get actions for a specific device (returns a cached empty slice when missing).
     #[inline]
     pub fn get_device_actions(&self, device_id: i32) -> Arc<[Arc<dyn RuntimeAction>]> {
@@ -125,40 +130,15 @@ impl NGSouthwardManager {
         self.runtime.index.get_writable_data_points(device_id)
     }
 
-    /// Refresh manager-level metrics from the current runtime index.
-    ///
-    /// # Notes
-    /// This is intended to be called on topology mutations (init/add/remove), not on every snapshot.
-    pub async fn refresh_manager_snapshot_from_index(&self) {
-        let total_channels = self.runtime.index.channels.len() as u64;
-        let total_devices = self.runtime.index.devices.len() as u64;
-
-        // Baseline connected channels by scan (best-effort). After initialization,
-        // the supervision observer maintains this value incrementally in the hub.
-        let connected_channels = self
-            .runtime
-            .index
-            .channels
-            .iter()
-            .filter(|entry| entry.state.is_connected())
-            .count() as u64;
-
-        let active_devices = self
-            .runtime
-            .index
-            .devices
-            .iter()
-            .filter(|entry| entry.state == DeviceState::Active)
-            .count() as u64;
-
-        let total_data_points = self
-            .runtime
-            .index
-            .device_points
-            .iter()
-            .map(|entry| entry.value().len() as u64)
-            .sum::<u64>();
-
+    /// Publish static topology gauges after one complete index installation or removal.
+    /// Connection and device-activity transitions retain their fenced incremental owners.
+    pub(crate) fn refresh_topology_metrics(&self) {
+        self.metrics_hub
+            .set_southward_total_channels(self.runtime.index.channels.len() as u64);
+        self.metrics_hub
+            .set_southward_total_devices(self.runtime.index.devices.len() as u64);
+        self.metrics_hub
+            .set_southward_total_data_points(self.runtime.index.point_entries_by_id.len() as u64);
         let total_actions = self
             .runtime
             .index
@@ -166,17 +146,6 @@ impl NGSouthwardManager {
             .iter()
             .map(|entry| entry.value().len() as u64)
             .sum::<u64>();
-
-        // Update the single source of truth in the hub (granular APIs).
-        self.metrics_hub
-            .set_southward_total_channels(total_channels);
-        self.metrics_hub
-            .set_southward_connected_channels(connected_channels);
-        self.metrics_hub.set_southward_total_devices(total_devices);
-        self.metrics_hub
-            .set_southward_active_devices(active_devices);
-        self.metrics_hub
-            .set_southward_total_data_points(total_data_points);
         self.metrics_hub.set_southward_total_actions(total_actions);
     }
 
@@ -242,11 +211,17 @@ impl SouthwardManager for NGSouthwardManager {
             .map(|entry| entry.state.clone())
     }
 
-    fn get_channel_runtime_driver_type(&self, channel_id: i32) -> Option<String> {
-        self.runtime
-            .index
-            .channels
-            .get(&channel_id)
-            .map(|channel| channel.driver_artifact.driver_type.clone())
+    /// Keep the original channel guard through the single synchronous borrowed visit.
+    fn visit_channel_runtime_driver_type(
+        &self,
+        channel_id: i32,
+        visitor: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let Some(channel) = self.runtime.index.channels.get(&channel_id) else {
+            return Ok(false);
+        };
+        // The original runtime guard retains the string through synchronous admission/copy.
+        visitor(&channel.driver_artifact.driver_type)?;
+        Ok(true)
     }
 }

@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReferenceListEntryDataType {
-    pub reference_type: opcua::types::node_id::NodeId,
+    pub reference_type: crate::node_id::NodeId,
     pub is_forward: bool,
-    pub target_node: opcua::types::expanded_node_id::ExpandedNodeId,
+    pub target_node: crate::expanded_node_id::ExpandedNodeId,
 }
-impl opcua::types::MessageInfo for ReferenceListEntryDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReferenceListEntryDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for ReferenceListEntryDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReferenceListEntryDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReferenceListEntryDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReferenceListEntryDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReferenceListEntryDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReferenceListEntryDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ReferenceListEntryDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ReferenceListEntryDataType
     }
 }

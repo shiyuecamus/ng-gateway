@@ -1,5 +1,6 @@
 use super::{
     super::{
+        error::{DriverError, DriverResult},
         retry::RetryPolicy,
         supervision::observer::{NoopObserverFactory, ObserverFactory},
         transform::Transform,
@@ -8,7 +9,6 @@ use super::{
     types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
     RuntimeChannel, RuntimeDevice, RuntimePoint,
 };
-use sea_orm::FromJsonQueryResult;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -126,8 +126,10 @@ pub struct Parameter {
 /// @author saiki
 #[derive(Clone)]
 pub struct SouthwardInitContext {
+    /// Exact original process domain for actual actor output and runtime storage.
+    pub allocation_budget: ng_gateway_runtime::admission::ByteBudget,
     /// Host-global sample staging capacity shared by every channel and producer.
-    pub pending_ingress: Arc<crate::ingress::PendingIngressBudget>,
+    pub pending_ingress: ng_gateway_runtime::admission::ByteBudget,
     /// Canonical compiled resources retain their host byte admission until native retirement.
     pub prepared: Option<super::preparation::Prepared>,
     /// Host-owned durable revocation knowledge; offline contexts fail closed.
@@ -171,7 +173,7 @@ pub struct DriverMetrics {
     pub average_response_time: Duration,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionPolicy {
     #[serde(default = "ConnectionPolicy::default_connect_timeout_ms")]
@@ -185,6 +187,16 @@ pub struct ConnectionPolicy {
 }
 
 impl ConnectionPolicy {
+    /// Validate connection timeouts and the original reconnect policy together.
+    pub fn validate(&self) -> DriverResult<()> {
+        if self.connect_timeout_ms == 0 || self.read_timeout_ms == 0 || self.write_timeout_ms == 0 {
+            return Err(DriverError::ConfigurationError(
+                "Connection timeouts must be positive".into(),
+            ));
+        }
+        self.backoff.validate()
+    }
+
     fn default_connect_timeout_ms() -> u64 {
         10000
     }
@@ -204,11 +216,5 @@ impl Default for ConnectionPolicy {
             write_timeout_ms: ConnectionPolicy::default_write_timeout_ms(),
             backoff: RetryPolicy::default(),
         }
-    }
-}
-
-impl sea_orm::IntoActiveValue<ConnectionPolicy> for ConnectionPolicy {
-    fn into_active_value(self) -> sea_orm::ActiveValue<ConnectionPolicy> {
-        sea_orm::ActiveValue::Set(self)
     }
 }

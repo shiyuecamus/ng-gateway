@@ -1,6 +1,8 @@
 use ng_gateway_sdk::{
+    southward::transport::tcp::Endpoint,
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, Union, UnionCase,
+        DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, UiProps, Union,
+        UnionCase,
     },
     ui_text,
 };
@@ -62,27 +64,38 @@ fn build_channel_nodes() -> Vec<Node> {
                                 path: "connection.host".into(),
                                 label: ui_text!(en = "Host", zh = "主机"),
                                 data_type: UiDataType::String,
+                                default_value: None,
+                                order: Some(1),
+                                ui: Some(UiProps {
+                                    help: Some(ui_text!(
+                                        en = "IPv4, IPv6 with optional brackets/zone, or an ASCII hostname with an optional final root dot. Address syntax is checked before configuration is applied.",
+                                        zh = "支持 IPv4、IPv6（可含方括号或作用域）及 ASCII 主机名（可带末尾根点）。地址语法会在配置应用前校验。"
+                                    )),
+                                    ..Default::default()
+                                }),
                                 rules: Some(Rules {
                                     required: Some(RuleValue::WithMessage {
                                         value: true,
+                                        message: Some(ui_text!(en = "Host is required", zh = "主机是必填项")),
+                                    }),
+                                    min_length: Some(RuleValue::Value(1)),
+                                    max_length: Some(RuleValue::WithMessage {
+                                        value: Endpoint::MAX_HOST_BYTES as u32,
                                         message: Some(ui_text!(
-                                            en = "Host is required",
-                                            zh = "主机是必填项"
+                                            en = "Host must contain at most 254 ASCII characters",
+                                            zh = "主机地址最多 254 个 ASCII 字符"
                                         )),
                                     }),
-                                    // Hostname (RFC-1123 labels, no leading/trailing hyphen) OR IPv4
+                                    // Client prefilters storage/characters; the server owns exact endpoint syntax.
                                     pattern: Some(RuleValue::WithMessage {
-                                        value: "^(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*|(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d))$".to_string(),
+                                        value: r"^[A-Za-z0-9.:%_\[\]-]+$".to_string(),
                                         message: Some(ui_text!(
-                                            en = "Enter a valid IPv4 address or hostname (no schema/port)",
-                                            zh = "请输入有效的 IPv4 或主机名（不含协议和端口）"
+                                            en = "Use ASCII IPv4/IPv6 or hostname characters; enter the port separately",
+                                            zh = "请输入 ASCII IP/主机名字符，端口请单独填写"
                                         )),
                                     }),
                                     ..Default::default()
                                 }),
-                                default_value: None,
-                                order: Some(1),
-                                ui: None,
                                 when: None,
                             })),
                             Node::Field(Box::new(Field {
@@ -137,6 +150,11 @@ fn build_channel_nodes() -> Vec<Node> {
                                             en = "Serial Port is required",
                                             zh = "串口是必填项"
                                         )),
+                                    }),
+                                    min_length: Some(RuleValue::Value(1)),
+                                    pattern: Some(RuleValue::WithMessage {
+                                        value: r"^[^\x00]+$".into(),
+                                        message: Some(ui_text!(en = "Serial port must not contain NUL characters", zh = "串口名称不能包含 NUL 字符")),
                                     }),
                                     ..Default::default()
                                 }),

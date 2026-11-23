@@ -2,6 +2,7 @@ use super::{
     browse::Browser,
     input::Source,
     mapping::Mapper,
+    quota_meter::EngineeringQuotaMeter,
     service::EngineeringService,
     validator::{Dialect, SchemaValidator},
 };
@@ -79,6 +80,7 @@ async fn supporting_documents_keep_exact_bytes_and_never_compile_into_models(
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert!(service.status().document_import_available);
@@ -100,7 +102,7 @@ async fn supporting_documents_keep_exact_bytes_and_never_compile_into_models(
     ));
     assert!(matches!(
         service
-            .compile_mapping(info.digest, mapping_request())
+            .compile_mapping_fixture(info.digest, mapping_request())
             .await,
         Err(NGError::Engineering(EngineeringError::InvalidInput(_)))
     ));
@@ -119,6 +121,7 @@ async fn supporting_documents_keep_exact_bytes_and_never_compile_into_models(
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert_eq!(restored.original(info.digest).await?.bytes.as_ref(), bytes);
@@ -223,6 +226,7 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let known = service
@@ -235,7 +239,7 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
         .import_scl(unknown_source.as_bytes().to_vec(), principal.clone())
         .await?;
     let mapped = service
-        .compile_mapping(known.digest, mapping_request())
+        .compile_mapping_fixture(known.digest, mapping_request())
         .await?;
     assert_eq!(
         mapped.page.points[1].driver_config["configuration"]["valuePath"],
@@ -244,7 +248,7 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
     drop(mapped);
     assert!(matches!(
         service
-            .compile_mapping(unknown.digest, mapping_request())
+            .compile_mapping_fixture(unknown.digest, mapping_request())
             .await,
         Err(NGError::Engineering(EngineeringError::InvalidInput(_)))
     ));
@@ -255,6 +259,7 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert_eq!(
@@ -266,7 +271,7 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
         unknown_source.as_bytes()
     );
     let page = restored
-        .browse(
+        .browse_fixture(
             known.digest,
             BrowseRequest {
                 location: data_location(&[("Vector", None)]),
@@ -289,7 +294,7 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
     drop(page);
     assert!(matches!(
         restored
-            .compile_mapping(unknown.digest, mapping_request())
+            .compile_mapping_fixture(unknown.digest, mapping_request())
             .await,
         Err(NGError::Engineering(EngineeringError::InvalidInput(_)))
     ));
@@ -516,6 +521,7 @@ async fn offline_asset_upload_preview_original_and_restart_use_the_real_validato
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert!(
@@ -551,6 +557,7 @@ async fn offline_asset_upload_preview_original_and_restart_use_the_real_validato
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert_eq!(
@@ -580,6 +587,7 @@ async fn schema_or_semantic_failure_leaves_no_source_catalog_or_partial_model(
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let schema_invalid = SOURCE.replace(
@@ -630,6 +638,7 @@ async fn utf16_upload_preserves_download_bytes_and_enforces_durable_quota(
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let bytes = encoded(XmlEncoding::Utf16Le);
@@ -675,6 +684,7 @@ async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let info = service
@@ -698,6 +708,7 @@ async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert!(!unavailable.status().scl_import_available);
@@ -712,7 +723,12 @@ async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
 async fn validator_failure_cancellation_and_expired_input_have_owned_terminal_results(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let validator = SchemaValidator::new(EngineeringSettings::default(), directory.path())?;
+    let quota = Arc::new(EngineeringQuotaMeter::new());
+    let validator = SchemaValidator::new(
+        EngineeringSettings::default(),
+        directory.path(),
+        Arc::clone(&quota),
+    )?;
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     assert!(matches!(
@@ -737,6 +753,56 @@ async fn validator_failure_cancellation_and_expired_input_have_owned_terminal_re
             .await,
         Err(EngineeringError::Deadline)
     ));
+    assert_eq!(quota.snapshot().refused_validator_deadlines, 1);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let auth = crate::auth::tests::Fixture::new().await?;
+    let _principal = auth.ready().await?;
+    let defaults = EngineeringSettings {
+        validator_path: Validator::from_environment()?.path,
+        asset_dir: directory.path().join("assets"),
+        ..EngineeringSettings::default()
+    };
+    for (heap, diagnostics, expected_heap, expected_diagnostics) in [
+        (8192, defaults.max_diagnostic_bytes, 1, 0),
+        (defaults.validator_heap_bytes, 1, 0, 1),
+    ] {
+        let service = EngineeringService::new(
+            EngineeringSettings {
+                validator_heap_bytes: heap,
+                max_diagnostic_bytes: diagnostics,
+                ..defaults.clone()
+            },
+            auth.db.clone(),
+            Handle::current(),
+            Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+            auth.original_runtime.clone(),
+        )
+        .await?;
+        let snapshot = service.validator_quota_snapshot();
+        assert!(snapshot.accepting);
+        assert!(!snapshot.validator_ready);
+        assert!(snapshot.validator_address_space_bytes.is_none());
+        assert_eq!(snapshot.validator_heap_bytes.0, heap);
+        assert_eq!(snapshot.refused_validator_heap.0, expected_heap);
+        assert_eq!(
+            snapshot.refused_validator_diagnostics.0,
+            expected_diagnostics
+        );
+        assert_eq!(snapshot.refused_validator_deadlines.0, 0);
+        assert_eq!(snapshot.refused_validator_native_memory.0, 0);
+        assert!(service.status().document_import_available);
+        assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?, (0, 0));
+        service.shutdown().await?;
+    }
+    auth.service.stop().await?;
+    auth.db.close().await?;
     Ok(())
 }
 
@@ -760,6 +826,7 @@ async fn backend_rejecting_valid_unsigned_whitespace_cannot_admit_engineering_mo
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     assert!(service.status().document_import_available);
@@ -805,7 +872,11 @@ async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
         validator_timeout_ms: 2000,
         ..EngineeringSettings::default()
     };
-    let validator = SchemaValidator::new(settings, directory.path())?;
+    let validator = SchemaValidator::new(
+        settings,
+        directory.path(),
+        Arc::new(EngineeringQuotaMeter::new()),
+    )?;
     let flood = validator
         .validate(
             Dialect::Scl(Profile::Edition2_1),
@@ -827,7 +898,11 @@ async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
         validator_timeout_ms: 100,
         ..EngineeringSettings::default()
     };
-    let validator = SchemaValidator::new(settings, directory.path())?;
+    let validator = SchemaValidator::new(
+        settings,
+        directory.path(),
+        Arc::new(EngineeringQuotaMeter::new()),
+    )?;
     let started = Instant::now();
     assert!(matches!(
         validator
@@ -863,6 +938,7 @@ async fn output_bytes_keep_their_reservation_and_release_only_after_the_last_clo
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let info = service
@@ -1179,6 +1255,7 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let info = service
@@ -1187,7 +1264,7 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
     let preview = service.preview(info.digest, 0, 1).await?;
     assert!(matches!(
         service
-            .browse(
+            .browse_fixture(
                 info.digest,
                 BrowseRequest {
                     location: data_location(&[]),
@@ -1198,9 +1275,13 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
             .await,
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
     ));
-    let encoded = serde_json::to_vec(&preview.page)?;
-    let body = preview.into_body(encoded.clone())?;
-    assert_eq!(body.as_ref(), encoded);
+    let expected = serde_json::to_vec(&preview.page)?;
+    let output_owner = crate::request_input_fixture::output(&auth.original_runtime)?;
+    let encoded = output_owner
+        .clone()
+        .sync_scope(|| preview.encode_json(&preview.page))?;
+    let body = preview.into_body(encoded)?;
+    assert_eq!(body.as_ref(), expected);
     let retained = body.clone();
     drop(body);
     assert!(matches!(
@@ -1209,7 +1290,7 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
     ));
     drop(retained);
     let page = service
-        .browse(
+        .browse_fixture(
             info.digest,
             BrowseRequest {
                 location: data_location(&[]),
@@ -1220,8 +1301,10 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
         .await?;
     assert_eq!(page.page.digest, info.digest);
     assert_eq!(page.page.nodes[0].name, "Ind");
+    let mut excess = ng_gateway_runtime::admission::output::Buffer::new(output_owner)?;
+    std::io::Write::write_all(&mut excess, &[0; 4097])?;
     assert!(matches!(
-        page.into_body(vec![0; 4097]),
+        page.into_body(excess),
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
     ));
     let recovered = service.preview(info.digest, 0, 1).await?;
@@ -1351,6 +1434,7 @@ async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_per
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let native = "daName=\"mag(1).f\" fc=\"MX\" ix=\"1\"";
@@ -1385,7 +1469,9 @@ async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_per
             return Err("array read mapping missing".into());
         };
         value.path[1].indices = vec![index];
-        let output = service.compile_mapping(info.digest, mapping).await?;
+        let output = service
+            .compile_mapping_fixture(info.digest, mapping)
+            .await?;
         assert_eq!(
             output.page.points[1].driver_config["configuration"]["valuePath"],
             serde_json::json!(["mag", index, "f"])
@@ -1404,6 +1490,7 @@ async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_per
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     for (digest, original, index) in assets {
@@ -1415,7 +1502,7 @@ async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_per
         value.path[1].indices = vec![index];
         assert_eq!(
             restarted
-                .compile_mapping(digest, mapping)
+                .compile_mapping_fixture(digest, mapping)
                 .await?
                 .page
                 .reports[0]
@@ -1469,6 +1556,93 @@ fn mapping_rejects_wrong_array_role_final_field_and_output_admission(
 }
 
 #[tokio::test]
+async fn lowered_asset_limits_keep_existing_sources_readable_through_restart(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let auth = crate::auth::tests::Fixture::new().await?;
+    let principal = auth.ready().await?;
+    let settings = EngineeringSettings {
+        validator_path: Validator::from_environment()?.path,
+        asset_dir: directory.path().join("assets"),
+        max_input_bytes: 64 * 1024,
+        max_assets: 2,
+        ..EngineeringSettings::default()
+    };
+    let original = EngineeringService::new(
+        settings.clone(),
+        auth.db.clone(),
+        Handle::current(),
+        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
+    )
+    .await?;
+    let source = original
+        .import_scl(SOURCE.as_bytes().to_vec(), principal.clone())
+        .await?;
+    let original_document = b"private original engineering note";
+    let note = original
+        .import_document(original_document.to_vec(), principal.clone())
+        .await?;
+    let durable_bytes = source.size_bytes + note.size_bytes;
+    original.shutdown().await?;
+    drop(original);
+
+    for (max_assets, count_refused, bytes_refused) in [(1, 1, 0), (3, 0, 1)] {
+        let limited = EngineeringService::new(
+            EngineeringSettings {
+                max_input_bytes: 8,
+                max_assets,
+                max_asset_bytes: 8,
+                ..settings.clone()
+            },
+            auth.db.clone(),
+            Handle::current(),
+            Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+            auth.original_runtime.clone(),
+        )
+        .await?;
+        let usage = limited.quota_snapshot()?;
+        assert!(usage.asset_store_available);
+        let retained = usage.stored_assets.ok_or("durable count unavailable")?;
+        let bytes = usage
+            .stored_asset_bytes
+            .ok_or("durable bytes unavailable")?;
+        assert_eq!(retained.used.0, 2);
+        assert_eq!(retained.limit.0, max_assets as u64);
+        assert_eq!(bytes.used.0, durable_bytes);
+        assert_eq!(bytes.available.0, 0);
+        assert_eq!(bytes.peak.0, durable_bytes);
+        let downloaded = limited.original(note.digest).await?;
+        assert_eq!(downloaded.bytes.as_ref(), original_document);
+        drop(downloaded);
+        let downloaded = limited.original(source.digest).await?;
+        assert_eq!(downloaded.bytes.as_ref(), SOURCE.as_bytes());
+        drop(downloaded);
+        let preview = limited.preview(source.digest, 0, 1).await?;
+        assert_eq!(preview.page.total_servers, 1);
+        drop(preview);
+        assert!(matches!(
+            limited
+                .import_document(b"tiny".to_vec(), principal.clone())
+                .await,
+            Err(NGError::Engineering(EngineeringError::Capacity(
+                "durable engineering source count/bytes"
+            )))
+        ));
+        let checked = limited.quota_snapshot()?;
+        assert_eq!(checked.refused_asset_count.0, count_refused);
+        assert_eq!(checked.refused_asset_bytes.0, bytes_refused);
+        assert_eq!(
+            EngineeringAssetRepository::usage(&auth.db).await?,
+            (2, durable_bytes)
+        );
+        limited.shutdown().await?;
+    }
+    auth.service.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn complete_mapping_uses_durable_source_and_leases_output_without_creating_topology(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
@@ -1479,6 +1653,7 @@ async fn complete_mapping_uses_durable_source_and_leases_output_without_creating
         validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
+        max_mapping_points: 2,
         ..EngineeringSettings::default()
     };
     let service = EngineeringService::new(
@@ -1486,32 +1661,64 @@ async fn complete_mapping_uses_durable_source_and_leases_output_without_creating
         database.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let asset = service
         .import_scl(SOURCE.as_bytes().to_vec(), principal.clone())
         .await?;
-    let output = service
-        .compile_mapping(asset.digest, mapping_request())
-        .await?;
-    assert_eq!(output.page.digest, asset.digest);
+    let mut excessive = mapping_request();
+    let mut additional = excessive.points[1].clone();
+    additional.name = "additional status".into();
+    additional.key = "additional_status".into();
+    excessive.points.push(additional);
     assert!(matches!(
         service
-            .compile_mapping(asset.digest, mapping_request())
+            .compile_mapping_fixture(asset.digest, excessive)
+            .await,
+        Err(NGError::Engineering(EngineeringError::InvalidInput(_)))
+    ));
+    assert_eq!(service.quota_snapshot()?.refused_mapping_items.0, 1);
+    let output = service
+        .compile_mapping_fixture(asset.digest, mapping_request())
+        .await?;
+    assert_eq!(output.page.digest, asset.digest);
+    let full = service.quota_snapshot()?;
+    assert_eq!(full.max_mapping_points.0, 2);
+    assert_eq!(full.mapping_output_bytes.used, full.max_mapping_bytes);
+    assert_eq!(full.mapping_output_bytes.peak, full.max_mapping_bytes);
+    assert_eq!(full.publication_snapshot_bytes.used.0, 0);
+    assert!(matches!(
+        service
+            .compile_mapping_fixture(asset.digest, mapping_request())
             .await,
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
     ));
-    let bytes = serde_json::to_vec(&output.page)?;
+    let owner = crate::request_input_fixture::output(&auth.original_runtime)?;
+    let bytes = owner.sync_scope(|| output.encode_json(&output.page))?;
     let body = output.into_body(bytes)?;
     let retained = body.clone();
     drop(body);
+    assert_eq!(
+        service.quota_snapshot()?.mapping_output_bytes.used.0,
+        retained.len() as u64
+    );
     assert!(service
-        .compile_mapping(asset.digest, mapping_request())
+        .compile_mapping_fixture(asset.digest, mapping_request())
         .await
         .is_err());
     drop(retained);
+    let available = service.quota_snapshot()?;
+    assert_eq!(available.mapping_output_bytes.used.0, 0);
+    assert_eq!(
+        available.mapping_output_bytes.available,
+        available.mapping_output_bytes.limit
+    );
+    assert_eq!(available.refused_mapping_output.0, 2);
+    assert_eq!(available.refused_mapping_items.0, 1);
+    assert_eq!(available.refused_publication_snapshot.0, 0);
     let recovered = service
-        .compile_mapping(asset.digest, mapping_request())
+        .compile_mapping_fixture(asset.digest, mapping_request())
         .await?;
     drop(recovered);
     assert_eq!(
@@ -1805,6 +2012,7 @@ async fn native_source_reads_retain_bytes_and_graphs_and_verify_cached_originals
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let info = service

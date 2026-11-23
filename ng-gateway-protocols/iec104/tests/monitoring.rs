@@ -230,10 +230,26 @@ fn descriptors_preserve_independent_original_bits_and_protection_event_positions
     for octet in 0..=u8::MAX {
         let flags = QualityFlags::from(octet);
         assert_eq!(u8::from(flags), octet & 0xf0);
-        assert_eq!(u8::from(SinglePoint::from(octet)), octet);
+        assert_eq!(flags.invalid, octet >= 128);
+        assert_eq!(flags.non_topical, octet / 64 % 2 == 1);
+        assert_eq!(flags.substituted, octet / 32 % 2 == 1);
+        assert_eq!(flags.blocked, octet / 16 % 2 == 1);
+        let single = SinglePoint::from(octet);
+        assert_eq!(u8::from(single), octet);
+        assert_eq!(single.state(), octet % 2 == 1);
+        assert_eq!(
+            u8::from(SinglePoint::new(single.state(), flags)),
+            (octet / 16 * 16) | (octet % 2)
+        );
         assert_eq!(u8::from(DoublePoint::from(octet)), octet);
         assert_eq!(u8::from(DoublePoint::from(octet).state()), octet & 3);
-        assert_eq!(QualityDescriptor::from(octet).overflow(), octet & 1 != 0);
+        let descriptor = QualityDescriptor::from(octet);
+        assert_eq!(u8::from(descriptor), octet);
+        assert_eq!(descriptor.overflow(), octet % 2 == 1);
+        assert_eq!(
+            u8::from(QualityDescriptor::new(flags, descriptor.overflow())),
+            (octet / 16 * 16) | (octet % 2)
+        );
         let start = StartEvents::from(octet);
         assert_eq!(start.general(), octet & 1 != 0);
         assert_eq!(start.phase_l1(), octet & 2 != 0);
@@ -249,21 +265,46 @@ fn descriptors_preserve_independent_original_bits_and_protection_event_positions
         assert_eq!(output.phase_l3(), octet & 8 != 0);
         assert_eq!(u8::from(output), octet);
         let event = ProtectionEvent::from(octet);
+        let standalone = ProtectionQuality::from(octet);
         let quality = ProtectionQuality::from(event);
+        assert_eq!(u8::from(standalone), octet);
+        assert_eq!(standalone.elapsed_invalid(), octet / 8 % 2 == 1);
+        assert_eq!(u8::from(event), octet);
         assert_eq!(event.state(), octet & 3);
         assert_eq!(quality.elapsed_invalid(), octet & 8 != 0);
         assert_eq!(u8::from(quality), octet & 0xfc);
+        let position = StepPosition::from(octet);
+        assert_eq!(u8::from(position), octet);
+        assert_eq!(position.transient(), octet >= 128);
     }
     assert!(DoubleState::try_from(4).is_err());
     assert!(CounterReading::new(1, 32, false, false, false).is_err());
     for descriptor in 0..=u8::MAX {
-        let counter = CounterReading::from([0xff, 0xff, 0xff, 0xff, descriptor]);
-        assert_eq!(counter.value(), -1);
-        assert_eq!(counter.sequence(), descriptor & 0x1f);
-        assert_eq!(counter.carry(), descriptor & 0x20 != 0);
-        assert_eq!(counter.adjusted(), descriptor & 0x40 != 0);
-        assert_eq!(counter.invalid(), descriptor & 0x80 != 0);
-        assert_eq!(counter.descriptor(), descriptor);
+        for ([lo, b1, b2, hi], value) in [
+            ([0, 0, 0, 0x80], i32::MIN),
+            ([0xff, 0xff, 0xff, 0xff], -1),
+            ([0xff, 0xff, 0xff, 0x7f], i32::MAX),
+        ] {
+            let wire = [lo, b1, b2, hi, descriptor];
+            let counter = CounterReading::from(wire);
+            assert_eq!(counter.value(), value);
+            assert_eq!(counter.sequence(), descriptor % 32);
+            assert_eq!(counter.carry(), descriptor / 32 % 2 == 1);
+            assert_eq!(counter.adjusted(), descriptor / 64 % 2 == 1);
+            assert_eq!(counter.invalid(), descriptor >= 128);
+            assert_eq!(counter.descriptor(), descriptor);
+            assert_eq!(<[u8; 5]>::from(counter), wire);
+            assert_eq!(
+                CounterReading::new(
+                    value,
+                    descriptor % 32,
+                    descriptor / 32 % 2 == 1,
+                    descriptor / 64 % 2 == 1,
+                    descriptor >= 128
+                )?,
+                counter
+            );
+        }
     }
     Ok(())
 }

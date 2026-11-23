@@ -3,7 +3,8 @@
 //! A steady value is still the latest state. Elapsed time must never evict it;
 //! protocol owners express freshness explicitly instead of deleting observations.
 
-use super::{DeviceDataSnapshot, RuntimeIndex, SnapshotGcRuntime};
+use super::{DeviceDataSnapshot, SnapshotGcRuntime};
+use crate::southward::index::RuntimeIndex;
 use dashmap::DashMap;
 use std::{
     collections::HashMap,
@@ -37,8 +38,7 @@ fn prune_device(
 ) {
     // Never hold runtime-index guards while acquiring a snapshot guard.
     let registered = index
-        .device_points
-        .get(&device_id)
+        .device_points_slice(device_id)
         .map(|points| {
             points
                 .iter()

@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.5.5/#5.5.5.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RegisterServerRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
+    pub request_header: crate::request_header::RequestHeader,
     pub server: super::registered_server::RegisteredServer,
 }
-impl opcua::types::MessageInfo for RegisterServerRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisterServerRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for RegisterServerRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisterServerRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisterServerRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisterServerRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::RegisterServerRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::RegisterServerRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::RegisterServerRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::RegisterServerRequest
     }
 }

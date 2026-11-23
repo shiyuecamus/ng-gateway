@@ -1,52 +1,120 @@
-use std::collections::{BTreeSet, VecDeque};
+use opcua_nodes::events::event::Event;
+use std::{collections::BTreeMap, time::Instant};
 
-use chrono::TimeDelta;
-use opcua_nodes::{Event, ParsedEventFilter, TypeTree};
-use tracing::{error, warn};
+use opcua_nodes::events::validation::ParsedEventFilter;
+use opcua_nodes::TypeTree;
+use std::time::Duration;
 
 use super::MonitoredItemHandle;
 use crate::{info::ServerInfo, node_manager::ParsedReadValueId};
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::{
-    match_extension_object_owned, DataChangeFilter, DataValue, DateTime, EventFieldList,
-    EventFilter, EventFilterResult, ExtensionObject, MonitoredItemCreateRequest,
-    MonitoredItemModifyRequest, MonitoredItemNotification, MonitoringMode, ParsedDataChangeFilter,
-    StatusCode, TimestampsToReturn, Variant,
+    admission::{
+        buffer::AdmittedRing, cloning::AdmittedClone, shared::SharedDecoded, DecodeScope, Decoded,
+    },
+    extension_object::{body::ExtensionBody, ExtensionObject},
+    ContextOwned, EncodingResult, Error,
+};
+use opcua_types::{
+    DataChangeFilter, DataValue, DateTime, EventFieldList, EventFilter, EventFilterResult,
+    MonitoredItemCreateRequest, MonitoredItemModifyRequest, MonitoredItemNotification,
+    MonitoringMode, ParsedDataChangeFilter, StatusCode, TimestampsToReturn,
 };
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub(crate) enum Notification {
-    MonitoredItemNotification(MonitoredItemNotification),
-    Event(EventFieldList),
+    MonitoredItemNotification(DataSnapshot),
+    Event(Decoded<EventFieldList>),
 }
 
-impl From<MonitoredItemNotification> for Notification {
-    fn from(v: MonitoredItemNotification) -> Self {
-        Notification::MonitoredItemNotification(v)
-    }
-}
-
-impl From<EventFieldList> for Notification {
-    fn from(v: EventFieldList) -> Self {
-        Notification::Event(v)
-    }
-}
-
-fn parse_sampling_interval(int: f64) -> SamplingInterval {
-    match int {
-        ..0.0 => SamplingInterval::Subscription,
-        0.0 => SamplingInterval::Zero,
-        _ => {
-            if !int.is_finite() {
-                warn!("Invalid sampling interval {}, using maximum", int);
-                return SamplingInterval::NonZero(TimeDelta::MAX);
+impl Notification {
+    /// Prepare independent publication ownership without removing the source queue entry.
+    pub(crate) fn prepare(&self) -> EncodingResult<Self> {
+        match self {
+            Self::MonitoredItemNotification(value) => {
+                Ok(Self::MonitoredItemNotification(value.clone()))
             }
-            let raw = int * 1000.0;
-            SamplingInterval::NonZero(if raw > i64::MAX as f64 {
-                TimeDelta::MAX
-            } else {
-                TimeDelta::microseconds(raw as i64)
-            })
+            Self::Event(value) => Ok(Self::Event(Decoded::cloned(
+                value.as_ref(),
+                DecodeScope::new(value.allocation_budget()),
+            )?)),
         }
+    }
+}
+
+/// A selected sample is immutable; the source range will not be applied a second time.
+#[derive(Debug, Clone)]
+pub(crate) struct DataSnapshot {
+    pub value: SharedDecoded<DataValue>,
+    client_handle: u32,
+    timestamps: TimestampsToReturn,
+    overflow: bool,
+}
+
+impl DataSnapshot {
+    /// Materialize the actual protocol value under its original domain for response construction.
+    pub(crate) fn materialize(self) -> EncodingResult<Decoded<MonitoredItemNotification>> {
+        let value = Decoded::cloned(
+            self.value.as_ref(),
+            DecodeScope::new(self.value.allocation_budget()),
+        )?;
+        Ok(value.map(|mut value| {
+            if !matches!(
+                self.timestamps,
+                TimestampsToReturn::Source | TimestampsToReturn::Both
+            ) {
+                value.source_timestamp = None;
+                value.source_picoseconds = None;
+            }
+            if !matches!(
+                self.timestamps,
+                TimestampsToReturn::Server | TimestampsToReturn::Both
+            ) {
+                value.server_timestamp = None;
+                value.server_picoseconds = None;
+            }
+            if self.overflow {
+                value.status = Some(value.status().set_overflow(true));
+            }
+            MonitoredItemNotification {
+                client_handle: self.client_handle,
+                value,
+            }
+        }))
+    }
+}
+
+impl TryFrom<f64> for SamplingInterval {
+    type Error = Error;
+    fn try_from(interval: f64) -> EncodingResult<Self> {
+        if !interval.is_finite() {
+            return Err(Error::new(
+                StatusCode::BadOutOfRange,
+                "Sampling interval must be finite",
+            ));
+        }
+        if interval < 0.0 {
+            return Err(Error::new(
+                StatusCode::BadOutOfRange,
+                "Sampling default must resolve before monotonic scheduling",
+            ));
+        }
+        if interval == 0.0 {
+            return Ok(SamplingInterval::Zero);
+        }
+        let duration = Duration::try_from_secs_f64(interval / 1000.0).map_err(|_| {
+            Error::new(
+                StatusCode::BadOutOfRange,
+                "Sampling interval exceeds the monotonic duration domain",
+            )
+        })?;
+        if duration.is_zero() || Instant::now().checked_add(duration).is_none() {
+            return Err(Error::new(
+                StatusCode::BadOutOfRange,
+                "Sampling interval cannot be scheduled at native precision",
+            ));
+        }
+        Ok(SamplingInterval::NonZero(duration))
     }
 }
 
@@ -58,40 +126,53 @@ pub enum FilterType {
     EventFilter(ParsedEventFilter),
 }
 
+/// Logical filter diagnostics and parsed state have distinct allocation owners.
+struct ParsedMonitoredFilter {
+    report: Option<Decoded<EventFilterResult>>,
+    filter: Result<FilterType, StatusCode>,
+}
+
 impl FilterType {
-    /// Try to create a filter from an extension object, returning
-    /// an `EventFilterResult` if the filter is for events.
-    pub fn from_filter(
+    /// Parse actual typed observers; logical diagnostics and admission failures stay distinct.
+    fn parse(
         filter: ExtensionObject,
         eu_range: Option<(f64, f64)>,
-        type_tree: &dyn TypeTree,
-    ) -> (Option<EventFilterResult>, Result<FilterType, StatusCode>) {
-        // Check if the filter is a supported filter type
+        tree: &dyn TypeTree,
+    ) -> EncodingResult<ParsedMonitoredFilter> {
         if filter.is_null() {
-            return (None, Ok(FilterType::None));
+            return Ok(ParsedMonitoredFilter {
+                report: None,
+                filter: Ok(Self::None),
+            });
         }
-
-        match_extension_object_owned!(filter,
-            v: DataChangeFilter => {
-                let res = ParsedDataChangeFilter::parse(v, eu_range);
-                (None, res.map(FilterType::DataChangeFilter))
-            },
-            v: EventFilter => {
-                let (res, filter_res) = ParsedEventFilter::new(v, type_tree);
-                (Some(res), filter_res.map(FilterType::EventFilter))
-            },
-            _ => {
-                error!(
-                    "Requested data filter type is not supported: {}",
-                    filter
-                        .body
-                        .as_ref()
-                        .map(|b| b.type_name())
-                        .unwrap_or("Unknown")
-                );
-                (None, Err(StatusCode::BadFilterNotAllowed))
+        let filter = match ExtensionBody::<DataChangeFilter>::try_from(filter) {
+            Ok(body) => {
+                let raw = DataChangeFilter {
+                    trigger: body.trigger,
+                    deadband_type: body.deadband_type,
+                    deadband_value: body.deadband_value,
+                };
+                return Ok(ParsedMonitoredFilter {
+                    report: None,
+                    filter: ParsedDataChangeFilter::parse(raw, eu_range)
+                        .map(Self::DataChangeFilter),
+                });
             }
-        )
+            Err(filter) => filter,
+        };
+        match ExtensionBody::<EventFilter>::try_from(filter) {
+            Ok(body) => {
+                let (report, parsed) = ParsedEventFilter::new(body, tree)?;
+                Ok(ParsedMonitoredFilter {
+                    report: Some(report),
+                    filter: parsed.map(Self::EventFilter),
+                })
+            }
+            Err(_) => Ok(ParsedMonitoredFilter {
+                report: None,
+                filter: Err(StatusCode::BadFilterNotAllowed),
+            }),
+        }
     }
 }
 
@@ -100,33 +181,47 @@ impl FilterType {
 pub struct CreateMonitoredItem {
     id: u32,
     subscription_id: u32,
-    item_to_monitor: ParsedReadValueId,
+    item_to_monitor: SharedDecoded<ParsedReadValueId>,
     monitoring_mode: MonitoringMode,
     client_handle: u32,
     discard_oldest: bool,
     queue_size: usize,
-    sampling_interval: f64,
-    initial_value: Option<DataValue>,
+    /// Validated period or its original typed parameter rejection.
+    sampling_interval: Result<SamplingInterval, StatusCode>,
+    /// Actual backend floor retained through subsequent item modification.
+    minimum_sampling_interval: f64,
+    initial_value: Option<SharedDecoded<DataValue>>,
     status_code: StatusCode,
     filter: FilterType,
-    filter_res: Option<EventFilterResult>,
+    filter_res: Option<Decoded<EventFilterResult>>,
     timestamps_to_return: TimestampsToReturn,
     eu_range: Option<(f64, f64)>,
+    budget: ByteBudget,
+    encoding: SharedDecoded<ContextOwned>,
+    max_queue_size: usize,
 }
 
 /// Takes the requested sampling interval value supplied by client and ensures it is within
 /// the range supported by the server
-fn sanitize_sampling_interval(info: &ServerInfo, requested_sampling_interval: f64) -> f64 {
-    if requested_sampling_interval < 0.0 || !requested_sampling_interval.is_finite() {
-        // From spec "any negative number is interpreted as -1"
-        // -1 means monitored item's sampling interval defaults to the subscription's publishing interval
-        -1.0
-    } else if requested_sampling_interval == 0.0
-        || requested_sampling_interval < info.config.limits.subscriptions.min_sampling_interval_ms
+/// Resolve a requested default once, retaining the server's configured lower bound.
+fn resolve_sampling_interval(
+    info: &ServerInfo,
+    requested: f64,
+    publishing_interval: Duration,
+) -> f64 {
+    let requested = if requested.is_finite() && requested < 0.0 {
+        publishing_interval.as_secs_f64() * 1000.0
+    } else {
+        requested
+    };
+    if requested.is_finite()
+        && requested >= 0.0
+        && (requested == 0.0
+            || requested < info.config.limits.subscriptions.min_sampling_interval_ms)
     {
         info.config.limits.subscriptions.min_sampling_interval_ms
     } else {
-        requested_sampling_interval
+        requested
     }
 }
 
@@ -158,48 +253,100 @@ fn sanitize_queue_size(info: &ServerInfo, requested_queue_size: usize) -> usize 
 impl CreateMonitoredItem {
     pub(crate) fn new(
         req: MonitoredItemCreateRequest,
-        id: u32,
-        sub_id: u32,
+        handle: MonitoredItemHandle,
         info: &ServerInfo,
-        timestamps_to_return: TimestampsToReturn,
+        timing: crate::subscriptions::MonitoredItemTiming,
         type_tree: &dyn TypeTree,
         eu_range: Option<(f64, f64)>,
-    ) -> Self {
-        let (filter_res, filter) =
-            FilterType::from_filter(req.requested_parameters.filter, eu_range, type_tree);
-        let sampling_interval =
-            sanitize_sampling_interval(info, req.requested_parameters.sampling_interval);
+        encoding: SharedDecoded<ContextOwned>,
+    ) -> EncodingResult<Self> {
+        let crate::subscriptions::MonitoredItemTiming {
+            timestamps_to_return,
+            publishing_interval,
+        } = timing;
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            encoding.allocation_budget(),
+            &info.allocation_budget,
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Monitored context belongs to another byte domain",
+            ));
+        }
+        let ParsedMonitoredFilter {
+            report: filter_res,
+            filter,
+        } = FilterType::parse(req.requested_parameters.filter, eu_range, type_tree)?;
+        let requested_interval = resolve_sampling_interval(
+            info,
+            req.requested_parameters.sampling_interval,
+            publishing_interval,
+        );
+        let minimum_sampling_interval = info.config.limits.subscriptions.min_sampling_interval_ms;
         let queue_size = sanitize_queue_size(info, req.requested_parameters.queue_size as usize);
-
         let (filter, mut status) = match filter {
-            Ok(s) => (s, StatusCode::BadNodeIdUnknown),
-            Err(e) => (FilterType::None, e),
+            Ok(filter) => (filter, StatusCode::BadNodeIdUnknown),
+            Err(status) => (FilterType::None, status),
         };
-
-        let item_to_monitor = match ParsedReadValueId::try_from(req.item_to_monitor) {
-            Ok(r) => r,
-            Err(e) => {
-                status = e;
-                ParsedReadValueId::default()
+        let sampling_interval = SamplingInterval::try_from(requested_interval)
+            .and_then(|period| {
+                SamplingInterval::try_from(minimum_sampling_interval)?;
+                Ok(period)
+            })
+            .map_err(|error| error.status());
+        if let Err(error) = sampling_interval {
+            if status == StatusCode::BadNodeIdUnknown {
+                status = error;
+            }
+        }
+        let scope = DecodeScope::new(&info.allocation_budget);
+        let item_to_monitor = match ParsedReadValueId::parse(&req.item_to_monitor, &scope) {
+            Ok(parsed) => SharedDecoded::from(scope.finish(parsed)),
+            Err(error)
+                if matches!(
+                    error,
+                    StatusCode::BadEncodingLimitsExceeded
+                        | StatusCode::BadOutOfMemory
+                        | StatusCode::BadInternalError
+                ) =>
+            {
+                return Err(Error::new(
+                    error,
+                    "Cannot retain admitted monitored parameters",
+                ))
+            }
+            Err(error) => {
+                status = error;
+                drop(scope);
+                SharedDecoded::build(DecodeScope::new(&info.allocation_budget), |_| {
+                    Ok(ParsedReadValueId::default())
+                })?
             }
         };
-
-        Self {
-            id,
-            subscription_id: sub_id,
+        Ok(Self {
+            id: handle.monitored_item_id,
+            subscription_id: handle.subscription_id,
             item_to_monitor,
             monitoring_mode: req.monitoring_mode,
             client_handle: req.requested_parameters.client_handle,
             discard_oldest: req.requested_parameters.discard_oldest,
             queue_size,
             sampling_interval,
+            minimum_sampling_interval,
             initial_value: None,
             status_code: status,
             filter,
             timestamps_to_return,
             filter_res,
             eu_range,
-        }
+            budget: info.allocation_budget.clone(),
+            encoding,
+            max_queue_size: info
+                .config
+                .limits
+                .subscriptions
+                .max_monitored_item_queue_size,
+        })
     }
 
     /// Get the monitored item handle of this create request.
@@ -211,18 +358,30 @@ impl CreateMonitoredItem {
     }
 
     /// Construct the unrestricted source read needed before this item's own range projection.
-    pub fn source_read(&self) -> ParsedReadValueId {
-        ParsedReadValueId {
-            node_id: self.item_to_monitor.node_id.clone(),
+    pub fn source_read(&self) -> EncodingResult<Decoded<ParsedReadValueId>> {
+        let scope = DecodeScope::new(&self.budget);
+        let source = ParsedReadValueId {
+            node_id: self.item_to_monitor.node_id.try_clone(&scope)?,
             attribute_id: self.item_to_monitor.attribute_id,
             index_range: Default::default(),
-            data_encoding: self.item_to_monitor.data_encoding.clone(),
-        }
+            data_encoding: self.item_to_monitor.data_encoding.try_clone(&scope)?,
+        };
+        Ok(scope.finish(source))
     }
 
-    /// Set the complete source value; the monitored item applies its range exactly once.
-    pub fn set_initial_source_value(&mut self, value: DataValue) {
-        self.initial_value = Some(value);
+    /// Retain the complete source sample in this runtime's original aggregate domain.
+    pub fn set_initial_source_value(&mut self, value: Decoded<DataValue>) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            value.allocation_budget(),
+            &self.budget,
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Initial sample belongs to another byte domain",
+            ));
+        }
+        self.initial_value = Some(SharedDecoded::from(value));
+        Ok(())
     }
 
     /// Set the status of the monitored item create request.
@@ -245,9 +404,19 @@ impl CreateMonitoredItem {
         self.monitoring_mode
     }
 
-    /// Requested sampling interval in milliseconds.
+    /// Actual sampling interval; failure results have no revised parameter on the wire.
     pub fn sampling_interval(&self) -> f64 {
+        match self.sampling_interval {
+            Ok(period) => f64::from(period),
+            Err(_) => 0.0,
+        }
+    }
+
+    /// Borrow the actual validated cadence without parsing its wire representation again.
+    pub(crate) fn sampling_period(&self) -> EncodingResult<Duration> {
         self.sampling_interval
+            .map(Duration::from)
+            .map_err(|status| Error::new(status, "Invalid monitored sampling period"))
     }
 
     /// Requested queue size.
@@ -268,14 +437,23 @@ impl CreateMonitoredItem {
         }
     }
 
-    /// Revise the sampling interval, settign it equal to the given `sampling_interval` if
-    /// it is larger.
-    pub fn revise_sampling_interval(&mut self, sampling_interval: f64) {
-        if sampling_interval < self.sampling_interval && sampling_interval > 0.0
-            || self.sampling_interval == 0.0
-        {
-            self.sampling_interval = sampling_interval;
-        }
+    /// Raise the actual supported floor and return a validated monotonic period to the client.
+    pub fn revise_sampling_interval(&mut self, sampling_interval: f64) -> EncodingResult<()> {
+        let current = self.sampling_interval.map_err(|status| {
+            Error::new(
+                status,
+                "Cannot revise an invalid monitored sampling request",
+            )
+        })?;
+        let revised = SamplingInterval::try_from(sampling_interval)?;
+        let wire = f64::from(revised);
+        self.minimum_sampling_interval = self.minimum_sampling_interval.max(wire);
+        self.sampling_interval = Ok(if wire > f64::from(current) {
+            revised
+        } else {
+            current
+        });
+        Ok(())
     }
 
     /// Requested timestamps to return.
@@ -289,7 +467,7 @@ impl CreateMonitoredItem {
     }
 
     pub(crate) fn filter_res(&self) -> Option<&EventFilterResult> {
-        self.filter_res.as_ref()
+        self.filter_res.as_deref()
     }
 }
 
@@ -297,72 +475,111 @@ impl CreateMonitoredItem {
 /// State of an active monitored item on the server.
 pub struct MonitoredItem {
     id: u32,
-    item_to_monitor: ParsedReadValueId,
+    item_to_monitor: SharedDecoded<ParsedReadValueId>,
     monitoring_mode: MonitoringMode,
     // Triggered items are other monitored items in the same subscription which are reported if this
     // monitored item changes.
-    triggered_items: BTreeSet<u32>,
+    triggered_items: BTreeMap<u32, bool>,
     client_handle: u32,
     sampling_interval: SamplingInterval,
+    /// Minimum accepted by the source backend when this association was registered.
+    minimum_sampling_interval: f64,
     filter: FilterType,
     discard_oldest: bool,
     queue_size: usize,
-    notification_queue: VecDeque<Notification>,
-    queue_overflow: bool,
+    notification_queue: AdmittedRing<Notification>,
     timestamps_to_return: TimestampsToReturn,
-    last_data_value: Option<DataValue>,
+    last_data_value: Option<SharedDecoded<DataValue>>,
     /// Value skipped due to sampling interval, we keep these
     /// so that we can generate a new notification later.
-    sample_skipped_data_value: Option<DataValue>,
-    any_new_notification: bool,
+    sample_skipped_data_value: Option<PendingSample>,
+    next_sample_at: Option<Instant>,
+    budget: ByteBudget,
+    encoding: SharedDecoded<ContextOwned>,
+    event_fault_pending: Option<DateTime>,
+    triggered_count: usize,
     eu_range: Option<(f64, f64)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) enum SamplingInterval {
-    Subscription,
     Zero,
-    NonZero(TimeDelta),
+    NonZero(Duration),
+}
+
+impl From<SamplingInterval> for Duration {
+    fn from(interval: SamplingInterval) -> Self {
+        match interval {
+            SamplingInterval::Zero => Duration::ZERO,
+            SamplingInterval::NonZero(period) => period,
+        }
+    }
+}
+
+impl From<SamplingInterval> for f64 {
+    fn from(interval: SamplingInterval) -> Self {
+        match interval {
+            SamplingInterval::Zero => 0.0,
+            SamplingInterval::NonZero(period) => period.as_secs_f64() * 1000.0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingSample {
+    value: SharedDecoded<DataValue>,
+    eligible_at: Option<Instant>,
 }
 
 impl MonitoredItem {
-    pub(super) fn new(request: &CreateMonitoredItem) -> Self {
-        let mut v = Self {
+    pub(super) fn new(request: &CreateMonitoredItem) -> EncodingResult<Self> {
+        let sampling_interval = request.sampling_interval.map_err(|status| {
+            Error::new(
+                status,
+                "Cannot register invalid monitored sampling parameters",
+            )
+        })?;
+        let queue = AdmittedRing::new(
+            &DecodeScope::new(&request.budget),
+            request.queue_size,
+            request.max_queue_size,
+        )?;
+        let mut item = Self {
             id: request.id,
             item_to_monitor: request.item_to_monitor.clone(),
             monitoring_mode: request.monitoring_mode,
-            triggered_items: BTreeSet::new(),
+            triggered_items: BTreeMap::new(),
             client_handle: request.client_handle,
-            sampling_interval: parse_sampling_interval(request.sampling_interval),
+            sampling_interval,
+            minimum_sampling_interval: request.minimum_sampling_interval,
             filter: request.filter.clone(),
             discard_oldest: request.discard_oldest,
             timestamps_to_return: request.timestamps_to_return,
             last_data_value: None,
             sample_skipped_data_value: None,
+            next_sample_at: None,
             queue_size: request.queue_size,
-            notification_queue: VecDeque::new(),
-            queue_overflow: false,
-            any_new_notification: false,
+            notification_queue: queue,
+            triggered_count: 0,
             eu_range: request.eu_range,
+            budget: request.budget.clone(),
+            encoding: request.encoding.clone(),
+            event_fault_pending: None,
         };
-        let now = DateTime::now();
-        if let Some(val) = request.initial_value.as_ref() {
-            v.notify_data_value(val.clone(), &now, true);
-        } else {
-            v.notify_data_value(
-                DataValue {
-                    value: Some(Variant::Empty),
-                    status: Some(StatusCode::BadWaitingForInitialData),
-                    source_timestamp: Some(now),
-                    source_picoseconds: None,
-                    server_timestamp: Some(now),
-                    server_picoseconds: None,
-                },
-                &now,
-                true,
-            );
+        if !matches!(item.filter, FilterType::EventFilter(_)) {
+            let initial = match &request.initial_value {
+                Some(value) => value.clone(),
+                None => SharedDecoded::build(DecodeScope::new(&request.budget), |_| {
+                    Ok(DataValue {
+                        status: Some(StatusCode::BadWaitingForInitialData),
+                        server_timestamp: Some(DateTime::now()),
+                        ..Default::default()
+                    })
+                })?,
+            };
+            item.notify_data_value(initial, Instant::now())?;
         }
-        v
+        Ok(item)
     }
 
     /// Modifies the existing item with the values of the modify request. On success, the result
@@ -372,275 +589,236 @@ impl MonitoredItem {
         info: &ServerInfo,
         timestamps_to_return: TimestampsToReturn,
         request: &MonitoredItemModifyRequest,
-        type_tree: &dyn TypeTree,
-    ) -> (Option<EventFilterResult>, StatusCode) {
-        self.timestamps_to_return = timestamps_to_return;
-        let (filter_res, filter) = FilterType::from_filter(
+        tree: &dyn TypeTree,
+        publishing_interval: Duration,
+    ) -> EncodingResult<(Option<Decoded<EventFilterResult>>, StatusCode)> {
+        let ParsedMonitoredFilter { report, filter } = FilterType::parse(
             request.requested_parameters.filter.clone(),
             self.eu_range,
-            type_tree,
-        );
-        self.filter = match filter {
-            Ok(f) => f,
-            Err(e) => return (filter_res, e),
+            tree,
+        )?;
+        let filter = match filter {
+            Ok(filter) => filter,
+            Err(status) => return Ok((report, status)),
         };
-        let parsed_sampling_interval =
-            sanitize_sampling_interval(info, request.requested_parameters.sampling_interval);
-        self.sampling_interval = parse_sampling_interval(parsed_sampling_interval);
-        self.queue_size =
+        let requested = resolve_sampling_interval(
+            info,
+            request.requested_parameters.sampling_interval,
+            publishing_interval,
+        );
+        let interval = if requested.is_finite() && requested >= 0.0 {
+            requested.max(self.minimum_sampling_interval)
+        } else {
+            requested
+        };
+        let parsed_interval = SamplingInterval::try_from(interval)?;
+        let queue_size =
             sanitize_queue_size(info, request.requested_parameters.queue_size as usize);
+        let discarded = self
+            .notification_queue
+            .resize(queue_size, request.requested_parameters.discard_oldest)?;
+        self.triggered_count = if request.requested_parameters.discard_oldest {
+            self.triggered_count.saturating_sub(discarded)
+        } else {
+            self.triggered_count.min(self.notification_queue.len())
+        };
+        self.filter = filter;
+        self.sampling_interval = parsed_interval;
+        self.timestamps_to_return = timestamps_to_return;
+        self.queue_size = queue_size;
         self.client_handle = request.requested_parameters.client_handle;
         self.discard_oldest = request.requested_parameters.discard_oldest;
-
-        // Shrink / grow the notification queue to the new threshold
-        if self.notification_queue.len() > self.queue_size {
-            // Discard old notifications
-            let discard = self.notification_queue.len() - self.queue_size;
-            for _ in 0..discard {
-                if self.discard_oldest {
-                    let _ = self.notification_queue.pop_back();
-                } else {
-                    let _ = self.notification_queue.pop_front();
-                }
+        if discarded > 0 && queue_size > 1 {
+            let edge = if self.discard_oldest {
+                self.notification_queue.front_mut()
+            } else {
+                self.notification_queue.back_mut()
+            };
+            if let Some(Notification::MonitoredItemNotification(snapshot)) = edge {
+                snapshot.overflow = true;
             }
-            // Shrink the queue
-            self.notification_queue.shrink_to_fit();
         }
-        (filter_res, StatusCode::Good)
+        Ok((report, StatusCode::Good))
     }
 
-    fn filter_by_sampling_interval(
-        &self,
-        old: &DataValue,
-        new: &DataValue,
-        from_subscription_tick: bool,
-    ) -> bool {
-        let (Some(old), Some(new)) = (&old.source_timestamp, &new.source_timestamp) else {
-            // Always include measurements without source timestamp, we don't know enough about these,
-            // assume the server implementation did filtering elsewhere.
-            return true;
+    /// Sample an already-selected value only when its original monotonic interval is due.
+    pub(super) fn sample_pending(&mut self, now: Instant) -> EncodingResult<bool> {
+        let Some(pending) = self.sample_skipped_data_value.as_ref() else {
+            return Ok(false);
         };
-
-        let elapsed = new.as_chrono().signed_duration_since(old.as_chrono());
-
-        match self.sampling_interval {
-            SamplingInterval::Subscription => {
-                // If the sampling interval is set to subscription, we use the subscription's
-                // sampling interval, so we should never allow notifications through unless
-                // it's due to a subscription tick.
-                // This means we always store the sampled value in `sample_skipped_data_value`,
-                // then we can use it later if we get a subscription tick.
-                from_subscription_tick
-            }
-            // If the sampling interval is set to zero, we always allow notifications through.
-            SamplingInterval::Zero => true,
-            SamplingInterval::NonZero(interval) => {
-                // If the sampling interval is set to non-zero, we use that.
-                elapsed >= interval
-            }
+        if !self.is_sampling() || pending.eligible_at.is_some_and(|eligible| eligible > now) {
+            return Ok(false);
         }
-    }
-
-    /// Enqueue a value skipped due to sampling interval,
-    /// if its new timestamp is in the past.
-    ///
-    /// Effectively what this mechanism does is to delay a notification
-    /// if it arrives too early. I.e. with a sampling interval of 100ms, we get
-    /// a notification at 0ms, and at 50ms. The second one is skipped, but if we don't
-    /// get any new notifications until after 100ms, we will send the 50ms notification with
-    /// timestamp equal to 100ms.
-    ///
-    /// This specifically avoids situations where two value changes arrive quickly,
-    /// and then we get no new value changes for a long time. In this case,
-    /// for the client it would appear as if the value changed at 0ms, and then
-    /// was held constant for a long time.
-    ///
-    /// Instead, we want it to appear as if we actually sampled the value at 0ms and
-    /// at 100ms, even if we actually don't sample at all.
-    ///
-    /// A corner case occurs if a new value arrives at exactly 100ms, in which case
-    /// we discard the previous value after all. If a new value arrives at 101ms, it
-    /// would be delayed to 200ms, giving the appearance of regular samples at 100ms intervals,
-    /// even at the cost of delaying the actual update by a little bit.
-    ///
-    /// Users that want to avoid this should just set the sampling interval to 0.
-    pub(super) fn maybe_enqueue_skipped_value(&mut self, now: &DateTime) -> bool {
-        match self.sample_skipped_data_value.take() {
-            Some(value) if value.source_timestamp.is_some_and(|v| v <= *now) => {
-                self.notify_data_value(value, now, true);
-                true
-            }
-            Some(value) => {
-                // If there is no new sample, we can keep the last skipped value.
-                self.sample_skipped_data_value = Some(value);
-                false
-            }
-            None => false,
-        }
+        let value = pending.value.clone();
+        let result = self.accept_selected(value, now)?;
+        self.sample_skipped_data_value = None;
+        Ok(result)
     }
 
     pub(super) fn notify_data_value(
         &mut self,
-        mut value: DataValue,
-        now: &DateTime,
-        from_subscription_tick: bool,
-    ) -> bool {
+        source: SharedDecoded<DataValue>,
+        now: Instant,
+    ) -> EncodingResult<bool> {
         if self.monitoring_mode == MonitoringMode::Disabled {
-            return false;
+            return Ok(false);
         }
-
-        let mut extra_enqueued = false;
-        if let Some(skipped_value) = self.sample_skipped_data_value.take() {
-            // We may use the skipped value if it is in the past,
-            // and if it is earlier than the value we are currently reporting.
-            if skipped_value
-                .source_timestamp
-                .is_some_and(|v| v <= *now && value.source_timestamp.is_none_or(|v2| v2 >= v))
-            {
-                // We still pass it through regular filtering, so it's not guaranteed to be enqueued,
-                // for example if the sampling interval is `Subscription`.
-                extra_enqueued = self.notify_data_value(skipped_value, now, false);
-            }
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            source.allocation_budget(),
+            &self.budget,
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Monitored source sample belongs to another byte domain",
+            ));
         }
-
-        if !self.item_to_monitor.index_range.is_none() {
-            if let Some(v) = value.value {
-                match v.range_of(&self.item_to_monitor.index_range) {
-                    Ok(r) => value.value = Some(r),
-                    Err(e) => {
-                        value.status = Some(e);
-                        value.value = Some(Variant::Empty);
-                    }
+        let selected = if self.item_to_monitor.index_range.is_none() {
+            source
+        } else {
+            let value = match source.as_ref().select(
+                &self.item_to_monitor.index_range,
+                TimestampsToReturn::Both,
+                &self.budget,
+            ) {
+                Ok(value) => value,
+                Err(
+                    status @ (StatusCode::BadIndexRangeNoData
+                    | StatusCode::BadIndexRangeInvalid
+                    | StatusCode::BadIndexRangeDataMismatch),
+                ) => DecodeScope::new(&self.budget).finish(DataValue {
+                    status: Some(status),
+                    server_timestamp: Some(DateTime::now()),
+                    ..Default::default()
+                }),
+                Err(status) => {
+                    return Err(Error::new(
+                        status,
+                        "Cannot select the monitored source range",
+                    ))
                 }
-            }
-        }
-
-        let (matches_filter, matches_sampling_interval) =
-            match (&self.last_data_value, &self.filter) {
-                (Some(last_dv), FilterType::DataChangeFilter(filter)) => (
-                    filter.is_changed(&value, last_dv),
-                    self.filter_by_sampling_interval(last_dv, &value, from_subscription_tick),
-                ),
-                (Some(last_dv), FilterType::None) => (
-                    value.value != last_dv.value,
-                    self.filter_by_sampling_interval(last_dv, &value, from_subscription_tick),
-                ),
-                (None, _) => (true, true),
-                _ => (false, false),
             };
-
-        if !matches_filter {
-            return extra_enqueued;
+            SharedDecoded::from(value)
+        };
+        let deferred = self.last_data_value.is_some()
+            && match self.sampling_interval {
+                SamplingInterval::NonZero(_) => {
+                    self.next_sample_at.is_some_and(|eligible| eligible > now)
+                }
+                SamplingInterval::Zero => false,
+            };
+        if deferred {
+            self.sample_skipped_data_value = Some(PendingSample {
+                value: selected,
+                eligible_at: self.next_sample_at,
+            });
+            return Ok(true);
         }
-
-        // If we're outside the sampling interval, keep the value for now,
-        // but shift it to the next sample.
-        if !matches_sampling_interval {
-            value.source_timestamp = self
-                .last_data_value
-                .as_ref()
-                .and_then(|dv| dv.source_timestamp)
-                .unwrap_or(*now)
-                .as_chrono()
-                .checked_add_signed(self.sampling_interval_as_time_delta())
-                .map(|v| v.into());
-
-            self.sample_skipped_data_value = Some(value);
-            // We need to return true here, so that the subscription knows it needs to tick this
-            // monitored item later.
-            return true;
-        }
-
-        self.last_data_value = Some(value.clone());
-
-        match self.timestamps_to_return {
-            TimestampsToReturn::Neither | TimestampsToReturn::Invalid => {
-                value.source_timestamp = None;
-                value.source_picoseconds = None;
-                value.server_timestamp = None;
-                value.server_picoseconds = None
-            }
-            TimestampsToReturn::Server => {
-                value.source_timestamp = None;
-                value.source_picoseconds = None;
-            }
-            TimestampsToReturn::Source => {
-                value.server_timestamp = None;
-                value.server_picoseconds = None
-            }
-            TimestampsToReturn::Both => {
-                // DO NOTHING
-            }
-        }
-
-        let client_handle = self.client_handle;
-        self.enqueue_notification(MonitoredItemNotification {
-            client_handle,
-            value,
-        });
-
-        true
+        let result = self.accept_selected(selected, now)?;
+        self.sample_skipped_data_value = None;
+        Ok(result)
     }
 
-    pub(super) fn notify_event(&mut self, event: &dyn Event, type_tree: &dyn TypeTree) -> bool {
+    fn accept_selected(
+        &mut self,
+        value: SharedDecoded<DataValue>,
+        now: Instant,
+    ) -> EncodingResult<bool> {
+        let changed = match (&self.last_data_value, &self.filter) {
+            (Some(last), FilterType::DataChangeFilter(filter)) => filter.is_changed(&value, last),
+            (Some(last), FilterType::None) => {
+                value.status() != last.status() || value.value != last.value
+            }
+            (None, FilterType::None | FilterType::DataChangeFilter(_)) => true,
+            _ => false,
+        };
+        let next_sample_at = match self.sampling_interval {
+            SamplingInterval::NonZero(period) => {
+                Some(now.checked_add(period).ok_or_else(|| {
+                    Error::new(StatusCode::BadOutOfRange, "Next sampling deadline overflow")
+                })?)
+            }
+            _ => None,
+        };
+        if !changed {
+            self.next_sample_at = next_sample_at;
+            return Ok(false);
+        }
+        self.enqueue_notification(Notification::MonitoredItemNotification(DataSnapshot {
+            value: value.clone(),
+            client_handle: self.client_handle,
+            timestamps: self.timestamps_to_return,
+            overflow: false,
+        }))?;
+        self.last_data_value = Some(value);
+        self.next_sample_at = next_sample_at;
+        Ok(true)
+    }
+
+    pub(super) fn notify_event(
+        &mut self,
+        event: &dyn Event,
+        tree: &dyn TypeTree,
+    ) -> EncodingResult<bool> {
         if self.monitoring_mode == MonitoringMode::Disabled {
-            return false;
+            return Ok(false);
         }
-
         let FilterType::EventFilter(filter) = &self.filter else {
-            return false;
+            return Ok(false);
         };
-
-        let Some(notif) = filter.evaluate(event, self.client_handle, type_tree) else {
-            return false;
+        let evaluated = filter.evaluate(event, self.client_handle, tree, &self.encoding.context());
+        let notification = match evaluated {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                self.event_fault_pending.get_or_insert_with(DateTime::now);
+                return Err(error);
+            }
         };
-
-        self.enqueue_notification(notif);
-
-        true
+        self.enqueue_notification(Notification::Event(notification))?;
+        Ok(true)
     }
 
-    fn enqueue_notification(&mut self, notification: impl Into<Notification>) {
-        self.any_new_notification = true;
+    fn enqueue_notification(&mut self, mut notification: Notification) -> EncodingResult<()> {
         let overflow = self.notification_queue.len() == self.queue_size;
         if overflow {
             if self.discard_oldest {
                 self.notification_queue.pop_front();
+                self.triggered_count = self.triggered_count.saturating_sub(1);
             } else {
+                if self.triggered_count == self.notification_queue.len() {
+                    self.triggered_count = self.triggered_count.saturating_sub(1);
+                }
                 self.notification_queue.pop_back();
             }
-        }
-
-        let mut notification = notification.into();
-        if overflow {
-            if let Notification::MonitoredItemNotification(n) = &mut notification {
-                n.value.status = Some(n.value.status().set_overflow(true));
+            if self.queue_size > 1 {
+                if self.discard_oldest {
+                    if let Some(Notification::MonitoredItemNotification(next)) =
+                        self.notification_queue.front_mut()
+                    {
+                        next.overflow = true;
+                    }
+                } else if let Notification::MonitoredItemNotification(next) = &mut notification {
+                    next.overflow = true;
+                }
             }
-            self.queue_overflow = true;
         }
-
-        self.notification_queue.push_back(notification);
+        self.notification_queue
+            .push_back(notification)
+            .map_err(|_| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "Monitored notification queue has no admitted slot",
+                )
+            })?;
+        for pending in self.triggered_items.values_mut() {
+            *pending = true;
+        }
+        Ok(())
     }
 
-    pub(super) fn add_current_value_to_queue(&mut self) {
-        // Check if the last value is already enqueued
-        let last_value = self.notification_queue.front();
-        if let Some(Notification::MonitoredItemNotification(it)) = last_value {
-            if Some(&it.value) == self.last_data_value.as_ref() {
-                return;
-            }
-        }
-
-        let Some(value) = self.last_data_value.as_ref() else {
-            return;
-        };
-
-        self.enqueue_notification(Notification::MonitoredItemNotification(
-            MonitoredItemNotification {
-                client_handle: self.client_handle,
-                value: value.clone(),
-            },
-        ));
+    /// A deferred sample or a retained event failure keeps this item eligible for future work.
+    pub(super) fn has_pending_work(&self) -> bool {
+        self.sample_skipped_data_value.is_some() || self.event_fault_pending.is_some()
     }
 
     /// Return `true` if this item has a stored last value.
@@ -648,17 +826,65 @@ impl MonitoredItem {
         self.last_data_value.is_some()
     }
 
-    /// Return `true` if this item has any new notifications.
-    /// Note that this clears the `any_new_notification` flag and should
-    /// be used with care.
-    pub(super) fn has_new_notifications(&mut self) -> bool {
-        let any_new = self.any_new_notification;
-        self.any_new_notification = false;
-        any_new
+    /// Only a released prefix of a sampling-only queue can be reported without a new trigger.
+    pub(super) fn reportable_count(&self) -> usize {
+        match self.monitoring_mode {
+            MonitoringMode::Reporting => self.notification_queue.len(),
+            MonitoringMode::Sampling => self.triggered_count.min(self.notification_queue.len()),
+            MonitoringMode::Disabled => 0,
+        }
     }
 
-    pub(super) fn pop_notification(&mut self) -> Option<Notification> {
-        self.notification_queue.pop_front()
+    pub(super) fn notification_count(&self) -> usize {
+        self.notification_queue.len()
+    }
+
+    pub(super) fn prepare_notification(&self, index: usize) -> EncodingResult<Notification> {
+        self.notification_queue
+            .get(index)
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadInternalError,
+                    "Prepared monitored queue position is unavailable",
+                )
+            })?
+            .prepare()
+    }
+
+    pub(super) fn prepare_current_value(&self) -> Option<Notification> {
+        let value = self.last_data_value.as_ref()?;
+        if let Some(Notification::MonitoredItemNotification(last)) = self.notification_queue.back()
+        {
+            if SharedDecoded::ptr_eq(&last.value, value) {
+                return None;
+            }
+        }
+        Some(Notification::MonitoredItemNotification(DataSnapshot {
+            value: value.clone(),
+            client_handle: self.client_handle,
+            timestamps: self.timestamps_to_return,
+            overflow: false,
+        }))
+    }
+
+    /// Retire prepared entries and retain an undrained triggered prefix after truncation.
+    pub(super) fn commit_publication(&mut self, count: usize, released: Option<usize>) {
+        if let Some(released) = released {
+            self.triggered_count = self
+                .triggered_count
+                .max(released.min(self.notification_queue.len()));
+        }
+        for _ in 0..count {
+            self.notification_queue.pop_front();
+        }
+        self.triggered_count = self.triggered_count.saturating_sub(count);
+    }
+
+    /// Consume trigger observations only after their target cohort has been prepared.
+    pub(super) fn commit_triggers(&mut self) {
+        for pending in self.triggered_items.values_mut() {
+            *pending = false;
+        }
     }
 
     /// Adds or removes other monitored items which will be triggered when this monitored item changes
@@ -668,12 +894,8 @@ impl MonitoredItem {
             self.triggered_items.remove(i);
         });
         items_to_add.iter().for_each(|i| {
-            self.triggered_items.insert(*i);
+            self.triggered_items.entry(*i).or_insert(false);
         });
-    }
-
-    pub(super) fn remove_dead_trigger(&mut self, id: u32) {
-        self.triggered_items.remove(&id);
     }
 
     /// Whether this monitored item is currently reporting new values.
@@ -689,9 +911,11 @@ impl MonitoredItem {
         )
     }
 
-    /// Items that are triggered by updates to this monitored item.
-    pub fn triggered_items(&self) -> &BTreeSet<u32> {
-        &self.triggered_items
+    /// Links with a notification queued after the link was created or last consumed.
+    pub(super) fn pending_trigger_targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.triggered_items
+            .iter()
+            .filter_map(|(id, pending)| pending.then_some(*id))
     }
 
     /// Whether this monitored item has enqueued notifications.
@@ -704,25 +928,14 @@ impl MonitoredItem {
         self.id
     }
 
-    /// Sampling interval.
+    /// Actual representable sampling interval in milliseconds.
     pub fn sampling_interval(&self) -> f64 {
-        match &self.sampling_interval {
-            SamplingInterval::Subscription => -1.0,
-            SamplingInterval::Zero => 0.0,
-            SamplingInterval::NonZero(time_delta) => time_delta
-                .num_microseconds()
-                .map(|v| v as f64 / 1000.0)
-                .unwrap_or(time_delta.num_milliseconds() as f64),
-        }
+        f64::from(self.sampling_interval)
     }
 
-    /// Get the sampling interval as a `TimeDelta`.
-    pub fn sampling_interval_as_time_delta(&self) -> TimeDelta {
-        match &self.sampling_interval {
-            SamplingInterval::Subscription => TimeDelta::zero(),
-            SamplingInterval::Zero => TimeDelta::zero(),
-            SamplingInterval::NonZero(time_delta) => *time_delta,
-        }
+    /// Actual stored monotonic cadence for source scheduler updates.
+    pub(super) fn sampling_period(&self) -> Duration {
+        Duration::from(self.sampling_interval)
     }
 
     /// Current maximum queue size.
@@ -737,6 +950,15 @@ impl MonitoredItem {
 
     pub(super) fn set_monitoring_mode(&mut self, monitoring_mode: MonitoringMode) {
         self.monitoring_mode = monitoring_mode;
+        if monitoring_mode == MonitoringMode::Disabled {
+            while self.notification_queue.pop_front().is_some() {}
+            self.sample_skipped_data_value = None;
+            self.last_data_value = None;
+            self.next_sample_at = None;
+            self.triggered_count = 0;
+            self.event_fault_pending = None;
+            self.commit_triggers();
+        }
     }
 
     /// Current monitoring mode.
@@ -758,68 +980,80 @@ impl MonitoredItem {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use chrono::{Duration, TimeDelta, Utc};
-
-    use crate::{
-        node_manager::ParsedReadValueId,
-        subscriptions::monitored_item::{Notification, SamplingInterval},
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, Instant},
     };
+
+    use super::{FilterType, MonitoredItem, Notification, SamplingInterval};
+    use crate::node_manager::ParsedReadValueId;
+    use ng_gateway_runtime::admission::ByteBudget;
     use opcua_types::{
-        AttributeId, DataChangeFilter, DataChangeTrigger, DataValue, DateTime, Deadband,
-        DeadbandType, MonitoringMode, NodeId, ParsedDataChangeFilter, ReadValueId, StatusCode,
-        Variant,
+        admission::{buffer::AdmittedRing, shared::SharedDecoded, DecodeScope, Decoded},
+        namespaces::NamespaceMap,
+        AttributeId, ContextOwned, DataChangeFilter, DataChangeTrigger, DataValue, DateTime,
+        Deadband, DeadbandType, EncodingResult, Error, MonitoringMode, NodeId,
+        ParsedDataChangeFilter, ReadValueId, StatusCode, TimestampsToReturn, Variant,
     };
 
-    use super::{FilterType, MonitoredItem};
+    /// Fixtures use the same aggregate domain as their subscription and samples.
+    pub(crate) struct MonitoredItemFixture {
+        pub(crate) id: u32,
+        pub(crate) item_to_monitor: ReadValueId,
+        pub(crate) monitoring_mode: MonitoringMode,
+        pub(crate) filter: FilterType,
+        pub(crate) sampling_interval: SamplingInterval,
+        pub(crate) discard_oldest: bool,
+        pub(crate) initial_value: Option<DataValue>,
+    }
 
-    pub(crate) fn new_monitored_item(
-        id: u32,
-        item_to_monitor: ReadValueId,
-        monitoring_mode: MonitoringMode,
-        filter: FilterType,
-        sampling_interval: SamplingInterval,
-        discard_oldest: bool,
-        initial_value: Option<DataValue>,
-    ) -> MonitoredItem {
-        let mut v = MonitoredItem {
-            id,
-            item_to_monitor: ParsedReadValueId::try_from(item_to_monitor).unwrap(),
-            monitoring_mode,
-            triggered_items: Default::default(),
-            client_handle: Default::default(),
-            sampling_interval,
-            filter,
-            discard_oldest,
-            queue_size: 10,
-            notification_queue: Default::default(),
-            queue_overflow: false,
-            timestamps_to_return: opcua_types::TimestampsToReturn::Both,
-            last_data_value: None,
-            sample_skipped_data_value: None,
-            any_new_notification: false,
-            eu_range: None,
-        };
-
-        let now = DateTime::now();
-        if let Some(val) = initial_value {
-            v.notify_data_value(val, &now, true);
-        } else {
-            let now = DateTime::now();
-            v.notify_data_value(
-                DataValue {
-                    value: Some(Variant::Empty),
-                    status: Some(StatusCode::BadWaitingForInitialData),
-                    source_timestamp: Some(now),
-                    source_picoseconds: None,
-                    server_timestamp: Some(now),
-                    server_picoseconds: None,
-                },
-                &now,
-                true,
-            );
+    impl MonitoredItemFixture {
+        pub(crate) fn build(
+            self,
+            budget: &ByteBudget,
+            now: Instant,
+        ) -> EncodingResult<MonitoredItem> {
+            let scope = DecodeScope::new(budget);
+            let parsed =
+                ParsedReadValueId::parse(&self.item_to_monitor, &scope).map_err(|status| {
+                    Error::new(status, "Invalid monitored-item fixture parameters")
+                })?;
+            let encoding =
+                ContextOwned::new_default(NamespaceMap::new(budget.clone()), Default::default())
+                    .snapshot()?;
+            let mut item = MonitoredItem {
+                id: self.id,
+                item_to_monitor: SharedDecoded::from(scope.finish(parsed)),
+                monitoring_mode: self.monitoring_mode,
+                triggered_items: BTreeMap::new(),
+                client_handle: 0,
+                sampling_interval: self.sampling_interval,
+                minimum_sampling_interval: 0.0,
+                filter: self.filter,
+                discard_oldest: self.discard_oldest,
+                queue_size: 10,
+                notification_queue: AdmittedRing::new(&DecodeScope::new(budget), 10, 10)?,
+                timestamps_to_return: TimestampsToReturn::Both,
+                last_data_value: None,
+                sample_skipped_data_value: None,
+                next_sample_at: None,
+                budget: budget.clone(),
+                encoding,
+                event_fault_pending: None,
+                triggered_count: 0,
+                eu_range: None,
+            };
+            let value = self.initial_value.unwrap_or(DataValue {
+                status: Some(StatusCode::BadWaitingForInitialData),
+                server_timestamp: Some(DateTime::now()),
+                ..Default::default()
+            });
+            item.notify_data_value(
+                SharedDecoded::from(Decoded::cloned(&value, DecodeScope::new(budget))?),
+                now,
+            )?;
+            Ok(item)
         }
-
-        v
     }
 
     #[test]
@@ -829,7 +1063,8 @@ pub(super) mod tests {
             deadband_type: DeadbandType::None as u32,
             deadband_value: 0f64,
         };
-        let mut filter = ParsedDataChangeFilter::parse(filter, None).unwrap();
+        let mut filter =
+            ParsedDataChangeFilter::parse(filter, None).expect("valid data-change filter fixture");
 
         let mut v1 = DataValue {
             value: None,
@@ -889,7 +1124,8 @@ pub(super) mod tests {
             deadband_type: DeadbandType::Absolute as u32,
             deadband_value: 1f64,
         };
-        let filter = ParsedDataChangeFilter::parse(filter, None).unwrap();
+        let filter =
+            ParsedDataChangeFilter::parse(filter, None).expect("valid data-change filter fixture");
 
         let v1 = DataValue {
             value: Some(Variant::Double(10f64)),
@@ -926,197 +1162,172 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn monitored_item_filter() {
-        let start = Utc::now();
-        let mut item = new_monitored_item(
-            1,
-            ReadValueId {
+    fn monitored_item_filter() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let start = Instant::now();
+        let source = DateTime::now();
+        let mut item = MonitoredItemFixture {
+            id: 1,
+            item_to_monitor: ReadValueId {
                 node_id: NodeId::null(),
                 attribute_id: AttributeId::Value as u32,
                 ..Default::default()
             },
-            MonitoringMode::Reporting,
-            FilterType::DataChangeFilter(ParsedDataChangeFilter {
+            monitoring_mode: MonitoringMode::Reporting,
+            filter: FilterType::DataChangeFilter(ParsedDataChangeFilter {
                 trigger: DataChangeTrigger::StatusValue,
-                // Abs compare
                 deadband: Deadband::Absolute(0.9),
             }),
-            SamplingInterval::NonZero(TimeDelta::milliseconds(100)),
-            true,
-            Some(DataValue::new_at(1.0, start.into())),
-        );
-
-        // Not within sampling interval
-        assert!(item.notify_data_value(
-            DataValue::new_at(
-                2.0,
-                (start + Duration::try_milliseconds(50).unwrap()).into()
-            ),
-            &start.into(),
-            false
-        ));
-        assert_eq!(1, item.notification_queue.len());
+            sampling_interval: SamplingInterval::NonZero(Duration::from_millis(100)),
+            discard_oldest: true,
+            initial_value: Some(DataValue::new_at(1.0, source)),
+        }
+        .build(&budget, start)?;
+        let sample = |value: f64| {
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(value, source))
+            })
+        };
+        assert!(item.notify_data_value(sample(2.0)?, start + Duration::from_millis(50))?);
+        assert_eq!(item.notification_count(), 1);
         assert!(item.sample_skipped_data_value.is_some());
-        // In deadband
-        assert!(!item.notify_data_value(
-            DataValue::new_at(
-                1.5,
-                (start + Duration::try_milliseconds(100).unwrap()).into()
-            ),
-            &start.into(),
-            false
-        ));
-        // Sampling is disabled, don't notify anything.
+        assert!(!item.notify_data_value(sample(1.5)?, start + Duration::from_millis(100))?);
         item.set_monitoring_mode(MonitoringMode::Disabled);
-        assert!(!item.notify_data_value(
-            DataValue::new_at(
-                3.0,
-                (start + Duration::try_milliseconds(250).unwrap()).into()
-            ),
-            &start.into(),
-            false
-        ));
+        assert!(!item.notify_data_value(sample(3.0)?, start + Duration::from_millis(250))?);
         item.set_monitoring_mode(MonitoringMode::Reporting);
-        // Ok
-        assert!(item.notify_data_value(
-            DataValue::new_at(
-                2.0,
-                (start + Duration::try_milliseconds(100).unwrap()).into()
-            ),
-            &start.into(),
-            false
-        ));
-        // Now in deadband
-        assert!(!item.notify_data_value(
-            DataValue::new_at(
-                2.5,
-                (start + Duration::try_milliseconds(200).unwrap()).into()
-            ),
-            &start.into(),
-            false
-        ));
-        // And outside deadband
-        assert!(item.notify_data_value(
-            DataValue::new_at(
-                3.0,
-                (start + Duration::try_milliseconds(250).unwrap()).into()
-            ),
-            &start.into(),
-            false
-        ));
-        assert_eq!(item.notification_queue.len(), 3);
+        assert!(item.notify_data_value(sample(2.0)?, start + Duration::from_millis(250))?);
+        assert!(!item.notify_data_value(sample(2.5)?, start + Duration::from_millis(350))?);
+        assert!(item.notify_data_value(sample(3.0)?, start + Duration::from_millis(450))?);
+        assert_eq!(item.notification_count(), 2);
+        for index in 0..2 {
+            let Notification::MonitoredItemNotification(snapshot) =
+                item.prepare_notification(index)?
+            else {
+                panic!("Expected a data-change snapshot");
+            };
+            assert_eq!(snapshot.value.source_timestamp, Some(source));
+        }
+        Ok(())
     }
 
     #[test]
-    fn monitored_item_overflow() {
-        let start = Utc::now();
-        let mut item = new_monitored_item(
-            1,
-            ReadValueId {
-                node_id: NodeId::null(),
-                attribute_id: AttributeId::Value as u32,
-                ..Default::default()
-            },
-            MonitoringMode::Reporting,
-            FilterType::None,
-            SamplingInterval::NonZero(TimeDelta::milliseconds(100)),
-            true,
-            Some(DataValue::new_at(0, start.into())),
-        );
-        let now = start.into();
-        item.queue_size = 5;
-        for i in 0..4 {
-            assert!(item.notify_data_value(
-                DataValue::new_at(
-                    i as i32 + 1,
-                    (start + Duration::try_milliseconds(100 * i + 100).unwrap()).into(),
-                ),
-                &now,
-                false
-            ));
-        }
-        assert_eq!(item.notification_queue.len(), 5);
-
-        assert!(item.notify_data_value(
-            DataValue::new_at(5, (start + Duration::try_milliseconds(600).unwrap()).into(),),
-            &now,
-            false
-        ));
-
-        assert_eq!(item.notification_queue.len(), 5);
-        let items: Vec<_> = item.notification_queue.drain(..).collect();
-        for (idx, notif) in items.iter().enumerate() {
-            let Notification::MonitoredItemNotification(n) = notif else {
-                panic!("Wrong notification type");
+    fn monitored_item_overflow() -> EncodingResult<()> {
+        for (capacity, discard_oldest, expected, overflow_at) in [
+            (5, true, vec![1, 2, 3, 4, 5], Some(0)),
+            (5, false, vec![0, 1, 2, 3, 5], Some(4)),
+            (1, true, vec![5], None),
+            (1, false, vec![5], None),
+        ] {
+            let budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                    .expect("test budget admission")
             };
-            let Some(Variant::Int32(v)) = &n.value.value else {
-                panic!("Wrong value type");
-            };
-            // Values should be 1, 2, 3, 4, 5, since the first value 0 was dropped.
-            assert_eq!(*v, idx as i32 + 1);
-            // Last status code should have the overflow flag set.
-            if idx == 4 {
-                assert_eq!(n.value.status, Some(StatusCode::Good.set_overflow(true)));
-            } else {
-                assert_eq!(n.value.status, Some(StatusCode::Good));
+            let start = Instant::now();
+            let source = DateTime::now();
+            let mut item = MonitoredItemFixture {
+                id: 1,
+                item_to_monitor: ReadValueId {
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                monitoring_mode: MonitoringMode::Reporting,
+                filter: FilterType::None,
+                sampling_interval: SamplingInterval::Zero,
+                discard_oldest,
+                initial_value: Some(DataValue::new_at(0, source)),
             }
+            .build(&budget, start)?;
+            item.notification_queue.resize(capacity, discard_oldest)?;
+            item.queue_size = capacity;
+            for value in 1..=5 {
+                let sample = SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                    Ok(DataValue::new_at(value, source))
+                })?;
+                assert!(item.notify_data_value(sample, start)?);
+            }
+            assert_eq!(item.notification_count(), expected.len());
+            for (index, expected) in expected.iter().enumerate() {
+                let Notification::MonitoredItemNotification(snapshot) =
+                    item.prepare_notification(index)?
+                else {
+                    panic!("Expected a data-change snapshot");
+                };
+                let result = snapshot.materialize()?;
+                assert_eq!(result.value.value, Some(Variant::Int32(*expected)));
+                assert_eq!(
+                    result.value.status(),
+                    StatusCode::Good.set_overflow(overflow_at == Some(index))
+                );
+                assert_eq!(result.value.source_timestamp, Some(source));
+            }
+            item.commit_publication(expected.len(), None);
+            assert_eq!(item.notification_count(), 0);
+            drop(item);
+            assert_eq!(
+                budget.used_bytes(),
+                ByteBudget::control_bytes().expect("root layout")
+            );
         }
+        Ok(())
     }
 
     #[test]
-    fn monitored_item_delayed_sample() {
-        let start = Utc::now();
-        let mut item = new_monitored_item(
-            1,
-            ReadValueId {
-                node_id: NodeId::null(),
+    fn monitored_item_delayed_sample() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1 << 20).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let start = Instant::now();
+        let source = DateTime::now();
+        let mut item = MonitoredItemFixture {
+            id: 1,
+            item_to_monitor: ReadValueId {
                 attribute_id: AttributeId::Value as u32,
                 ..Default::default()
             },
-            MonitoringMode::Reporting,
-            FilterType::None,
-            SamplingInterval::NonZero(TimeDelta::milliseconds(100)),
-            true,
-            Some(DataValue::new_at(0, start.into())),
-        );
-        let t = start + TimeDelta::milliseconds(50);
-        // Skipped due to sampling interval
-        assert!(item.notify_data_value(DataValue::new_at(1, t.into()), &t.into(), false));
-        assert_eq!(item.notification_queue.len(), 1);
+            monitoring_mode: MonitoringMode::Reporting,
+            filter: FilterType::None,
+            sampling_interval: SamplingInterval::NonZero(Duration::from_millis(100)),
+            discard_oldest: true,
+            initial_value: Some(DataValue::new_at(0, source)),
+        }
+        .build(&budget, start)?;
+        let sample = |value| {
+            SharedDecoded::build(DecodeScope::new(&budget), |_| {
+                Ok(DataValue::new_at(value, source))
+            })
+        };
+        assert!(item.notify_data_value(sample(1)?, start + Duration::from_millis(50))?);
         assert!(item.sample_skipped_data_value.is_some());
-
-        // Now, trigger a new notification after 100 milliseconds, we should delete the skipped value
-        // and send the new value, since its timestamp is not after the next sample.
-        // This is to avoid cases where we indefinitely delay notifications.
-        let t = start + TimeDelta::milliseconds(100);
-        assert!(item.notify_data_value(DataValue::new_at(2, t.into()), &start.into(), false));
-        assert!(item.sample_skipped_data_value.is_none());
-        assert_eq!(item.notification_queue.len(), 2);
-        item.notification_queue.drain(..);
-
-        // Again, skip a value due to sampling interval
-        let t = start + TimeDelta::milliseconds(150);
-        assert!(item.notify_data_value(DataValue::new_at(3, t.into()), &t.into(), false));
-        assert_eq!(item.notification_queue.len(), 0);
+        item.sample_pending(start + Duration::from_millis(99))?;
+        assert_eq!(item.notification_count(), 1);
         assert!(item.sample_skipped_data_value.is_some());
-
-        // This time, enqueue a new value far enough in the future that there is "room" for the skipped value.
-        let t = start + TimeDelta::milliseconds(300);
-        assert!(item.notify_data_value(DataValue::new_at(4, t.into()), &t.into(), false));
+        assert!(item.notify_data_value(sample(2)?, start + Duration::from_millis(100))?);
         assert!(item.sample_skipped_data_value.is_none());
-        assert_eq!(item.notification_queue.len(), 2);
-
-        item.notification_queue.drain(..);
-        // A skipped value should also be enqueued on tick.
-        let t = start + TimeDelta::milliseconds(350);
-        assert!(item.notify_data_value(DataValue::new_at(5, t.into()), &t.into(), false));
-        assert!(item.sample_skipped_data_value.is_some());
-        assert_eq!(item.notification_queue.len(), 0);
-
-        let t = start + TimeDelta::milliseconds(400);
-        // If we tick the item, we should get the skipped value.
-        assert!(item.maybe_enqueue_skipped_value(&t.into()));
-        assert_eq!(item.notification_queue.len(), 1);
+        assert_eq!(item.notification_count(), 2);
+        item.commit_publication(2, None);
+        assert!(item.notify_data_value(sample(3)?, start + Duration::from_millis(150))?);
+        assert!(item.notify_data_value(sample(4)?, start + Duration::from_millis(300))?);
+        // The most recent sample replaces a deferred sample; source time never drives scheduling.
         assert!(item.sample_skipped_data_value.is_none());
+        assert_eq!(item.notification_count(), 1);
+        item.commit_publication(1, None);
+        assert!(item.notify_data_value(sample(5)?, start + Duration::from_millis(350))?);
+        assert_eq!(item.notification_count(), 0);
+        assert!(item.sample_pending(start + Duration::from_millis(400))?);
+        assert!(item.sample_skipped_data_value.is_none());
+        let Notification::MonitoredItemNotification(snapshot) = item.prepare_notification(0)?
+        else {
+            panic!("Expected a data-change snapshot");
+        };
+        assert_eq!(snapshot.value.value, Some(Variant::Int32(5)));
+        assert_eq!(snapshot.value.source_timestamp, Some(source));
+        Ok(())
     }
 }

@@ -7,6 +7,7 @@ use quote::quote;
 use super::{enums::SimpleEnum, unions::AdvancedEnum, EncodingStruct};
 
 pub(super) fn generate_json_encode_impl(strct: EncodingStruct) -> syn::Result<TokenStream> {
+    let types = strct.attribute.types_path()?;
     let ident = strct.ident;
     let mut body = quote! {};
 
@@ -27,7 +28,7 @@ pub(super) fn generate_json_encode_impl(strct: EncodingStruct) -> syn::Result<To
             }
             let ident = &field.ident;
             body.extend(quote! {
-                if self.#ident.as_ref().is_some_and(|f| !opcua::types::UaNullable::is_ua_null(f)) {
+                if self.#ident.as_ref().is_some_and(|f| !#types::UaNullable::is_ua_null(f)) {
                     encoding_mask |= 1 << #optional_index;
                 }
             });
@@ -35,7 +36,7 @@ pub(super) fn generate_json_encode_impl(strct: EncodingStruct) -> syn::Result<To
         }
         body.extend(quote! {
             stream.name("EncodingMask")?;
-            opcua::types::json::JsonEncodable::encode(&encoding_mask, stream, ctx)?;
+            #types::json::JsonEncodable::encode(&encoding_mask, stream, ctx)?;
         });
     }
 
@@ -53,30 +54,30 @@ pub(super) fn generate_json_encode_impl(strct: EncodingStruct) -> syn::Result<To
         if field.attr.optional {
             body.extend(quote! {
                 if let Some(item) = &self.#ident {
-                    if !opcua::types::UaNullable::is_ua_null(item){
+                    if !#types::UaNullable::is_ua_null(item){
                         stream.name(#name)?;
-                        opcua::types::json::JsonEncodable::encode(item, stream, ctx)?;
+                        #types::json::JsonEncodable::encode(item, stream, ctx)?;
                     }
                 }
             });
         } else {
             body.extend(quote! {
-                if !opcua::types::UaNullable::is_ua_null(&self.#ident) {
+                if !#types::UaNullable::is_ua_null(&self.#ident) {
                     stream.name(#name)?;
-                    opcua::types::json::JsonEncodable::encode(&self.#ident, stream, ctx)?;
+                    #types::json::JsonEncodable::encode(&self.#ident, stream, ctx)?;
                 }
             });
         }
     }
 
     Ok(quote! {
-        impl opcua::types::json::JsonEncodable for #ident {
+        impl #types::json::JsonEncodable for #ident {
             fn encode(
                 &self,
-                stream: &mut opcua::types::json::JsonStreamWriter<&mut dyn std::io::Write>,
-                ctx: &opcua::types::Context<'_>
-            ) -> opcua::types::EncodingResult<()> {
-                use opcua::types::json::JsonWriter;
+                stream: &mut #types::json::JsonStreamWriter<&mut dyn std::io::Write>,
+                ctx: &#types::Context<'_>
+            ) -> #types::EncodingResult<()> {
+                use #types::json::JsonWriter;
 
                 stream.begin_object()?;
                 #body
@@ -89,6 +90,7 @@ pub(super) fn generate_json_encode_impl(strct: EncodingStruct) -> syn::Result<To
 }
 
 pub(super) fn generate_json_decode_impl(strct: EncodingStruct) -> syn::Result<TokenStream> {
+    let types = strct.attribute.types_path()?;
     let ident = strct.ident;
     let mut items = quote! {};
     let mut items_match = quote! {};
@@ -131,20 +133,20 @@ pub(super) fn generate_json_decode_impl(strct: EncodingStruct) -> syn::Result<To
             let ty = Ident::new(&name, Span::call_site());
             items_match.extend(quote! {
                 #name => {
-                    let __v: opcua::types::#ty = opcua::types::json::JsonDecodable::decode(stream, ctx)?;
+                    let __v: #types::#ty = #types::json::JsonDecodable::decode(stream, ctx)?;
                     __request_handle = Some(__v.request_handle);
                     #ident = Some(__v);
                 },
             });
         } else if has_header {
             items_match.extend(quote! {
-                #name => #ident = Some(opcua::types::json::JsonDecodable::decode(stream, ctx)
+                #name => #ident = Some(#types::json::JsonDecodable::decode(stream, ctx)
                     .map_err(|e| e.maybe_with_request_handle(__request_handle))?
                 ),
             });
         } else {
             items_match.extend(quote! {
-                #name => #ident = Some(opcua::types::json::JsonDecodable::decode(stream, ctx)?),
+                #name => #ident = Some(#types::json::JsonDecodable::decode(stream, ctx)?),
             });
         }
 
@@ -159,7 +161,7 @@ pub(super) fn generate_json_decode_impl(strct: EncodingStruct) -> syn::Result<To
             };
             build.extend(quote! {
                 #ident: #ident.unwrap_or_else(|| {
-                    opcua::types::Error::decoding(#err)#handle
+                    #types::Error::decoding(#err)#handle
                 })?,
             });
         } else {
@@ -180,12 +182,12 @@ pub(super) fn generate_json_decode_impl(strct: EncodingStruct) -> syn::Result<To
         stream.end_object()?;
     };
     Ok(quote! {
-        impl opcua::types::json::JsonDecodable for #ident {
+        impl #types::json::JsonDecodable for #ident {
             fn decode(
-                stream: &mut opcua::types::json::JsonStreamReader<&mut dyn std::io::Read>,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<Self> {
-                use opcua::types::json::JsonReader;
+                stream: &mut #types::json::JsonStreamReader<&mut dyn std::io::Read>,
+                ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<Self> {
+                use #types::json::JsonReader;
                 #body
 
                 Ok(Self {
@@ -197,15 +199,16 @@ pub(super) fn generate_json_decode_impl(strct: EncodingStruct) -> syn::Result<To
 }
 
 pub(super) fn generate_simple_enum_json_decode_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
     let repr = en.repr;
 
     Ok(quote! {
-        impl opcua::types::json::JsonDecodable for #ident {
+        impl #types::json::JsonDecodable for #ident {
             fn decode(
-                stream: &mut opcua::types::json::JsonStreamReader<&mut dyn std::io::Read>,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<Self> {
+                stream: &mut #types::json::JsonStreamReader<&mut dyn std::io::Read>,
+                ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<Self> {
                 let val = #repr::decode(stream, ctx)?;
                 Self::try_from(val)
             }
@@ -214,16 +217,17 @@ pub(super) fn generate_simple_enum_json_decode_impl(en: SimpleEnum) -> syn::Resu
 }
 
 pub(super) fn generate_simple_enum_json_encode_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
     let repr = en.repr;
 
     Ok(quote! {
-        impl opcua::types::json::JsonEncodable for #ident {
+        impl #types::json::JsonEncodable for #ident {
             fn encode(
                 &self,
-                stream: &mut opcua::types::json::JsonStreamWriter<&mut dyn std::io::Write>,
-                ctx: &opcua::types::Context<'_>
-            ) -> opcua::types::EncodingResult<()> {
+                stream: &mut #types::json::JsonStreamWriter<&mut dyn std::io::Write>,
+                ctx: &#types::Context<'_>
+            ) -> #types::EncodingResult<()> {
                 (*self as #repr).encode(stream, ctx)
             }
         }
@@ -231,6 +235,7 @@ pub(super) fn generate_simple_enum_json_encode_impl(en: SimpleEnum) -> syn::Resu
 }
 
 pub(super) fn generate_union_json_decode_impl(en: AdvancedEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     let mut decode_arms = quote! {};
@@ -247,7 +252,7 @@ pub(super) fn generate_union_json_decode_impl(en: AdvancedEnum) -> syn::Result<T
         let var_idt = variant.name;
 
         decode_arms.extend(quote! {
-            #name => value = Some(Self::#var_idt(opcua::types::json::JsonDecodable::decode(stream, ctx)?)),
+            #name => value = Some(Self::#var_idt(#types::json::JsonDecodable::decode(stream, ctx)?)),
         });
     }
 
@@ -257,17 +262,17 @@ pub(super) fn generate_union_json_decode_impl(en: AdvancedEnum) -> syn::Result<T
         }
     } else {
         quote! {
-            Err(opcua::types::Error::decoding(format!("Missing union value")))
+            Err(#types::Error::decoding(format!("Missing union value")))
         }
     };
 
     Ok(quote! {
-        impl opcua::types::json::JsonDecodable for #ident {
+        impl #types::json::JsonDecodable for #ident {
             fn decode(
-                stream: &mut opcua::types::json::JsonStreamReader<&mut dyn std::io::Read>,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<Self> {
-                use opcua::types::json::JsonReader;
+                stream: &mut #types::json::JsonStreamReader<&mut dyn std::io::Read>,
+                ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<Self> {
+                use #types::json::JsonReader;
                 stream.begin_object()?;
                 let mut value = None;
                 while stream.has_next()? {
@@ -289,6 +294,7 @@ pub(super) fn generate_union_json_decode_impl(en: AdvancedEnum) -> syn::Result<T
 }
 
 pub(super) fn generate_union_json_encode_impl(en: AdvancedEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     let mut encode_arms = quote! {};
@@ -304,7 +310,7 @@ pub(super) fn generate_union_json_encode_impl(en: AdvancedEnum) -> syn::Result<T
             encode_arms.extend(quote! {
                 Self::#var_idt => {
                     stream.name("SwitchField")?;
-                    opcua::types::json::JsonEncodable::encode(&0u32, stream, ctx)?;
+                    #types::json::JsonEncodable::encode(&0u32, stream, ctx)?;
                 }
             });
             continue;
@@ -315,21 +321,21 @@ pub(super) fn generate_union_json_encode_impl(en: AdvancedEnum) -> syn::Result<T
         encode_arms.extend(quote! {
             Self::#var_idt(inner) => {
                 stream.name("SwitchField")?;
-                opcua::types::json::JsonEncodable::encode(&#idx, stream, ctx)?;
+                #types::json::JsonEncodable::encode(&#idx, stream, ctx)?;
                 stream.name(#name)?;
-                opcua::types::json::JsonEncodable::encode(inner, stream, ctx)?;
+                #types::json::JsonEncodable::encode(inner, stream, ctx)?;
             },
         });
     }
 
     Ok(quote! {
-        impl opcua::types::json::JsonEncodable for #ident {
+        impl #types::json::JsonEncodable for #ident {
             fn encode(
                 &self,
-                stream: &mut opcua::types::json::JsonStreamWriter<&mut dyn std::io::Write>,
-                ctx: &opcua::types::Context<'_>
-            ) -> opcua::types::EncodingResult<()> {
-                use opcua::types::json::JsonWriter;
+                stream: &mut #types::json::JsonStreamWriter<&mut dyn std::io::Write>,
+                ctx: &#types::Context<'_>
+            ) -> #types::EncodingResult<()> {
+                use #types::json::JsonWriter;
 
                 stream.begin_object()?;
                 match self {

@@ -3,99 +3,31 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::app::{ConnectStrategy, Listener};
-use crate::link::LinkErrorMode;
-use crate::master::{MasterChannel, MasterChannelConfig, MasterChannelType};
 use crate::tcp::tls::{CertificateMode, MinTlsVersion, TlsError};
-use crate::tcp::{
-    wire_master_client, ClientConnectionHandler, ClientState, ConnectOptions, SimpleConnectHandler,
-};
-use crate::tcp::{EndpointList, PostConnectionHandler};
 use crate::util::phys::PhysLayer;
 
-use crate::app::parse::options::ParseOptions;
-use crate::link::reader::LinkModes;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{IpAddr, ServerName};
-use tracing::Instrument;
+
+#[cfg(feature = "unstable")]
+use {
+    std::sync::atomic::{AtomicBool, Ordering},
+    tokio_rustls::rustls::{client::ResolvesClientCert, sign::CertifiedKey, SignatureScheme},
+};
+
+#[cfg(all(test, feature = "unstable"))]
+mod owner_tests;
 
 /// TLS configuration for a client
 pub struct TlsClientConfig {
     // server name used in SNI - if and only if it's a DNS name, does nothing for IP
     server_name: ServerName<'static>,
     config: Arc<rustls::ClientConfig>,
-}
-
-/// Spawn a task onto the `Tokio` runtime. The task runs until the returned handle, and any
-/// `AssociationHandle` created from it is dropped.
-///
-/// **Note**: This function may only be called from within the runtime itself, and panics otherwise.
-/// Use Runtime::enter() if required.
-pub fn spawn_master_tls_client(
-    link_error_mode: LinkErrorMode,
-    config: MasterChannelConfig,
-    endpoints: EndpointList,
-    connect_strategy: ConnectStrategy,
-    listener: Box<dyn Listener<ClientState>>,
-    tls_config: TlsClientConfig,
-) -> MasterChannel {
-    spawn_master_tls_client_2(
-        link_error_mode,
-        config,
-        endpoints,
-        connect_strategy,
-        ConnectOptions::default(),
-        listener,
-        tls_config,
-    )
-}
-
-/// Just like [spawn_master_tls_client], but this variant was added later to also accept and
-/// apply [ConnectOptions]
-pub fn spawn_master_tls_client_2(
-    link_error_mode: LinkErrorMode,
-    config: MasterChannelConfig,
-    endpoints: EndpointList,
-    connect_strategy: ConnectStrategy,
-    connect_options: ConnectOptions,
-    listener: Box<dyn Listener<ClientState>>,
-    tls_config: TlsClientConfig,
-) -> MasterChannel {
-    let handler = SimpleConnectHandler::create(endpoints, connect_options, connect_strategy);
-    spawn_master_tls_client_3(link_error_mode, config, handler, listener, tls_config)
-}
-
-/// Just like [spawn_master_tls_client_2], but this variant provides fine-grained
-/// control over the connection management using a user-defined implementation
-/// of [`ClientConnectionHandler`]
-pub fn spawn_master_tls_client_3(
-    link_error_mode: LinkErrorMode,
-    config: MasterChannelConfig,
-    connection_handler: Box<dyn ClientConnectionHandler>,
-    listener: Box<dyn Listener<ClientState>>,
-    tls_config: TlsClientConfig,
-) -> MasterChannel {
-    let name = connection_handler.endpoint_span_name();
-    let (mut task, handle) = wire_master_client(
-        LinkModes::stream(link_error_mode),
-        ParseOptions::get_static(),
-        MasterChannelType::Stream,
-        connection_handler,
-        config,
-        PostConnectionHandler::Tls(tls_config),
-        listener,
-    );
-    let future = async move {
-        task.run()
-            .instrument(tracing::info_span!(
-                "dnp3-master-tls-client",
-                "endpoint" = name
-            ))
-            .await;
-    };
-    tokio::spawn(future);
-    handle
+    #[cfg(feature = "unstable")]
+    mutual_authentication: bool,
+    #[cfg(feature = "unstable")]
+    _material_owner: Option<Arc<dyn Send + Sync>>,
 }
 
 impl TlsClientConfig {
@@ -171,6 +103,10 @@ impl TlsClientConfig {
         Ok(Self {
             server_name,
             config: Arc::new(config),
+            #[cfg(feature = "unstable")]
+            mutual_authentication: false,
+            #[cfg(feature = "unstable")]
+            _material_owner: None,
         })
     }
 
@@ -201,7 +137,45 @@ impl TlsClientConfig {
             //  it doesn't matter what we put here, it just needs to be an IP so that the client won't send an SNI extension
             server_name: ServerName::IpAddress(IpAddr::V4(Ipv4Addr::UNSPECIFIED.into())),
             config: Arc::new(config),
+            #[cfg(feature = "unstable")]
+            mutual_authentication: false,
+            #[cfg(feature = "unstable")]
+            _material_owner: None,
         })
+    }
+
+    /// Compile pre-admitted PEM for an explicitly named, mutually authenticated peer.
+    #[cfg(feature = "unstable")]
+    pub fn authority_pem(
+        server_name: ServerName<'static>,
+        ca: &[u8],
+        client_chain: &[u8],
+        private_key: &[u8],
+        minimum: MinTlsVersion,
+    ) -> Result<Self, TlsError> {
+        let config = sfio_rustls_config::client::authority_pem(
+            minimum.into(),
+            ca,
+            client_chain,
+            private_key,
+        )?;
+        Ok(Self {
+            server_name,
+            config: Arc::new(config),
+            mutual_authentication: true,
+            _material_owner: None,
+        })
+    }
+
+    /// Share immutable crypto state and retain the host material receipt with the native attempt.
+    #[cfg(feature = "unstable")]
+    pub fn retain_material(&self, owner: Arc<dyn Send + Sync>) -> Self {
+        Self {
+            server_name: self.server_name.clone(),
+            config: Arc::clone(&self.config),
+            mutual_authentication: self.mutual_authentication,
+            _material_owner: Some(owner),
+        }
     }
 
     pub(crate) async fn handle_connection(
@@ -209,15 +183,56 @@ impl TlsClientConfig {
         socket: TcpStream,
         endpoint: &SocketAddr,
     ) -> Option<PhysLayer> {
-        let connector = tokio_rustls::TlsConnector::from(self.config.clone());
+        let config = Arc::clone(&self.config);
+        #[cfg(feature = "unstable")]
+        let (config, evidence) = if self.mutual_authentication {
+            let mut attempt = (*config).clone();
+            let evidence = Arc::new(MutualAuthentication {
+                delegate: Arc::clone(&attempt.client_auth_cert_resolver),
+                requested: AtomicBool::new(false),
+            });
+            let resolver = Arc::clone(&evidence);
+            attempt.client_auth_cert_resolver = resolver;
+            (Arc::new(attempt), Some(evidence))
+        } else {
+            (config, None)
+        };
+        let connector = tokio_rustls::TlsConnector::from(config);
         match connector.connect(self.server_name.clone(), socket).await {
             Err(err) => {
                 tracing::warn!("failed to establish TLS session with {endpoint}: {err}");
                 None
             }
-            Ok(stream) => Some(PhysLayer::Tls(
-                Box::new(tokio_rustls::TlsStream::from(stream)).into(),
-            )),
+            Ok(stream) => {
+                #[cfg(feature = "unstable")]
+                if evidence.is_some_and(|auth| !auth.requested.load(Ordering::Acquire)) {
+                    tracing::warn!("DNP3 TLS peer did not request the configured client identity");
+                    return None;
+                }
+                Some(PhysLayer::tls(stream.into()))
+            }
         }
+    }
+}
+
+#[cfg(feature = "unstable")]
+#[derive(Debug)]
+struct MutualAuthentication {
+    delegate: Arc<dyn ResolvesClientCert>,
+    requested: AtomicBool,
+}
+
+#[cfg(feature = "unstable")]
+impl ResolvesClientCert for MutualAuthentication {
+    fn resolve(&self, roots: &[&[u8]], schemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        let identity = self.delegate.resolve(roots, schemes);
+        if identity.is_some() {
+            self.requested.store(true, Ordering::Release);
+        }
+        identity
+    }
+
+    fn has_certs(&self) -> bool {
+        self.delegate.has_certs()
     }
 }

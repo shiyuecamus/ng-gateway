@@ -1,106 +1,169 @@
+//! Method inputs borrow the original guarded request; every newly owned result retains its domain.
+
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::{
-    CallMethodRequest, CallMethodResult, DiagnosticBits, DiagnosticInfo, NodeId, StatusCode,
-    Variant,
+    admission::{DecodeScope, Decoded},
+    CallMethodRequest, CallMethodResult, DiagnosticBits, DiagnosticInfo, EncodingResult, Error,
+    NodeId, StatusCode, Variant,
 };
 
-use super::IntoResult;
-
+/// A method operation borrows input until the original service consumes all results.
+/// New output, argument-result and diagnostic allocations have intrinsic original-domain owners.
 #[derive(Debug)]
-/// Container for a single method call in a `Call` service call.
-pub struct MethodCall {
-    object_id: NodeId,
-    method_id: NodeId,
-    arguments: Vec<Variant>,
+pub struct MethodCall<'request> {
+    request: &'request CallMethodRequest,
     diagnostic_bits: DiagnosticBits,
-
     status: StatusCode,
-    argument_results: Vec<StatusCode>,
-    outputs: Vec<Variant>,
-    diagnostic_info: Option<DiagnosticInfo>,
+    argument_results: Option<Decoded<Vec<StatusCode>>>,
+    outputs: Decoded<Vec<Variant>>,
+    diagnostic_info: Option<Decoded<DiagnosticInfo>>,
 }
 
-impl MethodCall {
-    pub(crate) fn new(request: CallMethodRequest, diagnostic_bits: DiagnosticBits) -> Self {
+impl<'request> MethodCall<'request> {
+    /// Initialize fixed-size metadata without copying or detaching any original input backing.
+    pub(crate) fn new(
+        request: &'request CallMethodRequest,
+        diagnostic_bits: DiagnosticBits,
+        budget: &ByteBudget,
+    ) -> Self {
         Self {
-            object_id: request.object_id,
-            method_id: request.method_id,
-            arguments: request.input_arguments.unwrap_or_default(),
-            status: StatusCode::BadMethodInvalid,
-            argument_results: Vec::new(),
-            outputs: Vec::new(),
+            request,
             diagnostic_bits,
+            status: StatusCode::BadMethodInvalid,
+            argument_results: None,
+            outputs: DecodeScope::new(budget).finish(Vec::new()),
             diagnostic_info: None,
         }
     }
 
-    /// Set the argument results to a list of errors.
-    /// This will update the `status` to `BadInvalidArgument`.
-    ///
-    /// The length of `argument_results` must be equal to the length of `arguments`.
-    pub fn set_argument_error(&mut self, argument_results: Vec<StatusCode>) {
-        self.argument_results = argument_results;
-        self.status = StatusCode::BadInvalidArgument;
+    /// Original result domain, also required by user callback output factories.
+    pub fn allocation_budget(&self) -> &ByteBudget {
+        self.outputs.allocation_budget()
     }
 
-    /// Set the result of this method call.
+    /// Publish exactly one admitted status per supplied argument, preserving old state on refusal.
+    pub fn set_argument_error(
+        &mut self,
+        argument_results: Decoded<Vec<StatusCode>>,
+    ) -> EncodingResult<()> {
+        if argument_results.len() != self.arguments().len() {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Method argument result count differs from the supplied argument count",
+            ));
+        }
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            argument_results.allocation_budget(),
+            self.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Method argument results belong to another allocation domain",
+            ));
+        }
+        self.argument_results = Some(argument_results);
+        self.status = StatusCode::BadInvalidArgument;
+        Ok(())
+    }
+
+    /// Set the operation's wire status without changing the separately owned result fields.
     pub fn set_status(&mut self, status: StatusCode) {
         self.status = status;
     }
 
-    /// Set the outputs of this method call.
-    pub fn set_outputs(&mut self, outputs: Vec<Variant>) {
+    /// Move the actual admitted result into this operation without copying variable data.
+    pub fn set_outputs(&mut self, outputs: Decoded<Vec<Variant>>) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            outputs.allocation_budget(),
+            self.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Method outputs belong to another allocation domain",
+            ));
+        }
         self.outputs = outputs;
+        Ok(())
     }
 
-    /// Get the arguments to this method call.
+    /// Borrow input arguments while their original guarded service request remains live.
     pub fn arguments(&self) -> &[Variant] {
-        &self.arguments
+        self.request.input_arguments.as_deref().unwrap_or(&[])
     }
 
-    /// Get the ID of the method to call.
+    /// Borrow the method's original logical identity without another variable-key allocation.
     pub fn method_id(&self) -> &NodeId {
-        &self.method_id
+        &self.request.method_id
     }
 
-    /// Get the ID of the object the method is a part of.
+    /// Borrow the owning object's original logical identity.
     pub fn object_id(&self) -> &NodeId {
-        &self.object_id
+        &self.request.object_id
     }
 
-    /// Get the current status.
+    /// The current operation status for native dispatch and response production.
     pub fn status(&self) -> StatusCode {
         self.status
     }
 
-    /// Header diagnostic bits for requesting operation-level diagnostics.
+    /// Requested operation diagnostic projection, unchanged by result ownership.
     pub fn diagnostic_bits(&self) -> DiagnosticBits {
         self.diagnostic_bits
     }
 
-    /// Set diagnostic infos, you don't need to do this if
-    /// `diagnostic_bits` are not set.
-    pub fn set_diagnostic_info(&mut self, diagnostic_info: DiagnosticInfo) {
+    /// Retain diagnostic backing in the original domain until the actual response consumes it.
+    pub fn set_diagnostic_info(
+        &mut self,
+        diagnostic_info: Decoded<DiagnosticInfo>,
+    ) -> EncodingResult<()> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            diagnostic_info.allocation_budget(),
+            self.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Method diagnostics belong to another allocation domain",
+            ));
+        }
         self.diagnostic_info = Some(diagnostic_info);
+        Ok(())
     }
-}
 
-impl IntoResult for MethodCall {
-    type Result = CallMethodResult;
-
-    fn into_result(self) -> (Self::Result, Option<DiagnosticInfo>) {
-        (
-            CallMethodResult {
-                status_code: self.status,
-                input_argument_diagnostic_infos: None,
-                input_argument_results: if !self.argument_results.is_empty() {
-                    Some(self.argument_results)
-                } else {
-                    None
-                },
-                output_arguments: Some(self.outputs),
-            },
-            self.diagnostic_info,
-        )
+    /// Transfer every actual result field and its original credit into the final producer owner.
+    pub(crate) fn into_result(
+        self,
+    ) -> EncodingResult<Decoded<(CallMethodResult, Option<DiagnosticInfo>)>> {
+        let Self {
+            request: _,
+            diagnostic_bits: _,
+            status,
+            argument_results,
+            outputs,
+            diagnostic_info,
+        } = self;
+        let mut result = outputs.map(|outputs| CallMethodResult {
+            status_code: status,
+            input_argument_diagnostic_infos: None,
+            input_argument_results: None,
+            output_arguments: Some(outputs),
+        });
+        if let Some(arguments) = argument_results {
+            result
+                .append(arguments, |result, arguments| {
+                    result.input_argument_results = (!arguments.is_empty()).then_some(arguments);
+                })
+                .map_err(|status| {
+                    Error::new(status, "Cannot transfer admitted method argument results")
+                })?;
+        }
+        match diagnostic_info {
+            Some(diagnostic) => result
+                .merge(diagnostic, |result, diagnostic| (result, Some(diagnostic)))
+                .map_err(|status| {
+                    Error::new(status, "Cannot transfer admitted method diagnostics")
+                }),
+            None => Ok(result.map(|result| (result, None))),
+        }
     }
 }
 
@@ -133,4 +196,126 @@ macro_rules! load_method_args {
         }
 
     };
+}
+
+#[cfg(test)]
+mod original_owner_contract_tests {
+    use super::*;
+    use opcua_types::{MethodId, ObjectId, UAString};
+
+    /// Construct an intrinsically guarded input instead of fabricating an empty lease for backing.
+    fn input(budget: &ByteBudget) -> EncodingResult<Decoded<CallMethodRequest>> {
+        let scope = DecodeScope::new(budget);
+        let mut arguments = scope.vector::<Variant>(1)?;
+        arguments.push(Variant::UInt32(7));
+        Ok(scope.finish(CallMethodRequest {
+            object_id: ObjectId::Server.into(),
+            method_id: MethodId::ServerGetMonitoredItems.into(),
+            input_arguments: Some(arguments),
+        }))
+    }
+
+    /// The actual string and vector capacity retain original admission through result transfer.
+    fn outputs(budget: &ByteBudget, text: &str) -> EncodingResult<Decoded<Vec<Variant>>> {
+        let scope = DecodeScope::new(budget);
+        let mut values = scope.vector::<Variant>(1)?;
+        values.push(Variant::String(UAString::copy_from(text, &scope)?));
+        Ok(scope.finish(values))
+    }
+
+    /// Rejecting foreign fields leaves every old field and status unchanged and retires rejected backing.
+    #[test]
+    fn foreign_method_fields_preserve_original_outputs_status_and_allocation_owner(
+    ) -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(16_384).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let foreign = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(16_384).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let request = input(&budget)?;
+        let input_credit = budget.used_bytes();
+        let mut call = MethodCall::new(&request, DiagnosticBits::empty(), &budget);
+        call.set_outputs(outputs(&budget, "original method payload")?)?;
+        call.set_status(StatusCode::Good);
+        let old_credit = budget.used_bytes();
+        assert!(
+            matches!(call.set_outputs(outputs(&foreign,"foreign payload")?),
+            Err(error) if error.status()==StatusCode::BadInvalidArgument)
+        );
+        assert_eq!(
+            foreign.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        let scope = DecodeScope::new(&foreign);
+        let mut argument_results = scope.vector::<StatusCode>(1)?;
+        argument_results.push(StatusCode::BadTypeMismatch);
+        assert!(
+            matches!(call.set_argument_error(scope.finish(argument_results)),
+            Err(error) if error.status()==StatusCode::BadInvalidArgument)
+        );
+        assert_eq!(
+            foreign.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        let scope = DecodeScope::new(&foreign);
+        let diagnostic = DiagnosticInfo {
+            additional_info: Some(UAString::copy_from("foreign diagnostic", &scope)?),
+            ..Default::default()
+        };
+        assert!(matches!(call.set_diagnostic_info(scope.finish(diagnostic)),
+            Err(error) if error.status()==StatusCode::BadInvalidArgument));
+        assert_eq!(
+            foreign.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        assert_eq!(budget.used_bytes(), old_credit);
+        assert_eq!(call.status(), StatusCode::Good);
+        let result = call.into_result()?;
+        assert_eq!(
+            result.0.output_arguments.as_deref(),
+            Some([Variant::String(UAString::from("original method payload"))].as_slice())
+        );
+        assert!(result.0.input_argument_results.is_none());
+        assert!(result.1.is_none());
+        assert_eq!(budget.used_bytes(), old_credit);
+        drop(result);
+        assert_eq!(budget.used_bytes(), input_credit);
+        drop(request);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    /// A partial argument error vector cannot change status or replace a previously admitted value.
+    #[test]
+    fn method_argument_result_shape_refusal_preserves_previous_operation() -> EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(8192).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let request = input(&budget)?;
+        let mut call = MethodCall::new(&request, DiagnosticBits::empty(), &budget);
+        call.set_status(StatusCode::Good);
+        let before = budget.used_bytes();
+        let bad = DecodeScope::new(&budget).finish(Vec::<StatusCode>::new());
+        assert!(matches!(call.set_argument_error(bad),
+            Err(error) if error.status()==StatusCode::BadInvalidArgument));
+        assert_eq!(call.status(), StatusCode::Good);
+        assert_eq!(budget.used_bytes(), before);
+        drop(call);
+        drop(request);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
 }

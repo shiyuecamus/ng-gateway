@@ -12,9 +12,12 @@ use metrics::{sample_for, MetricsSummary};
 use ng_gateway_sdk::northward::NorthwardData;
 use protocol::ChannelRuntime;
 use scenarios::{Scenario, ScenarioKind, MAX_SCENARIO_ID};
-use stats::{fmt_duration_ms, DurationStats};
+use stats::{fmt_duration_ms, DurationStats, MAX_SAMPLES};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::OpenOptions,
+    io::{BufWriter, Write as _},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -67,6 +70,10 @@ struct Cli {
     /// Measurement seconds (scenarios 1–7).
     #[arg(long, default_value_t = 20)]
     duration_secs: u64,
+
+    /// Write original nanosecond samples into a new JSON file.
+    #[arg(long)]
+    raw_latency: Option<PathBuf>,
 
     /// System sampler interval in milliseconds (scenarios 1–7).
     #[arg(long, default_value_t = 500)]
@@ -218,6 +225,10 @@ async fn main() -> anyhow::Result<()> {
             }
         };
         rows.push(row);
+    }
+
+    if let Some(path) = cli.raw_latency.as_deref() {
+        write_raw_latency(path, &rows)?;
     }
 
     // ── Output ──
@@ -443,14 +454,21 @@ async fn run_collect_phase(
     controls_done: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> anyhow::Result<(DurationStats, usize, u64)> {
     let period = Duration::from_millis(period_ms.max(1) as u64);
-    let end_at = Instant::now() + duration;
+    let end_at = Instant::now()
+        .checked_add(duration)
+        .context("measurement duration exceeds the monotonic clock")?;
+    let max_per_channel = MAX_SAMPLES / channels.len().max(1);
+    if max_per_channel == 0 {
+        return Err(anyhow!("too many channels for one latency measurement"));
+    }
+    let record_latency = controls_done.is_some();
 
     let mut handles = tokio::task::JoinSet::new();
     for ch in channels.iter() {
         let ch = Arc::clone(ch);
         let controls_done = controls_done.clone();
         handles.spawn(async move {
-            let mut stats = DurationStats::default();
+            let mut stats = DurationStats::bounded(max_per_channel);
             let mut collected_points: usize = 0;
             let mut cycles: u64 = 0;
 
@@ -462,16 +480,17 @@ async fn run_collect_phase(
                     .as_ref()
                     .is_some_and(|done| !*done.borrow() && done.has_changed().is_ok())
             {
-                ticker.tick().await;
-                let t0 = Instant::now();
+                let scheduled = ticker.tick().await;
                 let res = ch.collect_once().await;
-                let elapsed = t0.elapsed();
+                let elapsed = scheduled.elapsed();
 
                 if let Ok(list) = res {
                     collected_points =
                         collected_points.saturating_add(count_point_values(list.data()));
                 }
-                stats.record(elapsed);
+                if record_latency {
+                    stats.record(elapsed)?;
+                }
                 cycles = cycles.saturating_add(1);
             }
 
@@ -485,7 +504,7 @@ async fn run_collect_phase(
 
     while let Some(joined) = handles.join_next().await {
         let (s, p, c) = joined.context("join collect task")??;
-        agg.merge_from(&s);
+        agg.merge_from(s)?;
         points = points.saturating_add(p);
         cycles = cycles.saturating_add(c);
     }
@@ -563,10 +582,10 @@ async fn run_api_downlink_phase(api: &ControlApi, cli: &Cli) -> anyhow::Result<D
             )
             .await;
         if let Some(elapsed) = observation.admission {
-            admission.record(elapsed);
+            admission.record(elapsed)?;
         }
         let label = if observation.observed_outcome {
-            outcomes.record(observation.elapsed);
+            outcomes.record(observation.elapsed)?;
             let state = observation
                 .state
                 .ok_or_else(|| anyhow!("observed outcome omitted its durable state"))?;
@@ -639,6 +658,46 @@ struct BenchRow {
 // Output
 // ───────────────────────────────────────────────────────────────────────────
 
+/// Preserve original latency samples without allocating a second JSON data tree.
+fn write_raw_latency(path: &Path, rows: &[BenchRow]) -> anyhow::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Series<'a> {
+        scenario: u8,
+        protocol: &'a str,
+        collection_nanoseconds: Option<&'a [u64]>,
+        admission_nanoseconds: Option<&'a [u64]>,
+        outcome_nanoseconds: Option<&'a [u64]>,
+        collection_cycles: Option<u64>,
+        collected_points: Option<usize>,
+    }
+
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("create raw latency file {}", path.display()))?;
+    let mut output = BufWriter::new(file);
+    let series = rows
+        .iter()
+        .map(|row| Series {
+            scenario: row.scenario_id,
+            protocol: &row.protocol,
+            collection_nanoseconds: row
+                .collect
+                .as_ref()
+                .map(|data| data.collection_latency.nanos()),
+            admission_nanoseconds: row.downlink.as_ref().map(|data| data.admission.nanos()),
+            outcome_nanoseconds: row.downlink.as_ref().map(|data| data.outcomes.nanos()),
+            collection_cycles: row.collect.as_ref().map(|data| data.cycles),
+            collected_points: row.collect.as_ref().map(|data| data.sampled_points),
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_writer(&mut output, &series)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
 fn print_collect_table(rows: &[BenchRow]) {
     let collect_rows: Vec<_> = rows.iter().filter(|r| r.collect.is_some()).collect();
     if collect_rows.is_empty() {
@@ -648,8 +707,8 @@ fn print_collect_table(rows: &[BenchRow]) {
     println!();
     println!("数据采集性能测试（Markdown 表格）");
     println!();
-    println!("| 场景 | 协议 | Channel数量 | 每个Channel设备数 | 每个设备点位数 | 采集频率 | 总计点位 | 点位类型 | 实际采集周期 | 实际采集点值 | 周期平均耗时 | 周期最大耗时 | 内存使用(peak RSS) | CPU 使用(avg) | 网络带宽消耗 |");
-    println!("|---:|---|---:|---:|---:|---|---:|---|---:|---:|---|---|---|---|---|");
+    println!("| 场景 | 协议 | Channel数量 | 每个Channel设备数 | 每个设备点位数 | 采集频率 | 总计点位 | 点位类型 | 实际采集周期 | 实际采集点值 | 周期平均耗时 | 周期 p50/p95/p99 | 周期最大耗时 | 内存使用(peak RSS) | CPU 使用(avg) | 网络带宽消耗 |");
+    println!("|---:|---|---:|---:|---:|---|---:|---|---:|---:|---|---|---|---|---|---|");
 
     for r in collect_rows {
         let Some(c) = r.collect.as_ref() else {
@@ -661,8 +720,13 @@ fn print_collect_table(rows: &[BenchRow]) {
         let tx = MetricsSummary::fmt_kb_per_sec(c.net_tx_bps);
         let bw = format!("receive：{} transmit：{}", rx, tx);
         let freq = format!("{} ms", c.period_ms);
+        let percentile = c
+            .collection_latency
+            .percentiles()
+            .map(fmt_duration_ms)
+            .join(" / ");
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.scenario_id,
             r.protocol,
             c.channel_count,
@@ -674,6 +738,7 @@ fn print_collect_table(rows: &[BenchRow]) {
             c.cycles,
             c.sampled_points,
             fmt_duration_ms(c.collection_latency.avg()),
+            percentile,
             fmt_duration_ms(c.collection_latency.max()),
             mem,
             cpu,
@@ -684,7 +749,7 @@ fn print_collect_table(rows: &[BenchRow]) {
 
 fn print_downlink_table(rows: &[BenchRow]) {
     println!("\n持久控制结果（服务接受不代表现场值已到位）\n");
-    println!("| 场景 | 协议 | 明确点位数 | 请求数 | 持久结果分类 | 登记平均耗时 | 结果最小/平均/最大耗时 | 未观测结果数 | ");
+    println!("| 场景 | 协议 | 明确点位数 | 请求数 | 持久结果分类 | 登记平均耗时 | 结果最小/平均/p50/p95/p99/最大耗时 | 未观测结果数 | ");
     println!("|---:|---|---:|---:|---|---|---|---:|");
     for row in rows {
         let Some(data) = &row.downlink else {
@@ -702,12 +767,17 @@ fn print_downlink_table(rows: &[BenchRow]) {
                 .get("admissionNotConfirmed")
                 .copied()
                 .unwrap_or(0);
-        let latency = format!(
-            "{} / {} / {}",
-            fmt_duration_ms(data.outcomes.min()),
-            fmt_duration_ms(data.outcomes.avg()),
-            fmt_duration_ms(data.outcomes.max())
-        );
+        let [p50, p95, p99] = data.outcomes.percentiles();
+        let latency = [
+            data.outcomes.min(),
+            data.outcomes.avg(),
+            p50,
+            p95,
+            p99,
+            data.outcomes.max(),
+        ]
+        .map(fmt_duration_ms)
+        .join(" / ");
         println!(
             "| {} | {} | {} | {} | {} | {} | {} | {} |",
             row.scenario_id,

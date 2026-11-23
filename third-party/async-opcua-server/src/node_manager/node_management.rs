@@ -26,7 +26,7 @@ pub struct AddNodeItem {
 impl AddNodeItem {
     pub(crate) fn new(item: AddNodesItem, diagnostic_bits: DiagnosticBits) -> Self {
         let mut status = StatusCode::BadNotSupported;
-        let attributes = match AddNodeAttributes::from_extension_object(item.node_attributes) {
+        let attributes = match AddNodeAttributes::try_from(item.node_attributes) {
             Ok(attr) => attr,
             Err(e) => {
                 status = e;

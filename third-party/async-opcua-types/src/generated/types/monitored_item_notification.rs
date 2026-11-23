@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.25.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MonitoredItemNotification {
-    pub client_handle: opcua::types::IntegerId,
-    pub value: opcua::types::data_value::DataValue,
+    pub client_handle: crate::IntegerId,
+    pub value: crate::data_value::DataValue,
 }
-impl opcua::types::MessageInfo for MonitoredItemNotification {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoredItemNotification_Encoding_DefaultBinary
+impl crate::MessageInfo for MonitoredItemNotification {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoredItemNotificationEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoredItemNotification_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoredItemNotificationEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoredItemNotification_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoredItemNotificationEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::MonitoredItemNotification
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::MonitoredItemNotification
     }
 }

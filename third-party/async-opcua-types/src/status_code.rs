@@ -52,8 +52,8 @@ mod json {
 
 #[cfg(feature = "xml")]
 mod xml {
-    use crate::xml::*;
     use std::io::{Read, Write};
+    use {crate::xml::encoding::*, crate::Context, crate::Error};
 
     use super::StatusCode;
 
@@ -64,7 +64,7 @@ mod xml {
     impl XmlEncodable for StatusCode {
         fn encode(
             &self,
-            writer: &mut XmlStreamWriter<&mut dyn Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
             context: &Context<'_>,
         ) -> Result<(), Error> {
             writer.encode_child("Code", &self.0, context)
@@ -73,7 +73,7 @@ mod xml {
 
     impl XmlDecodable for StatusCode {
         fn decode(
-            read: &mut XmlStreamReader<&mut dyn Read>,
+            read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
             context: &Context<'_>,
         ) -> Result<Self, Error>
         where

@@ -21,7 +21,7 @@ use thiserror::Error;
 /// - Serialization automatically writes `event.kind` from the payload's authoritative mapping.
 /// - Deserialization uses `event.kind` to select the correct payload type and validates it.
 /// - Non-boot contracts and unknown kinds are rejected.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct NorthwardEnvelope {
     /// Exact boot contract.
     pub boot_contract: String,
@@ -110,7 +110,7 @@ impl<'a> NorthwardEnvelopeRef<'a> {
 }
 
 /// Strongly-typed payload for `NorthwardEnvelope`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum NorthwardEnvelopePayload {
     /// Uplink data payload (Gateway -> platform).
     Data(NorthwardData),

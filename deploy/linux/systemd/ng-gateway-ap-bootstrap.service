@@ -1,0 +1,15 @@
+[Unit]
+Description=Configure NG Gateway AP after offline installation
+Wants=network-online.target
+After=network-online.target NetworkManager.service ng-gateway-first-boot.service
+ConditionPathExists=/var/lib/ng-gateway/.first-boot-done
+ConditionPathExists=/var/lib/ng-gateway/.ap-bootstrap-pending
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ng-gateway/scripts/init-network.sh
+ExecStartPost=/usr/bin/rm -f -- /var/lib/ng-gateway/.ap-bootstrap-pending
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

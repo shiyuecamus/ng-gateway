@@ -294,3 +294,102 @@ fn overlapping_native_writes_are_rejected_after_legacy_alias_canonicalization() 
     assert!(WritePlan::new(bounds, &writes).is_err());
     Ok(())
 }
+
+#[test]
+fn legacy_global_plan_splits_words_and_bits_without_losing_original_positions() -> TestResult {
+    for bits in [false, true] {
+        let config = Limits {
+            format: Format::OneE,
+            addressing: Addressing::Legacy,
+            batch_words: 256,
+            batch_bits: 256,
+            ..limits()
+        };
+        let prefix = if bits { "M" } else { "D" };
+        let specs = (0..257)
+            .rev()
+            .map(|head| spec(&format!("{prefix}{head}"), if bits { 1 } else { 2 }))
+            .collect::<Result<Vec<_>, _>>()?;
+        let plan = ReadPlan::new(config, &specs)?;
+        assert_eq!(plan.frames().len(), 2);
+        for (frame, (head, points)) in plan.frames().iter().zip([(0, 256), (256, 1)]) {
+            let ReadFrame::Batch(batch) = frame else {
+                return Err("legacy plan invented a random service".into());
+            };
+            assert_eq!((batch.address.head, batch.points), (head, points));
+        }
+        let replies = if bits {
+            vec![
+                ReadReply::Data(Bytes::from(vec![0x10; 128])),
+                ReadReply::Data(Bytes::from_static(&[0x10])),
+            ]
+        } else {
+            vec![
+                ReadReply::Data(Bytes::from(
+                    (1000u16..1256)
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )),
+                ReadReply::Data(Bytes::from(1256u16.to_le_bytes().to_vec())),
+            ]
+        };
+        let projected = plan.project(&replies);
+        assert_eq!(projected.len(), 257);
+        for (index, value) in projected.iter().enumerate() {
+            let head = 256 - index;
+            let expected = if bits {
+                vec![u8::from(head.is_multiple_of(2))]
+            } else {
+                (1000 + u16::try_from(head)?).to_le_bytes().to_vec()
+            };
+            assert_eq!(value.status, ReadStatus::Success);
+            assert_eq!(value.value.as_deref(), Some(expected.as_slice()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_larger_caller_cap_cannot_expand_the_legacy_native_byte_count() -> TestResult {
+    let config = Limits {
+        format: Format::OneE,
+        addressing: Addressing::Legacy,
+        batch_words: 512,
+        batch_bits: 512,
+        ..limits()
+    };
+    let specs = (0..257)
+        .map(|head| spec(&format!("D{head}"), 2))
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = ReadPlan::new(config, &specs)?;
+    assert_eq!(plan.frames().len(), 2);
+    let counts = plan
+        .frames()
+        .iter()
+        .map(|frame| match frame {
+            ReadFrame::Batch(batch) => batch.points,
+            ReadFrame::Random(_) => 0,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [256, 1]);
+    Ok(())
+}
+
+#[test]
+fn invalid_original_legacy_spans_remain_errors_before_merge_selection() -> TestResult {
+    let config = Limits {
+        format: Format::OneE,
+        addressing: Addressing::Legacy,
+        batch_words: 256,
+        batch_bits: 256,
+        ..limits()
+    };
+    assert!(matches!(
+        ReadPlan::new(config, &[spec("D4294967295", 4)?]),
+        Err(ng_proto_mc::error::Error::Field {
+            field: "complete device span",
+            ..
+        })
+    ));
+    Ok(())
+}

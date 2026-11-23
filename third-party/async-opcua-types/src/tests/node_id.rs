@@ -3,9 +3,123 @@ use std::{
     str::FromStr,
 };
 
-use crate::node_id::IntoNodeIdRef;
+#[cfg(any(feature = "json", feature = "xml"))]
+use std::io::Write;
+
+use crate::node_id::id_ref::IntoNodeIdRef;
 
 use crate::*;
+
+#[test]
+fn scoped_node_id_parsing_preserves_identity_admits_backing_and_recovers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let options = DecodingOptions::default();
+    for (lexical, bytes) in [
+        ("i=42", 0),
+        ("ns=2;s=水abc", "水abc".len()),
+        ("ns=2;b=AAFC", 3),
+        ("g=01234567-89ab-cdef-0123-456789abcdef", 0),
+    ] {
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(bytes).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let scope = crate::admission::DecodeScope::new(&budget);
+        let parsed = NodeId::parse_scoped(lexical, &scope, &options)?;
+        let parsed = scope.finish(parsed);
+        assert_eq!(parsed.as_ref(), &lexical.parse::<NodeId>()?);
+        assert_eq!(
+            budget.used_bytes(),
+            bytes
+                + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        if bytes > 0 {
+            let scope = crate::admission::DecodeScope::new(&budget);
+            assert!(
+                matches!(NodeId::parse_scoped(lexical, &scope, &options), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+            );
+        }
+        drop(parsed);
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        let scope = crate::admission::DecodeScope::new(&budget);
+        let parsed = NodeId::parse_scoped(lexical, &scope, &options)?;
+        drop(scope.finish(parsed));
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+    }
+    for invalid in ["水=abc", "⚙", "ns=+2;i=1", "s=", "ns=1;b=AB=="] {
+        assert!(invalid.parse::<NodeId>().is_err());
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(128).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let scope = crate::admission::DecodeScope::new(&budget);
+        assert!(
+            matches!(NodeId::parse_scoped(invalid, &scope, &options), Err(error) if error.status() == StatusCode::BadNodeIdInvalid)
+        );
+    }
+    assert!("⚙".parse::<Identifier>().is_err());
+    Ok(())
+}
+
+#[cfg(any(feature = "json", feature = "xml"))]
+#[test]
+fn native_identifier_formatting_streams_escapes_and_respects_sink_refusal(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let identifier = ExpandedNodeId {
+        node_id: NodeId::new(2, ByteString::from(vec![0x00, 0xff, 0x42])),
+        namespace_uri: "urn:alpha%beta;水".into(),
+        server_index: 7,
+    };
+    let expected = "svr=7;nsu=urn:alpha%25beta%3b水;b=AP9C";
+    let root223 =
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(
+        root223.checked_add(0).expect("test quota total"),
+    )
+    .expect("test budget admission");
+    let scope = crate::admission::DecodeScope::new(&budget);
+    let mut output = crate::admission::buffer::ByteBuffer::new(&scope, expected.len())?;
+    assert!(write!(&mut output, "{identifier}").is_err());
+    assert_eq!(
+        output.failure(),
+        Some(StatusCode::BadEncodingLimitsExceeded)
+    );
+    drop(output);
+    assert_eq!(budget.used_bytes(), root223);
+
+    let root224 =
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+
+    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(
+        root224
+            .checked_add(2 * expected.len())
+            .expect("test quota total"),
+    )
+    .expect("test budget admission");
+    let scope = crate::admission::DecodeScope::new(&budget);
+    let mut output = crate::admission::buffer::ByteBuffer::new(&scope, expected.len())?;
+    write!(&mut output, "{identifier}")?;
+    let output = output.finish()?;
+    assert_eq!(std::str::from_utf8(&output)?, expected);
+    assert_eq!(budget.used_bytes(), output.capacity() + root224);
+    drop(output);
+    assert_eq!(budget.used_bytes(), root224);
+    Ok(())
+}
 
 #[test]
 fn parse_invalid_node_id() {
@@ -184,4 +298,41 @@ fn test_hash_node_id() {
         hash(&NodeId::new(1, ByteString::from(&[1, 2, 3]))),
         hash(&(1, &[1u8, 2, 3] as &[u8]).into_node_id_ref())
     );
+}
+
+#[test]
+fn scoped_node_id_field_limits_refuse_before_variable_backing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root225 =
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(
+        root225.checked_add(4096).expect("test quota total"),
+    )
+    .expect("test budget admission");
+    let options = DecodingOptions {
+        max_string_length: 2,
+        max_byte_string_length: 2,
+        ..DecodingOptions::default()
+    };
+    for source in ["s=abc", "b=AAEC"] {
+        let scope = crate::admission::DecodeScope::new(&budget);
+        assert!(
+            matches!(NodeId::parse_scoped(source, &scope, &options), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+    }
+    for source in ["s=bad\tname", "s=bad\0name", "s=bad\rname"] {
+        let scope = crate::admission::DecodeScope::new(&budget);
+        assert!(
+            matches!(NodeId::parse_scoped(source, &scope, &options), Err(error) if error.status() == StatusCode::BadNodeIdInvalid)
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+    }
+    Ok(())
 }

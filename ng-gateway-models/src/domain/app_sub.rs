@@ -1,14 +1,9 @@
 use crate::{
     domain::common::{PageParams, TimeRangeParams},
-    entities::{
-        app_sub::{ActiveModel, Entity as AppSubEntity},
-        prelude::AppSubIds,
-    },
+    entities::app_sub::{ActiveModel, Entity as AppSubEntity, Ids as AppSubIds},
     initializer::SeedableTrait,
 };
-use sea_orm::{
-    DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, IntoActiveModel, ModelTrait,
-};
+use sea_orm::{DeriveIntoActiveModel, IntoActiveModel};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -43,9 +38,8 @@ pub struct AppSubPageParams {
 }
 
 /// Northward subscription information used for read-only responses
-#[derive(Debug, Serialize, Clone, Deserialize, FromQueryResult, DerivePartialModel)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[sea_orm(entity = "<crate::entities::prelude::AppSubModel as ModelTrait>::Entity")]
 pub struct AppSubInfo {
     pub id: i32,
     pub app_id: i32,
@@ -68,8 +62,8 @@ impl SeedableTrait for NewAppSub {
     type ActiveModel = ActiveModel;
     type Entity = AppSubEntity;
 
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+        Ok(self.clone().into_active_model())
     }
 }
 

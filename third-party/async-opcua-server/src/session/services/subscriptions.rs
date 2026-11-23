@@ -1,6 +1,6 @@
 use crate::{
     node_manager::{NodeManagers, RequestContext},
-    session::{controller::Response, message_handler::Request},
+    session::{message_handler::Request, response::Response},
     SubscriptionCache,
 };
 
@@ -13,7 +13,7 @@ use tracing_futures::Instrument;
 pub(crate) async fn delete_subscriptions(
     node_managers: NodeManagers,
     request: Request<DeleteSubscriptionsRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let mut context = request.context();
     let items = take_service_items!(
         request,
@@ -33,15 +33,15 @@ pub(crate) async fn delete_subscriptions(
         Err(e) => return service_fault!(request, e),
     };
 
-    Response {
-        message: DeleteSubscriptionsResponse {
+    Response::encode(
+        &(DeleteSubscriptionsResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results: Some(results),
             diagnostic_infos: None,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }
 
 pub(crate) async fn delete_subscriptions_inner(

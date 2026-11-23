@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/native_budget.rs"]
+mod native_budget;
+
 #[path = "support/identity_fixture.rs"]
 mod identity_fixture;
 
@@ -44,7 +47,15 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
         max_image_bytes: 64 * 1024 * 1024,
         max_concurrent_loads: 1,
     };
-    let images = NativeImageRegistry::process(oversized_policy.clone())?;
+    assert!(matches!(
+        NativeImageRegistry::process(oversized_policy.clone(), &native_budget::original(), 0),
+        Err(NativeImageError::Configuration(_))
+    ));
+    let images = NativeImageRegistry::process(
+        oversized_policy.clone(),
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let image = images.with_image(valid.path(), None, Ok).await?;
     let expected = ExpectedImage::try_from((image.checksum(), image.size() as i64))?;
     assert_eq!(images.stats()?.images, 1);
@@ -113,6 +124,7 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
         Err(NativeImageError::Limit(_))
     ));
     assert_eq!(images.stats()?, before);
+    assert_eq!(images.observation()?.refused_count, 1);
 
     let (started_tx, started_rx) = oneshot::channel();
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
@@ -137,6 +149,10 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
         images.with_image(rejected.path(), None, Ok).await,
         Err(NativeImageError::Limit(_))
     ));
+    let charged = images.observation()?;
+    assert_eq!(charged.active.active_loads, 1);
+    assert_eq!(charged.peak_loads, 1);
+    assert_eq!(charged.refused_loads, 1);
     finish_tx.send(())?;
     tokio::time::timeout(Duration::from_secs(1), async {
         while images.stats().expect("registry accounting").active_loads != 0 {
@@ -145,8 +161,28 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     })
     .await?;
     assert_eq!(drops.load(Ordering::Acquire), 0);
+    let after = images.observation()?;
+    assert_eq!(after.active.active_loads, 0);
+    assert_eq!(after.owner_id, charged.owner_id);
+    assert_eq!(after.active.images, 2);
+    let applied_workers = tokio::runtime::Handle::current().metrics().num_workers();
+    assert!(matches!(
+        NativeImageRegistry::process(
+            oversized_policy.clone(),
+            &native_budget::original(),
+            applied_workers
+                .checked_add(1)
+                .ok_or("worker policy overflow")?,
+        ),
+        Err(NativeImageError::Configuration(_))
+    ));
     let mut changed = oversized_policy;
     changed.max_images = 3;
-    assert!(NativeImageRegistry::process(changed).is_err());
+    assert!(NativeImageRegistry::process(
+        changed,
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )
+    .is_err());
     Ok(())
 }

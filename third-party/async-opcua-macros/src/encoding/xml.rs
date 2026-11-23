@@ -9,10 +9,9 @@ use super::{
 };
 
 pub(super) fn generate_xml_encode_impl(strct: EncodingStruct) -> syn::Result<TokenStream> {
+    let types = strct.attribute.types_path()?;
     let ident = strct.ident;
-    let mut body = quote! {
-        use opcua::types::xml::XmlWriteExt;
-    };
+    let mut body = TokenStream::new();
 
     let any_optional = strct
         .fields
@@ -37,7 +36,7 @@ pub(super) fn generate_xml_encode_impl(strct: EncodingStruct) -> syn::Result<Tok
             optional_index += 1;
         }
         body.extend(quote! {
-            stream.encode_child("EncodingMask", &encoding_mask, ctx)?;
+            #types::xml::encoding::XmlWriteExt::encode_child(stream, "EncodingMask", &encoding_mask, ctx)?;
         });
     }
 
@@ -55,27 +54,27 @@ pub(super) fn generate_xml_encode_impl(strct: EncodingStruct) -> syn::Result<Tok
         if field.attr.optional {
             body.extend(quote! {
                 if let Some(item) = &self.#ident {
-                    if !opcua::types::UaNullable::is_ua_null(item) {
-                        stream.encode_child(#name, item, ctx)?;
+                    if !#types::UaNullable::is_ua_null(item) {
+                        #types::xml::encoding::XmlWriteExt::encode_child(stream, #name, item, ctx)?;
                     }
                 }
             });
         } else {
             body.extend(quote! {
-                if !opcua::types::UaNullable::is_ua_null(&self.#ident) {
-                    stream.encode_child(#name, &self.#ident, ctx)?;
+                if !#types::UaNullable::is_ua_null(&self.#ident) {
+                    #types::xml::encoding::XmlWriteExt::encode_child(stream, #name, &self.#ident, ctx)?;
                 }
             });
         }
     }
 
     Ok(quote! {
-        impl opcua::types::xml::XmlEncodable for #ident {
+        impl #types::xml::encoding::XmlEncodable for #ident {
             fn encode(
                 &self,
-                stream: &mut opcua::types::xml::XmlStreamWriter<&mut dyn std::io::Write>,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<()> {
+                stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
+                ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<()> {
                 #body
                 Ok(())
             }
@@ -84,6 +83,7 @@ pub(super) fn generate_xml_encode_impl(strct: EncodingStruct) -> syn::Result<Tok
 }
 
 pub(super) fn generate_xml_decode_impl(strct: EncodingStruct) -> syn::Result<TokenStream> {
+    let types = strct.attribute.types_path()?;
     let ident = strct.ident;
     let mut items = quote! {};
     let mut items_match = quote! {};
@@ -126,21 +126,21 @@ pub(super) fn generate_xml_decode_impl(strct: EncodingStruct) -> syn::Result<Tok
             let ty = Ident::new(&name, Span::call_site());
             items_match.extend(quote! {
                 #name => {
-                    let __header: opcua::types::#ty = opcua::types::xml::XmlDecodable::decode(stream, ctx)?;
+                    let __header: #types::#ty = #types::xml::encoding::XmlDecodable::decode(stream, ctx)?;
                     __request_handle = Some(__header.request_handle);
                 }
             });
         } else if has_header {
             items_match.extend(quote! {
                 #name => {
-                    #ident = Some(opcua::types::xml::XmlDecodable::decode(stream, ctx)
+                    #ident = Some(#types::xml::encoding::XmlDecodable::decode(stream, ctx)
                         .map_err(|e| e.maybe_with_request_handle(__request_handle))?);
                 }
             });
         } else {
             items_match.extend(quote! {
                 #name => {
-                    #ident = Some(opcua::types::xml::XmlDecodable::decode(stream, ctx)?);
+                    #ident = Some(#types::xml::encoding::XmlDecodable::decode(stream, ctx)?);
                 }
             });
         }
@@ -156,7 +156,7 @@ pub(super) fn generate_xml_decode_impl(strct: EncodingStruct) -> syn::Result<Tok
             };
             build.extend(quote! {
                 #ident: #ident.unwrap_or_else(|| {
-                    opcua::types::Error::decoding(#err)#handle
+                    #types::Error::decoding(#err)#handle
                 })?,
             });
         } else {
@@ -167,14 +167,13 @@ pub(super) fn generate_xml_decode_impl(strct: EncodingStruct) -> syn::Result<Tok
     }
 
     Ok(quote! {
-        impl opcua::types::xml::XmlDecodable for #ident {
+        impl #types::xml::encoding::XmlDecodable for #ident {
             fn decode(
-                stream: &mut opcua::types::xml::XmlStreamReader<&mut dyn std::io::Read>,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<Self> {
-                use opcua::types::xml::XmlReadExt;
+                stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
+                ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<Self> {
                 #items
-                stream.iter_children(|__key, stream, ctx| {
+                #types::xml::encoding::XmlReadExt::iter_children(stream, |__key, stream, ctx| {
                     match __key.as_str() {
                         #items_match
                         _ => {
@@ -193,33 +192,34 @@ pub(super) fn generate_xml_decode_impl(strct: EncodingStruct) -> syn::Result<Tok
 }
 
 pub(super) fn generate_simple_enum_xml_decode_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     Ok(quote! {
-        impl opcua::types::xml::XmlDecodable for #ident {
+        impl #types::xml::encoding::XmlDecodable for #ident {
             fn decode(
-                stream: &mut opcua::types::xml::XmlStreamReader<&mut dyn std::io::Read>,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<Self> {
-                use std::str::FromStr;
-                let val = stream.consume_as_text()?;
-                opcua::types::UaEnum::from_str(&val)
+                stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
+                ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<Self> {
+                let val = stream.read_scalar_text()?;
+                <Self as #types::UaEnum>::from_str(val.trim_matches([' ', '\t', '\r', '\n']))
             }
         }
     })
 }
 
 pub(super) fn generate_simple_enum_xml_encode_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     Ok(quote! {
-        impl opcua::types::xml::XmlEncodable for #ident {
+        impl #types::xml::encoding::XmlEncodable for #ident {
             fn encode(
                 &self,
-                stream: &mut opcua::types::xml::XmlStreamWriter<&mut dyn std::io::Write>,
-                _ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<()> {
-                stream.write_text(opcua::types::UaEnum::as_str(self))?;
+                stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
+                _ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<()> {
+                stream.write_text(#types::UaEnum::as_str(self))?;
                 Ok(())
             }
         }
@@ -230,15 +230,17 @@ pub(super) fn generate_xml_type_impl(
     idt: Ident,
     attr: EncodingItemAttribute,
 ) -> syn::Result<TokenStream> {
+    let types = attr.types_path()?;
     let name = attr.rename.unwrap_or_else(|| idt.to_string());
     Ok(quote! {
-        impl opcua::types::xml::XmlType for #idt {
+        impl #types::xml::encoding::XmlType for #idt {
             const TAG: &'static str = #name;
         }
     })
 }
 
 pub(super) fn generate_union_xml_decode_impl(en: AdvancedEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     let mut decode_arms = quote! {};
@@ -255,7 +257,7 @@ pub(super) fn generate_union_xml_decode_impl(en: AdvancedEnum) -> syn::Result<To
         let var_idt = variant.name;
 
         decode_arms.extend(quote! {
-            #name => value = Some(Self::#var_idt(opcua::types::xml::XmlDecodable::decode(stream, ctx)?)),
+            #name => value = Some(Self::#var_idt(#types::xml::encoding::XmlDecodable::decode(stream, ctx)?)),
         });
     }
 
@@ -265,20 +267,19 @@ pub(super) fn generate_union_xml_decode_impl(en: AdvancedEnum) -> syn::Result<To
         }
     } else {
         quote! {
-            Err(opcua::types::Error::decoding(format!("Missing union value")))
+            Err(#types::Error::decoding(format!("Missing union value")))
         }
     };
 
     Ok(quote! {
-        impl opcua::types::xml::XmlDecodable for #ident {
+        impl #types::xml::encoding::XmlDecodable for #ident {
             fn decode(
-                stream: &mut opcua::types::xml::XmlStreamReader<&mut dyn std::io::Read>,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<Self> {
-                use opcua::types::xml::XmlReadExt;
+                stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
+                ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<Self> {
 
                 let mut value = None;
-                stream.iter_children(|__key, stream, ctx| {
+                #types::xml::encoding::XmlReadExt::iter_children(stream, |__key, stream, ctx| {
                     match __key.as_str() {
                         #decode_arms
                         _ => {
@@ -299,6 +300,7 @@ pub(super) fn generate_union_xml_decode_impl(en: AdvancedEnum) -> syn::Result<To
 }
 
 pub(super) fn generate_union_xml_encode_impl(en: AdvancedEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     let mut encode_arms = quote! {};
@@ -313,7 +315,7 @@ pub(super) fn generate_union_xml_encode_impl(en: AdvancedEnum) -> syn::Result<To
         if variant.is_null {
             encode_arms.extend(quote! {
                 Self::#var_idt => {
-                    stream.encode_child("SwitchField", &0u32, ctx)?;
+                    #types::xml::encoding::XmlWriteExt::encode_child(stream, "SwitchField", &0u32, ctx)?;
                 }
             });
             continue;
@@ -323,20 +325,19 @@ pub(super) fn generate_union_xml_encode_impl(en: AdvancedEnum) -> syn::Result<To
 
         encode_arms.extend(quote! {
             Self::#var_idt(inner) => {
-                stream.encode_child("SwitchField", &#idx, ctx)?;
-                stream.encode_child(#name, inner, ctx)?;
+                #types::xml::encoding::XmlWriteExt::encode_child(stream, "SwitchField", &#idx, ctx)?;
+                #types::xml::encoding::XmlWriteExt::encode_child(stream, #name, inner, ctx)?;
             },
         });
     }
 
     Ok(quote! {
-        impl opcua::types::xml::XmlEncodable for #ident {
+        impl #types::xml::encoding::XmlEncodable for #ident {
             fn encode(
                 &self,
-                stream: &mut opcua::types::xml::XmlStreamWriter<&mut dyn std::io::Write>,
-                ctx: &opcua::types::Context<'_>
-            ) -> opcua::types::EncodingResult<()> {
-                use opcua::types::xml::XmlWriteExt;
+                stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
+                ctx: &#types::Context<'_>
+            ) -> #types::EncodingResult<()> {
 
                 match self {
                     #encode_arms

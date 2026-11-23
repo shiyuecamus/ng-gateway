@@ -112,7 +112,9 @@ fn native_services_match_all_original_python_request_oracles() -> Result<(), Box
         };
         let expected = fields[3]
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         assert_eq!(

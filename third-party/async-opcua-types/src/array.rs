@@ -1,6 +1,6 @@
 //! Native homogeneous array ownership and checked multidimensional shape.
 
-mod selection;
+pub(crate) mod selection;
 pub mod values;
 
 use self::{
@@ -121,30 +121,32 @@ impl TryFrom<(Values, Option<Vec<u32>>)> for Array {
 }
 
 impl Array {
-    /// Select every declared axis and retain the selected matrix shape.
+    /// Construct the selected native shape while temporary cursor owners retire separately.
     pub(crate) fn read_range(
         &self,
         range: &crate::NumericRange,
+        scope: &crate::admission::DecodeScope,
     ) -> Result<Self, crate::StatusCode> {
         let Selection {
             length,
             dimensions,
             text_range,
             blocks,
-        } = Selection::new(self, range, Access::Read)?;
-        let mut values = self.values.select(blocks, length)?;
-        if let Some((first, last)) = text_range {
-            values.select_substrings(first, last)?;
-        }
+        } = Selection::new(self.into(), range, Access::Read, scope)?;
+        let values = self.values.select(blocks, length, text_range, scope)?;
+        let dimensions = dimensions
+            .map(|value| scope.adopt(value).map_err(|error| error.status()))
+            .transpose()?;
         Self::try_from((values, dimensions)).map_err(|_| crate::StatusCode::BadIndexRangeNoData)
     }
 
-    /// Validate all replacement axes and cardinality before modifying any element.
-    pub(crate) fn write_range(
-        &mut self,
+    /// Validate exact replacement cardinality and create one complete immutable result.
+    pub(crate) fn with_range(
+        &self,
         range: &crate::NumericRange,
         other: &Self,
-    ) -> Result<(), crate::StatusCode> {
+        scope: &crate::admission::DecodeScope,
+    ) -> Result<Self, crate::StatusCode> {
         if self.values.value_type() != other.values.value_type() {
             return Err(crate::StatusCode::BadTypeMismatch);
         }
@@ -153,21 +155,38 @@ impl Array {
             dimensions,
             text_range,
             blocks,
-        } = Selection::new(self, range, Access::Write)?;
-        if other.len() != length || other.dimensions() != dimensions.as_deref() {
+        } = Selection::new(self.into(), range, Access::Write, scope)?;
+        if other.len() != length
+            || other.dimensions() != dimensions.as_ref().map(|value| value.as_ref().as_slice())
+        {
             return Err(crate::StatusCode::BadIndexRangeDataMismatch);
         }
-        if let Some((first, last)) = text_range {
-            self.values
-                .replace_substrings(&other.values, blocks, length, first, last)
-        } else {
-            self.values.replace_selection(&other.values, blocks)
-        }
+        // Selected-shape metadata is temporary; the result retains the complete original shape.
+        drop(dimensions);
+        let values = self
+            .values
+            .with_selection(&other.values, blocks, text_range, scope)?;
+        let dimensions =
+            crate::admission::cloning::AdmittedClone::try_clone(&self.dimensions, scope)
+                .map_err(|error| error.status())?;
+        Self::try_from((values, dimensions)).map_err(|_| crate::StatusCode::BadIndexRangeNoData)
     }
 }
 
 impl From<crate::ByteString> for Array {
     fn from(bytes: crate::ByteString) -> Self {
         Self::from(Values::Byte(bytes.value.unwrap_or_default()))
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for Array {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            values: crate::admission::cloning::AdmittedClone::try_clone(&self.values, scope)?,
+            dimensions: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.dimensions,
+                scope,
+            )?,
+        })
     }
 }

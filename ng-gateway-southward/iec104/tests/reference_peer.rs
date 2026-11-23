@@ -2,6 +2,10 @@ use ng_driver_iec104::connection::{
     state::{ConnectionConfig, ConnectionLifecycle},
     Connection, ConnectionTask,
 };
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+};
 use ng_gateway_sdk::{
     control::{
         ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlSendPhase,
@@ -44,7 +48,10 @@ use tokio::{
 };
 
 /// Native reference evidence has a real retained bound; SQLite behavior is tested by Core/browser gates.
-struct ReferenceProgress;
+struct ReferenceProgress {
+    /// Simulate a host cancellation intent that denies Operate but permits original Cancel.
+    deny_operate: bool,
+}
 #[async_trait::async_trait]
 impl ControlProgress for ReferenceProgress {
     async fn validate_completion_evidence(&self, evidence: serde_json::Value) -> DriverResult<()> {
@@ -57,7 +64,12 @@ impl ControlProgress for ReferenceProgress {
         }
         Ok(())
     }
-    async fn record_dispatch(&self, _: ControlSendPhase) -> DriverResult<()> {
+    async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()> {
+        if phase == ControlSendPhase::Operate && self.deny_operate {
+            return Err(DriverError::InvalidStateError(
+                "original selection was cancelled by the fixture operator".into(),
+            ));
+        }
         Ok(())
     }
     async fn record_awaiting_termination(&self, _: serde_json::Value) -> DriverResult<()> {
@@ -75,8 +87,12 @@ impl ControlProgress for ReferenceProgress {
         }
         Ok(())
     }
-    async fn record_selected(&self, _: serde_json::Value) -> DriverResult<()> {
-        Err(unexpected_progress())
+    async fn record_selected(&self, evidence: serde_json::Value) -> DriverResult<()> {
+        if evidence.is_null() {
+            Err(unexpected_progress())
+        } else {
+            Ok(())
+        }
     }
     async fn record_release_pending(&self, _: ControlOutcome) -> DriverResult<()> {
         Err(unexpected_progress())
@@ -84,15 +100,24 @@ impl ControlProgress for ReferenceProgress {
     async fn record_selection_released(&self, _: serde_json::Value) -> DriverResult<()> {
         Err(unexpected_progress())
     }
-    async fn record_selection_cancelled(&self, _: serde_json::Value) -> DriverResult<()> {
-        Err(unexpected_progress())
+    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+        if evidence.is_null() {
+            Err(unexpected_progress())
+        } else {
+            Ok(())
+        }
     }
 }
 fn unexpected_progress() -> DriverError {
     DriverError::InvalidStateError("unexpected independent execute progress".into())
 }
 
-fn control_context() -> Result<ControlContext, Box<dyn Error>> {
+fn control_context(deny_operate: bool) -> Result<ControlContext, Box<dyn Error>> {
+    // This standalone fixture owns its receiving domain; it is not a host identity witness.
+    let fixture_original = ByteBudget::try_new(1024 * 1024)?;
+    let receiving = Shared::try_new(&fixture_original, || {
+        DataLease::from(ByteLease::new(fixture_original.clone()))
+    })?;
     Ok(ControlContext::new(
         ControlIdentity {
             operation_id: "00000000-0000-0000-0000-000000000001".parse()?,
@@ -118,7 +143,8 @@ fn control_context() -> Result<ControlContext, Box<dyn Error>> {
         },
         Instant::now() + Duration::from_secs(3),
         tokio_util::sync::CancellationToken::new(),
-        Arc::new(ReferenceProgress),
+        Arc::new(ReferenceProgress { deny_operate }),
+        receiving,
     ))
 }
 
@@ -341,7 +367,7 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
                     .interrogate(
                         request,
                         Instant::now() + Duration::from_secs(5),
-                        tokio_util::sync::CancellationToken::new(),
+                        tokio_util::sync::CancellationToken::new().into(),
                     )
                     .await
             });
@@ -389,7 +415,11 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
                 },
             ))?)?)?;
             let outcome = session
-                .execute_control(vec![control], control_context()?, ControlSendPhase::Action)
+                .execute_control(
+                    vec![control],
+                    control_context(false)?,
+                    ControlSendPhase::Action,
+                )
                 .await?;
             assert!(matches!(outcome, ControlOutcome::ProtocolSucceeded { .. }));
             assert!(queries.try_join_next().is_none());
@@ -415,7 +445,7 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
                 .interrogate(
                     counter,
                     Instant::now() + Duration::from_secs(2),
-                    tokio_util::sync::CancellationToken::new(),
+                    tokio_util::sync::CancellationToken::new().into(),
                 )
                 .await?;
             assert_eq!(
@@ -445,6 +475,111 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
     let status = timeout(Duration::from_secs(3), peer.wait()).await??;
     assert!(status.success());
     result
+}
+
+/// Public lib60870 independently distinguishes Select, Execute and selection deactivation.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the source-pinned threadless SBO interrogation peer"]
+async fn independent_sbo_execute_and_cancel_preserve_distinct_native_services(
+) -> Result<(), Box<dyn Error>> {
+    for cancelled in [false, true] {
+        let binary = std::env::var("NG_IEC104_INTERROGATION_PEER_BIN")?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        drop(listener);
+        let mut peer = Command::new(binary)
+            .args([address.port().to_string(), "65543".into(), "sbo".into()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        let result = async {
+            let mut lines =
+                BufReader::new(peer.stdout.take().ok_or("SBO peer stdout absent")?).lines();
+            assert_eq!(
+                timeout(Duration::from_secs(3), lines.next_line())
+                    .await??
+                    .as_deref(),
+                Some("ready")
+            );
+            let (session, event_loop) = connect_owned(address).await?;
+            let cancel = event_loop.cancel_token();
+            let io = event_loop.spawn();
+            let result = async {
+                assert!(
+                    timeout(
+                        Duration::from_secs(3),
+                        session.wait_for_state(ConnectionLifecycle::Active)
+                    )
+                    .await?
+                );
+                let request = Asdu::try_from(bytes::Bytes::from_static(&[
+                    48, 1, 6, 0, 0x34, 0x12, 7, 0, 1, 0, 0x40, 0x80,
+                ]))?;
+                let outcome = timeout(
+                    Duration::from_secs(3),
+                    session.execute_control(
+                        vec![request],
+                        control_context(cancelled)?,
+                        ControlSendPhase::ParameterWrite,
+                    ),
+                )
+                .await??;
+                if cancelled {
+                    assert!(matches!(outcome, ControlOutcome::SelectionCancelled { .. }));
+                } else {
+                    assert!(matches!(outcome, ControlOutcome::ProtocolSucceeded { .. }));
+                }
+                let expected = if cancelled {
+                    "SBO:CANCEL:OK"
+                } else {
+                    "SBO:EXECUTE:OK"
+                };
+                let mut selections = 0;
+                timeout(Duration::from_secs(2), async {
+                    while let Some(line) = lines.next_line().await? {
+                        if line == "SBO:SELECT:OK" {
+                            selections += 1;
+                        }
+                        if line == expected {
+                            return Ok::<(), Box<dyn Error>>(());
+                        }
+                        assert!(!line.contains("INVALID"));
+                        assert_ne!(
+                            line,
+                            if cancelled {
+                                "SBO:EXECUTE:OK"
+                            } else {
+                                "SBO:CANCEL:OK"
+                            }
+                        );
+                    }
+                    Err("independent SBO witness absent".into())
+                })
+                .await??;
+                assert_eq!(selections, 1);
+                Ok::<(), Box<dyn Error>>(())
+            }
+            .await;
+            cancel.cancel();
+            timeout(Duration::from_secs(2), io).await??;
+            result
+        }
+        .await;
+        if let Some(pid) = peer.id() {
+            assert!(Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .await?
+                .success());
+        }
+        assert!(timeout(Duration::from_secs(3), peer.wait())
+            .await??
+            .success());
+        result?;
+    }
+    Ok(())
 }
 
 /// Independent expected values retain their original wire octets and time layout.
@@ -692,7 +827,7 @@ async fn it_connects_and_subscribes_asdu_and_sends_single_cmd() -> Result<(), Bo
                         let outcome = session
                             .execute_control(
                                 vec![asdu],
-                                control_context()?,
+                                control_context(false)?,
                                 ControlSendPhase::ParameterWrite,
                             )
                             .await?;

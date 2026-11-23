@@ -14,6 +14,7 @@ mod mapping;
 mod namespace;
 mod observed;
 pub(crate) mod publication;
+mod quota_meter;
 pub mod service;
 mod validator;
 mod value_type;

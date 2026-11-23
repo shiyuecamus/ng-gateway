@@ -1,12 +1,21 @@
+mod attempt;
 pub mod config;
 mod connector;
 mod converter;
+mod error;
+mod executor;
 mod handle;
+mod ingress;
 mod metadata;
+mod payload;
 mod producer;
 mod session;
+mod subscription;
+mod tls;
 
-pub use config::PulsarPluginConfig;
+#[cfg(test)]
+mod test_runtime;
+
 use connector::PulsarConnector;
 use converter::PulsarConverter;
 use metadata::build_metadata;

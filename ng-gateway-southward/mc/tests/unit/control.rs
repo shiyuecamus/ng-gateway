@@ -195,3 +195,51 @@ fn complete_native_span_is_qualified_at_the_address_width_boundary() -> Result<(
     .is_err());
     Ok(())
 }
+
+#[test]
+fn all_native_not_attempted_frames_are_zero_send_evidence() -> DriverResult<()> {
+    for count in [1, 3] {
+        let report = WriteReport {
+            frames: (0..count).map(|_| WriteFrameResult::NotAttempted).collect(),
+        };
+        let ControlOutcome::NotSent { reason, evidence } = outcome(report)? else {
+            return Err(invalid("native zero-send proof was lost"));
+        };
+        assert!(!reason.is_empty());
+        assert_eq!(evidence["protocol"], "mc");
+        assert_eq!(evidence["acceptedRequests"], 0);
+        assert_eq!(evidence["rejectedRequests"], 0);
+        assert_eq!(evidence["indeterminateRequests"], 0);
+        assert_eq!(evidence["notAttemptedRequests"], count);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_native_report_cannot_prove_zero_send() {
+    assert!(matches!(
+        outcome(WriteReport { frames: Vec::new() }),
+        Err(DriverError::ValidationError(reason)) if reason.contains("no frames")
+    ));
+}
+
+#[test]
+fn actual_sent_uncertainty_dominates_an_unsent_tail() -> DriverResult<()> {
+    let report = WriteReport {
+        frames: vec![
+            WriteFrameResult::Acknowledged,
+            WriteFrameResult::Indeterminate {
+                reason: "actual transport ended before correlated reply".into(),
+            },
+            WriteFrameResult::NotAttempted,
+        ],
+    };
+    let ControlOutcome::Indeterminate { evidence, .. } = outcome(report)? else {
+        return Err(invalid("actual sent uncertainty was erased"));
+    };
+    let evidence = evidence.ok_or_else(|| invalid("native frame evidence is absent"))?;
+    assert_eq!(evidence["acceptedRequests"], 1);
+    assert_eq!(evidence["indeterminateRequests"], 1);
+    assert_eq!(evidence["notAttemptedRequests"], 1);
+    Ok(())
+}

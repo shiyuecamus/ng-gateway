@@ -1,7 +1,9 @@
 ## NG-Gateway Local Patches
 
-This directory vendors `async-opcua-core 0.18.0` so NG-Gateway can ship a
-protocol-level compatibility fix before it is available from crates.io.
+This directory maintains the `async-opcua-core 0.18.0` and C2 implementation
+input during the audited 0.19 migration. Local security, allocation ownership
+and connection semantics are formal upgrade obligations; the complete 0.19
+cohort remains open.
 
 ### `SecurityMode=None` OpenSecureChannel nonce
 
@@ -85,3 +87,39 @@ state. Replacing an encoding buffer cannot reset correlation or displace an
 in-flight callback. The old allocator method is deleted with all callers
 migrated; UInt32 exhaustion is handled by association retirement at the pending
 owner, independently of secure-message sequence numbers.
+
+
+## Original-domain shared values and pinned channel keys
+
+`secure_channel::keys::ChannelKeys` owns both retained remote-token keys and
+prepared outbound keys through `admission::shared::SharedDecoded`. The actual
+`AesDerivedKeys` bytes live in a separately admitted `Pin<Box<_>>`: signing, AES
+and IV storage is inline `Zeroizing` data and must retire at its published heap
+address. The shared allocation can retire before its byte lease without moving
+secret material out of that heap allocation. Cloning a prepared key increments
+one shared owner and does not copy secret bytes. The old `OutboundKey` module
+and type are removed; every channel, security-header and test caller is migrated.
+
+Both key Boxes and their shared-owner allocations are admitted in the original
+channel budget before publication. A failed transition drops the prepared keys
+before returning credit and preserves the previous valid token generation.
+Original send deadlines, token epochs and I/O ChannelIncarnation fences remain
+with prepared work. This does not claim erasure of every historical stack spill
+or registers. The official crypto0.19 storage/provider port must re-audit its
+actual secret backing rather than retaining unrelated DTO-address assumptions.
+
+The current Core dependency is pinned to hashbrown0.15.5. Token admission uses
+its physical allocation and checked tuple/control-group layout to recover
+physical buckets; `capacity()` is only items plus growth_left and can shrink
+after tombstone creation. An allocation-free rehash uses the already retained
+backing credit. A replacement admits the complete old/new peak before calling
+`try_reserve`, then releases old credit only after the old storage retires.
+Group widths and layout assumptions are validated against the actual allocation;
+new dependency versions and target architectures require renewed qualification.
+
+Actual regressions cover outbound published-key extraction, remote-key address
+stability across real table growth, and a real collision/deletion cluster that
+rehashes at a full original byte budget. Existing failure recovery tests retain
+enough quota for both direction owners so denial still reaches table growth.
+Current evidence and the remaining full-cohort obligations are recorded in the
+repository upgrade ledger; frozen historical results are not new qualifications.

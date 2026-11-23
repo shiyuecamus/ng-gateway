@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.11.2/#5.11.2.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReadRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
-    pub max_age: opcua::types::data_types::Duration,
+    pub request_header: crate::request_header::RequestHeader,
+    pub max_age: crate::data_types::Duration,
     pub timestamps_to_return: super::enums::TimestampsToReturn,
     pub nodes_to_read: Option<Vec<super::read_value_id::ReadValueId>>,
 }
-impl opcua::types::MessageInfo for ReadRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReadRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for ReadRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReadRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReadRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReadRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReadRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReadRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ReadRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ReadRequest
     }
 }

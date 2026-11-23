@@ -1,6 +1,9 @@
 //! Trusted local XSD validation with owned process, pipe and exit boundaries.
 
-use super::input::diagnostic;
+use super::{
+    input::diagnostic,
+    quota_meter::{EngineeringQuotaMeter, ValidatorRefusal},
+};
 use bytes::Bytes;
 use ng_gateway_error::engineering::EngineeringError;
 use ng_gateway_models::settings::EngineeringSettings;
@@ -121,11 +124,17 @@ pub(super) struct SchemaValidator {
     schemas: TempDir,
     /// Complete startup configuration, never influenced by uploaded XML hints.
     settings: EngineeringSettings,
+    /// The same engineering owner observes both boot probes and admitted validations.
+    quota: Arc<EngineeringQuotaMeter>,
 }
 
 impl SchemaValidator {
     /// Materialize the exact embedded include graphs under an owned private directory.
-    pub fn new(settings: EngineeringSettings, directory: &Path) -> Result<Self, EngineeringError> {
+    pub fn new(
+        settings: EngineeringSettings,
+        directory: &Path,
+        quota: Arc<EngineeringQuotaMeter>,
+    ) -> Result<Self, EngineeringError> {
         let schemas = tempfile::Builder::new()
             .prefix("schemas-boot-")
             .tempdir_in(directory)
@@ -133,7 +142,11 @@ impl SchemaValidator {
         for dialect in Dialect::ALL {
             dialect.materialize(schemas.path())?;
         }
-        Ok(Self { schemas, settings })
+        Ok(Self {
+            schemas,
+            settings,
+            quota,
+        })
     }
 
     /// Check both acceptance and rejection before advertising validator availability.
@@ -234,6 +247,7 @@ impl SchemaValidator {
             return Err(EngineeringError::Stopping);
         }
         if Instant::now() >= deadline {
+            self.quota.refuse_validator(ValidatorRefusal::Deadline);
             return Err(EngineeringError::Deadline);
         }
         let mut command = self.command(dialect);
@@ -295,6 +309,7 @@ impl SchemaValidator {
                     continue;
                 }
                 _ = tokio::time::sleep_until(deadline), if failure.is_none() => {
+                    self.quota.refuse_validator(ValidatorRefusal::Deadline);
                     failure = Some(EngineeringError::Deadline);
                     if let Err(error) = signal_group(group, &mut child) { failure = Some(error); }
                     continue;
@@ -305,6 +320,9 @@ impl SchemaValidator {
                 Some(Ok(Ok(PipeResult::Output(OutputKind::Stderr, bytes)))) => stderr_bytes = bytes,
                 Some(Ok(Ok(_))) => {}
                 Some(Ok(Err(error))) if failure.is_none() => {
+                    if matches!(error, EngineeringError::DiagnosticLimit) {
+                        self.quota.refuse_validator(ValidatorRefusal::Diagnostics);
+                    }
                     failure = Some(error);
                     if let Err(error) = signal_group(group, &mut child) {
                         failure = Some(error);
@@ -330,7 +348,12 @@ impl SchemaValidator {
                 _ = cancelled.cancelled() => { failure = Some(EngineeringError::Stopping); if let Err(error) = signal_group(group, &mut child) { failure = Some(error); } child.wait().await.map_err(|error| EngineeringError::io("reap cancelled validator", error))? }
                 result = timeout_at(deadline, child.wait()) => match result {
                     Ok(result) => result.map_err(|error| EngineeringError::io("reap validator", error))?,
-                    Err(_) => { failure = Some(EngineeringError::Deadline); if let Err(error) = signal_group(group, &mut child) { failure = Some(error); } child.wait().await.map_err(|error| EngineeringError::io("reap expired validator", error))? }
+                    Err(_) => {
+                        self.quota.refuse_validator(ValidatorRefusal::Deadline);
+                        failure = Some(EngineeringError::Deadline);
+                        if let Err(error) = signal_group(group, &mut child) { failure = Some(error); }
+                        child.wait().await.map_err(|error| EngineeringError::io("reap expired validator", error))?
+                    }
                 }
             }
         };
@@ -340,16 +363,31 @@ impl SchemaValidator {
         if status.success() {
             return Ok(());
         }
-        let stderr = diagnostic(
-            &String::from_utf8_lossy(&stderr_bytes),
-            self.settings.max_diagnostic_bytes,
-        );
-        match status.code() {
+        let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
+        // xmllint reports its own --maxmem failure after cleanup, even if
+        // trusted schema compilation failed before reading the input (exit 5).
+        // An allocation failure without that final report cannot identify the heap cap.
+        let exit = status.code();
+        if matches!(exit, Some(5 | 9))
+            && raw_stderr.lines().next_back()
+                == Some(
+                    format!(
+                        "Maximum memory exceeded ({} bytes)",
+                        self.settings.validator_heap_bytes
+                    )
+                    .as_str(),
+                )
+        {
+            self.quota.refuse_validator(ValidatorRefusal::Heap);
+        } else if exit == Some(9) {
+            self.quota.refuse_validator(ValidatorRefusal::NativeMemory);
+        }
+        let stderr = diagnostic(&raw_stderr, self.settings.max_diagnostic_bytes);
+        match exit {
             Some(3) => Err(EngineeringError::SchemaRejected(stderr)),
             Some(9) => Err(EngineeringError::Capacity("validator allocations")),
             _ => Err(EngineeringError::ValidatorUnavailable(format!(
-                "validator exit {:?}: {stderr}",
-                status.code()
+                "validator exit {exit:?}: {stderr}"
             ))),
         }
     }
@@ -439,7 +477,7 @@ async fn read_output<R: AsyncRead + Unpin>(
             return Ok(PipeResult::Output(kind, bytes));
         }
         total
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(read).filter(|used| *used <= maximum)
             })
             .map_err(|_| EngineeringError::DiagnosticLimit)?;

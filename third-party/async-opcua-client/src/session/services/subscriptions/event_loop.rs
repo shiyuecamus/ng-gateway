@@ -1,4 +1,5 @@
-use std::{sync::Arc, time::Instant};
+use opcua_types::admission::shared::SharedDecoded;
+use std::time::Instant;
 
 use futures::Stream;
 use opcua_types::StatusCode;
@@ -30,39 +31,26 @@ pub enum SubscriptionActivity {
 /// This handles publshing on a fixed interval, republishing failed requests,
 /// and subscription keep-alive.
 pub(crate) struct SubscriptionEventLoop {
-    session: Arc<Session>,
-    trigger_publish_recv: tokio::sync::watch::Receiver<Instant>,
+    session: SharedDecoded<Session>,
 }
 
 impl SubscriptionEventLoop {
-    /// Create a new subscription event loop for `session`
-    ///
-    /// # Arguments
-    ///
-    ///  * `session` - A shared reference to an [AsyncSession].
-    ///  * `trigger_publish_recv` - A channel used to transmit external publish triggers.
-    ///    This is used to trigger publish outside of the normal schedule, for example when
-    ///    a new subscription is created.
-    pub(crate) fn new(
-        session: Arc<Session>,
-        trigger_publish_recv: tokio::sync::watch::Receiver<Instant>,
-    ) -> Self {
-        Self {
-            trigger_publish_recv,
-            session,
-        }
+    /// Create the real session publication loop without a detached receiver.
+    pub(crate) fn new(session: SharedDecoded<Session>) -> Self {
+        Self { session }
     }
 
     /// Run the subscription event loop, returning a stream that produces
     /// [SubscriptionActivity] enums, reporting activity to the session event loop.
-    pub(crate) fn run(self) -> impl Stream<Item = SubscriptionActivity> {
+    pub(crate) fn run(
+        self,
+    ) -> opcua_types::EncodingResult<impl Stream<Item = SubscriptionActivity>> {
         let session_ref = self.session.clone();
 
-        futures::stream::unfold(
+        Ok(futures::stream::unfold(
             SubscriptionEventLoopState::new(
                 self.session.session_id(),
-                self.trigger_publish_recv,
-                self.session.publish_limits_watch_rx.clone(),
+                self.session.publication.clone(),
                 move || {
                     let session = session_ref.clone();
                     async move { session.publish().await }
@@ -70,17 +58,17 @@ impl SubscriptionEventLoop {
                 SessionSubscriptionCache {
                     inner: self.session.clone(),
                 },
-            ),
+            )?,
             |mut state| async move {
                 let res = state.iter_loop().await;
                 Some((res, state))
             },
-        )
+        ))
     }
 }
 
 struct SessionSubscriptionCache {
-    inner: Arc<Session>,
+    inner: SharedDecoded<Session>,
 }
 
 impl SubscriptionCache for SessionSubscriptionCache {

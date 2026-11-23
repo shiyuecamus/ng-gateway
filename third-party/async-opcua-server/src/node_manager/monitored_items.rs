@@ -41,6 +41,8 @@ impl MonitoredItemRef {
 #[derive(Debug, Clone)]
 /// Reference to a monitored item with information from an update operation.
 pub struct MonitoredItemUpdateRef {
+    /// Actual committed cadence; scheduler updates never round-trip through wire milliseconds.
+    pub(crate) sampling_period: std::time::Duration,
     handle: MonitoredItemHandle,
     node_id: NodeId,
     attribute: AttributeId,
@@ -52,9 +54,12 @@ impl MonitoredItemUpdateRef {
         handle: MonitoredItemHandle,
         node_id: NodeId,
         attribute: AttributeId,
-        update: MonitoredItemModifyResult,
+        mut update: MonitoredItemModifyResult,
+        sampling_period: std::time::Duration,
     ) -> Self {
+        update.revised_sampling_interval = sampling_period.as_secs_f64() * 1000.0;
         Self {
+            sampling_period,
             handle,
             node_id,
             attribute,

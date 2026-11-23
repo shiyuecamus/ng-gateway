@@ -5,20 +5,17 @@ use std::{
     fmt,
     io::{Read, Write},
     str::FromStr,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        LazyLock,
-    },
+    sync::atomic::{AtomicU32, Ordering},
 };
 
-mod id_ref;
+/// Kind-exact borrowed NodeId identities and allocation-free comparisons.
+pub mod id_ref;
 mod identifier;
 #[cfg(feature = "json")]
 mod json;
 #[cfg(feature = "xml")]
 mod xml;
 
-pub use id_ref::{IdentifierRef, IntoNodeIdRef, NodeIdRef};
 pub use identifier::Identifier;
 pub use identifier::{
     IDENTIFIER_HASH_BYTE_STRING, IDENTIFIER_HASH_GUID, IDENTIFIER_HASH_NUMERIC,
@@ -26,9 +23,9 @@ pub use identifier::{
 };
 
 use crate::{
-    read_u16, read_u32, read_u8, write_u16, write_u32, write_u8, BinaryDecodable, BinaryEncodable,
-    ByteString, DataTypeId, EncodingResult, Error, Guid, MethodId, ObjectId, ReferenceTypeId,
-    StatusCode, UAString, UaNullable, VariableId,
+    admission::DecodeScope, read_u16, read_u32, read_u8, write_u16, write_u32, write_u8,
+    BinaryDecodable, BinaryEncodable, ByteString, DataTypeId, DecodingOptions, EncodingResult,
+    Error, Guid, MethodId, ObjectId, ReferenceTypeId, StatusCode, UAString, UaNullable, VariableId,
 };
 
 #[derive(Debug)]
@@ -177,40 +174,15 @@ impl BinaryDecodable for NodeId {
 
 impl FromStr for NodeId {
     type Err = StatusCode;
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        use regex::Regex;
-
-        // Parses a node from a string using the format specified in 5.3.1.10 part 6
-        //
-        // ns=<namespaceindex>;<type>=<value>
-        //
-        // Where type:
-        //   i = NUMERIC
-        //   s = STRING
-        //   g = GUID
-        //   b = OPAQUE (ByteString)
-        //
-        // If namespace == 0, the ns=0; will be omitted
-
-        static RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^(ns=(?P<ns>[0-9]+);)?(?P<t>[isgb]=.+)$").unwrap());
-
-        let captures = RE.captures(s).ok_or(StatusCode::BadNodeIdInvalid)?;
-
-        // Check namespace (optional)
-        let namespace = if let Some(ns) = captures.name("ns") {
-            ns.as_str()
-                .parse::<u16>()
-                .map_err(|_| StatusCode::BadNodeIdInvalid)?
-        } else {
-            0
-        };
-
-        // Type identifier
-        let t = captures.name("t").unwrap();
-        Identifier::from_str(t.as_str())
-            .map(|t| NodeId::new(namespace, t))
-            .map_err(|_| StatusCode::BadNodeIdInvalid)
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (namespace, identifier) = Self::parse_parts(value)?;
+        let identifier = identifier
+            .parse::<Identifier>()
+            .map_err(|_| StatusCode::BadNodeIdInvalid)?;
+        Ok(Self {
+            namespace,
+            identifier,
+        })
     }
 }
 
@@ -295,6 +267,109 @@ impl Default for NodeId {
 }
 
 impl NodeId {
+    /// Owned identifier backing retained by this native value, excluding its inline layout.
+    pub fn heap_bytes(&self) -> usize {
+        match &self.identifier {
+            Identifier::Numeric(_) | Identifier::Guid(_) => 0,
+            Identifier::String(value) => value.value().as_ref().map_or(0, String::capacity),
+            Identifier::ByteString(value) => value.value.as_ref().map_or(0, Vec::capacity),
+        }
+    }
+
+    /// Parse lexical NodeId backing inside the actual caller's retained allocation scope.
+    pub fn parse_scoped(
+        value: &str,
+        scope: &DecodeScope,
+        options: &DecodingOptions<'_>,
+    ) -> EncodingResult<Self> {
+        let (namespace, identifier) = Self::parse_parts(value)
+            .map_err(|status| Error::new(status, "Invalid NodeId lexical form"))?;
+        let (kind, payload) = identifier.split_once('=').ok_or_else(|| {
+            Error::new(
+                StatusCode::BadNodeIdInvalid,
+                "Missing NodeId identifier discriminator",
+            )
+        })?;
+        let identifier = match kind {
+            "s" => {
+                if payload.len() > options.max_string_length {
+                    return Err(Error::new(
+                        StatusCode::BadEncodingLimitsExceeded,
+                        "NodeId identifier exceeds string limit",
+                    ));
+                }
+                Identifier::String(UAString::copy_from(payload, scope)?)
+            }
+            "b" => Identifier::ByteString(
+                ByteString::decode_base64_text(payload, scope, options.max_byte_string_length)
+                    .map_err(|error| match error.status() {
+                        StatusCode::BadEncodingLimitsExceeded
+                        | StatusCode::BadOutOfMemory
+                        | StatusCode::BadInternalError => error,
+                        _ => Error::new(
+                            StatusCode::BadNodeIdInvalid,
+                            "Invalid opaque NodeId identifier",
+                        ),
+                    })?,
+            ),
+            _ => identifier.parse::<Identifier>().map_err(|_| {
+                Error::new(
+                    StatusCode::BadNodeIdInvalid,
+                    "Invalid fixed-size NodeId identifier",
+                )
+            })?,
+        };
+        Ok(Self {
+            namespace,
+            identifier,
+        })
+    }
+
+    fn parse_parts(value: &str) -> Result<(u16, &str), StatusCode> {
+        let (namespace, identifier) = if let Some(value) = value.strip_prefix("ns=") {
+            let (namespace, identifier) =
+                value.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
+            if namespace.is_empty() || !namespace.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(StatusCode::BadNodeIdInvalid);
+            }
+            (
+                namespace
+                    .parse::<u16>()
+                    .map_err(|_| StatusCode::BadNodeIdInvalid)?,
+                identifier,
+            )
+        } else {
+            (0, value)
+        };
+        let (kind, payload) = identifier
+            .split_once('=')
+            .ok_or(StatusCode::BadNodeIdInvalid)?;
+        if !matches!(kind, "i" | "s" | "g" | "b")
+            || payload.is_empty()
+            || payload.chars().any(char::is_control)
+        {
+            return Err(StatusCode::BadNodeIdInvalid);
+        }
+        Ok((namespace, identifier))
+    }
+
+    /// Clone identifier backing only after its complete storage is admitted.
+    pub fn try_clone(&self, scope: &DecodeScope) -> EncodingResult<Self> {
+        let identifier = match &self.identifier {
+            Identifier::Numeric(value) => Identifier::Numeric(*value),
+            Identifier::Guid(value) => Identifier::Guid(*value),
+            Identifier::String(value) if value.is_null() => Identifier::String(UAString::null()),
+            Identifier::String(value) => {
+                Identifier::String(UAString::copy_from(value.as_ref(), scope)?)
+            }
+            Identifier::ByteString(value) => Identifier::ByteString(value.try_clone(scope)?),
+        };
+        Ok(Self {
+            namespace: self.namespace,
+            identifier,
+        })
+    }
+
     /// Constructs a new NodeId from anything that can be turned into Identifier
     /// u32, Guid, ByteString or String
     pub fn new<T>(namespace: u16, value: T) -> NodeId
@@ -425,5 +500,39 @@ impl NodeId {
             Identifier::Numeric(i) => Some(*i),
             _ => None,
         }
+    }
+}
+
+impl TryFrom<(u16, std::fmt::Arguments<'_>, crate::admission::DecodeScope)>
+    for crate::admission::Decoded<NodeId>
+{
+    type Error = crate::Error;
+
+    /// Format a string identifier into actual original-domain backing before publication.
+    fn try_from(
+        (namespace, arguments, scope): (
+            u16,
+            std::fmt::Arguments<'_>,
+            crate::admission::DecodeScope,
+        ),
+    ) -> crate::EncodingResult<Self> {
+        let limit = scope.allocation_lease()?.budget().limit();
+        let mut output = crate::admission::buffer::ByteBuffer::new(&scope, limit)?;
+        if std::io::Write::write_fmt(&mut output, arguments).is_err() {
+            return Err(crate::Error::new(
+                output
+                    .failure()
+                    .unwrap_or(crate::StatusCode::BadEncodingError),
+                "Cannot format admitted node identity",
+            ));
+        }
+        output
+            .finish()?
+            .try_map(|bytes| {
+                String::from_utf8(bytes)
+                    .map(|text| NodeId::new(namespace, text))
+                    .map_err(|_| crate::StatusCode::BadEncodingError)
+            })
+            .map_err(|status| crate::Error::new(status, "Node identity is not UTF-8"))
     }
 }

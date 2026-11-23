@@ -45,7 +45,9 @@ fn decode_hex(line: &str) -> TestResult<Vec<u8>> {
         return Err("control vector has odd hexadecimal length".into());
     }
     line.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| -> TestResult<u8> { Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?) })
         .collect::<TestResult<Vec<_>>>()
 }

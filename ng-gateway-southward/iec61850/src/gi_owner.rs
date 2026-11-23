@@ -4,7 +4,7 @@
 
 use crate::{
     association::{budget, error, Link, WriteStep, Writer},
-    config::{config_error, Limits, MmsConfig},
+    config::{config_error, MmsConfig},
     handle::MmsCatalog,
     mapping,
     report_owner::{self, EarlyReports, ReportActivation},
@@ -58,7 +58,6 @@ impl GiEvidence {
         catalog: &MmsCatalog,
         ingress: &dyn SampleIngress,
         generation: IngressGeneration,
-        limits: &Limits,
     ) -> DriverResult<ActiveSource> {
         if self.source_index != setup.source_index || self.source_epoch != setup.source_epoch {
             return Err(config_error("GI evidence belongs to another report source"));
@@ -77,15 +76,13 @@ impl GiEvidence {
             resynchronized: _,
             staged,
         } = self;
-        let scratch = StagedFields::new(setup.projection.point_count(), limits.max_batch_bytes)?;
-        let samples =
-            setup
-                .projection
-                .baseline_samples(staged, catalog, generation, source_epoch)?;
-        let sample_count = samples.len();
-        let envelopes = catalog.envelopes(samples);
+        let scratch = StagedFields::new(&setup.projection)?;
+        let baseline = setup
+            .projection
+            .baseline(staged, catalog, generation, source_epoch)?;
+        let sample_count = setup.projection.point_count();
         let accepted = ingress
-            .accept_before(generation, &envelopes, deadline)
+            .accept_before(generation, baseline.data(), deadline)
             .map_err(|cause| error(format!("GI host admission rejected: {cause}")))?;
         if accepted.receipt.accepted_samples != sample_count {
             return Err(error(
@@ -386,7 +383,7 @@ impl GiOwner<'_> {
                 history: Vec::new(),
                 history_bytes: 0,
                 candidate: None,
-                staged: StagedFields::new(setup.projection.point_count(), limits.max_batch_bytes)?,
+                staged: StagedFields::new(&setup.projection)?,
                 max_frames: limits.max_interleaved_events,
                 max_bytes: limits.max_interleaved_bytes,
             },

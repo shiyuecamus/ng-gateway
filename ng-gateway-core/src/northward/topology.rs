@@ -10,6 +10,7 @@
 use super::{
     super::lifecycle::StartPolicy,
     actor::{AppActor, AppActorParams, AppIo},
+    alarm_monitor::ExtensionStoreSourceProbe,
     bus::NorthwardEventsBus,
     configuration::bounded_error,
     manager::NGNorthwardManager,
@@ -19,11 +20,13 @@ use super::{
 };
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
-    domain::configuration::ConfigurationState,
-    entities::prelude::{AppModel, AppSubModel},
+    domain::{app::AppPolicies, configuration::ConfigurationState},
+    entities::{app::Model as AppModel, app_sub::Model as AppSubModel},
     enums::common::Status,
+    settings::Settings,
 };
 use ng_gateway_repository::app_configuration::AppConfigurationRepository;
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::northward::{NorthwardInitContext, PluginFactory};
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
@@ -45,7 +48,21 @@ impl NGNorthwardManager {
         topology: Vec<(AppModel, Option<AppSubModel>)>,
         northward_events_bus: &Arc<NorthwardEventsBus>,
         db: &DatabaseConnection,
+        settings: &Settings,
+        context: &ng_gateway_models::lifecycle::StartupContext,
     ) -> NGResult<()> {
+        context.check()?;
+        self.extension_store_hub.start(context).await?;
+        self.quota_alarms
+            .start(
+                db,
+                self.extension_store_hub.clone(),
+                &self.host_runtime,
+                context,
+                ExtensionStoreSourceProbe::new(settings.clone(), self.allocation_budget.clone()),
+                Arc::clone(&self.metrics_hub),
+            )
+            .await?;
         info!(
             "Initializing northward topology with {} apps",
             topology.len()
@@ -55,6 +72,7 @@ impl NGNorthwardManager {
         let mut failed = 0;
 
         for (app, sub) in topology {
+            context.check()?;
             let revision = app
                 .validate_configuration()
                 .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
@@ -153,6 +171,10 @@ impl NGNorthwardManager {
         app: &AppModel,
         shutdown_token: CancellationToken,
     ) -> NGResult<Arc<AppActor>> {
+        let configuration_revision = app
+            .validate_configuration()
+            .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+        let policies = AppPolicies::try_from(app)?;
         // Get plugin factory.
         //
         // We deliberately clone the `Arc` out of the registry instead of
@@ -160,10 +182,10 @@ impl NGNorthwardManager {
         // below — the guard is `!Send` and would also keep the shard
         // locked for the duration of plugin creation, blocking unrelated
         // factory lookups.
-        let factory: Arc<dyn PluginFactory + Send + Sync> = self
+        let factory: Shared<dyn PluginFactory> = self
             .plugin_registry
             .get(&app.plugin_id)
-            .map(|r| Arc::clone(r.value().factory()))
+            .map(|r| r.value().factory().clone())
             .ok_or(NGError::Error(format!(
                 "Plugin {} not found in registry",
                 app.plugin_id
@@ -182,15 +204,16 @@ impl NGNorthwardManager {
         let extension_store = self.extension_store_hub.client(app.id);
 
         // Build per-app I/O first so the supervision Observer can flush buffers on Connected.
-        let io = AppIo::new(&self.metrics_hub, app.id, app.plugin_id, app.queue_policy)?;
+        let io = AppIo::new(&self.metrics_hub, app.id, app.plugin_id, policies.queue)?;
         let observer_factory = Arc::new(NorthwardAppObserverFactory::new(
             app.id,
             &io,
-            app.queue_policy,
+            policies.queue,
         ));
 
         // Create initialization context with all dependencies
         let init_ctx = NorthwardInitContext {
+            allocation_budget: self.allocation_budget.clone(),
             extension_store,
             app_id: app.id,
             app_name: app.name.clone(),
@@ -203,7 +226,7 @@ impl NGNorthwardManager {
                 Arc::clone(&self.router),
                 app.id,
             )),
-            retry_policy: app.retry_policy,
+            retry_policy: policies.retry,
             observer_factory,
         };
 
@@ -240,14 +263,17 @@ impl NGNorthwardManager {
 
         // Create AppActor with initialized plugin
         Ok(Arc::new(AppActor::new(AppActorParams {
+            original: self.allocation_budget.clone(),
             host_runtime: self.host_runtime.clone(),
             app_id: app.id,
             app_name: app.name.clone(),
             plugin_id: app.plugin_id,
+            configuration_revision,
+            capabilities: factory.capabilities(),
             plugin,
             events_rx,
             config,
-            queue_policy: app.queue_policy,
+            queue_policy: policies.queue,
             shutdown_token,
             io,
         })?))
@@ -260,23 +286,40 @@ impl NGNorthwardManager {
         sub: Option<AppSubModel>,
         shutdown_token: CancellationToken,
     ) -> NGResult<(Arc<AppActor>, Option<SyncPlan>)> {
-        // Create actor
-        let actor = self.create_app_actor(app, shutdown_token).await?;
-
-        let mut pending_plan: Option<SyncPlan> = None;
-
-        // Update router and compute sync plan (if subscription exists)
-        if let Some(sub) = sub {
-            let previous = self.router.get_subscription_info(app.id);
-            self.router.update(app.id, sub);
-            if let Some(current) = self.router.get_subscription_info(app.id) {
-                pending_plan = compute_sync_plan(
+        // Receiving storage and fallible plans precede the actual actor factory.
+        let has_route = sub
+            .as_ref()
+            .is_some_and(|sub| sub.all_devices || sub.device_ids.is_some());
+        let sub = sub
+            .as_ref()
+            .map(|sub| {
+                super::router::SubscriptionInfo::new(
+                    &self.allocation_budget,
+                    app.id,
+                    sub.all_devices,
+                    sub.device_ids.as_ref().map(|ids| ids.0.as_slice()),
+                    sub.priority,
+                )
+            })
+            .transpose()?;
+        let pending_plan = sub
+            .as_ref()
+            .filter(|_| has_route)
+            .map(|current| {
+                let previous = self.router.get_subscription_info(app.id);
+                compute_sync_plan(
+                    &self.allocation_budget,
                     &self.subscription_tracker,
                     app.id,
                     previous.as_ref(),
-                    &current,
-                );
-            }
+                    current,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let actor = self.create_app_actor(app, shutdown_token).await?;
+        if let Some(sub) = sub {
+            self.router.update(sub)?;
         }
 
         Ok((actor, pending_plan))

@@ -5,18 +5,16 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.15
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SubscriptionDiagnosticsDataType {
-    pub session_id: opcua::types::node_id::NodeId,
+    pub session_id: crate::node_id::NodeId,
     pub subscription_id: u32,
     pub priority: u8,
-    pub publishing_interval: opcua::types::data_types::Duration,
+    pub publishing_interval: crate::data_types::Duration,
     pub max_keep_alive_count: u32,
     pub max_lifetime_count: u32,
     pub max_notifications_per_publish: u32,
@@ -45,17 +43,17 @@ pub struct SubscriptionDiagnosticsDataType {
     pub next_sequence_number: u32,
     pub event_queue_overflow_count: u32,
 }
-impl opcua::types::MessageInfo for SubscriptionDiagnosticsDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SubscriptionDiagnosticsDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for SubscriptionDiagnosticsDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SubscriptionDiagnosticsDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SubscriptionDiagnosticsDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SubscriptionDiagnosticsDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::SubscriptionDiagnosticsDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::SubscriptionDiagnosticsDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::SubscriptionDiagnosticsDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::SubscriptionDiagnosticsDataType
     }
 }

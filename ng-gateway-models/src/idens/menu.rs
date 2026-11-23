@@ -1,6 +1,6 @@
 use super::pk_auto;
 use crate::{
-    domain::prelude::NewMenuWithId,
+    domain::menu::NewMenuWithId,
     enums::{common::Status, menu::MenuType},
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,
@@ -397,6 +397,18 @@ async fn get_menu_seed_data(_: &mut InitContext) -> Result<Option<Vec<NewMenuWit
             title: "page.maintenance.network.title".into(),
             icon: Some("mdi:ethernet".into()),
             keep_alive: true,
+            ..Default::default()
+        },
+        NewMenuWithId {
+            id: 20,
+            name: "资源配额".into(),
+            parent_id: 12,
+            r#type: MenuType::Menu,
+            path: Some("/maintenance/resource-quotas".into()),
+            component: "/maintenance/resource-quotas/index".into(),
+            sort: Some(6),
+            title: "page.maintenance.resourceQuotas.title".into(),
+            icon: Some("mdi:gauge".into()),
             ..Default::default()
         },
     ]))

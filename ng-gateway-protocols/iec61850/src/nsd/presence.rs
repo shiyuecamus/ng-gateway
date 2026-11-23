@@ -2,7 +2,7 @@
 
 use super::{
     set::{Budget, Limits},
-    Definition, Error, Kind,
+    Definition, Error, Kind, PublicationStage,
 };
 use std::mem::size_of;
 
@@ -13,7 +13,8 @@ pub enum RuleSet {
     /// Its claimed base-clause identity is not an independently verified normative edition.
     Tr9010Edition1,
     /// IEC 61850-7-1:2011/AMD1:2020, replacement condition table after Figure 64.
-    /// Only its six inspected conditions are interpreted; the remaining 7-2 table stays unknown.
+    /// Also includes the IEC 61850-7-2 MO sibling rule confirmed by TISSUEs 1623 and 1699.
+    /// Unreviewed conditions stay unknown.
     Iec71Amendment2020,
 }
 
@@ -674,19 +675,30 @@ impl<'original> TryFrom<(Definition<'original>, Definition<'original>, Usage, Ru
                     reason: "presence condition argument is outside its positive range",
                 })
         };
-        let standard = definition.component().is_some_and(|component| {
+        let owner = definition.component();
+        let standard = owner.is_some_and(|component| {
             component.namespace.id.as_ref() == "IEC 61850-7-2"
                 && component.namespace.version == 2007
         });
         let rule = if !standard {
             Rule::Context { name: condition }
         } else if rules == RuleSet::Iec71Amendment2020 {
-            let amended = definition
-                .component()
-                .is_some_and(|component| component.namespace.revision == 'B');
+            let amended = owner.is_some_and(|component| component.namespace.revision == 'B');
             match (amended, condition) {
                 (true, "M") => Rule::Mandatory,
                 (true, "O") => Rule::Optional,
+                (true, "MO")
+                    if definition.attribute("argument") == Some("sibling")
+                        && owner.is_some_and(|component| {
+                            component.publication_stage == PublicationStage::Is
+                        }) =>
+                {
+                    Rule::Sibling {
+                        name: required()?,
+                        present: Requirement::Mandatory,
+                        absent: Requirement::Optional,
+                    }
+                }
                 (true, "MOsbo" | "MOenhanced" | "MOdataNs" | "MFsubst") => Rule::Named {
                     name: condition,
                     satisfied: Requirement::Mandatory,

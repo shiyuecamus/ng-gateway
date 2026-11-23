@@ -6,36 +6,93 @@
 
 use super::config::{EventUplink, KafkaPluginConfig};
 use async_trait::async_trait;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    cancellation::Cancellation,
+};
+use ng_gateway_sdk::northward::mapping::control::MappingControl;
 use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
     northward::{
-        payload::{build_context, encode_uplink_payload, UplinkEventKind},
+        payload::{build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind},
         runtime_api::NorthwardRuntimeApi,
         supervised::NorthwardHandle,
-        template::render_template_serde,
         NorthwardData,
     },
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 
 /// Internal outbound message representation (produced on hot path).
-#[derive(Debug, Clone)]
-pub(crate) struct OutboundMessage {
-    pub(crate) payload: Vec<u8>,
-    pub(crate) key: Option<String>,
-    pub(crate) headers: HashMap<String, String>,
-    pub(crate) ts_ms: Option<i64>,
+#[derive(Debug)]
+pub(super) struct OutboundMessage {
+    pub(super) topic: String,
+    pub(super) payload: Vec<u8>,
+    pub(super) key: String,
+    pub(super) headers: HashMap<String, String>,
+    pub(super) ts_ms: Option<i64>,
 }
 
 /// Internal outbound publish request (topic + message).
 #[derive(Debug)]
-pub(crate) struct OutboundPublish {
-    pub(crate) topic: String,
-    pub(crate) msg: OutboundMessage,
-    pub(crate) completion: DeliveryCompletion,
-    pub(crate) deadline: std::time::Instant,
+pub(super) struct OutboundPublish {
+    pub(super) message: OutboundMessage,
+    pub(super) queued: ByteLease,
+    pub(super) native: ByteLease,
+    pub(super) completion: DeliveryCompletion,
+    pub(super) deadline: Instant,
+}
+
+impl OutboundMessage {
+    /// Reserve queued backing and overlapping native business data before publication.
+    pub(super) fn admit(
+        self,
+        original: &ByteBudget,
+        completion: DeliveryCompletion,
+        deadline: Instant,
+    ) -> NorthwardResult<OutboundPublish> {
+        let mut queued = self
+            .topic
+            .capacity()
+            .saturating_add(self.key.capacity())
+            .saturating_add(self.payload.capacity());
+        let mut business = self
+            .topic
+            .len()
+            .saturating_add(self.key.len())
+            .saturating_add(self.payload.len());
+        for (name, value) in &self.headers {
+            queued = queued
+                .saturating_add(name.capacity())
+                .saturating_add(value.capacity());
+            business = business
+                .saturating_add(name.len())
+                .saturating_add(value.len());
+        }
+        // Cover the C record and both encoded and compressed batch bytes. The
+        // record owns two NUL-terminated header fields. Each wire header has
+        // two i32 varints (at most five bytes each).
+        let record = business.saturating_add(self.headers.len().saturating_mul(2));
+        let wire = business
+            .saturating_add(self.headers.len().saturating_mul(10))
+            .saturating_add(64);
+        let native = record.saturating_add(wire.saturating_mul(2));
+        let refused = || NorthwardError::MemoryAdmission {
+            kind: io::ErrorKind::OutOfMemory,
+        };
+        let mut lease = original
+            .reserve(queued.saturating_add(native))
+            .ok_or_else(refused)?;
+        let queued = lease.split(queued).ok_or_else(refused)?;
+        Ok(OutboundPublish {
+            message: self,
+            queued,
+            native: lease,
+            completion,
+            deadline,
+        })
+    }
 }
 
 /// Kafka data-plane handle (hot path).
@@ -46,16 +103,21 @@ pub struct KafkaHandle {
     plugin_type: Arc<str>,
     runtime: Arc<dyn NorthwardRuntimeApi>,
     outbound_tx: mpsc::Sender<OutboundPublish>,
+    original: ByteBudget,
+    /// Original attempt authority; no replacement token is minted.
+    cancellation: Cancellation,
 }
 
 impl KafkaHandle {
     /// Create a new handle for a single supervision attempt.
-    pub fn new(
+    pub(super) fn new(
         config: Arc<KafkaPluginConfig>,
         app_id: i32,
         app_name: String,
         runtime: Arc<dyn NorthwardRuntimeApi>,
         outbound_tx: mpsc::Sender<OutboundPublish>,
+        cancellation: Cancellation,
+        original: ByteBudget,
     ) -> Self {
         Self {
             config,
@@ -64,6 +126,8 @@ impl KafkaHandle {
             plugin_type: Arc::<str>::from("kafka"),
             runtime,
             outbound_tx,
+            original,
+            cancellation,
         }
     }
 
@@ -95,6 +159,9 @@ impl KafkaHandle {
 #[async_trait]
 impl NorthwardHandle for KafkaHandle {
     async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        if self.cancellation.is_cancelled() {
+            return Err(NorthwardError::NotConnected);
+        }
         request.validate_json_budget()?;
         let DeliveryRequest {
             delivery_id,
@@ -109,20 +176,21 @@ impl NorthwardHandle for KafkaHandle {
             });
         }
         let (ticket, completion) = DeliveryTicket::pair(delivery_id);
-        if !self.config.uplink.enabled {
-            return Err(NorthwardError::ConfigurationError {
-                message: "uplink is disabled".into(),
-            });
-        }
-        let Some((event_kind, mapping)) = self.select_uplink_mapping(data.as_ref()) else {
+        let Some((event_kind, mapping)) = self
+            .select_uplink_mapping(data.as_ref())
+            .filter(|(_, mapping)| self.config.uplink.enabled && mapping.enabled)
+        else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
             return Ok(ticket);
         };
-        if !mapping.enabled {
-            return Err(NorthwardError::ConfigurationError {
-                message: "uplink mapping is disabled".into(),
-            });
-        }
+
+        let permit = self
+            .outbound_tx
+            .try_reserve()
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+            })?;
 
         let Some(ctx) = build_context(
             self.app_id,
@@ -131,13 +199,28 @@ impl NorthwardHandle for KafkaHandle {
             event_kind,
             data.as_ref(),
             &self.runtime,
+            MappingControl::for_delivery(deadline, self.cancellation.clone()),
         ) else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
             return Ok(ticket);
         };
 
-        let topic = render_template_serde(mapping.topic.as_str(), &ctx);
-        let key_rendered = render_template_serde(mapping.key.as_str(), &ctx);
+        let topic = ctx
+            .render_stream_routing(mapping.topic.as_str(), 249)
+            .map_err(|error| match error {
+                ng_gateway_sdk::northward::template::RoutingError::Limit { .. } => {
+                    NorthwardError::ConfigurationError {
+                        message: "Kafka rendered topic exceeds 249 bytes".into(),
+                    }
+                }
+                error => NorthwardError::from(error),
+            })?;
+        let key_rendered = ctx
+            .render_stream_routing(
+                mapping.key.as_str(),
+                max_payload_bytes.saturating_sub(topic.len()),
+            )
+            .map_err(NorthwardError::from)?;
         if key_rendered.trim().is_empty()
             || topic.is_empty()
             || topic.len() > 249
@@ -152,53 +235,50 @@ impl NorthwardHandle for KafkaHandle {
                         .into(),
             });
         }
-        let key = Some(key_rendered);
-
-        let payload = encode_uplink_payload(&mapping.payload, &ctx, data.as_ref(), &self.runtime)
-            .map_err(|error| NorthwardError::SerializationError {
-            reason: error.to_string(),
-        })?;
-
-        if payload.len() > max_payload_bytes {
-            return Err(NorthwardError::SerializationError {
-                reason: format!(
-                    "encoded delivery {} bytes exceeds reserved budget {max_payload_bytes}",
-                    payload.len()
-                ),
-            });
-        }
-        let ts_ms = ctx.ts.timestamp_millis();
-        let headers: HashMap<String, String> = ctx.to_properties_map();
-        let encoded_bytes = headers.iter().fold(
-            payload
-                .len()
-                .saturating_add(topic.len())
-                .saturating_add(key.as_ref().map_or(0, String::len)),
-            |size, (key, value)| size.saturating_add(key.len()).saturating_add(value.len()),
+        let routing_bytes = topic.len().saturating_add(key_rendered.len());
+        let properties = ctx.message_properties(max_payload_bytes.saturating_sub(routing_bytes))?;
+        let property_bytes = properties.iter().fold(0usize, |size, (key, value)| {
+            size.saturating_add(key.len()).saturating_add(value.len())
+        });
+        let mut payload = PayloadBuffer::new(
+            max_payload_bytes
+                .saturating_sub(routing_bytes)
+                .saturating_sub(property_bytes),
         );
-        if encoded_bytes > max_payload_bytes {
-            return Err(NorthwardError::SerializationError {
-                reason: "Kafka message including headers exceeds reserved payload budget".into(),
+        encode_uplink_payload(
+            &mapping.payload,
+            &ctx,
+            data.as_ref(),
+            &self.runtime,
+            &mut payload,
+        )
+        .map_err(NorthwardError::from)?;
+        let payload: Vec<u8> = payload.into();
+
+        let ts_ms = ctx.ts.timestamp_millis();
+        let headers = properties;
+        // Do not perform any Kafka I/O on AppActor critical path.
+        if self.cancellation.is_cancelled() || self.outbound_tx.is_closed() {
+            return Err(NorthwardError::NotConnected);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(NorthwardError::Timeout {
+                timeout_ms: 0,
+                operation: "delivery admission".into(),
             });
         }
-
-        // Do not perform any Kafka I/O on AppActor critical path.
-        self.outbound_tx
-            .try_send(OutboundPublish {
-                completion,
-                deadline,
-                topic,
-                msg: OutboundMessage {
-                    payload,
-                    key,
-                    headers,
-                    ts_ms: Some(ts_ms),
-                },
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
-            })?;
+        let publish = OutboundMessage {
+            topic,
+            payload,
+            key: key_rendered,
+            headers,
+            ts_ms: Some(ts_ms),
+        }
+        .admit(&self.original, completion, deadline)?;
+        permit.send(publish);
         Ok(ticket)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,12 @@
 //! Authorized latest-state monitoring with one snapshot batch awaiting browser acceptance.
 use super::common::{self, Connection, Event};
-use crate::{streams::Endpoint, AppState};
+use crate::{
+    streams::{
+        traffic::{TrafficPeak, TrafficRefusal},
+        Endpoint,
+    },
+    AppState,
+};
 use actix_web::{web, Error as ActixError, HttpRequest, HttpResponse};
 use ng_gateway_core::southward::{NGSouthwardManager, PointSnapshotEntry};
 use ng_gateway_error::web::WebError;
@@ -130,6 +136,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
     let mut request_id = String::new();
     loop {
         match connection.event().await? {
+            Event::Closed => return Ok(()),
             Event::PolicyChanged => validate(connection, &manager, &devices).await?,
             Event::Text(text) => {
                 connection.require_endpoint().await?;
@@ -141,12 +148,17 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         channel_id,
                         device_ids,
                     } => {
-                        if next_id.is_empty()
-                            || next_id.len() > 128
-                            || device_ids.is_empty()
-                            || device_ids.len()
-                                > connection.state.streams.limits.max_ws_subscriptions
-                        {
+                        if next_id.is_empty() || next_id.len() > 128 || device_ids.is_empty() {
+                            return Err(WebError::BadRequest(
+                                "Monitor subscription exceeds its limit".into(),
+                            ));
+                        }
+                        if device_ids.len() > connection.state.streams.limits.max_ws_subscriptions {
+                            connection
+                                .state
+                                .streams
+                                .traffic
+                                .refuse(TrafficRefusal::Subscriptions);
                             return Err(WebError::BadRequest(
                                 "Monitor subscription exceeds its limit".into(),
                             ));
@@ -165,6 +177,11 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         }
                         validate(connection, &manager, &next).await?;
                         devices = next;
+                        connection
+                            .state
+                            .streams
+                            .traffic
+                            .observe(TrafficPeak::Subscriptions, devices.len());
                         request_id = next_id;
                     }
                     ClientMessage::Unsubscribe {

@@ -205,7 +205,7 @@ impl AppExtRepository {
             query = query.column(Column::Value);
         }
         let statement = query.build(db.get_database_backend());
-        db.query_all(statement)
+        db.query_all_raw(statement)
             .await?
             .into_iter()
             .map(|row| {

@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.11.5/#5.11.5.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryUpdateRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
-    pub history_update_details: Option<Vec<opcua::types::extension_object::ExtensionObject>>,
+    pub request_header: crate::request_header::RequestHeader,
+    pub history_update_details: Option<Vec<crate::extension_object::ExtensionObject>>,
 }
-impl opcua::types::MessageInfo for HistoryUpdateRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryUpdateRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for HistoryUpdateRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryUpdateRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryUpdateRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryUpdateRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::HistoryUpdateRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::HistoryUpdateRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::HistoryUpdateRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::HistoryUpdateRequest
     }
 }

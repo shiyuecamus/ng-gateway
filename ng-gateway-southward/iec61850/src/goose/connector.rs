@@ -5,12 +5,13 @@ use crate::{
     config::config_error,
     model::{Device, GooseChannel, GoosePoint},
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     collection::{CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
-    ingress::{PendingIngressBudget, SampleIngress},
+    ingress::SampleIngress,
     southward::{
         model::SouthwardInitContext,
         preparation::{self, Resources},
@@ -86,7 +87,7 @@ pub struct GooseConnector {
     prepared: preparation::Prepared,
     bindings: Vec<Vec<Binding>>,
     ingress: Arc<dyn SampleIngress>,
-    samples: Arc<PendingIngressBudget>,
+    samples: ByteBudget,
     ethernet: Arc<EthernetCaptureRegistry>,
     meter: Arc<dyn SouthwardTransportMeter>,
     opener: Opener,
@@ -392,7 +393,7 @@ impl Connector for GooseConnector {
                 generation,
                 clock_origin: capture.clock_origin(),
                 ingress: Arc::clone(&self.ingress),
-                pending_samples: Arc::clone(&self.samples),
+                pending_samples: self.samples.clone(),
                 ethernet: Arc::clone(&self.ethernet),
             },
             self.channel

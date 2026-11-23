@@ -1,5 +1,8 @@
 //! Transaction-friendly desired/applied channel configuration state.
 
+/// Complete original-domain read receiving, separate from transactional mutations.
+pub mod read;
+
 use chrono::Utc;
 use ng_gateway_models::{
     domain::configuration::ConfigurationState,

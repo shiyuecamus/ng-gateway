@@ -5,34 +5,32 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.14
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EndpointDescription {
-    pub endpoint_url: opcua::types::string::UAString,
+    pub endpoint_url: crate::string::UAString,
     pub server: super::application_description::ApplicationDescription,
-    pub server_certificate: opcua::types::ApplicationInstanceCertificate,
+    pub server_certificate: crate::ApplicationInstanceCertificate,
     pub security_mode: super::enums::MessageSecurityMode,
-    pub security_policy_uri: opcua::types::string::UAString,
+    pub security_policy_uri: crate::string::UAString,
     pub user_identity_tokens: Option<Vec<super::user_token_policy::UserTokenPolicy>>,
-    pub transport_profile_uri: opcua::types::string::UAString,
+    pub transport_profile_uri: crate::string::UAString,
     pub security_level: u8,
 }
-impl opcua::types::MessageInfo for EndpointDescription {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EndpointDescription_Encoding_DefaultBinary
+impl crate::MessageInfo for EndpointDescription {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EndpointDescriptionEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EndpointDescription_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EndpointDescriptionEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EndpointDescription_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EndpointDescriptionEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::EndpointDescription
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::EndpointDescription
     }
 }

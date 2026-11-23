@@ -5,15 +5,15 @@
 //! Support for subscriptions, complex address spaces, methods, all OPC-UA services,
 //! node set import, and more.
 //!
-//! The server starts a tokio `task` for each connection, and another task for each incoming
-//! service call.
+//! A bounded parent joins each admitted connection task. Each controller polls its own
+//! admitted service futures directly, with separate service and Publish limits.
 //!
 //! See docs for the main `opcua` crate for details on usage.
 
-pub mod address_space;
 pub mod authenticator;
 mod builder;
 mod config;
+mod connections;
 pub mod diagnostics;
 #[cfg(feature = "discovery-server-registration")]
 mod discovery;
@@ -25,14 +25,14 @@ mod server;
 mod server_handle;
 mod server_status;
 mod session;
-mod subscriptions;
+/// Subscription state, monitored items, and admitted notification delivery.
+pub mod subscriptions;
 mod transport;
 
 pub use builder::ServerBuilder;
 pub use config::*;
 pub use identity_token::IdentityToken;
 pub use info::ServerInfo;
-pub use opcua_types::event_field::EventField;
 pub use reverse_connect::ReverseConnectTargetConfig;
 pub use server::Server;
 pub use server_handle::ServerHandle;
@@ -42,16 +42,6 @@ pub use subscriptions::{
     CreateMonitoredItem, MonitoredItem, MonitoredItemHandle, SessionSubscriptions, Subscription,
     SubscriptionCache, SubscriptionState,
 };
-
-/// Utilities for efficiently notifying subscriptions.
-///
-/// See [SubscriptionCache::data_notifier] and [SubscriptionCache::event_notifier].
-pub mod notify {
-    pub use super::subscriptions::{
-        MonitoredItemEntry, SubscriptionDataNotifier, SubscriptionDataNotifierBatch,
-        SubscriptionEventNotifier, SubscriptionEventNotifierBatch,
-    };
-}
 
 /// Contains constaints for default configuration values.
 /// These are for the most part possible to override through server configuration.

@@ -136,6 +136,16 @@ impl<T> fmt::Debug for InstrumentedSender<T> {
 }
 
 impl<T> InstrumentedSender<T> {
+    /// Physical slot limit and available slots from the actual channel.
+    pub fn mailbox_slots(&self) -> (usize, usize) {
+        (self.inner.max_capacity(), self.inner.capacity())
+    }
+
+    /// Whether the original receiver can still accept sends.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
     /// Get a cheap, best-effort current depth.
     #[inline]
     pub fn len(&self) -> u64 {

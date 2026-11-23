@@ -68,8 +68,11 @@ impl TryFrom<&ResidentImage> for NorthwardProbeInfo {
                 b"ng_plugin_build_id",
             ])
             .map_err(|error| NorthwardError::LoadError(error.to_string()))?;
-        let identity = validate_library(library, PluginKind::Northward)
-            .map_err(|error| NorthwardError::LoadError(error.to_string()))?;
+        let identity = validate_library(library, PluginKind::Northward).map_err(|error| {
+            NorthwardError::ConfigurationError {
+                message: error.to_string(),
+            }
+        })?;
 
         image
             .verify_exports(&[
@@ -177,9 +180,13 @@ pub async fn probe_north_library(
 ) -> Result<NorthwardProbeInfo, NorthwardError> {
     registry
         .with_image(path, None, |image| {
-            NorthwardProbeInfo::try_from(image.as_ref())
-                .map_err(|error| NativeImageError::Load(error.to_string()))
+            Ok(NorthwardProbeInfo::try_from(image.as_ref()))
         })
         .await
-        .map_err(|error| NorthwardError::LoadError(error.to_string()))
+        .map_err(|error| match error {
+            NativeImageError::PlatformMismatch(message) => {
+                NorthwardError::ConfigurationError { message }
+            }
+            error => NorthwardError::LoadError(error.to_string()),
+        })?
 }

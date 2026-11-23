@@ -10,12 +10,21 @@
 //!
 //! 1. Authorize the request via RBAC.
 //! 2. Resolve `AppInfo` + `PluginInfo` for overview metadata.
-//! 3. Invoke `NorthwardManager::invoke_app_capability(...)` (no
-//!    `downcast_arc` — the trait itself surfaces capability invocation).
+//! 3. Invoke the shared registered observation authority with the original
+//!    principal, arrival time and installed application identity.
 //! 4. Render the snapshot into a deterministic XLSX workbook in a blocking
 //!    pool to avoid stalling actix workers.
 
-use super::app::ROUTER_PREFIX as APP_ROUTER_PREFIX;
+use super::{
+    app::{receiver as app_receiver, ROUTER_PREFIX as APP_ROUTER_PREFIX},
+    plugin::receiver as plugin_receiver,
+};
+use crate::{
+    capability::{certificate::Owned, ObservationBody},
+    extractors::ValidatedPath,
+    ingress::RequestArrival,
+    middleware::RequestContext,
+};
 use crate::{
     rbac::{has_any_role, has_resource_operation, has_scope},
     AppState,
@@ -27,29 +36,38 @@ use actix_web::{
         },
         Method, StatusCode,
     },
-    web, HttpResponse,
+    web, HttpRequest, HttpResponse, Responder,
 };
-use actix_web_validator::Path;
-use base64::Engine as _;
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{OpcuaServerExportContext, PathId},
+    domain::{
+        app::AppInfo,
+        capability::{CapabilityResult, CapabilityTarget, Observation, ObservationResponse},
+        common::PathId,
+        plugin::PluginInfo,
+    },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
-    web::WebResponse,
+    web::{input::RequestInput, WebResponse},
     Gateway, PermChecker,
 };
-use ng_gateway_repository::{AppRepository, PluginRepository};
+use ng_gateway_repository::{app::AppRepository, plugin::PluginRepository};
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::northward::opcua_server::{
     MaterializedNode, OpcuaServerCertSummary, OpcuaServerRuntimeSnapshot, PublicCertificate,
     CAPABILITY_INSPECTOR_BOOT, CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
 };
-use rust_xlsxwriter::{Format, Workbook, Worksheet, XlsxError};
+use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use serde::Serialize;
 use std::sync::Arc;
 use tracing::{info, instrument};
+
+mod export;
+
+#[cfg(test)]
+mod export_tests;
 
 /// Plugin type identifier this endpoint accepts.
 const OPCUA_SERVER_PLUGIN_TYPE: &str = "opcua-server";
@@ -154,164 +172,369 @@ pub(crate) async fn init_rbac_rules(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PublicCertificateInfo {
-    sha256_hex: String,
-    summary: OpcuaServerCertSummary,
+struct PublicCertificateInfo<'a> {
+    sha256_hex: &'a str,
+    summary: &'a OpcuaServerCertSummary,
 }
 
 async fn public_certificate_info(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<PublicCertificateInfo>> {
-    let certificate = load_public_certificate(params.id, Arc::clone(&state.gateway)).await?;
-    Ok(WebResponse::ok(PublicCertificateInfo {
-        sha256_hex: certificate.sha256_hex,
-        summary: certificate.summary,
-    }))
+    context: RequestContext,
+    arrival: RequestArrival,
+    request: HttpRequest,
+) -> WebResult<HttpResponse> {
+    let loaded = load_public_certificate(
+        params.id,
+        Arc::clone(&state.gateway),
+        Observation {
+            principal: context.principal.ok_or(WebError::Unauthorized)?,
+            received_at: context.received_at,
+        },
+        arrival.fixed(())?,
+    )
+    .await?;
+    let certificate = match loaded {
+        CertificateLoad::Certificate(certificate) => certificate,
+        CertificateLoad::AppFailure(error) => {
+            return Ok(error.map(Err::<WebResponse<()>, _>).respond_to(&request))
+        }
+    };
+    let _verified_der = certificate.der().map_err(WebError::from)?;
+    let publication = Arc::clone(certificate.publication());
+    publication.verify().await.map_err(WebError::from)?;
+    let value = certificate.as_ref();
+    let reply = publication
+        .context()
+        .respond(&WebResponse::ok(PublicCertificateInfo {
+            sha256_hex: &value.sha256_hex,
+            summary: &value.summary,
+        }))
+        .map_err(|error| WebError::from(ng_gateway_error::NGError::from(error)))?;
+    let result = ObservationResponse::new(reply, publication).map_err(WebError::from)?;
+    ObservationBody::from(result)
+        .into_response(HttpResponse::Ok().insert_header((header::CACHE_CONTROL, "no-store")))
 }
 
 async fn download_public_certificate(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
+    context: RequestContext,
+    arrival: RequestArrival,
+    request: HttpRequest,
 ) -> WebResult<HttpResponse> {
-    let certificate = load_public_certificate(params.id, Arc::clone(&state.gateway)).await?;
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(&certificate.der_base64)
-        .map_err(|_| {
-            WebError::InternalError("Plugin returned invalid certificate base64".into())
-        })?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CONTENT_TYPE, "application/pkix-cert"))
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((
-            header::HeaderName::from_static("x-content-type-options"),
-            "nosniff",
-        ))
-        .insert_header((
-            header::HeaderName::from_static("x-certificate-sha256"),
-            certificate.sha256_hex,
-        ))
-        .insert_header(build_content_disposition(format!(
-            "ng-gateway-opcua-server-{}.der",
-            params.id
-        )))
-        .body(der))
+    let loaded = load_public_certificate(
+        params.id,
+        Arc::clone(&state.gateway),
+        Observation {
+            principal: context.principal.ok_or(WebError::Unauthorized)?,
+            received_at: context.received_at,
+        },
+        arrival.fixed(())?,
+    )
+    .await?;
+    let certificate = match loaded {
+        CertificateLoad::Certificate(certificate) => certificate,
+        CertificateLoad::AppFailure(error) => {
+            return Ok(error.map(Err::<WebResponse<()>, _>).respond_to(&request))
+        }
+    };
+    certificate
+        .publication()
+        .verify()
+        .await
+        .map_err(WebError::from)?;
+    let der = certificate.der().map_err(WebError::from)?;
+    ObservationBody::from(der).into_response(
+        HttpResponse::Ok()
+            .insert_header((header::CONTENT_TYPE, "application/pkix-cert"))
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .insert_header((
+                header::HeaderName::from_static("x-content-type-options"),
+                "nosniff",
+            ))
+            .insert_header((
+                header::HeaderName::from_static("x-certificate-sha256"),
+                certificate.as_ref().sha256_hex.as_str(),
+            ))
+            .insert_header(build_content_disposition(format!(
+                "ng-gateway-opcua-server-{}.der",
+                params.id
+            ))),
+    )
 }
 
+/// Certificate publication and received AppInfo failures keep their distinct owners.
+pub(super) enum CertificateLoad {
+    /// Existing verified certificate/publication owner, independent from AppInfo.
+    Certificate(Owned<PublicCertificate>),
+    /// Persisted app metadata or type-check failure retains its original input receipt.
+    AppFailure(RequestInput<WebError>),
+}
+impl CertificateLoad {
+    /// Check only the original certificate app type after complete persisted decoding.
+    pub(super) fn check_app(app: RequestInput<AppInfo>) -> RequestInput<WebResult<()>> {
+        if app.plugin_type == OPCUA_SERVER_PLUGIN_TYPE {
+            return app.map(|_| Ok(()));
+        }
+        let message = "App is not an OPC UA Server";
+        if let Err(error) = app.reserve(message.len()) {
+            return app.map(|_| Err(crate::ingress::input_error(error)));
+        }
+        app.map(|_| Err(WebError::BadRequest(message.to_owned())))
+    }
+}
+
+/// Validate full persisted AppInfo before entering the original certificate capability path.
 async fn load_public_certificate(
     app_id: i32,
     gateway: Arc<dyn Gateway>,
-) -> WebResult<PublicCertificate> {
-    let app = AppRepository::find_info_by_id(app_id)
-        .await?
-        .ok_or(WebError::NotFound(EntityType::App.to_string()))?;
-    if app.plugin_type != OPCUA_SERVER_PLUGIN_TYPE {
-        return Err(WebError::BadRequest("App is not an OPC UA Server".into()));
-    }
-    let raw = gateway
-        .northward_manager()
-        .invoke_app_capability(
-            app_id,
-            CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
-            serde_json::Value::Null,
-        )
+    observation: Observation,
+    input: RequestInput<()>,
+) -> WebResult<CertificateLoad> {
+    let selected = match AppRepository::detail(app_id, input.storage_credit()).await {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return Ok(CertificateLoad::AppFailure(
+                input.map(|()| WebError::NotFound(EntityType::App.to_string())),
+            ))
+        }
+        Err(error) => {
+            return Ok(CertificateLoad::AppFailure(
+                input.map(|()| app_receiver::failure(error)),
+            ))
+        }
+    };
+    let app = match app_receiver::receive_metadata(selected, input).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(CertificateLoad::AppFailure(error)),
+    };
+    let checked = match CertificateLoad::check_app(app).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(CertificateLoad::AppFailure(error)),
+    };
+    // No AppInfo field is used after this check. Certificate success and failure
+    // continue through their existing capability/publication ownership boundary.
+    drop(checked);
+    let raw = observe(
+        gateway,
+        app_id,
+        CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
+        observation,
+    )
+    .await?;
+    Owned::<PublicCertificate>::decode(raw)
         .await
-        .map_err(WebError::from)?;
-    let certificate: PublicCertificate = serde_json::from_value(raw).map_err(|error| {
-        WebError::InternalError(format!("Invalid certificate response: {error}"))
-    })?;
-    if certificate.der_base64.len() > 90_000 {
-        return Err(WebError::InternalError(
-            "Certificate response exceeds the budget".into(),
-        ));
+        .map(CertificateLoad::Certificate)
+        .map_err(WebError::from)
+}
+
+/// Three moved, admitted metadata fields consumed by the export worker.
+pub(super) struct ExportMetadata {
+    /// Original app name backing.
+    pub(super) app_name: String,
+    /// Original plugin type backing.
+    pub(super) plugin_type: String,
+    /// Original plugin version backing.
+    pub(super) plugin_version: String,
+}
+impl ExportMetadata {
+    /// Preserve the original app-type check before the PluginInfo query.
+    pub(super) fn check_app(app: RequestInput<AppInfo>) -> RequestInput<WebResult<String>> {
+        if app.plugin_type == OPCUA_SERVER_PLUGIN_TYPE {
+            return app.map(|app| Ok(app.name));
+        }
+        const PREFIX: &str = "plugin type '";
+        const SUFFIX: &str = "' does not support OPC UA Server point export";
+        let Some(bytes) = PREFIX
+            .len()
+            .checked_add(app.plugin_type.len())
+            .and_then(|n| n.checked_add(SUFFIX.len()))
+        else {
+            return app.map(|_| Err(WebError::TooManyRequests));
+        };
+        if let Err(error) = app.reserve(bytes) {
+            return app.map(|_| Err(crate::ingress::input_error(error)));
+        }
+        let mut message = String::new();
+        if message.try_reserve_exact(bytes).is_err() || message.capacity() != bytes {
+            return app.map(|_| Err(WebError::TooManyRequests));
+        }
+        message.push_str(PREFIX);
+        message.push_str(&app.plugin_type);
+        message.push_str(SUFFIX);
+        app.map(|_| Err(WebError::BadRequest(message)))
     }
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(&certificate.der_base64)
-        .map_err(|_| {
-            WebError::InternalError("Plugin returned invalid certificate base64".into())
-        })?;
-    if der.is_empty()
-        || der.len() > 64 * 1024
-        || ng_gateway_utils::hash::sha256_bytes(&der) != certificate.sha256_hex
-    {
-        return Err(WebError::InternalError(
-            "Certificate response does not match its digest".into(),
-        ));
+    /// Move only already admitted fields, rejecting unrelated arrival or data receipts.
+    pub(super) fn receive(
+        app_name: RequestInput<String>,
+        plugin: RequestInput<PluginInfo>,
+    ) -> RequestInput<WebResult<Self>> {
+        if !Shared::ptr_eq(app_name.origin(), plugin.origin())
+            || !Shared::ptr_eq(app_name.storage_credit(), plugin.storage_credit())
+        {
+            return app_name.map(|_| Err(WebError::ServiceUnavailable));
+        }
+        app_name.map(|app_name| {
+            let parts = plugin.into_parts();
+            Ok(Self {
+                app_name,
+                plugin_type: parts.value.plugin_type,
+                plugin_version: parts.value.version,
+            })
+        })
     }
-    Ok(certificate)
 }
 
 #[instrument(name = "export-opcua-server-points", skip_all, fields(app_id = params.id))]
 async fn export_points(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
+    context: RequestContext,
+    arrival: RequestArrival,
+    request: HttpRequest,
+    service: web::Data<crate::api::boot::import::transport::Service>,
 ) -> WebResult<HttpResponse> {
-    let context = build_export_context(params.id, Arc::clone(&state.gateway)).await?;
-    let filename = make_download_filename(&context.app_name);
-    let content_disposition = build_content_disposition(filename.clone());
-
-    // Excel generation is CPU-bound and synchronous; offload to a blocking pool
-    // so we don't stall actix workers on large exports.
-    let owned_context = context;
-    let bytes = web::block(move || render_workbook(&owned_context).map_err(|e| e.to_string()))
+    let observation = Observation {
+        principal: context.principal.ok_or(WebError::Unauthorized)?,
+        received_at: context.received_at,
+    };
+    let input = arrival.fixed(())?;
+    let selected = match AppRepository::detail(params.id, input.storage_credit()).await {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return Ok(input
+                .map(|()| {
+                    Err::<WebResponse<()>, _>(WebError::NotFound(EntityType::App.to_string()))
+                })
+                .respond_to(&request))
+        }
+        Err(error) => {
+            return Ok(input
+                .map(|()| Err::<WebResponse<()>, _>(app_receiver::failure(error)))
+                .respond_to(&request))
+        }
+    };
+    let app = match app_receiver::receive_metadata(selected, input).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(error.map(Err::<WebResponse<()>, _>).respond_to(&request)),
+    };
+    let plugin_id = app.plugin_id;
+    let app_name = match ExportMetadata::check_app(app).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(error.map(Err::<WebResponse<()>, _>).respond_to(&request)),
+    };
+    let receiving = app_name.context();
+    let selected = match PluginRepository::detail(plugin_id, receiving.storage_credit()).await {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return Ok(receiving
+                .map(|()| {
+                    Err::<WebResponse<()>, _>(WebError::NotFound(EntityType::Plugin.to_string()))
+                })
+                .respond_to(&request))
+        }
+        Err(error) => {
+            return Ok(receiving
+                .map(|()| Err::<WebResponse<()>, _>(plugin_receiver::failure(error)))
+                .respond_to(&request))
+        }
+    };
+    let plugin = match plugin_receiver::receive_info(selected, receiving).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(error.map(Err::<WebResponse<()>, _>).respond_to(&request)),
+    };
+    let metadata = match ExportMetadata::receive(app_name, plugin).transpose() {
+        Ok(value) => value,
+        Err(error) => return Ok(error.map(Err::<WebResponse<()>, _>).respond_to(&request)),
+    };
+    let raw = observe(
+        Arc::clone(&state.gateway),
+        params.id,
+        CAPABILITY_INSPECTOR_BOOT,
+        observation,
+    )
+    .await?;
+    raw.publication().verify().await.map_err(WebError::from)?;
+    let publication = Arc::clone(raw.publication());
+    if metadata.app_name.len() > service.policy().limits.max_cell_bytes {
+        return Err(export::limit("metadata cell bytes"));
+    }
+    let filename_bytes = metadata
+        .app_name
+        .len()
+        .checked_add(64)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or(WebError::TooManyRequests)?;
+    metadata
+        .reserve(filename_bytes)
+        .map_err(crate::ingress::input_error)?;
+    let content_disposition = build_content_disposition(make_download_filename(&metadata.app_name));
+    let input = metadata.map(|metadata| (metadata, raw));
+    let bytes = service
+        .export_workbook(&arrival, input, |(metadata, raw), policy, check| {
+            let mut check = || {
+                check().map_err(crate::api::boot::import::transport::parse_error)?;
+                raw.publication().check().map_err(WebError::from)
+            };
+            let snapshot = export::decode(raw.as_ref(), policy, &mut check)?;
+            render_received_export(metadata, &snapshot, policy, &mut check)
+        })
         .await
-        .map_err(|e| WebError::InternalError(format!("Excel generation task failed: {e}")))?
-        .map_err(|e| WebError::InternalError(format!("Excel generation failed: {e}")))?;
-
-    Ok(HttpResponse::build(StatusCode::OK)
-        .insert_header((header::CONTENT_TYPE, XLSX_CONTENT_TYPE))
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((
-            header::HeaderName::from_static("x-content-type-options"),
-            "nosniff",
-        ))
-        .insert_header(content_disposition)
-        .body(bytes))
+        .transpose()
+        .map_err(|error| error.into_parts().value)?;
+    publication.verify().await.map_err(WebError::from)?;
+    ObservationBody::from_workbook(bytes, publication)?.into_response(
+        HttpResponse::build(StatusCode::OK)
+            .insert_header((header::CONTENT_TYPE, XLSX_CONTENT_TYPE))
+            .insert_header((header::CONTENT_ENCODING, "identity"))
+            .insert_header((header::CACHE_CONTROL, "no-store, no-transform"))
+            .insert_header((
+                header::HeaderName::from_static("x-content-type-options"),
+                "nosniff",
+            ))
+            .insert_header(content_disposition),
+    )
 }
 
-/// Resolve all inputs needed to render the export workbook.
-async fn build_export_context(
-    app_id: i32,
+/// Build the real business workbook from borrowed metadata and a bounded native snapshot.
+pub(super) fn render_received_export(
+    metadata: &ExportMetadata,
+    snapshot: &OpcuaServerRuntimeSnapshot,
+    policy: &ng_gateway_models::settings::TemplateImport,
+    check: &mut dyn FnMut() -> WebResult<()>,
+) -> WebResult<Workbook> {
+    export::check_cells(metadata, snapshot, policy, check)?;
+    build_workbook(metadata, snapshot, check)
+}
+
+/// Invoke only through the original host principal, arrival time and captured app revision.
+async fn observe(
     gateway: Arc<dyn Gateway>,
-) -> WebResult<OpcuaServerExportContext> {
-    let app = AppRepository::find_info_by_id(app_id)
-        .await?
-        .ok_or(WebError::NotFound(EntityType::App.to_string()))?;
-
-    if app.plugin_type != OPCUA_SERVER_PLUGIN_TYPE {
-        return Err(WebError::BadRequest(format!(
-            "plugin type '{}' does not support OPC UA Server point export",
-            app.plugin_type
-        )));
-    }
-
-    let plugin = PluginRepository::find_info_by_id(app.plugin_id)
-        .await?
-        .ok_or(WebError::NotFound(EntityType::Plugin.to_string()))?;
-
-    // Capability invocation is a control-plane operation; the trait surface
-    // means we never touch a concrete northward manager type from the web layer.
-    let raw = gateway
-        .northward_manager()
-        .invoke_app_capability(app_id, CAPABILITY_INSPECTOR_BOOT, serde_json::Value::Null)
+    app_id: i32,
+    id: &str,
+    observation: Observation,
+) -> WebResult<CapabilityResult> {
+    let authority = gateway.capabilities();
+    let inventory = authority
+        .inventory(CapabilityTarget::App(app_id), observation.clone())
         .await
         .map_err(WebError::from)?;
-    let snapshot = decode_snapshot(raw)?;
-
-    Ok(OpcuaServerExportContext {
-        app_name: app.name,
-        plugin_type: plugin.plugin_type,
-        plugin_version: plugin.version,
-        snapshot,
-    })
-}
-
-fn decode_snapshot(response: serde_json::Value) -> WebResult<OpcuaServerRuntimeSnapshot> {
-    serde_json::from_value(response).map_err(|e| {
-        WebError::InternalError(format!(
-            "Failed to decode OPC UA Server inspector response: {e}"
-        ))
-    })
+    let revision = inventory.configuration_revision;
+    drop(inventory);
+    let invocation = authority
+        .admit(
+            CapabilityTarget::App(app_id),
+            id.into(),
+            revision.to_string().parse().map_err(WebError::from)?,
+            observation,
+        )
+        .await
+        .map_err(WebError::from)?;
+    invocation
+        .execute(bytes::Bytes::from_static(b"null"))
+        .await
+        .map_err(WebError::from)
 }
 
 fn build_content_disposition(filename: String) -> ContentDisposition {
@@ -348,41 +571,50 @@ fn make_download_filename(app_name: &str) -> String {
     format!("opcua-server-points-{safe}.xlsx")
 }
 
-/// Render the export context into XLSX bytes (Sheet 1 Overview + Sheet 2 Points).
-fn render_workbook(context: &OpcuaServerExportContext) -> Result<Vec<u8>, XlsxError> {
+/// Construct the two canonical sheets; the shared service owns final bounded encoding.
+fn build_workbook(
+    metadata: &ExportMetadata,
+    snapshot: &OpcuaServerRuntimeSnapshot,
+    check: &mut dyn FnMut() -> WebResult<()>,
+) -> WebResult<Workbook> {
     let mut workbook = Workbook::new();
     let header_format = Format::new().set_bold();
     let node_id_format = Format::new().set_font_name("Consolas").set_bold();
 
     {
         let worksheet = workbook.add_worksheet();
-        worksheet.set_name("Overview")?;
-        write_overview_sheet(worksheet, context, &header_format)?;
+        worksheet.set_name("Overview").map_err(export::xlsx_error)?;
+        write_overview_sheet(worksheet, metadata, snapshot, &header_format)?;
     }
 
     {
         let worksheet = workbook.add_worksheet();
-        worksheet.set_name("Points")?;
+        worksheet.set_name("Points").map_err(export::xlsx_error)?;
         write_points_sheet(
             worksheet,
-            &context.snapshot.materialized,
+            &snapshot.materialized,
             &header_format,
             &node_id_format,
+            check,
         )?;
     }
 
-    workbook.save_to_buffer()
+    Ok(workbook)
 }
 
 fn write_overview_sheet(
     worksheet: &mut Worksheet,
-    context: &OpcuaServerExportContext,
+    metadata: &ExportMetadata,
+    snapshot: &OpcuaServerRuntimeSnapshot,
     header_format: &Format,
-) -> Result<(), XlsxError> {
-    worksheet.write_with_format(0, 0, "Field", header_format)?;
-    worksheet.write_with_format(0, 1, "Value", header_format)?;
+) -> WebResult<()> {
+    worksheet
+        .write_with_format(0, 0, "Field", header_format)
+        .map_err(export::xlsx_error)?;
+    worksheet
+        .write_with_format(0, 1, "Value", header_format)
+        .map_err(export::xlsx_error)?;
 
-    let snapshot = &context.snapshot;
     let advertised_endpoints = snapshot.advertised_endpoints.join("\n");
     let total_points = snapshot.materialized.len();
 
@@ -394,16 +626,20 @@ fn write_overview_sheet(
                     label_idx: usize,
                     value: &str,
                     row_ref: &mut u32|
-     -> Result<(), XlsxError> {
-        worksheet.write(*row_ref, 0, OVERVIEW_FIELDS[label_idx])?;
-        worksheet.write(*row_ref, 1, value)?;
+     -> WebResult<()> {
+        worksheet
+            .write(*row_ref, 0, OVERVIEW_FIELDS[label_idx])
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(*row_ref, 1, value)
+            .map_err(export::xlsx_error)?;
         *row_ref += 1;
         Ok(())
     };
 
-    write_kv(worksheet, 0, context.app_name.as_str(), &mut row)?;
-    write_kv(worksheet, 1, context.plugin_type.as_str(), &mut row)?;
-    write_kv(worksheet, 2, context.plugin_version.as_str(), &mut row)?;
+    write_kv(worksheet, 0, metadata.app_name.as_str(), &mut row)?;
+    write_kv(worksheet, 1, metadata.plugin_type.as_str(), &mut row)?;
+    write_kv(worksheet, 2, metadata.plugin_version.as_str(), &mut row)?;
     write_kv(worksheet, 3, snapshot.namespace_uri.as_str(), &mut row)?;
     write_kv(worksheet, 4, snapshot.application_uri.as_str(), &mut row)?;
     write_kv(worksheet, 5, snapshot.product_uri.as_str(), &mut row)?;
@@ -433,10 +669,16 @@ fn write_overview_sheet(
 
     // The total-points row is the only one carrying a numeric value, so we
     // write it without going through the string helper.
-    worksheet.write(row, 0, OVERVIEW_FIELDS[16])?;
-    worksheet.write(row, 1, total_points as u32)?;
+    worksheet
+        .write(row, 0, OVERVIEW_FIELDS[16])
+        .map_err(export::xlsx_error)?;
+    worksheet
+        .write(row, 1, total_points as u32)
+        .map_err(export::xlsx_error)?;
 
-    worksheet.set_freeze_panes(1, 0)?;
+    worksheet
+        .set_freeze_panes(1, 0)
+        .map_err(export::xlsx_error)?;
     worksheet.autofit();
     Ok(())
 }
@@ -446,51 +688,99 @@ fn write_points_sheet(
     rows: &[MaterializedNode],
     header_format: &Format,
     node_id_format: &Format,
-) -> Result<(), XlsxError> {
+    check: &mut dyn FnMut() -> WebResult<()>,
+) -> WebResult<()> {
     for (col, header) in POINT_HEADERS.iter().enumerate() {
-        worksheet.write_with_format(0, col as u16, *header, header_format)?;
+        worksheet
+            .write_with_format(0, col as u16, *header, header_format)
+            .map_err(export::xlsx_error)?;
     }
 
     for (idx, row) in rows.iter().enumerate() {
+        check()?;
         let excel_row = (idx + 1) as u32;
         let seq = (idx + 1) as u32;
-        worksheet.write(excel_row, 0, seq)?;
-        worksheet.write(excel_row, 1, row.channel_name.as_str())?;
-        worksheet.write(excel_row, 2, row.device_name.as_str())?;
-        worksheet.write(excel_row, 3, row.point_key.as_str())?;
-        worksheet.write(excel_row, 4, row.point_name.as_str())?;
+        worksheet
+            .write(excel_row, 0, seq)
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 1, row.channel_name.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 2, row.device_name.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 3, row.point_key.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 4, row.point_name.as_str())
+            .map_err(export::xlsx_error)?;
         if let Some(description) = row.description.as_ref() {
-            worksheet.write(excel_row, 5, description.as_str())?;
+            worksheet
+                .write(excel_row, 5, description.as_str())
+                .map_err(export::xlsx_error)?;
         }
-        worksheet.write(excel_row, 6, row.point_type.as_str())?;
-        worksheet.write_with_format(excel_row, 7, row.node_id.as_str(), node_id_format)?;
-        worksheet.write(excel_row, 8, row.browse_path.as_str())?;
-        worksheet.write(excel_row, 9, row.wire_data_type.as_str())?;
-        worksheet.write(excel_row, 10, row.opcua_data_type.as_str())?;
-        worksheet.write(excel_row, 11, row.logical_data_type.as_str())?;
-        worksheet.write(excel_row, 12, row.access_mode.as_str())?;
-        worksheet.write(excel_row, 13, row.opcua_access_level.as_str())?;
+        worksheet
+            .write(excel_row, 6, row.point_type.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write_with_format(excel_row, 7, row.node_id.as_str(), node_id_format)
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 8, row.browse_path.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 9, row.wire_data_type.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 10, row.opcua_data_type.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 11, row.logical_data_type.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 12, row.access_mode.as_str())
+            .map_err(export::xlsx_error)?;
+        worksheet
+            .write(excel_row, 13, row.opcua_access_level.as_str())
+            .map_err(export::xlsx_error)?;
         if let Some(unit) = row.unit.as_ref() {
-            worksheet.write(excel_row, 14, unit.as_str())?;
+            worksheet
+                .write(excel_row, 14, unit.as_str())
+                .map_err(export::xlsx_error)?;
         }
         if let Some(min_value) = row.min_value {
-            worksheet.write(excel_row, 15, min_value)?;
+            worksheet
+                .write(excel_row, 15, min_value)
+                .map_err(export::xlsx_error)?;
         }
         if let Some(max_value) = row.max_value {
-            worksheet.write(excel_row, 16, max_value)?;
+            worksheet
+                .write(excel_row, 16, max_value)
+                .map_err(export::xlsx_error)?;
         }
         if let Some(scale) = row.transform_scale {
-            worksheet.write(excel_row, 17, scale)?;
+            worksheet
+                .write(excel_row, 17, scale)
+                .map_err(export::xlsx_error)?;
         }
         if let Some(offset) = row.transform_offset {
-            worksheet.write(excel_row, 18, offset)?;
+            worksheet
+                .write(excel_row, 18, offset)
+                .map_err(export::xlsx_error)?;
         }
-        worksheet.write(excel_row, 19, row.transform_negate)?;
+        worksheet
+            .write(excel_row, 19, row.transform_negate)
+            .map_err(export::xlsx_error)?;
     }
 
     let last_row = rows.len() as u32;
-    worksheet.autofilter(0, 0, last_row, (POINT_HEADERS.len() - 1) as u16)?;
-    worksheet.set_freeze_panes(1, 0)?;
+    worksheet
+        .autofilter(0, 0, last_row, (POINT_HEADERS.len() - 1) as u16)
+        .map_err(export::xlsx_error)?;
+    worksheet
+        .set_freeze_panes(1, 0)
+        .map_err(export::xlsx_error)?;
     worksheet.autofit();
     Ok(())
 }
@@ -499,9 +789,26 @@ fn write_points_sheet(
 mod tests {
     use super::*;
     use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
+    use ng_gateway_models::domain::opcua_server::OpcuaServerExportContext;
     use std::io::Cursor;
 
-    fn make_context(materialized: Vec<MaterializedNode>) -> OpcuaServerExportContext {
+    fn render_workbook(context: &OpcuaServerExportContext) -> WebResult<Vec<u8>> {
+        let metadata = ExportMetadata {
+            app_name: context.app_name.clone(),
+            plugin_type: context.plugin_type.clone(),
+            plugin_version: context.plugin_version.clone(),
+        };
+        render_received_export(
+            &metadata,
+            &context.snapshot,
+            &Default::default(),
+            &mut || Ok(()),
+        )?
+        .save_to_buffer()
+        .map_err(export::xlsx_error)
+    }
+
+    pub(super) fn make_context(materialized: Vec<MaterializedNode>) -> OpcuaServerExportContext {
         OpcuaServerExportContext {
             app_name: "demo".to_string(),
             plugin_type: "opcua-server".to_string(),
@@ -519,7 +826,7 @@ mod tests {
         }
     }
 
-    fn sample_node(seq: u32) -> MaterializedNode {
+    pub(super) fn sample_node(seq: u32) -> MaterializedNode {
         MaterializedNode {
             point_id: seq as i32,
             channel_name: "channel-a".to_string(),

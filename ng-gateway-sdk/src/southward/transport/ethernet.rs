@@ -12,9 +12,11 @@ use std::{
         Arc, Mutex,
     },
 };
+use uuid::Uuid;
 
 /// One bounded registry injected by the host, never duplicated inside a dylib.
 pub struct EthernetCaptureRegistry {
+    owner_id: Uuid,
     state: Mutex<RegistryState>,
     max_interfaces: usize,
     max_bytes: usize,
@@ -25,6 +27,43 @@ struct RegistryState {
     interfaces: BTreeMap<u32, usize>,
     retained_bytes: usize,
     runtime_bytes: usize,
+    peak_interfaces: usize,
+    peak_bytes: usize,
+    refused_occupied_interface: u64,
+    refused_interface_count: u64,
+    refused_capture_bytes: u64,
+    refused_runtime_bytes: u64,
+}
+
+/// Coherent usage and refusals from the host registry's original admission lock.
+#[derive(Debug, Clone, Copy)]
+pub struct EthernetCaptureObservation {
+    /// Unique identity of this registry incarnation.
+    pub owner_id: Uuid,
+    /// Maximum number of retained distinct interface owners.
+    pub max_interfaces: usize,
+    /// Interfaces retaining a capture lease.
+    pub used_interfaces: usize,
+    /// Maximum simultaneously retained interfaces.
+    pub peak_interfaces: usize,
+    /// Shared capture/native/model/runtime allowance.
+    pub max_bytes: usize,
+    /// Combined reservation under the same aggregate admission limit.
+    pub total_bytes: usize,
+    /// Bytes held by an exclusive capture interface lease.
+    pub capture_bytes: usize,
+    /// Independent model, source and staging reservations.
+    pub runtime_bytes: usize,
+    /// Maximum combined reservation since construction.
+    pub peak_bytes: usize,
+    /// Refused attempts to reacquire an interface that still has an owner.
+    pub refused_occupied_interface: u64,
+    /// Refused distinct interface attempts at the count limit.
+    pub refused_interface_count: u64,
+    /// Refused native capture byte requests.
+    pub refused_capture_bytes: u64,
+    /// Refused independent model/source/staging byte requests.
+    pub refused_runtime_bytes: u64,
 }
 
 impl EthernetCaptureRegistry {
@@ -36,10 +75,17 @@ impl EthernetCaptureRegistry {
             ));
         }
         Ok(Arc::new(Self {
+            owner_id: Uuid::new_v4(),
             state: Mutex::new(RegistryState {
                 interfaces: BTreeMap::new(),
                 retained_bytes: 0,
                 runtime_bytes: 0,
+                peak_interfaces: 0,
+                peak_bytes: 0,
+                refused_occupied_interface: 0,
+                refused_interface_count: 0,
+                refused_capture_bytes: 0,
+                refused_runtime_bytes: 0,
             }),
             max_interfaces,
             max_bytes,
@@ -67,6 +113,7 @@ impl EthernetCaptureRegistry {
             return Err(DriverError::ServiceUnavailable);
         }
         if state.interfaces.contains_key(&interface_index) {
+            state.refused_occupied_interface = state.refused_occupied_interface.saturating_add(1);
             return Err(DriverError::ResourceExhausted {
                 resource: format!(
                     "Ethernet interface {interface_index} already has a retained capture owner"
@@ -74,23 +121,26 @@ impl EthernetCaptureRegistry {
             });
         }
         if state.interfaces.len() >= self.max_interfaces {
+            state.refused_interface_count = state.refused_interface_count.saturating_add(1);
             return Err(DriverError::ResourceExhausted {
                 resource: "Ethernet capture interface count".into(),
             });
         }
-        let total = state
+        let remaining = self.max_bytes - state.runtime_bytes;
+        let Some(capture_bytes) = state
             .retained_bytes
             .checked_add(retained_bytes)
-            .filter(|value| {
-                value
-                    .checked_add(state.runtime_bytes)
-                    .is_some_and(|total| total <= self.max_bytes)
-            })
-            .ok_or_else(|| DriverError::ResourceExhausted {
+            .filter(|&bytes| bytes <= remaining)
+        else {
+            state.refused_capture_bytes = state.refused_capture_bytes.saturating_add(1);
+            return Err(DriverError::ResourceExhausted {
                 resource: "Ethernet capture retained bytes".into(),
-            })?;
+            });
+        };
         state.interfaces.insert(interface_index, retained_bytes);
-        state.retained_bytes = total;
+        state.retained_bytes = capture_bytes;
+        state.peak_interfaces = state.peak_interfaces.max(state.interfaces.len());
+        state.peak_bytes = state.peak_bytes.max(capture_bytes + state.runtime_bytes);
         Ok(EthernetCaptureLease {
             interface_index,
             registry: Some(Arc::clone(self)),
@@ -113,17 +163,19 @@ impl EthernetCaptureRegistry {
         if self.faulted.load(Ordering::Acquire) {
             return Err(DriverError::ServiceUnavailable);
         }
-        let runtime_bytes = state
+        let remaining = self.max_bytes - state.retained_bytes;
+        let Some(runtime_bytes) = state
             .runtime_bytes
             .checked_add(bytes)
-            .filter(|next| {
-                next.checked_add(state.retained_bytes)
-                    .is_some_and(|total| total <= self.max_bytes)
-            })
-            .ok_or_else(|| DriverError::ResourceExhausted {
+            .filter(|&bytes| bytes <= remaining)
+        else {
+            state.refused_runtime_bytes = state.refused_runtime_bytes.saturating_add(1);
+            return Err(DriverError::ResourceExhausted {
                 resource: "Ethernet native/model/runtime retained bytes".into(),
-            })?;
+            });
+        };
         state.runtime_bytes = runtime_bytes;
+        state.peak_bytes = state.peak_bytes.max(runtime_bytes + state.retained_bytes);
         Ok(EthernetRuntimeLease {
             bytes,
             registry: Some(Arc::clone(self)),
@@ -145,6 +197,32 @@ impl EthernetCaptureRegistry {
             .ok_or_else(|| {
                 DriverError::InvalidStateError("Ethernet reservation accounting overflowed".into())
             })
+    }
+
+    /// Observe the original leases and refusal reasons without opening a capture handle.
+    pub fn observation(&self) -> DriverResult<EthernetCaptureObservation> {
+        let state = self.state.lock().map_err(|_| {
+            self.faulted.store(true, Ordering::Release);
+            DriverError::ServiceUnavailable
+        })?;
+        if self.faulted.load(Ordering::Acquire) {
+            return Err(DriverError::ServiceUnavailable);
+        }
+        Ok(EthernetCaptureObservation {
+            owner_id: self.owner_id,
+            max_interfaces: self.max_interfaces,
+            used_interfaces: state.interfaces.len(),
+            peak_interfaces: state.peak_interfaces,
+            max_bytes: self.max_bytes,
+            total_bytes: state.retained_bytes + state.runtime_bytes,
+            capture_bytes: state.retained_bytes,
+            runtime_bytes: state.runtime_bytes,
+            peak_bytes: state.peak_bytes,
+            refused_occupied_interface: state.refused_occupied_interface,
+            refused_interface_count: state.refused_interface_count,
+            refused_capture_bytes: state.refused_capture_bytes,
+            refused_runtime_bytes: state.refused_runtime_bytes,
+        })
     }
 
     /// Return only this runtime owner's admission, never a live interface reservation.

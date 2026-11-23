@@ -3,9 +3,12 @@ use crate::{
     connection::Connection,
     types::{Endianness, ModbusChannel, ModbusDevice, ModbusFunctionCode, ModbusPoint},
 };
+use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_sdk::collection::plan::CollectionPlan;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity, CollectionPoint},
-    ingress::{IngressGeneration, PendingIngressBudget},
+    collection::{CollectionContext, CollectionIdentity},
+    error::DriverError,
+    ingress::IngressGeneration,
     northward::NorthwardData,
     sample::QualityValidity,
     southward::{
@@ -23,7 +26,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
+    net::{TcpListener, TcpStream},
+};
 use tokio_util::sync::CancellationToken;
 
 fn fixture(
@@ -103,20 +109,30 @@ fn context(items: &[CollectItem]) -> Result<CollectionContext, Box<dyn Error>> {
             },
             attempt: 1,
         },
-        CollectionPoint::from_items(items)?,
+        CollectionPlan::from_items(items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_millis(500),
         CancellationToken::new(),
-        Arc::new(PendingIngressBudget::new(16 * 1024 * 1024)),
     )?)
 }
 
-async fn request(peer: &mut DuplexStream) -> io::Result<[u8; 12]> {
+async fn request<T: AsyncRead + Unpin>(peer: &mut T) -> io::Result<[u8; 12]> {
     let mut bytes = [0; 12];
     peer.read_exact(&mut bytes).await?;
     Ok(bytes)
 }
 
-async fn respond(peer: &mut DuplexStream, request: &[u8; 12], pdu: &[u8]) -> io::Result<()> {
+async fn respond<T: AsyncWrite + Unpin>(
+    peer: &mut T,
+    request: &[u8; 12],
+    pdu: &[u8],
+) -> io::Result<()> {
     let mut response = Vec::from(&request[..4]);
     response.extend_from_slice(
         &u16::try_from(pdu.len() + 1)
@@ -126,6 +142,112 @@ async fn respond(peer: &mut DuplexStream, request: &[u8; 12], pdu: &[u8]) -> io:
     response.push(request[6]);
     response.extend_from_slice(pdu);
     peer.write_all(&response).await
+}
+
+async fn attach_loopback(
+    handle: &ModbusHandle,
+    listener: &TcpListener,
+) -> io::Result<(Arc<Connection>, TcpStream)> {
+    let stream = TcpStream::connect(listener.local_addr()?).await?;
+    let (peer, _) = listener.accept().await?;
+    let owner = Arc::new(Connection::tcp(
+        stream,
+        CancellationToken::new(),
+        8,
+        64 * 1024,
+        None,
+    ));
+    handle.attach(Arc::clone(&owner));
+    Ok((owner, peer))
+}
+
+/// Real TCP distinguishes bad identities from a qualified exception and a new owner.
+#[tokio::test]
+async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_recover(
+) -> Result<(), Box<dyn Error>> {
+    let (handle, device, unused) = fixture(Endianness::BigEndian, Endianness::BigEndian)?;
+    drop(unused);
+    let items = items(device, vec![point(1, 10, 1, DataType::UInt16)]);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    for mode in ["transaction", "unit", "function", "partial"] {
+        let (owner, mut peer) = attach_loopback(&handle, &listener).await?;
+        let server = async {
+            let mut original = request(&mut peer).await?;
+            assert_eq!(&original[2..], &[0, 0, 0, 6, 1, 3, 0, 10, 0, 1]);
+            match mode {
+                "transaction" => {
+                    original[1] ^= 1;
+                    respond(&mut peer, &original, &[3, 2, 0x12, 0x34]).await?;
+                }
+                "unit" => {
+                    original[6] = 2;
+                    respond(&mut peer, &original, &[3, 2, 0x12, 0x34]).await?;
+                }
+                "function" => respond(&mut peer, &original, &[4, 2, 0x12, 0x34]).await?,
+                _ => {
+                    peer.write_all(&[original[0], original[1], 0, 0, 0, 5, 1, 3, 2, 0x12])
+                        .await?;
+                    peer.shutdown().await?;
+                }
+            }
+            Ok::<_, io::Error>(peer)
+        };
+        let context = context(&items)?;
+        let (result, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(handle.collect_data(&items, context), server)
+        })
+        .await?;
+        let mut peer = peer?;
+        assert!(
+            matches!(result, Err(DriverError::ExecutionError(_))),
+            "accepted {mode} response"
+        );
+        assert!(owner.cancellation().is_cancelled() && !owner.available().await);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1])).await??,
+            0
+        );
+    }
+
+    let (owner, mut peer) = attach_loopback(&handle, &listener).await?;
+    let server = async {
+        let first = request(&mut peer).await?;
+        respond(&mut peer, &first, &[0x83, 2]).await?;
+        let second = request(&mut peer).await?;
+        assert_ne!(&first[..2], &second[..2]);
+        assert_eq!(&first[2..], &second[2..]);
+        respond(&mut peer, &second, &[3, 2, 0x12, 0x34]).await?;
+        Ok::<_, io::Error>(peer)
+    };
+    let caller = async {
+        let rejected = handle.collect_data(&items, context(&items)?).await;
+        assert!(
+            matches!(rejected, Err(DriverError::ExecutionError(message)) if message.contains("IllegalDataAddress"))
+        );
+        assert!(owner.available().await && !owner.cancellation().is_cancelled());
+        let recovered = handle.collect_data(&items, context(&items)?).await?;
+        assert!(recovered.fully_observed());
+        let [NorthwardData::Telemetry(telemetry)] = recovered.data() else {
+            return Err("fresh TCP sample absent".into());
+        };
+        let [sample] = telemetry.values.as_slice() else {
+            return Err("wrong fresh TCP sample count".into());
+        };
+        assert_eq!(sample.value, Some(NGValue::UInt16(0x1234)));
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (result, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(caller, server)
+    })
+    .await?;
+    result?;
+    let mut peer = peer?;
+    owner.close().await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1])).await??,
+        0
+    );
+    Ok(())
 }
 
 #[tokio::test]

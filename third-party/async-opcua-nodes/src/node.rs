@@ -2,33 +2,36 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock
 
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::numeric_range::NumericRange;
+use opcua_types::{admission::Decoded, EncodingResult};
 use opcua_types::{
     status_code::StatusCode, AttributeId, DataEncoding, DataValue, LocalizedText, NodeClass,
     NodeId, QualifiedName, TimestampsToReturn, Variant, WriteMask,
 };
 
 use super::{DataType, Method, Object, ObjectType, ReferenceType, Variable, VariableType, View};
+use crate::allocation::NodeAllocation;
 
 /// The `NodeType` enum enumerates the different OPC-UA node classes.
 #[derive(Debug)]
 pub enum NodeType {
     /// Objects are general structural nodes without special meaning.
-    Object(Box<Object>),
+    Object(NodeAllocation<Object>),
     /// Object types define properties of object nodes.
-    ObjectType(Box<ObjectType>),
+    ObjectType(NodeAllocation<ObjectType>),
     /// Reference types define properties of references.
-    ReferenceType(Box<ReferenceType>),
+    ReferenceType(NodeAllocation<ReferenceType>),
     /// Variables are nodes with a current value that can be stored historically.
-    Variable(Box<Variable>),
+    Variable(NodeAllocation<Variable>),
     /// Variable types define properties of variable nodes.
-    VariableType(Box<VariableType>),
+    VariableType(NodeAllocation<VariableType>),
     /// Views are pre-defined subsets of the address space.
-    View(Box<View>),
+    View(NodeAllocation<View>),
     /// Data types define different types used by variables.
-    DataType(Box<DataType>),
+    DataType(NodeAllocation<DataType>),
     /// Methods are nodes that can be called with the `Call` service.
-    Method(Box<Method>),
+    Method(NodeAllocation<Method>),
 }
 
 /// Trait for types that have a node ID.
@@ -90,6 +93,8 @@ impl NodeType {
 /// Implemented within a macro for all Node types. Functions that return a result in an Option
 /// do so because the attribute is optional and not necessarily there.
 pub trait NodeBase {
+    /// Original aggregate domain retained by this node's actual property owners.
+    fn allocation_budget(&self) -> &ByteBudget;
     /// Returns the node class - Object, ObjectType, Method, DataType, ReferenceType, Variable, VariableType or View
     fn node_class(&self) -> NodeClass;
 
@@ -103,13 +108,13 @@ pub trait NodeBase {
     fn display_name(&self) -> &LocalizedText;
 
     /// Sets the node's display name
-    fn set_display_name(&mut self, display_name: LocalizedText);
+    fn set_display_name(&mut self, display_name: Decoded<LocalizedText>) -> EncodingResult<()>;
 
     /// Get the description of this node.
     fn description(&self) -> Option<&LocalizedText>;
 
     /// Set the description of this node.
-    fn set_description(&mut self, description: LocalizedText);
+    fn set_description(&mut self, description: Decoded<LocalizedText>) -> EncodingResult<()>;
 
     /// Get the write mask of this node.
     fn write_mask(&self) -> Option<WriteMask>;
@@ -142,7 +147,7 @@ pub trait Node: NodeBase {
         index_range: &NumericRange,
         data_encoding: &DataEncoding,
         max_age: f64,
-    ) -> Option<DataValue>;
+    ) -> EncodingResult<Option<Decoded<DataValue>>>;
 
     /// Finds the attribute and value.
     fn get_attribute(
@@ -151,7 +156,7 @@ pub trait Node: NodeBase {
         attribute_id: AttributeId,
         index_range: &NumericRange,
         data_encoding: &DataEncoding,
-    ) -> Option<DataValue> {
+    ) -> EncodingResult<Option<Decoded<DataValue>>> {
         self.get_attribute_max_age(
             timestamps_to_return,
             attribute_id,
@@ -165,6 +170,6 @@ pub trait Node: NodeBase {
     fn set_attribute(
         &mut self,
         attribute_id: AttributeId,
-        value: Variant,
+        value: &Variant,
     ) -> Result<(), StatusCode>;
 }

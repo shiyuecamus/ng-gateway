@@ -1,3 +1,6 @@
+use super::resource_quota::NorthwardEventsQuotaSnapshot;
+use crate::domain::resource_quota::southward_retained_state::SouthwardRetainedStateQuotaSnapshot;
+use ng_gateway_error::NGError;
 use serde::{Deserialize, Serialize};
 use tracing::Level as TracingLevel;
 use validator::{Validate, ValidationError};
@@ -451,7 +454,7 @@ pub struct NorthwardSettingsView {
     pub start_timeout_ms: SettingField<u64>,
 }
 
-/// Startup-only limits shared by active and draining northward event queues.
+/// Effective event limits shared by active and draining northward event queues.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventLimitsView {
@@ -463,13 +466,25 @@ pub struct EventLimitsView {
     pub restart_required: bool,
 }
 
+impl TryFrom<&NorthwardEventsQuotaSnapshot> for EventLimitsView {
+    type Error = NGError;
+
+    fn try_from(sample: &NorthwardEventsQuotaSnapshot) -> Result<Self, Self::Error> {
+        Ok(Self {
+            max_depth: usize::try_from(sample.max_json_depth.0)?,
+            max_pending: usize::try_from(sample.pending.limit.0)?,
+            max_bytes: usize::try_from(sample.bytes.limit.0)?,
+            max_event_bytes: usize::try_from(sample.max_event_bytes.0)?,
+            max_in_flight: usize::try_from(sample.execution.limit.0)?,
+            restart_required: false,
+        })
+    }
+}
+
 /// Northward settings patch (partial update).
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PatchNorthwardSettingsRequest {
-    #[serde(default)]
-    #[validate(range(min = 1))]
-    pub queue_capacity: Option<u64>,
     #[serde(default)]
     #[validate(range(min = 1, max = 300_000))]
     pub start_timeout_ms: Option<u64>,
@@ -479,7 +494,7 @@ pub struct PatchNorthwardSettingsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SouthwardSettingsView {
-    /// Startup-only ingress resource limits; changing them requires restarting the process.
+    /// Effective ingress limits and their startup dependency.
     pub ingress_limits: IngressLimitsView,
     pub start_timeout_ms: SettingField<u64>,
     pub snapshot_gc_interval_ms: SettingField<u64>,
@@ -494,7 +509,25 @@ pub struct IngressLimitsView {
     pub max_sample_bytes: usize,
     pub max_channel_bytes: usize,
     pub max_state_bytes: usize,
+    /// At least one field in the view needs a process restart.
     pub restart_required: bool,
+    /// The per-channel and gateway retained limits are both live.
+    #[serde(default)]
+    pub retained_limits_hot: bool,
+}
+
+impl TryFrom<&SouthwardRetainedStateQuotaSnapshot> for IngressLimitsView {
+    type Error = NGError;
+
+    fn try_from(sample: &SouthwardRetainedStateQuotaSnapshot) -> Result<Self, Self::Error> {
+        Ok(Self {
+            max_sample_bytes: usize::try_from(sample.max_sample_bytes.0)?,
+            max_channel_bytes: usize::try_from(sample.max_channel_bytes.0)?,
+            max_state_bytes: usize::try_from(sample.retained.limit.0)?,
+            restart_required: true,
+            retained_limits_hot: true,
+        })
+    }
 }
 
 /// Southward settings patch (partial update).
@@ -524,7 +557,7 @@ pub struct PatchSouthwardSettingsRequest {
 #[serde(rename_all = "camelCase")]
 pub struct PatchRetryPolicyRequest {
     /// Set to `null` to mean unlimited retries.
-    #[serde(default)]
+    #[serde(default, with = "serde_with::rust::double_option")]
     pub max_attempts: Option<Option<u32>>,
     #[serde(default)]
     #[validate(range(min = 1))]
@@ -539,8 +572,50 @@ pub struct PatchRetryPolicyRequest {
     #[validate(range(min = 1.0))]
     pub multiplier: Option<f64>,
     /// Set to `null` to remove policy elapsed-time limit (collector still enforces its own budget).
-    #[serde(default)]
+    #[serde(default, with = "serde_with::rust::double_option")]
     pub max_elapsed_time_ms: Option<Option<u64>>,
+}
+
+impl PatchRetryPolicyRequest {
+    /// Merge and validate the complete runtime policy before changing any setting.
+    pub fn apply_to(
+        &self,
+        mut current: ng_gateway_sdk::retry::RetryPolicy,
+    ) -> Result<ng_gateway_sdk::retry::RetryPolicy, ng_gateway_sdk::error::DriverError> {
+        if let Some(value) = self.max_attempts {
+            current.max_attempts = value;
+        }
+        if let Some(value) = self.initial_interval_ms {
+            current.initial_interval_ms = value;
+        }
+        if let Some(value) = self.max_interval_ms {
+            current.max_interval_ms = value;
+        }
+        if let Some(value) = self.randomization_factor {
+            current.randomization_factor = value;
+        }
+        if let Some(value) = self.multiplier {
+            current.multiplier = value;
+        }
+        if let Some(value) = self.max_elapsed_time_ms {
+            current.max_elapsed_time_ms = value;
+        }
+        current.validate()?;
+        if [
+            Some(current.initial_interval_ms),
+            Some(current.max_interval_ms),
+            current.max_elapsed_time_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| i64::try_from(value).is_err())
+        {
+            return Err(ng_gateway_sdk::error::DriverError::ConfigurationError(
+                "Collector retry durations must fit the persisted TOML integer range".into(),
+            ));
+        }
+        Ok(current)
+    }
 }
 
 /// Cross-field validation for retry policy patch request.
@@ -552,18 +627,6 @@ fn validate_retry_policy_patch_request(v: &PatchRetryPolicyRequest) -> Result<()
     if let (Some(initial), Some(max)) = (v.initial_interval_ms, v.max_interval_ms) {
         if max < initial {
             return Err(ValidationError::new("max_interval_lt_initial_interval"));
-        }
-    }
-    // `max_attempts`: allow null (unlimited), but if set to a number it must be > 0.
-    if let Some(Some(attempts)) = v.max_attempts {
-        if attempts == 0 {
-            return Err(ValidationError::new("max_attempts_must_be_gt_0"));
-        }
-    }
-    // `max_elapsed_time_ms`: allow null (no limit), but if set to a number it must be > 0.
-    if let Some(Some(ms)) = v.max_elapsed_time_ms {
-        if ms == 0 {
-            return Err(ValidationError::new("max_elapsed_time_ms_must_be_gt_0"));
         }
     }
     Ok(())

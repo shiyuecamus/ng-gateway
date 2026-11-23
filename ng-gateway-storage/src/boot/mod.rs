@@ -6,6 +6,7 @@ mod channel;
 mod control;
 mod discovery;
 mod engineering;
+mod resource_quota;
 mod revocation;
 
 use rand::{rngs::SysRng, TryRng};
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const BOOT_NAME: &str = "boot";
+const SQLITE_INTERNAL_NAME_GLOB: &str = "sqlite_*";
 
 /// Initialize an empty SQLite database or verify an existing boot database.
 /// Any older schema or changed build identity requires a fresh database.
@@ -26,17 +28,18 @@ pub async fn initialize(db: &DatabaseConnection) -> Result<(), DbErr> {
     }
 
     let transaction = db.begin().await?;
-    let tables = transaction
-        .query_all(Statement::from_string(
+    let catalog = transaction
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB ?) AS has_user_objects,
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gateway_boot') AS has_boot_table",
+            [SQLITE_INTERNAL_NAME_GLOB.into()],
         ))
-        .await?;
-    if !tables.is_empty() {
-        let has_marker = tables
-            .iter()
-            .any(|row| row.try_get::<String>("", "name").as_deref() == Ok("gateway_boot"));
-        if !has_marker {
+        .await?
+        .ok_or_else(|| DbErr::Custom("SQLite boot catalog is unavailable".into()))?;
+    // A view alone makes the database nonempty. Existing boots require a real marker table.
+    if catalog.try_get::<bool>("", "has_user_objects")? {
+        if !catalog.try_get::<bool>("", "has_boot_table")? {
             return Err(DbErr::Custom(
                 "database is not a boot installation; create a fresh database".into(),
             ));
@@ -52,20 +55,21 @@ pub async fn initialize(db: &DatabaseConnection) -> Result<(), DbErr> {
     control::create(&transaction).await?;
     discovery::create(&transaction).await?;
     engineering::create(&transaction).await?;
+    resource_quota::create(&transaction).await?;
     revocation::create(&transaction).await?;
     base::create_updated_at_triggers(&transaction).await?;
     base::seed_data(&transaction).await?;
     auth::create(&transaction).await?;
 
     transaction
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "CREATE TABLE gateway_boot (name TEXT PRIMARY KEY NOT NULL CHECK(name='boot'), installation_id TEXT NOT NULL CHECK(length(installation_id)=36), build_id TEXT NOT NULL CHECK(length(build_id)=64), schema_hash TEXT NOT NULL CHECK(length(schema_hash)=64), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
         ))
         .await?;
     let schema_hash = schema_hash(&transaction).await?;
     transaction
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "INSERT INTO gateway_boot(name,installation_id,build_id,schema_hash) VALUES(?,?,?,?)",
             [
@@ -81,7 +85,7 @@ pub async fn initialize(db: &DatabaseConnection) -> Result<(), DbErr> {
 
 async fn verify_existing(db: &DatabaseTransaction) -> Result<(), DbErr> {
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name,installation_id,build_id,schema_hash FROM gateway_boot",
         ))
@@ -117,9 +121,10 @@ fn new_installation_id() -> Result<Uuid, DbErr> {
 
 async fn schema_hash(db: &DatabaseTransaction) -> Result<String, DbErr> {
     let objects = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name",
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB ? ORDER BY type,name",
+            [SQLITE_INTERNAL_NAME_GLOB.into()],
         ))
         .await?;
     let mut digest = Sha256::new();

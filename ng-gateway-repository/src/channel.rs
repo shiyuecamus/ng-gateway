@@ -1,76 +1,30 @@
+pub mod read;
+
 use crate::{
-    channel_configuration::ChannelConfigurationRepository,
-    get_db_connection,
-    sort::{apply_sort_with_tiebreaker, effective_order},
-    ActionRepository, DeviceRepository, PointRepository,
+    action::ActionRepository, device::DeviceRepository, get_db_connection, point::PointRepository,
 };
 use ng_gateway_error::{storage::StorageError, StorageResult};
 use ng_gateway_models::{
-    domain::{
-        configuration::ConfigurationView,
-        prelude::{ChannelInfo, ChannelPageParams, PageResult, SortParams},
-    },
-    entities::prelude::{
-        Channel, ChannelActiveModel, ChannelColumn, ChannelModel, Device, DeviceModel, Driver,
+    domain::{channel::ChannelPageParams, common::SortParams},
+    entities::{
+        channel::{
+            ActiveModel as ChannelActiveModel, Column as ChannelColumn, Entity as Channel,
+            Model as ChannelModel,
+        },
+        device::{Entity as Device, Model as DeviceModel},
     },
     enums::common::{CollectionType, ReportType, Status},
 };
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionError,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, TransactionError, TransactionTrait,
 };
-use std::collections::HashMap;
-
-/// Resolve `sortBy` field name to a channel column.
-fn resolve_channel_sort_column(sort_by: &str) -> Option<ChannelColumn> {
-    match sort_by {
-        "name" => Some(ChannelColumn::Name),
-        "id" => Some(ChannelColumn::Id),
-        _ => None,
-    }
-}
 
 /// Repository for channel operations
 pub struct ChannelRepository;
 
 impl ChannelRepository {
-    async fn populate_configurations<C: ConnectionTrait>(
-        db: &C,
-        channels: &mut [ChannelInfo],
-    ) -> StorageResult<()> {
-        let ids: Vec<i32> = channels.iter().map(|channel| channel.id).collect();
-        let records = ChannelConfigurationRepository::list(db, &ids)
-            .await
-            .map_err(|error| StorageError::DBError(sea_orm::DbErr::Custom(error.to_string())))?;
-        let mut views = records
-            .iter()
-            .map(|record| ConfigurationView::try_from(record).map(|view| (record.channel_id, view)))
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        let mut publications =
-            crate::engineering_publication::EngineeringPublicationRepository::list_current(
-                db, &ids,
-            )
-            .await
-            .map_err(|error| StorageError::DBError(sea_orm::DbErr::Custom(error.to_string())))?;
-        for channel in channels {
-            channel.configuration = Some(views.remove(&channel.id).ok_or_else(|| {
-                StorageError::EntityNotFound(format!(
-                    "configuration state for channel {}",
-                    channel.id
-                ))
-            })?);
-            channel.engineering_publication =
-                publications.remove(&channel.id).filter(|publication| {
-                    channel
-                        .configuration
-                        .as_ref()
-                        .is_some_and(|view| view.desired_revision == publication.desired_revision)
-                });
-        }
-        Ok(())
-    }
-
     /// Create new channel
     pub async fn create<C>(
         channel: ChannelActiveModel,
@@ -146,162 +100,37 @@ impl ChannelRepository {
         Ok(())
     }
 
-    pub async fn page(params: ChannelPageParams) -> StorageResult<PageResult<ChannelInfo>> {
+    /// Capture a page under its original receiving owner; enrichment remains staged.
+    pub async fn page(
+        params: ChannelPageParams,
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::ChannelSnapshot, read::ReadError> {
         let db = get_db_connection().await?;
+        read::ChannelSnapshot::page(db, params, receiving).await
+    }
 
-        let filtered = Channel::find()
-            .apply_if(params.name.as_ref(), |q, name| {
-                q.filter(ChannelColumn::Name.like(format!("%{name}%")))
-            })
-            .apply_if(params.status, |q, status| {
-                q.filter(ChannelColumn::Status.eq(status))
-            });
+    /// Capture the list with its original name ordering and admitted actual row growth.
+    pub async fn list(
+        sort: SortParams,
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::ChannelSnapshot, read::ReadError> {
+        let db = get_db_connection().await?;
+        read::ChannelSnapshot::list(db, sort, receiving).await
+    }
 
-        let base = if let Some(col) = params
-            .sort
-            .sort_by
-            .as_deref()
-            .and_then(resolve_channel_sort_column)
-        {
-            let order = effective_order(&params.sort, Order::Asc);
-            apply_sort_with_tiebreaker(filtered, col, order, ChannelColumn::Id)
-        } else {
-            filtered.order_by(ChannelColumn::Id, Order::Asc)
-        };
-
-        let (page, page_size) = (params.page.page.unwrap(), params.page.page_size.unwrap());
-        let total = base.clone().count(&db).await?;
-
-        let select = base
-            .left_join(Driver)
-            .select_only()
-            .column_as(ChannelColumn::Id, "id")
-            .column_as(ChannelColumn::Name, "name")
-            .column_as(ChannelColumn::DriverId, "driver_id")
-            .expr_as(
-                Expr::cust("driver.driver_type || ':' || driver.version"),
-                "driver_type",
-            )
-            .column_as(ChannelColumn::CollectionType, "collection_type")
-            .column_as(ChannelColumn::Period, "period")
-            .column_as(ChannelColumn::ReportType, "report_type")
-            .column_as(ChannelColumn::Status, "status")
-            .column_as(ChannelColumn::ConnectionPolicy, "connection_policy")
-            .column_as(ChannelColumn::DriverConfig, "driver_config");
-
-        let mut records = select
-            .into_model::<ChannelInfo>()
-            .paginate(&db, page_size as u64)
-            .fetch_page((page - 1) as u64)
-            .await?;
-
-        Self::populate_configurations(&db, &mut records).await?;
-
-        Ok(PageResult {
-            records,
-            total,
-            pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-            page,
-            page_size,
-        })
+    /// Capture one channel; missing enrichment is a later storage error, not absence.
+    pub async fn detail(
+        id: i32,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Option<read::ChannelSnapshot>, read::ReadError> {
+        let db = get_db_connection().await?;
+        read::ChannelSnapshot::detail(db, id, receiving).await
     }
 
     /// Find channel by ID
     pub async fn find_by_id(id: i32) -> StorageResult<Option<ChannelModel>> {
         let db = get_db_connection().await?;
         Ok(Channel::find_by_id(id).one(&db).await?)
-    }
-
-    /// Find channel info by ID
-    pub async fn find_info_by_id(id: i32) -> StorageResult<Option<ChannelInfo>> {
-        let db = get_db_connection().await?;
-        let mut info = Channel::find_by_id(id)
-            .left_join(Driver)
-            .select_only()
-            .column_as(ChannelColumn::Id, "id")
-            .column_as(ChannelColumn::Name, "name")
-            .column_as(ChannelColumn::DriverId, "driver_id")
-            .expr_as(
-                Expr::cust("driver.driver_type || ':' || driver.version"),
-                "driver_type",
-            )
-            .column_as(ChannelColumn::CollectionType, "collection_type")
-            .column_as(ChannelColumn::Period, "period")
-            .column_as(ChannelColumn::ReportType, "report_type")
-            .column_as(ChannelColumn::Status, "status")
-            .column_as(ChannelColumn::ConnectionPolicy, "connection_policy")
-            .column_as(ChannelColumn::DriverConfig, "driver_config")
-            .into_model::<ChannelInfo>()
-            .one(&db)
-            .await?;
-        if let Some(info) = info.as_mut() {
-            Self::populate_configurations(&db, std::slice::from_mut(info)).await?;
-        }
-        Ok(info)
-    }
-
-    /// Find all channels with optional sort (defaults to name asc).
-    pub async fn find_all(sort: Option<&SortParams>) -> StorageResult<Vec<ChannelInfo>> {
-        let db = get_db_connection().await?;
-
-        let query = Channel::find()
-            .left_join(Driver)
-            .select_only()
-            .column_as(ChannelColumn::Id, "id")
-            .column_as(ChannelColumn::Name, "name")
-            .column_as(ChannelColumn::DriverId, "driver_id")
-            .expr_as(
-                Expr::cust("driver.driver_type || ':' || driver.version"),
-                "driver_type",
-            )
-            .column_as(ChannelColumn::CollectionType, "collection_type")
-            .column_as(ChannelColumn::Period, "period")
-            .column_as(ChannelColumn::ReportType, "report_type")
-            .column_as(ChannelColumn::Status, "status")
-            .column_as(ChannelColumn::ConnectionPolicy, "connection_policy")
-            .column_as(ChannelColumn::DriverConfig, "driver_config");
-
-        let sorted = if let Some(col) = sort
-            .and_then(|s| s.sort_by.as_deref())
-            .and_then(resolve_channel_sort_column)
-        {
-            let order = effective_order(sort.unwrap(), Order::Asc);
-            apply_sort_with_tiebreaker(query, col, order, ChannelColumn::Id)
-        } else {
-            apply_sort_with_tiebreaker(query, ChannelColumn::Name, Order::Asc, ChannelColumn::Id)
-        };
-
-        let mut channels = sorted.into_model::<ChannelInfo>().all(&db).await?;
-        Self::populate_configurations(&db, &mut channels).await?;
-        Ok(channels)
-    }
-
-    /// Find channels by driver ID
-    pub async fn find_by_driver_id(driver_id: i32) -> StorageResult<Vec<ChannelInfo>> {
-        let db = get_db_connection().await?;
-        let mut channels = Channel::find()
-            .filter(ChannelColumn::DriverId.eq(driver_id))
-            .order_by_asc(ChannelColumn::Id)
-            .left_join(Driver)
-            .select_only()
-            .column_as(ChannelColumn::Id, "id")
-            .column_as(ChannelColumn::Name, "name")
-            .column_as(ChannelColumn::DriverId, "driver_id")
-            .expr_as(
-                Expr::cust("driver.driver_type || ':' || driver.version"),
-                "driver_type",
-            )
-            .column_as(ChannelColumn::CollectionType, "collection_type")
-            .column_as(ChannelColumn::Period, "period")
-            .column_as(ChannelColumn::ReportType, "report_type")
-            .column_as(ChannelColumn::Status, "status")
-            .column_as(ChannelColumn::ConnectionPolicy, "connection_policy")
-            .column_as(ChannelColumn::DriverConfig, "driver_config")
-            .into_model::<ChannelInfo>()
-            .all(&db)
-            .await?;
-        Self::populate_configurations(&db, &mut channels).await?;
-        Ok(channels)
     }
 
     pub async fn find_with_devices<C>(

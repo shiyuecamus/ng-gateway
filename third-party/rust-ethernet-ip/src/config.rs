@@ -1,3 +1,4 @@
+use crate::error::{EtherNetIpError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -6,6 +7,10 @@ use std::time::Duration;
 
 /// Production configuration for EtherNet/IP library
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[deprecated(
+    since = "1.2.0",
+    note = "ProductionConfig is not consumed by EipClient and implies unsupported enforcement; configure EipClient/Client/Fleet directly. The type will be removed in 2.0."
+)]
 pub struct ProductionConfig {
     /// Connection settings
     pub connection: ConnectionConfig,
@@ -21,6 +26,7 @@ pub struct ProductionConfig {
     pub plc_settings: HashMap<String, PlcSpecificConfig>,
 }
 
+/// Network timeouts, retry behavior, and connection limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     /// Default connection timeout
@@ -39,6 +45,7 @@ pub struct ConnectionConfig {
     pub keep_alive_interval: Duration,
 }
 
+/// Packet, batching, pooling, and memory settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceConfig {
     /// Maximum packet size
@@ -51,6 +58,7 @@ pub struct PerformanceConfig {
     pub memory_limits: MemoryLimits,
 }
 
+/// Legacy batch execution configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchConfig {
     /// Maximum operations per batch
@@ -63,6 +71,7 @@ pub struct BatchConfig {
     pub optimize_packet_packing: bool,
 }
 
+/// Legacy connection-pool sizing and cleanup settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionPoolConfig {
     /// Initial pool size
@@ -77,6 +86,7 @@ pub struct ConnectionPoolConfig {
     pub cleanup_interval: Duration,
 }
 
+/// Advisory process memory thresholds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryLimits {
     /// Maximum memory usage in MB
@@ -87,6 +97,7 @@ pub struct MemoryLimits {
     pub enable_monitoring: bool,
 }
 
+/// Diagnostic collection and health-check settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitoringConfig {
     /// Enable production monitoring
@@ -103,6 +114,7 @@ pub struct MonitoringConfig {
     pub alert_thresholds: AlertThresholds,
 }
 
+/// Thresholds used to raise monitoring alerts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertThresholds {
     /// Error rate threshold (0.0 to 1.0)
@@ -115,6 +127,7 @@ pub struct AlertThresholds {
     pub connection_failure_threshold: u32,
 }
 
+/// Input validation, rate limiting, and reserved encryption settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
     /// Enable connection encryption (if supported by PLC)
@@ -127,6 +140,7 @@ pub struct SecurityConfig {
     pub rate_limiting: RateLimitingConfig,
 }
 
+/// Request-rate limiter settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateLimitingConfig {
     /// Enable rate limiting
@@ -137,12 +151,13 @@ pub struct RateLimitingConfig {
     pub burst_capacity: u32,
 }
 
+/// Log level, format, destination, and rotation settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoggingConfig {
     /// Log level (trace, debug, info, warn, error)
-    pub level: String,
+    pub level: LogLevel,
     /// Log format (json, text)
-    pub format: String,
+    pub format: LogFormat,
     /// Log file path
     pub file_path: Option<String>,
     /// Enable console logging
@@ -153,6 +168,7 @@ pub struct LoggingConfig {
     pub rotation: LogRotationConfig,
 }
 
+/// Rotating log-file policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogRotationConfig {
     /// Enable log rotation
@@ -162,9 +178,48 @@ pub struct LogRotationConfig {
     /// Maximum number of files
     pub max_files: usize,
     /// Rotation schedule (daily, weekly, monthly)
-    pub schedule: String,
+    pub schedule: LogRotationSchedule,
 }
 
+/// Minimum severity emitted by configured logging.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    /// Very detailed diagnostic events.
+    Trace,
+    /// Debugging events.
+    Debug,
+    /// Normal informational events.
+    Info,
+    /// Potential problems that do not stop operation.
+    Warn,
+    /// Operation failures.
+    Error,
+}
+
+/// Log record serialization format.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// Structured JSON records.
+    Json,
+    /// Human-readable text records.
+    Text,
+}
+
+/// Calendar interval for log rotation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRotationSchedule {
+    /// Rotate once per day.
+    Daily,
+    /// Rotate once per week.
+    Weekly,
+    /// Rotate once per month.
+    Monthly,
+}
+
+/// Per-controller overrides keyed by PLC address.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlcSpecificConfig {
     /// PLC model/type
@@ -177,6 +232,7 @@ pub struct PlcSpecificConfig {
     pub performance_tuning: HashMap<String, String>,
 }
 
+/// Periodic tag-discovery settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagDiscoveryConfig {
     /// Enable automatic tag discovery
@@ -189,6 +245,10 @@ pub struct TagDiscoveryConfig {
     pub max_tags: usize,
 }
 
+#[expect(
+    deprecated,
+    reason = "CODEX-AQ keeps ProductionConfig compatibility until 2.0 removal"
+)]
 impl Default for ProductionConfig {
     fn default() -> Self {
         Self {
@@ -246,8 +306,8 @@ impl Default for ProductionConfig {
                 },
             },
             logging: LoggingConfig {
-                level: "info".to_string(),
-                format: "json".to_string(),
+                level: LogLevel::Info,
+                format: LogFormat::Json,
                 file_path: Some("logs/ethernet_ip.log".to_string()),
                 enable_console: true,
                 enable_structured: true,
@@ -255,7 +315,7 @@ impl Default for ProductionConfig {
                     enabled: true,
                     max_file_size_mb: 100,
                     max_files: 10,
-                    schedule: "daily".to_string(),
+                    schedule: LogRotationSchedule::Daily,
                 },
             },
             plc_settings: HashMap::new(),
@@ -263,23 +323,29 @@ impl Default for ProductionConfig {
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "CODEX-AQ keeps ProductionConfig compatibility until 2.0 removal"
+)]
 impl ProductionConfig {
     /// Load configuration from file
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path)?;
-        let config: ProductionConfig = toml::from_str(&content)?;
+        let config: ProductionConfig =
+            toml::from_str(&content).map_err(|e| EtherNetIpError::Other(e.to_string()))?;
         Ok(config)
     }
 
     /// Save configuration to file
-    pub fn to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), Box<dyn std::error::Error>> {
-        let content = toml::to_string_pretty(self)?;
+    pub fn to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let content =
+            toml::to_string_pretty(self).map_err(|e| EtherNetIpError::Other(e.to_string()))?;
         fs::write(path, content)?;
         Ok(())
     }
 
     /// Validate configuration
-    pub fn validate(&self) -> Result<(), Vec<String>> {
+    pub fn validate(&self) -> std::result::Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
         // Validate connection settings
@@ -315,15 +381,6 @@ impl ProductionConfig {
             );
         }
 
-        // Validate logging settings
-        let valid_levels = ["trace", "debug", "info", "warn", "error"];
-        if !valid_levels.contains(&self.logging.level.as_str()) {
-            errors.push(format!(
-                "Invalid log level: {}. Must be one of: {:?}",
-                self.logging.level, valid_levels
-            ));
-        }
-
         if errors.is_empty() {
             Ok(())
         } else {
@@ -344,7 +401,7 @@ impl ProductionConfig {
     /// Create a development configuration
     pub fn development() -> Self {
         let mut config = Self::default();
-        config.logging.level = "debug".to_string();
+        config.logging.level = LogLevel::Debug;
         config.monitoring.enabled = false;
         config.security.rate_limiting.enabled = false;
         config.performance.memory_limits.enable_monitoring = false;
@@ -354,7 +411,7 @@ impl ProductionConfig {
     /// Create a production configuration
     pub fn production() -> Self {
         let mut config = Self::default();
-        config.logging.level = "info".to_string();
+        config.logging.level = LogLevel::Info;
         config.monitoring.enabled = true;
         config.security.rate_limiting.enabled = true;
         config.performance.memory_limits.enable_monitoring = true;

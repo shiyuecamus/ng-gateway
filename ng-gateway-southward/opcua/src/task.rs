@@ -46,6 +46,16 @@ impl OwnedTask {
     }
 }
 
+impl Drop for OwnedTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(join) = self.join.as_ref() {
+            // Abort requests actual future retirement. Only explicit shutdown can claim a join.
+            join.abort();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +94,52 @@ mod tests {
         }
         assert!(owner.join.is_none());
         assert!(owner.failure.is_some());
+    }
+}
+
+#[cfg(test)]
+mod abandonment_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    struct Retired(Option<oneshot::Sender<()>>);
+    impl Drop for Retired {
+        fn drop(&mut self) {
+            if let Some(done) = self.0.take() {
+                let _ = done.send(());
+            }
+        }
+    }
+    #[tokio::test]
+    async fn abandoned_owner_cancels_and_aborts_the_actual_pending_or_unpolled_task(
+    ) -> DriverResult<()> {
+        for start in [false, true] {
+            let (stopped, observed) = oneshot::channel();
+            let (started, ready) = oneshot::channel();
+            let retired = Retired(Some(stopped));
+            let join = tokio::spawn(async move {
+                let _retired = retired;
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            });
+            let cancel = CancellationToken::new();
+            let owner = OwnedTask::new(join, cancel.clone(), "abandoned actual native fixture");
+            if start {
+                ready
+                    .await
+                    .map_err(|_| DriverError::ExecutionError("fixture never started".into()))?;
+            }
+            drop(owner);
+            assert!(cancel.is_cancelled());
+            tokio::time::timeout(Duration::from_secs(1), observed)
+                .await
+                .map_err(|_| DriverError::ShutdownIncomplete {
+                    reason: "abandoned native task still runs".into(),
+                })?
+                .map_err(|_| DriverError::ShutdownIncomplete {
+                    reason: "actual retirement observer disappeared".into(),
+                })?;
+        }
+        Ok(())
     }
 }

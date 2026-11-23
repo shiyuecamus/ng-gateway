@@ -5,33 +5,31 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.10/#6.2.10.2.3
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FieldTargetDataType {
-    pub data_set_field_id: opcua::types::guid::Guid,
-    pub receiver_index_range: opcua::types::UAString,
-    pub target_node_id: opcua::types::node_id::NodeId,
-    pub attribute_id: opcua::types::IntegerId,
-    pub write_index_range: opcua::types::UAString,
+    pub data_set_field_id: crate::guid::Guid,
+    pub receiver_index_range: crate::UAString,
+    pub target_node_id: crate::node_id::NodeId,
+    pub attribute_id: crate::IntegerId,
+    pub write_index_range: crate::UAString,
     pub override_value_handling: super::enums::OverrideValueHandling,
-    pub override_value: opcua::types::variant::Variant,
+    pub override_value: crate::variant::Variant,
 }
-impl opcua::types::MessageInfo for FieldTargetDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::FieldTargetDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for FieldTargetDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::FieldTargetDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::FieldTargetDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::FieldTargetDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::FieldTargetDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::FieldTargetDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::FieldTargetDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::FieldTargetDataType
     }
 }

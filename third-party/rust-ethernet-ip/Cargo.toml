@@ -10,22 +10,20 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.70"
+edition = "2024"
+rust-version = "1.88"
 name = "rust-ethernet-ip"
-version = "0.7.0"
-authors = ["Sergio Gallegos <sergio@example.com>"]
+version = "1.2.1"
 build = "build.rs"
 include = [
-    "src/**",
-    "tests/fixtures/**",
-    "Cargo.toml",
-    "Cargo.lock",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md",
-    "build.rs",
-    "VERSION",
+    "/src/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/build.rs",
+    "/VERSION",
 ]
 autolib = false
 autobins = false
@@ -51,9 +49,14 @@ categories = [
 license = "MIT"
 repository = "https://github.com/sergiogallegos/rust-ethernet-ip"
 
+[package.metadata.cargo-semver-checks.lints]
+function_export_name_changed = "allow"
+type_method_marked_deprecated = "allow"
+type_marked_deprecated = "allow"
+
 [features]
 default = []
-ffi = []
+ffi = ["dep:libc"]
 
 [lib]
 name = "rust_ethernet_ip"
@@ -64,39 +67,36 @@ crate-type = [
 path = "src/lib.rs"
 
 [[bin]]
-name = "enip-test"
-path = "src/main.rs"
-
-[[bin]]
 name = "plc_sim"
 path = "src/bin/plc_sim.rs"
-
-[dependencies.async-stream]
-version = "0.3"
-
-[dependencies.async-trait]
-version = "0.1"
 
 [dependencies.bytes]
 version = "1.0"
 
-[dependencies.env_logger]
-version = "0.10"
-
 [dependencies.futures]
 version = "0.3"
-
-[dependencies.lazy_static]
-version = "1.4"
+default-features = false
+features = ["alloc"]
 
 [dependencies.libc]
 version = "0.2"
-
-[dependencies.log]
-version = "0.4"
+optional = true
 
 [dependencies.regex]
 version = "1.0"
+
+[dependencies.rust-ethernet-ip-protocol]
+version = "1.2.1"
+path = "../rust-ethernet-ip-protocol"
+
+[dependencies.rust-ethernet-ip-tag-path]
+version = "1.2.1"
+
+[dependencies.rust-ethernet-ip-types]
+version = "1.2.1"
+
+[dependencies.rust-ethernet-ip-udt]
+version = "1.2.1"
 
 [dependencies.serde]
 version = "1.0"
@@ -106,15 +106,19 @@ features = ["derive"]
 version = "1.0"
 
 [dependencies.thiserror]
-version = "1.0"
+version = "2.0"
 
 [dependencies.tokio]
 version = "1.0"
-features = ["full"]
-
-[dependencies.tokio-util]
-version = "0.7"
-features = ["rt"]
+features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "io-util",
+    "signal",
+]
 
 [dependencies.toml]
 version = "0.8"
@@ -128,17 +132,6 @@ features = [
     "env-filter",
     "fmt",
 ]
-
-[dependencies.vergen]
-version = "8.3"
-features = [
-    "build",
-    "git",
-    "gitcl",
-]
-
-[dev-dependencies.cargo-tarpaulin]
-version = "0.27"
 
 [dev-dependencies.criterion]
 version = "0.5"
@@ -156,7 +149,3 @@ features = [
     "git",
     "gitcl",
 ]
-
-[[example]]
-name = "controller_identity"
-path = "examples/controller_identity.rs"

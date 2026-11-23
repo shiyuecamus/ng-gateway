@@ -1,12 +1,14 @@
 # async-opcua-client provenance
 
-- Package: `async-opcua-client`, exactly `0.18.0`.
-- Registry package SHA-256: `e33d8045bf3d4187bdb5eb4f224aa7fecb804c63a79ac32ad38950b4f05ac159`.
-- Upstream commit: [`5b854e3e2ff225038367d57807de3b36b5dd7c6c`](https://github.com/FreeOpcUa/async-opcua/tree/5b854e3e2ff225038367d57807de3b36b5dd7c6c/async-opcua-client).
+- Package: `async-opcua-client`, exactly `0.19.0`.
+- Pinned upstream repository archive SHA-256: `cd308a3f57f13515f493126f0a9d46b633781e6cf774e1489c3f366f4a815536` (the complete repository archive, not a registry-package digest).
+- Upstream commit: [`9ad28fc011002398f2e8a95696a50408a14531d9`](https://github.com/FreeOpcUa/async-opcua/tree/9ad28fc011002398f2e8a95696a50408a14531d9/async-opcua-client).
 - Upstream subtree: `async-opcua-client`; original `.cargo_vcs_info.json` is retained.
 - License: MPL-2.0, as declared by the package and source SPDX notice. `LICENSE.md` is copied from that upstream commit's repository root. See `NOTICE` for redistribution requirements.
-- Import baseline: the immutable registry package, excluding registry cache markers and its standalone Cargo.lock. This workspace owns dependency resolution.
-- Reviewed initial deadline patch SHA-256: `58bd2b9dcdd74f680efe0eb77279120deac04e1a690eb3884551fc3250fa34af`.
+- Import baseline: the official 0.19 package sources and pinned repository schemas, semantically rebased with the retained business/data/work-lifecycle changes. This workspace owns dependency resolution.
+- Historical initial 0.18 deadline patch SHA-256 (not the current merged source): `58bd2b9dcdd74f680efe0eb77279120deac04e1a690eb3884551fc3250fa34af`.
+
+Existing test descriptions below state retained contracts and test definitions. They do not assert a fresh Session, certificate, principal or security-mode test run; held qualifications remain unexecuted and product acceptance remains open.
 
 The maintained changes enforce one absolute request deadline across secure-channel renewal, queue admission, response waiting, chunk encoding, and native writes. Expired or abandoned queued requests never acquire transport sequence numbers. Interruption after entering the native send buffer closes the association by dropping both IO halves, so remaining command bytes cannot be flushed later.
 
@@ -113,3 +115,18 @@ exhaustion retires the association before reuse; defensive entry admission never
 displaces an existing callback. The AdmittedRequest handoff owns payload and
 admission through native encoding with one absolute deadline. The former
 SendBuffer allocator and wait-for-outgoing borrowed-buffer argument are removed.
+
+E4 keeps the real request, decoded payload, cancellation/join and original association
+owners. Browser hash indexes now reserve their logical typed data slots; their
+private bucket/control allocation and internal rehash peaks are not measured.
+Shared identity payloads retain their original owner and last-observer lifetime;
+private Arc wrapper fees and universal library-internal OOM recovery requirements
+are retired, not qualified as passing. Native URI, certificate/nonce error,
+ACK protocol/buffer, event-handle, keepalive and Publish behavior follows the
+reviewed 0.19 integration with the retained business boundaries.
+
+Numeric identifier callers use the checked generated PascalCase variant names.
+The exact original SymbolName remains metadata and numeric/wire IDs are unchanged.
+All project callers migrate directly; no compatibility aliases or forwarding
+exports are provided. Native codec/projection evidence remains distinct from
+actual Session/security, full Gateway, performance, platform and recovery gates.

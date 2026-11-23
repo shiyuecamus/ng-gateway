@@ -69,8 +69,16 @@ impl ReverseConnectionInstanceHandle {
 impl Drop for ReverseConnectionInstanceHandle {
     fn drop(&mut self) {
         let mut state = trace_lock!(self.state);
-        // Once the handle is dropped we're no longer connected.
-        state.state = ReverseConnectStateType::Waiting;
+        // Failed attempts retain their original backoff; abandoned establishment also fails.
+        // Only retirement of a live, successfully connected association becomes immediately ready.
+        match state.state {
+            ReverseConnectStateType::Connecting => {
+                state.state = ReverseConnectStateType::Failed(Instant::now());
+            }
+            ReverseConnectStateType::Connected => state.state = ReverseConnectStateType::Waiting,
+            ReverseConnectStateType::Failed(_) | ReverseConnectStateType::Waiting => {}
+        }
+        drop(state);
         self.notify.notify_waiters();
     }
 }
@@ -184,5 +192,58 @@ impl ReverseConnectionManager {
                 _ = next_fut => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attempt_lifecycle_contract_tests {
+    use super::*;
+
+    /// Actual failed attempt ownership must retain its retry deadline after handle destruction.
+    async fn observe_retry_deadline(
+        explicit_failure: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let delay = Duration::from_millis(100);
+        let (manager, control) = ReverseConnectionManager::new(delay);
+        control.add_target(ReverseConnectTargetConfig {
+            address: "127.0.0.1:4841".parse()?,
+            endpoint_url: "opc.tcp://127.0.0.1:4841/".into(),
+            id: "original-retry-target".into(),
+        });
+        let attempt = manager.wait_for_connection().await;
+        let terminal = Instant::now();
+        if explicit_failure {
+            attempt.handle.set_result(StatusCode::BadTimeout);
+        }
+        drop(attempt);
+        let early =
+            tokio::time::timeout(Duration::from_millis(20), manager.wait_for_connection()).await;
+        assert!(
+            early.is_err(),
+            "attempt destruction erased the real retry deadline"
+        );
+        let next =
+            tokio::time::timeout(Duration::from_secs(1), manager.wait_for_connection()).await?;
+        assert!(
+            terminal.elapsed() >= delay,
+            "actual target became retryable before its deadline"
+        );
+        assert_eq!(next.target.id, "original-retry-target");
+        drop(next);
+        Ok(())
+    }
+
+    /// Explicit connection failure cannot be converted to immediate retry by RAII cleanup.
+    #[tokio::test]
+    async fn failed_reverse_attempt_retains_retry_deadline_after_drop(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        observe_retry_deadline(true).await
+    }
+
+    /// A cancelled or abandoned establishment is a failed attempt with the same retry floor.
+    #[tokio::test]
+    async fn abandoned_reverse_attempt_retains_retry_deadline_after_drop(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        observe_retry_deadline(false).await
     }
 }

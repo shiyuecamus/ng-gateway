@@ -10,23 +10,23 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use ng_gateway_sdk::sample::time::SourceTimeStatus;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     control::{ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
-    northward::{
-        model::{AttributeData, TelemetryData},
-        NorthwardData,
-    },
-    sample::{QualityValidity, RawQuality, TimeQuality},
+    sample::{QualityValidity, TimeQuality},
     southward::{
-        supervised::SouthwardHandle, types::DataPointType, CollectItem, RuntimeAction,
-        RuntimeDevice, RuntimeParameter, RuntimePoint,
+        supervised::SouthwardHandle, CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter,
+        RuntimePoint,
     },
     supervision::protocol::ReconnectHandle,
-    value::NGValue,
+    value::{text::BoundedText, NGValue},
 };
 use ng_proto_cjt188::{
-    error::Error as NativeError, identity::Di, record::Value, request::Read, value::State,
+    error::Error as NativeError,
+    identity::{Di, Profile},
+    record::Value,
+    request::Read,
+    value::State,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -147,7 +147,14 @@ impl SouthwardHandle for Cjt188Handle {
         items: &[CollectItem],
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
-        let data = context
+        let mut output = CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
+        let output = context
             .run(async {
                 if items.len() != 1 {
                     return Err(invalid(
@@ -171,8 +178,7 @@ impl SouthwardHandle for Cjt188Handle {
                         .push(point);
                 }
                 let bus = self.bus()?;
-                let mut telemetry = Vec::with_capacity(points.len());
-                let mut attributes = Vec::new();
+                let mut text = BoundedText::default();
                 for (read, points) in groups.into_values() {
                     let duration = context.timeout(Duration::from_millis(
                         self.channel.connection_policy.read_timeout_ms.max(1),
@@ -213,23 +219,36 @@ impl SouthwardHandle for Cjt188Handle {
                             .record
                             .field(&point.field_key)
                             .ok_or_else(|| invalid("admitted field is missing"))?;
-                        let mut sample =
-                            value_codec::sample(point, field, observation.received_at, offset)?
-                                .with_source_time(source_time);
+                        let prepared = value_codec::PreparedSample::new(point, field, observation.received_at, offset, &mut text)?;
+                        let quality = if prepared.has_raw_quality() { None } else {
+                            status.map(|status| value_codec::RawEvidence {
+                                protocol: match read.schema().profile() {
+                                    Profile::Standard2004 => "cjt188:Standard2004:ST",
+                                    Profile::Standard2018 => "cjt188:Standard2018:ST",
+                                    Profile::YiduWaterV12 => "cjt188:YiduWaterV12:ST",
+                                },
+                                bytes: status.raw.as_ref(),
+                                bit_len: 16,
+                            })
+                        };
+                        let clock = clock_field.map(|clock| {
+                            Ok::<_, DriverError>(value_codec::RawEvidence {
+                                protocol: "cjt188/calendar",
+                                bytes: clock.raw.as_ref(),
+                                bit_len: u16::try_from(clock.raw.len() * 8).map_err(|_| invalid("calendar bit length overflow"))?,
+                            })
+                        }).transpose()?;
+                        let heap_bytes = prepared.heap_bytes()?
+                            .checked_add(quality.as_ref().map_or(Ok(0), value_codec::RawEvidence::heap_bytes)?)
+                            .and_then(|bytes| bytes.checked_add(clock.as_ref().map_or(Ok(0), value_codec::RawEvidence::heap_bytes).ok()?))
+                            .ok_or_else(|| invalid("sample evidence layout overflow"))?;
+                        output.project(point.id, heap_bytes, |expected| {
+                        let mut sample = prepared.materialize(Arc::clone(&expected.point_key))?.with_source_time(source_time);
                         sample.source_time_status = source_time_status;
-                        if sample.source_quality.raw.is_none() {
-                            if let Some(status) = status {
-                                sample.source_quality.raw = Some(RawQuality {
-                                    protocol: Arc::from(format!(
-                                        "cjt188:{:?}:ST",
-                                        read.schema().profile()
-                                    )),
-                                    bytes: Arc::from(status.raw.as_ref()),
-                                    bit_len: 16,
-                                });
-                            }
+                        if let Some(quality) = quality {
+                            sample.source_quality.raw = Some(quality.into());
                         }
-                        if let Some(clock_field) = clock_field {
+                        if let Some(clock) = clock {
                             sample.time_quality = Some(TimeQuality {
                                 validity: if source_time_status == SourceTimeStatus::Invalid { QualityValidity::Invalid } else { QualityValidity::Unknown },
                                 clock_failure: None,
@@ -238,36 +257,17 @@ impl SouthwardHandle for Cjt188Handle {
                                 summer_time: None,
                                 substituted: None,
                                 accuracy: None,
-                                raw: Some(RawQuality { protocol: Arc::from("cjt188/calendar"), bytes: Arc::from(clock_field.raw.as_ref()), bit_len: (clock_field.raw.len() * 8) as u16 }),
+                                raw: Some(clock.into()),
                             });
                         }
-                        match point.r#type {
-                            DataPointType::Telemetry => telemetry.push(sample),
-                            DataPointType::Attribute => attributes.push(sample),
-                        }
+                        Ok(Some(sample))
+                        })?;
                     }
                 }
-                let mut data = Vec::with_capacity(2);
-                if !telemetry.is_empty() {
-                    data.push(NorthwardData::Telemetry(TelemetryData::new(
-                        device.id,
-                        device.device_name.clone(),
-                        telemetry,
-                    )));
-                }
-                if !attributes.is_empty() {
-                    data.push(NorthwardData::Attributes(
-                        AttributeData::new_client_attributes(
-                            device.id,
-                            device.device_name.clone(),
-                            attributes,
-                        ),
-                    ));
-                }
-                Ok(data)
+                Ok(output)
             })
             .await?;
-        CollectionOutcome::from_data(&context, data)
+        output.finish(chrono::Utc::now())
     }
     async fn execute_action(
         &self,

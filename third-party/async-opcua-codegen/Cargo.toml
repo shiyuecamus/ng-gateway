@@ -1,0 +1,38 @@
+[package]
+name = "async-opcua-codegen"
+version = "0.19.0"
+edition = "2021"
+rust-version.workspace = true
+license = "MPL-2.0"
+publish = false
+description = "Reviewed OPC UA source generation with prepared batch artifacts"
+repository = "https://github.com/freeopcua/async-opcua"
+
+[lib]
+name = "opcua_codegen"
+
+[dependencies]
+hashbrown.workspace = true
+iri-string = { version = "0.7.14", default-features = false }
+percent-encoding = { version = "2.3.2", default-features = false }
+ng-gateway-runtime.workspace = true
+quick-xml.workspace = true
+rustix = { version = "1.1.5", features = ["fs"] }
+async-opcua-xml = "0.19.0"
+base64.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+convert_case = "0.11"
+hex = "0.4.3"
+prettyplease = "0.3.0"
+proc-macro2.workspace = true
+quote.workspace = true
+roxmltree = "0.21.1"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
+sha2.workspace = true
+syn = { workspace = true, features = ["full", "visit-mut"] }
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }

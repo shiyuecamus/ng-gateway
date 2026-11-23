@@ -1,13 +1,22 @@
+pub mod read;
+
 use crate::get_db_connection;
 use ng_gateway_error::StorageResult;
 use ng_gateway_models::{
-    domain::prelude::{PageResult, UserInfo, UserPageParams},
-    entities::prelude::{Role, RoleModel, User, UserActiveModel, UserColumn, UserModel},
+    domain::user::UserPageParams,
+    entities::{
+        role::{Entity as Role, Model as RoleModel},
+        user::{
+            ActiveModel as UserActiveModel, Column as UserColumn, Entity as User,
+            Model as UserModel,
+        },
+    },
     enums::common::Status,
 };
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QueryTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
+    QueryFilter,
 };
 
 pub struct UserRepository;
@@ -61,12 +70,11 @@ impl UserRepository {
         Ok(())
     }
 
-    pub async fn find_all() -> StorageResult<Vec<UserInfo>> {
-        let db = get_db_connection().await?;
-        Ok(User::find()
-            .into_partial_model::<UserInfo>()
-            .all(&db)
-            .await?)
+    /// Capture the original unordered public-user projection under its receiving owner.
+    pub async fn list(
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::UserSnapshot, read::ReadError> {
+        read::UserSnapshot::list(get_db_connection().await?, receiving).await
     }
 
     pub async fn find_by_id_with_roles(
@@ -82,48 +90,20 @@ impl UserRepository {
             .pop())
     }
 
-    pub async fn page(params: UserPageParams) -> StorageResult<PageResult<UserInfo>> {
-        let db = get_db_connection().await?;
-        let query = User::find()
-            .apply_if(params.username.as_ref(), |q, username| {
-                q.filter(UserColumn::Username.like(format!("%{username}%")))
-            })
-            .apply_if(params.status, |q, status| {
-                q.filter(UserColumn::Status.eq(status))
-            })
-            .apply_if(params.email.as_ref(), |q, email| {
-                q.filter(UserColumn::Email.like(format!("%{email}%")))
-            })
-            .apply_if(params.time_range.start_time, |q, start_time| {
-                q.filter(UserColumn::CreatedAt.gte(start_time.naive_utc()))
-            })
-            .apply_if(params.time_range.end_time, |q, end_time| {
-                q.filter(UserColumn::CreatedAt.lte(end_time.naive_utc()))
-            })
-            .order_by(UserColumn::CreatedAt, Order::Desc);
-        let (page, page_size) = (params.page.page.unwrap(), params.page.page_size.unwrap());
-        let total = query.clone().count(&db).await?;
-        let paginator = query
-            .into_partial_model::<UserInfo>()
-            .paginate(&db, page_size as u64)
-            .fetch_page((page - 1) as u64)
-            .await?;
-
-        Ok(PageResult {
-            records: paginator,
-            total,
-            pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-            page,
-            page_size,
-        })
+    /// Count and capture the original filtered page without returning unowned DTO data.
+    pub async fn page(
+        params: UserPageParams,
+        receiving: &Shared<DataLease>,
+    ) -> Result<read::UserSnapshot, read::ReadError> {
+        read::UserSnapshot::page(get_db_connection().await?, params, receiving).await
     }
 
-    pub async fn find_user_info(id: i32) -> StorageResult<Option<UserInfo>> {
-        let db = get_db_connection().await?;
-        Ok(User::find_by_id(id)
-            .into_partial_model::<UserInfo>()
-            .one(&db)
-            .await?)
+    /// Capture an optional user projection; absence is separate from later decode failures.
+    pub async fn detail(
+        id: i32,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Option<read::UserSnapshot>, read::ReadError> {
+        read::UserSnapshot::detail(get_db_connection().await?, id, receiving).await
     }
 
     pub async fn find_by_id(id: i32) -> StorageResult<Option<UserModel>> {

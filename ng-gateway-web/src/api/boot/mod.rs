@@ -11,7 +11,9 @@ mod control;
 mod device;
 mod driver;
 mod engineering;
+pub(crate) mod import;
 mod menu;
+mod native_upload;
 mod net_debug;
 mod network;
 mod opcua_client;
@@ -19,20 +21,24 @@ mod opcua_server;
 mod plugin;
 mod point;
 mod role;
-mod system;
+pub(crate) mod system;
 mod user;
 mod ws;
 
 use crate::{
+    ingress::{self, owner::Owner, ApiJsonLimits, JsonPolicy},
     middleware::{auth::Authentication, authorization::Authorization},
     validation::EntityValidator,
 };
 use actix_web::{
+    dev::HttpServiceFactory,
     guard::{Guard, GuardContext},
+    middleware::{from_fn, Compress},
     web,
 };
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, NGResult};
+use ng_gateway_runtime::allocation::Shared;
 use std::sync::Arc;
 use tracing::instrument;
 
@@ -50,10 +56,28 @@ impl Guard for ApiBootGuard {
     }
 }
 
+/// Mount the original quota namespace on its own bounded request owner.
+pub(crate) fn quota_management_scope(
+    router_prefix: &str,
+    owner: Shared<Owner>,
+    policy: JsonPolicy,
+) -> impl HttpServiceFactory {
+    web::scope(&system::quota_mount_path(router_prefix))
+        .guard(ApiBootGuard)
+        .app_data(owner)
+        .app_data(policy)
+        .wrap(Authorization)
+        .wrap(Authentication)
+        .wrap(from_fn(ingress::bind_output))
+        .wrap(Compress::default())
+        .wrap(from_fn(ingress::capture_arrival))
+        .configure(system::configure_quota_routes)
+}
+
 /// Configure all boot routes
-pub fn configure_boot_routes(cfg: &mut web::ServiceConfig) {
+pub fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
     cfg.configure(configure_public_routes)
-        .configure(configure_protected_routes);
+        .configure(move |cfg| configure_protected_routes(cfg, limits));
 }
 
 /// Configure public routes that don't require authentication
@@ -67,7 +91,7 @@ fn configure_public_routes(cfg: &mut web::ServiceConfig) {
 }
 
 /// Protected endpoints use the persistent session and shared permission authority.
-fn configure_protected_routes(cfg: &mut web::ServiceConfig) {
+fn configure_protected_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
     cfg.service(
         web::scope("")
             .guard(ApiBootGuard)
@@ -75,8 +99,14 @@ fn configure_protected_routes(cfg: &mut web::ServiceConfig) {
             .wrap(Authentication)
             .service(web::scope(auth::ROUTER_PREFIX).configure(auth::configure_routes))
             .service(web::scope(menu::ROUTER_PREFIX).configure(menu::configure_routes))
-            .service(web::scope(role::ROUTER_PREFIX).configure(role::configure_routes))
-            .service(web::scope(user::ROUTER_PREFIX).configure(user::configure_routes))
+            .service(
+                web::scope(role::ROUTER_PREFIX)
+                    .configure(move |cfg| role::configure_routes(cfg, limits)),
+            )
+            .service(
+                web::scope(user::ROUTER_PREFIX)
+                    .configure(move |cfg| user::configure_routes(cfg, limits)),
+            )
             .service(web::scope(branding::ROUTER_PREFIX).configure(branding::configure_routes))
             .service(
                 web::scope(channel::ROUTER_PREFIX)
@@ -89,16 +119,26 @@ fn configure_protected_routes(cfg: &mut web::ServiceConfig) {
             )
             .service(web::scope(driver::ROUTER_PREFIX).configure(driver::configure_routes))
             .service(
-                web::scope(engineering::ROUTER_PREFIX).configure(engineering::configure_routes),
+                web::scope(engineering::ROUTER_PREFIX)
+                    .configure(move |cfg| engineering::configure_routes(cfg, limits)),
             )
             .service(web::scope(device::ROUTER_PREFIX).configure(device::configure_routes))
-            .service(web::scope(control::ROUTER_PREFIX).configure(control::configure_routes))
-            .service(web::scope(point::ROUTER_PREFIX).configure(point::configure_routes))
-            .service(web::scope(action::ROUTER_PREFIX).configure(action::configure_routes))
+            .service(
+                web::scope(control::ROUTER_PREFIX)
+                    .configure(move |cfg| control::configure_routes(cfg, limits)),
+            )
+            .service(
+                web::scope(point::ROUTER_PREFIX)
+                    .configure(move |cfg| point::configure_routes(cfg, limits)),
+            )
+            .service(
+                web::scope(action::ROUTER_PREFIX)
+                    .configure(move |cfg| action::configure_routes(cfg, limits)),
+            )
             .service(web::scope(plugin::ROUTER_PREFIX).configure(plugin::configure_routes))
             .service(
                 web::scope(app::ROUTER_PREFIX)
-                    .configure(app::configure_routes)
+                    .configure(move |cfg| app::configure_routes(cfg, limits))
                     .configure(opcua_server::configure_routes),
             )
             .service(web::scope(app_sub::ROUTER_PREFIX).configure(app_sub::configure_routes))

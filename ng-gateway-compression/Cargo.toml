@@ -1,0 +1,21 @@
+[package]
+name = "ng-gateway-compression"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Synchronous admitted compression with explicit state and output ownership"
+
+[dependencies]
+ng-gateway-runtime = { workspace = true }
+thiserror = { workspace = true }
+brotli = { workspace = true }
+# Preserve the existing production SIMD path after flate2 selects miniz 0.9.
+miniz_oxide = { workspace = true, features = ["simd"] }
+crc32fast = { workspace = true }
+zstd-sys = { workspace = true }
+
+[dev-dependencies]
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+zstd = { version = "=0.14.3", default-features = false }

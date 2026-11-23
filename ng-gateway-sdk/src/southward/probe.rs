@@ -70,7 +70,7 @@ impl TryFrom<&ResidentImage> for DriverProbeInfo {
             ])
             .map_err(|error| DriverError::LoadError(error.to_string()))?;
         let identity = validate_library(library, PluginKind::Southward)
-            .map_err(|error| DriverError::LoadError(error.to_string()))?;
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
 
         image
             .verify_exports(&[
@@ -179,9 +179,11 @@ pub async fn probe_driver_library(
 ) -> DriverResult<DriverProbeInfo> {
     registry
         .with_image(path, None, |image| {
-            DriverProbeInfo::try_from(image.as_ref())
-                .map_err(|error| NativeImageError::Load(error.to_string()))
+            Ok(DriverProbeInfo::try_from(image.as_ref()))
         })
         .await
-        .map_err(|error| DriverError::LoadError(error.to_string()))
+        .map_err(|error| match error {
+            NativeImageError::PlatformMismatch(message) => DriverError::ConfigurationError(message),
+            error => DriverError::LoadError(error.to_string()),
+        })?
 }

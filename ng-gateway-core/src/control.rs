@@ -2,18 +2,33 @@
 
 use chrono::Utc;
 use futures::FutureExt;
+use ng_gateway_common::settings::resource_quotas::{
+    confirm_live_source, SOURCE_OBSERVATION_RESERVATION_BYTES,
+};
 use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, ControlAuthorizationLease},
-    domain::control::{
-        ControlCapacity, ControlOperation, ControlOperationEvent, ControlReconciliation,
-        ControlRegistration, ControlTransition,
+    domain::{
+        control::{
+            ControlCapacity, ControlOperation, ControlOperationEvent, ControlReconciliation,
+            ControlRegistration, ControlTransition,
+        },
+        control_request::CancelControlRequest,
+        resource_quota::{
+            control_admission::{ControlAdmissionQuotaPatch, ControlAdmissionQuotaSnapshot},
+            QuotaApplyContext, QuotaPolicyWitness,
+        },
     },
-    domain::control_request::CancelControlRequest,
-    settings::ControlSettings,
+    json_copy::{self, Source},
+    settings::{ControlAdmissionQuotaLimits, ControlSettings, Settings},
 };
 use ng_gateway_repository::control_operation::{
     ControlError, ControlOperationRepository, RegistrationOutcome,
+};
+use ng_gateway_runtime::{
+    admission::{blocking::BlockingWork, task::TaskSet, ByteBudget, ByteLease, DataLease},
+    allocation::{BackingOwner, Shared},
 };
 use ng_gateway_sdk::{
     control::{
@@ -24,9 +39,10 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
 };
 use sea_orm::{DatabaseConnection, DbErr, RuntimeErr, TransactionTrait};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fmt::{self, Write as _},
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -35,27 +51,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{oneshot, Mutex, Notify, Semaphore},
-    task::JoinSet,
-};
+use tokio::sync::{oneshot, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 use uuid::Uuid;
 
-/// All fields are resolved by the authenticated host, never copied from a client authority claim.
-pub(crate) struct ControlAdmission {
-    count: tokio::sync::OwnedSemaphorePermit,
-    bytes: tokio::sync::OwnedSemaphorePermit,
-}
+pub(crate) mod admission;
 
-impl ControlAdmission {
-    pub(crate) fn release(self) {
-        let Self { count, bytes } = self;
-        drop(bytes);
-        drop(count);
-    }
-}
+use self::admission::{ControlAdmission, ControlAdmissionOwner, Refused, Stage};
 
 /// One admitted, resolved intent and its exact runtime authority.
 pub(crate) struct ControlUserAuthorization {
@@ -63,31 +66,64 @@ pub(crate) struct ControlUserAuthorization {
     pub lease: Arc<ControlAuthorizationLease>,
 }
 
-/// The coordinator retains user authority until native execution is fully concluded.
+/// Retain one original execution reservation for either authenticated caller kind.
+pub(crate) enum ControlExecution {
+    User(ControlUserAuthorization),
+    App { _admission: ControlAdmission },
+}
+
+impl ControlExecution {
+    pub(crate) fn authorization_cancellation(&self) -> Option<CancellationToken> {
+        match self {
+            Self::User(user) => Some(user.lease.cancellation.clone()),
+            Self::App { .. } => None,
+        }
+    }
+}
+
+/// The coordinator retains the exact admitted execution through native completion.
 pub(crate) struct ControlLaunch {
-    pub user_authority: Option<ControlUserAuthorization>,
-    pub admission: ControlAdmission,
+    pub execution: ControlExecution,
     pub registration: ControlRegistration,
     pub target: ControlTarget,
     pub deadline: Instant,
     pub source_cancel: Option<CancellationToken>,
     /// Revalidate the exact live runtime and authenticated source before and after a durable grant.
     pub check_authority: Arc<dyn Fn() -> DriverResult<()> + Send + Sync>,
+    /// Original ingress credit transfers to the real invocation without replacing its control token.
+    pub input_credit: Shared<DataLease>,
 }
+
+/// Whole capture preserves data-before-credit destruction even before the first task poll.
+struct RetainedControlInvocation<F> {
+    /// Resolved registration and authority data retire before original storage credit.
+    launch: ControlLaunch,
+    /// Captured native arguments also retire before the transferred receipt.
+    execute: F,
+    /// The original receipt is always the last field retired from an unstarted invocation.
+    input_credit: Shared<DataLease>,
+}
+impl<F> RetainedControlInvocation<F> {
+    /// A consuming method keeps closure capture whole; the local credit binding is created first.
+    fn into_parts(self) -> (Shared<DataLease>, ControlLaunch, F) {
+        (self.input_credit, self.launch, self.execute)
+    }
+}
+
+type ControlTasks = TaskSet<BackingOwner<NGResult<()>, Shared<DataLease>>>;
 
 /// A bounded owner for registration, execution, completion and crash recovery.
 pub(crate) struct ControlCoordinator {
     db: DatabaseConnection,
+    /// The process original is shared by HTTP, application ingress and physical completion.
+    pub(crate) original: ByteBudget,
     settings: ControlSettings,
     capacity: ControlCapacity,
-    pending: Arc<Semaphore>,
-    preflight_pending: Arc<Semaphore>,
-    preflight_bytes: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
-    tasks: Mutex<JoinSet<NGResult<()>>>,
+    admission: Arc<ControlAdmissionOwner>,
+    tasks: Mutex<ControlTasks>,
     cancel: CancellationToken,
     ready: Arc<AtomicBool>,
-    fault: Arc<StdMutex<Option<String>>>,
+    fault: Arc<ControlFault>,
     runtime: tokio::runtime::Handle,
     changed: Arc<Notify>,
     /// Entries exist only while their bounded, joinable original invocation is retained.
@@ -118,58 +154,295 @@ impl Drop for ActiveControl {
 }
 
 impl ControlCoordinator {
-    pub(crate) fn new(db: DatabaseConnection, settings: ControlSettings) -> NGResult<Arc<Self>> {
+    pub(crate) fn new(
+        db: DatabaseConnection,
+        settings: ControlSettings,
+        original: ByteBudget,
+    ) -> NGResult<Arc<Self>> {
         settings.validate()?;
+        let limits = ControlAdmissionQuotaLimits::from(&settings);
+        let task_capacity = limits.task_capacity()?;
+        let tasks =
+            TaskSet::new(&original, task_capacity).map_err(|_| NGError::ServiceUnavailable)?;
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|error| NGError::InitializationError(error.to_string()))?;
+        let fault = Arc::new(ControlFault::new(&original)?);
         Ok(Arc::new(Self {
             db,
+            original,
             runtime,
             changed: Arc::new(Notify::new()),
             capacity: ControlCapacity::from(&settings),
-            pending: Arc::new(Semaphore::new(settings.max_pending)),
-            preflight_pending: Arc::new(Semaphore::new(settings.max_preflight)),
-            preflight_bytes: Arc::new(Semaphore::new(settings.max_preflight_bytes)),
-            bytes: Arc::new(Semaphore::new(settings.max_pending_bytes)),
+            admission: Arc::new(ControlAdmissionOwner::new(limits, task_capacity)),
             settings,
-            tasks: Mutex::new(JoinSet::new()),
+            tasks: Mutex::new(tasks),
             cancel: CancellationToken::new(),
             ready: Arc::new(AtomicBool::new(false)),
-            fault: Arc::new(StdMutex::new(None)),
+            fault,
             active: Arc::new(StdMutex::new(BTreeMap::new())),
         }))
     }
 
+    /// Reclaim actual handles before one physical task factory; never retry allocation.
+    async fn prepare_task_slot(&self, tasks: &mut ControlTasks, deadline: Instant) -> NGResult<()> {
+        while let Some(result) = tasks.try_join_next() {
+            match result {
+                Ok(result) => {
+                    drop(result.map(|result| {
+                        if let Err(error) = result {
+                            error!(%error, "Control owner retained an unconfirmed durable outcome");
+                        }
+                    }));
+                }
+                Err(error) => {
+                    self.fail_storage(&format_args!("Control owner ended unexpectedly: {error}"))
+                }
+            }
+        }
+        while tasks.len() >= tasks.capacity() {
+            let result = tokio::time::timeout_at(deadline.into(), tasks.join_next())
+                .await
+                .map_err(|_| NGError::Timeout(Duration::ZERO))?
+                .ok_or(NGError::ServiceUnavailable)?;
+            match result {
+                Ok(result) => {
+                    drop(result.map(|result| {
+                        if let Err(error) = result {
+                            error!(%error, "Control owner retained an unconfirmed durable outcome");
+                        }
+                    }));
+                }
+                Err(error) => {
+                    self.fail_storage(&format_args!("Control owner ended unexpectedly: {error}"))
+                }
+            }
+        }
+        // A send/storage fault fences new physical controls, while explicit operator
+        // repair keeps the original database mutation availability. Shutdown is terminal.
+        if self.cancel.is_cancelled() {
+            return Err(NGError::ServiceUnavailable);
+        }
+        Ok(())
+    }
+
+    /// The actual preflight/mutation task owns data and both outcomes after HTTP disconnects.
+    pub(crate) async fn owned_input<T, U, Make, Work>(
+        self: &Arc<Self>,
+        input: RequestInput<T>,
+        make: Make,
+    ) -> RequestInput<NGResult<U>>
+    where
+        T: Send + 'static,
+        U: Send + 'static,
+        Make: FnOnce(T, Arc<Self>, RequestInput<()>) -> Work + Send + 'static,
+        Work: Future<Output = NGResult<U>> + Send + 'static,
+    {
+        let failed = input.context();
+        let prepared = (|| {
+            if !input
+                .origin()
+                .allocation_budget()
+                .is_same_domain(&self.original)
+                || input.check().is_err()
+            {
+                return Err(NGError::ServiceUnavailable);
+            }
+            let configured = input
+                .origin()
+                .received_at()
+                .checked_add(Duration::from_millis(self.settings.max_timeout_ms))
+                .ok_or(NGError::Timeout(Duration::ZERO))?;
+            let deadline = input
+                .origin()
+                .deadline()
+                .map_or(configured, |resource| resource.min(configured));
+            if Instant::now() >= deadline {
+                return Err(NGError::Timeout(Duration::ZERO));
+            }
+            let admission = self.admit_preflight(input.storage_credit())?;
+            let channel = oneshot::channel();
+            Ok::<_, NGError>((deadline, admission, channel))
+        })();
+        let (deadline, admission, (send, receive)) = match prepared {
+            Ok(value) => value,
+            Err(error) => return input.map(|_| Err(error)),
+        };
+        {
+            let mut tasks = match tokio::time::timeout_at(deadline.into(), self.tasks.lock()).await
+            {
+                Ok(tasks) => tasks,
+                Err(_) => return input.map(|_| Err(NGError::Timeout(Duration::ZERO))),
+            };
+            if let Err(error) = self.prepare_task_slot(&mut tasks, deadline).await {
+                return input.map(|_| Err(error));
+            }
+            let owner = Arc::clone(self);
+            let context = input.context();
+            let task_receiving = input.storage_credit().clone();
+            if tasks
+                .try_spawn_on(&self.runtime, move || async move {
+                    let result = input.then(|value| make(value, owner, context)).await;
+                    drop(send.send(result));
+                    admission.release();
+                    BackingOwner::new(Ok(()), task_receiving)
+                })
+                .is_err()
+            {
+                return failed.map(|()| Err(NGError::ServiceUnavailable));
+            }
+        }
+        match tokio::time::timeout_at(deadline.into(), receive).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(_)) => failed.map(|()| {
+                Err(NGError::ShutdownError(
+                    "Control mutation owner ended before replying".into(),
+                ))
+            }),
+            Err(_) => failed.map(|()| Err(NGError::Timeout(Duration::ZERO))),
+        }
+    }
+
     /// Must finish before enabling any new control entry point in this process.
-    pub(crate) async fn recover(&self) -> NGResult<()> {
-        ControlOperationRepository::recover_after_restart(&self.db, Utc::now())
+    pub(crate) async fn recover(&self, receiving: &Shared<DataLease>) -> NGResult<()> {
+        ControlOperationRepository::recover_after_restart(&self.db, Utc::now(), receiving)
             .await
-            .map_err(NGError::from)?;
+            .map_err(|error| error.into_received_error(receiving))?;
         self.ready.store(true, Ordering::Release);
         Ok(())
     }
 
     /// A short-lived lookup budget remains independent from unfinished physical executions.
-    pub(crate) fn admit_preflight(&self) -> NGResult<ControlAdmission> {
-        let count = Arc::clone(&self.preflight_pending)
-            .try_acquire_owned()
-            .map_err(|_| NGError::ResourceExhausted("Control preflight requests".into()))?;
-        let bytes = Arc::clone(&self.preflight_bytes)
-            .try_acquire_many_owned(u32::try_from(self.settings.max_request_bytes)?)
-            .map_err(|_| NGError::ResourceExhausted("Control preflight bytes".into()))?;
-        Ok(ControlAdmission { count, bytes })
+    pub(crate) fn admit_preflight(&self, receiving: &DataLease) -> NGResult<ControlAdmission> {
+        self.admission.reserve(Stage::Preflight).map_err(|reason| {
+            let label = match reason {
+                Refused::Count => "Control preflight requests",
+                Refused::Bytes => "Control preflight bytes",
+            };
+            receiving
+                .format(format_args!("{label}"))
+                .map(NGError::ResourceExhausted)
+                .unwrap_or(NGError::DataAdmission)
+        })
     }
 
     /// Bound accepted resolution/execution; release only after native completion is recorded.
     pub(crate) fn admit(&self) -> NGResult<ControlAdmission> {
-        let count = Arc::clone(&self.pending)
-            .try_acquire_owned()
-            .map_err(|_| NGError::ResourceExhausted("Pending controls".into()))?;
-        // Reserve the validated request upper bound, rather than undercounting retained JSON.
-        let bytes = Arc::clone(&self.bytes)
-            .try_acquire_many_owned(u32::try_from(self.settings.max_request_bytes)?)
-            .map_err(|_| NGError::ResourceExhausted("Pending control request bytes".into()))?;
-        Ok(ControlAdmission { count, bytes })
+        self.admission.reserve(Stage::Execution).map_err(|reason| {
+            NGError::ResourceExhausted(
+                match reason {
+                    Refused::Count => "Pending controls",
+                    Refused::Bytes => "Pending control request bytes",
+                }
+                .into(),
+            )
+        })
+    }
+
+    pub(crate) fn quota_snapshot(&self) -> ControlAdmissionQuotaSnapshot {
+        self.admission.snapshot(!self.cancel.is_cancelled())
+    }
+
+    /// Refuse an expansion whose simultaneous old and new backing cannot be admitted.
+    pub(crate) fn validate_quota_growth(
+        &self,
+        limits: ControlAdmissionQuotaLimits,
+    ) -> NGResult<()> {
+        let current = self.admission.registry_capacity();
+        let desired = limits.task_capacity()?;
+        if desired <= current {
+            return Ok(());
+        }
+        let too_large = || {
+            NGError::ConfigurationError(
+                "Control registry expansion cannot fit the original runtime storage limit".into(),
+            )
+        };
+        let new_bytes = ControlTasks::storage_bytes(desired).map_err(|_| too_large())?;
+        let existing_bytes = ControlTasks::storage_bytes(current).map_err(|_| too_large())?;
+        let root_bytes = ByteBudget::control_bytes()?;
+        if new_bytes
+            .saturating_add(existing_bytes)
+            .saturating_add(root_bytes)
+            > self.original.limit()
+        {
+            return Err(too_large());
+        }
+        if new_bytes
+            > self
+                .original
+                .limit()
+                .saturating_sub(self.original.used_bytes())
+        {
+            return Err(NGError::DataAdmission);
+        }
+        Ok(())
+    }
+
+    /// Publish only after ensuring actual retained handles can fit the enlarged policy.
+    pub(crate) async fn publish_quota(
+        &self,
+        expected: QuotaPolicyWitness,
+        limits: ControlAdmissionQuotaLimits,
+        context: QuotaApplyContext,
+        settings: &Settings,
+    ) -> NGResult<u64> {
+        context.check()?;
+        if self.cancel.is_cancelled() {
+            return Err(NGError::ServiceUnavailable);
+        }
+        let allow = || {
+            if self.cancel.is_cancelled() {
+                return Err(NGError::ServiceUnavailable);
+            }
+            context.check()
+        };
+        let slots = limits.task_capacity()?;
+        let physical = self.admission.validate(expected, limits)?;
+        if slots <= physical {
+            return self.admission.publish(expected, limits, physical, allow);
+        }
+        let origin = context.request.origin();
+        let bound = origin.received_at() + Duration::from_millis(self.settings.max_timeout_ms);
+        let deadline = origin
+            .deadline()
+            .map_or(bound, |deadline| deadline.min(bound));
+        let mut tasks = tokio::time::timeout_at(deadline.into(), self.tasks.lock())
+            .await
+            .map_err(|_| NGError::Timeout(Duration::ZERO))?;
+        self.admission.validate(expected, limits)?;
+        context.check()?;
+        if self.cancel.is_cancelled() {
+            return Err(NGError::ServiceUnavailable);
+        }
+        tasks.try_grow(slots).map_err(|_| NGError::DataAdmission)?;
+        let physical = tasks.capacity();
+        self.admission.observe_task_capacity(physical);
+        drop(tasks);
+
+        // A local writer can ignore the advisory lock during an awaited registry growth.
+        // Use the original request's native work bound and recheck its exact after-image.
+        let storage = origin.allocation_budget();
+        let output = origin.output_owner()?;
+        let credit = storage
+            .reserve(SOURCE_OBSERVATION_RESERVATION_BYTES)
+            .ok_or(NGError::DataAdmission)?;
+        let settings = settings.clone();
+        let hash = context.confirmed_source_hash.clone();
+        let (work, result) = BlockingWork::new(storage, move || {
+            move || {
+                let _credit = credit;
+                Ok(confirm_live_source::<ControlAdmissionQuotaPatch>(
+                    &settings, &hash,
+                ))
+            }
+        })?;
+        output.spawn_blocking(work)?.await?;
+        if result.await?? != limits {
+            return Err(NGError::ConfigurationConflict(
+                "Control startup policy changed during registry growth".into(),
+            ));
+        }
+        self.admission.publish(expected, limits, physical, allow)
     }
 
     pub(crate) fn timeout(&self, requested: Option<u64>) -> NGResult<Duration> {
@@ -183,22 +456,20 @@ impl ControlCoordinator {
         Ok(Duration::from_millis(milliseconds))
     }
 
+    /// Receive this status copy in the original caller's data domain.
     pub(crate) fn status(
         &self,
-    ) -> ng_gateway_models::domain::control_request::ControlServiceStatus {
-        ng_gateway_models::domain::control_request::ControlServiceStatus {
-            available: self.ready.load(Ordering::Acquire) && !self.cancel.is_cancelled(),
-            fault: self
-                .fault
-                .lock()
-                .map(|fault| fault.clone())
-                .unwrap_or_else(|_| Some("Control fault registry is unavailable".into())),
-            active_operations: self
-                .settings
-                .max_pending
-                .saturating_sub(self.pending.available_permits()),
-            maximum_active_operations: self.settings.max_pending,
-        }
+        receiving: &DataLease,
+    ) -> NGResult<ng_gateway_models::domain::control_request::ControlServiceStatus> {
+        let (active_operations, maximum_active_operations) = self.admission.execution_counts();
+        Ok(
+            ng_gateway_models::domain::control_request::ControlServiceStatus {
+                available: self.ready.load(Ordering::Acquire) && !self.cancel.is_cancelled(),
+                fault: self.fault.snapshot(receiving)?,
+                active_operations,
+                maximum_active_operations,
+            },
+        )
     }
 
     pub(crate) fn capacity(&self) -> &ControlCapacity {
@@ -216,84 +487,80 @@ impl ControlCoordinator {
     pub(crate) async fn request_cancellation(
         self: &Arc<Self>,
         id: Uuid,
-        request: CancelControlRequest,
+        request: RequestInput<CancelControlRequest>,
         principal: AuthenticatedPrincipal,
         policy_revision: i64,
-    ) -> NGResult<ControlOperation> {
-        let admission = self.admit_preflight()?;
-        let progress = self
-            .active
-            .lock()
-            .map_err(|_| NGError::ServiceUnavailable)?
-            .get(&id)
-            .and_then(Weak::upgrade);
-        if progress.is_none()
-            && self
-                .get(id)
-                .await?
-                .is_none_or(|operation| operation.cancellation.is_none())
-        {
-            return Err(NGError::ConfigurationConflict(
-                "Original control invocation is no longer retained".into(),
-            ));
-        }
-        let (send, receive) = oneshot::channel();
-        let owner = Arc::clone(self);
-        let mut tasks = self.tasks.lock().await;
-        if !self.ready.load(Ordering::Acquire) || self.cancel.is_cancelled() {
-            return Err(NGError::ServiceUnavailable);
-        }
-        tasks.spawn_on(
-            async move {
-                let guard = match &progress {
-                    Some(progress) => Some(progress.updates.lock().await),
-                    None => None,
-                };
-                let result = async {
-                    if let Some(progress) = &progress {
-                        if progress.load().await?.cancellation.is_none() {
-                            if !progress.ready.load(Ordering::Acquire)
-                                || progress.owner_cancel.is_cancelled()
-                                || progress.cancellation.is_cancelled()
-                                || !owner.has_live_owner(id)
-                            {
-                                return Err(NGError::ConfigurationConflict(
-                                    "Original control authority is no longer live".into(),
-                                ));
-                            }
-                            (progress.check_authority)().map_err(|error| {
-                                NGError::ConfigurationConflict(error.to_string())
-                            })?;
-                        }
+    ) -> RequestInput<NGResult<ControlOperation>> {
+        self.owned_input(request, move |request, owner, context| async move {
+            if !owner.ready.load(Ordering::Acquire) {
+                return Err(NGError::ServiceUnavailable);
+            }
+            request.validate()?;
+            let progress = owner
+                .active
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?
+                .get(&id)
+                .and_then(Weak::upgrade);
+            if progress.is_none()
+                && owner
+                    .get(id, context.storage_credit())
+                    .await?
+                    .is_none_or(|operation| operation.cancellation.is_none())
+            {
+                return Err(NGError::ConfigurationConflict(
+                    "Original control invocation is no longer retained".into(),
+                ));
+            }
+            let guard = match &progress {
+                Some(progress) => Some(progress.updates.lock().await),
+                None => None,
+            };
+            if let Some(progress) = &progress {
+                if progress
+                    .load()
+                    .await
+                    .map_err(|error| error.into_received_error(context.storage_credit()))?
+                    .cancellation
+                    .is_none()
+                {
+                    if !progress.ready.load(Ordering::Acquire)
+                        || progress.owner_cancel.is_cancelled()
+                        || progress.cancellation.is_cancelled()
+                        || !owner.has_live_owner(id)
+                    {
+                        return Err(NGError::ConfigurationConflict(
+                            "Original control authority is no longer live".into(),
+                        ));
                     }
-                    let result = ControlOperationRepository::request_cancellation(
-                        &owner.db,
-                        id,
-                        &request,
-                        &principal,
-                        policy_revision,
-                    )
-                    .await?;
-                    if let Some(progress) = &progress {
-                        progress.changed.notify_one();
-                        progress.all_changed.notify_waiters();
-                    }
-                    Ok(result)
+                    (progress.check_authority)().map_err(|error| {
+                        context
+                            .storage_credit()
+                            .format(format_args!("{error}"))
+                            .map(NGError::ConfigurationConflict)
+                            .unwrap_or(NGError::DataAdmission)
+                    })?;
                 }
-                .await;
-                drop(guard);
-                let _ = send.send(result);
-                admission.release();
-                Ok(())
-            },
-            &self.runtime,
-        );
-        drop(tasks);
-        receive.await.map_err(|_| {
-            NGError::ShutdownError(
-                "Cancellation owner ended; query the original operation before retrying".into(),
+            }
+            context.check().map_err(|_| NGError::ServiceUnavailable)?;
+            let result = ControlOperationRepository::request_cancellation(
+                &owner.db,
+                id,
+                &request,
+                &principal,
+                policy_revision,
+                context.storage_credit(),
             )
-        })?
+            .await
+            .map_err(|error| error.into_received_error(context.storage_credit()))?;
+            if let Some(progress) = &progress {
+                progress.changed.notify_one();
+                progress.all_changed.notify_waiters();
+            }
+            drop(guard);
+            Ok(result)
+        })
+        .await
     }
 
     pub(crate) async fn existing(
@@ -302,7 +569,8 @@ impl ControlCoordinator {
         scope: &str,
         key: &str,
         request: &Value,
-    ) -> NGResult<Option<ControlOperation>> {
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<Option<BackingOwner<ControlOperation, ByteLease>>> {
         ControlOperationRepository::get_by_idempotency(
             &self.db,
             principal,
@@ -310,65 +578,73 @@ impl ControlCoordinator {
             key,
             request,
             &self.capacity,
+            receiving,
         )
         .await
-        .map_err(NGError::from)
+        .map_err(|error| error.into_received_error(receiving))
     }
 
     pub(crate) async fn find(
         &self,
         principal: &str,
         key: &str,
-    ) -> NGResult<Option<ControlOperation>> {
-        let preflight = self.admit_preflight()?;
-        let result = ControlOperationRepository::find_by_identity(
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<Option<Uuid>> {
+        let preflight = self.admit_preflight(receiving)?;
+        let result = ControlOperationRepository::find_history_identity(
             &self.db,
             principal,
             "control",
             key,
             &self.capacity,
+            receiving,
         )
         .await
-        .map_err(NGError::from);
+        .map_err(|error| error.into_received_error(receiving));
         preflight.release();
         result
     }
 
-    pub(crate) async fn get(&self, id: Uuid) -> NGResult<Option<ControlOperation>> {
-        ControlOperationRepository::get(&self.db, id)
+    /// Receive one complete persisted operation under a temporary original-domain owner.
+    pub(crate) async fn get(
+        &self,
+        id: Uuid,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<Option<BackingOwner<ControlOperation, ByteLease>>> {
+        ControlOperationRepository::read_operation(&self.db, id, receiving)
             .await
-            .map_err(NGError::from)
+            .map_err(|error| error.into_received_error(receiving))
     }
 
     pub(crate) async fn snapshot(
         &self,
         id: Uuid,
+        receiving: &Shared<DataLease>,
     ) -> NGResult<Option<(ControlOperation, Vec<ControlOperationEvent>)>> {
         let transaction = self.db.begin().await?;
-        let operation = ControlOperationRepository::get(&transaction, id)
+        let result = ControlOperationRepository::history(&transaction, id, receiving)
             .await
-            .map_err(NGError::from)?;
-        let result = match operation {
-            Some(operation) => Some((
-                operation,
-                ControlOperationRepository::get_events(&transaction, id)
-                    .await
-                    .map_err(NGError::from)?,
-            )),
-            None => None,
-        };
+            .map_err(|error| error.into_received_error(receiving))?;
         transaction.commit().await?;
         Ok(result)
     }
 
     /// Wait for durable execution evidence without holding a protocol receive loop.
-    pub(crate) async fn wait(&self, id: Uuid, deadline: Instant) -> NGResult<ControlOperation> {
+    pub(crate) async fn wait(
+        &self,
+        id: Uuid,
+        deadline: Instant,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<BackingOwner<ControlOperation, ByteLease>> {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let operation = self.get(id).await?.ok_or_else(|| {
-                NGError::ConfigurationError("Control operation is missing".into())
+            let operation = self.get(id, receiving).await?.ok_or_else(|| {
+                receiving
+                    .format(format_args!("Control operation is missing"))
+                    .map(NGError::ConfigurationError)
+                    .unwrap_or(NGError::DataAdmission)
             })?;
             if operation.state.is_terminal()
                 || operation.state == ControlOperationState::Indeterminate
@@ -391,9 +667,13 @@ impl ControlCoordinator {
         expected_fingerprint: String,
         reason: String,
         evidence: Value,
+        receiving: &Shared<DataLease>,
     ) -> NGResult<ControlOperation> {
-        let operation = self.get(id).await?.ok_or_else(|| {
-            NGError::ConfigurationError("Control operation does not exist".into())
+        let operation = self.get(id, receiving).await?.ok_or_else(|| {
+            receiving
+                .format(format_args!("Control operation does not exist"))
+                .map(NGError::ConfigurationError)
+                .unwrap_or(NGError::DataAdmission)
         })?;
         if operation.fingerprint != expected_fingerprint {
             return Err(NGError::ConfigurationConflict(
@@ -409,71 +689,90 @@ impl ControlCoordinator {
                 reason,
                 evidence,
             },
+            receiving,
         )
         .await
-        .map_err(NGError::from)
+        .map_err(|error| error.into_received_error(receiving))
     }
 
     /// Persist and acknowledge registration; the owned task survives caller disconnection.
-    pub(crate) async fn launch<F, Fut>(
+    pub(crate) fn launch<F, Fut>(
         self: &Arc<Self>,
         launch: ControlLaunch,
         execute: F,
-    ) -> NGResult<ControlOperation>
+    ) -> impl Future<Output = NGResult<ControlOperation>> + '_
     where
         F: FnOnce(ControlContext) -> Fut + Send + 'static,
         Fut: Future<Output = DriverResult<ControlOutcome>> + Send + 'static,
     {
-        if !self.ready.load(Ordering::Acquire) || self.cancel.is_cancelled() {
-            return Err(NGError::ServiceUnavailable);
-        }
-        if launch.registration.channel_id != launch.target.channel_id
-            || launch.registration.binding != launch.target.binding
-            || launch.registration.configuration_revision != launch.target.configuration_revision
-            || launch.registration.authority_binding_revision
-                != launch.target.authority_binding_revision
-            || launch.registration.device_id != launch.target.device_id
-        {
-            return Err(NGError::ConfigurationError(
-                "Control authority does not match its durable target".into(),
-            ));
-        }
-        let deadline = launch.deadline;
-        let (reply, result) = oneshot::channel();
-        let owner = Arc::clone(self);
-        let mut tasks =
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.tasks.lock())
-                .await
-                .map_err(|_| NGError::Timeout(Duration::ZERO))?;
-        while let Some(result) = tasks.try_join_next() {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    error!(%error, "Control owner retained an unconfirmed durable outcome")
-                }
-                Err(error) => {
-                    self.fail_storage(&format!("Control owner ended unexpectedly: {error}"))
-                }
+        let retained = RetainedControlInvocation {
+            input_credit: launch.input_credit.clone(),
+            launch,
+            execute,
+        };
+        async move {
+            let (input_credit, launch, execute) = retained.into_parts();
+            if !input_credit.is_admitted_by(&self.original) {
+                return Err(NGError::ServiceUnavailable);
             }
-        }
-        if !self.ready.load(Ordering::Acquire) || self.cancel.is_cancelled() {
-            return Err(NGError::ServiceUnavailable);
-        }
-        tasks.spawn_on(async move {
-            let admission = launch.admission;
+            if !self.ready.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+                return Err(NGError::ServiceUnavailable);
+            }
+            if launch.registration.channel_id != launch.target.channel_id
+                || launch.registration.binding != launch.target.binding
+                || launch.registration.configuration_revision
+                    != launch.target.configuration_revision
+                || launch.registration.authority_binding_revision
+                    != launch.target.authority_binding_revision
+                || launch.registration.device_id != launch.target.device_id
+            {
+                return Err(NGError::ConfigurationError(
+                    "Control authority does not match its durable target".into(),
+                ));
+            }
+            let deadline = launch.deadline;
+            let (reply, result) = oneshot::channel();
+            let owner = Arc::clone(self);
+            let mut tasks = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.tasks.lock(),
+            )
+            .await
+            .map_err(|_| NGError::Timeout(Duration::ZERO))?;
+            self.prepare_task_slot(&mut tasks, deadline).await?;
+            if !self.ready.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+                return Err(NGError::ServiceUnavailable);
+            }
+            let retained = RetainedControlInvocation {
+                launch,
+                execute,
+                input_credit,
+            };
+            let task_receiving = retained.input_credit.clone();
+            tasks.try_spawn_on(&self.runtime, move || async move {
+            let task_result = async move {
+            let (receiving, launch, execute) = retained.into_parts();
+            let execution_admission = launch.execution;
             let registration = launch.registration;
-            let operation = match ControlOperationRepository::register(&owner.db, registration.clone(), &owner.capacity).await {
+            let operation = match ControlOperationRepository::register(&owner.db, &registration, &owner.capacity, &receiving).await {
                 Ok(RegistrationOutcome::Existing(operation)) => {
-                    let _ = reply.send(Ok(operation));
-                    admission.release();
+                    let result = operation.transfer(&receiving).map_err(|_| NGError::DataAdmission);
+                    let _ = reply.send(result);
                     return Ok(());
                 }
                 Ok(RegistrationOutcome::Created(operation)) => operation,
                 Err(error) => {
                     let uncertain_commit = matches!(error, ControlError::Database(_));
-                    let _ = reply.send(Err(NGError::from(error)));
-                    if uncertain_commit { owner.cancel_unacknowledged_registration(&registration).await?; }
-                    admission.release();
+                    let _ = reply.send(Err(error.into_received_error(&receiving)));
+                    if uncertain_commit { owner.cancel_unacknowledged_registration(&registration, &receiving).await?; }
+                    return Ok(());
+                }
+            };
+            let operation = match operation.transfer(&receiving) {
+                Ok(operation) => operation,
+                Err(_) => {
+                    let _ = reply.send(Err(NGError::DataAdmission));
+                    owner.cancel_unacknowledged_registration(&registration, &receiving).await?;
                     return Ok(());
                 }
             };
@@ -481,14 +780,15 @@ impl ControlCoordinator {
                 .unwrap_or_else(|| owner.cancel.child_token());
             let progress = Arc::new(OperationProgress {
                 db: owner.db.clone(), id: operation.operation_id, updates: Mutex::new(()), changed: Notify::new(), all_changed: Arc::clone(&owner.changed),
-                user_authority: launch.user_authority, check_authority: launch.check_authority, fault: Arc::clone(&owner.fault),
+                execution: execution_admission, check_authority: launch.check_authority, fault: Arc::clone(&owner.fault),
                 cancellation: cancellation.clone(), owner_cancel: owner.cancel.clone(), ready: Arc::clone(&owner.ready),
+                receiving: receiving.clone(),
             });
             let context = ControlContext::new(ControlIdentity {
                 operation_id: operation.operation_id,
                 principal: Arc::from(operation.principal.as_str()), scope: Arc::from(operation.scope.as_str()),
                 idempotency_key: Arc::from(operation.idempotency_key.as_str()),
-            }, launch.target, launch.deadline, cancellation, Arc::new(HostControlProgress { runtime: owner.runtime.clone(), inner: Arc::clone(&progress) }));
+            }, launch.target, launch.deadline, cancellation, Arc::new(HostControlProgress { runtime: owner.runtime.clone(), inner: Arc::clone(&progress) }), receiving.clone());
             let _active = {
                 let weak = Arc::downgrade(&progress);
                 owner.active.lock().map_err(|_| NGError::ServiceUnavailable)?.insert(progress.id, weak.clone());
@@ -510,7 +810,6 @@ impl ControlCoordinator {
                     result = &mut execution => {
                         // This branch returns its result without dropping an unfinished driver owner.
                         let completed = owner.complete_operation(&progress, &context, result.unwrap_or_else(|_| Err(DriverError::ExecutionError("Control executor panicked; dispatched effects are unknown".into()))), None).await;
-                        admission.release();
                         return completed;
                     },
                 };
@@ -523,15 +822,18 @@ impl ControlCoordinator {
                 execution.await.unwrap_or_else(|_| Err(DriverError::ExecutionError("Control executor panicked; dispatched effects are unknown".into())))
             };
             let completed = owner.complete_operation(&progress, &context, result, early_persistence_failure).await;
-            admission.release();
             completed
-        }, &self.runtime);
-        drop(tasks);
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err(NGError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Err(NGError::Timeout(Duration::ZERO)),
-            result = result => result.map_err(|_| NGError::ShutdownError("Control registration owner ended; retry using the same idempotency key".into()))?,
+
+            }.await;
+            BackingOwner::new(task_result, task_receiving)
+        }).map_err(|_| NGError::ServiceUnavailable)?;
+            drop(tasks);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Err(NGError::ServiceUnavailable),
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Err(NGError::Timeout(Duration::ZERO)),
+                result = result => result.map_err(|_| NGError::ShutdownError("Control registration owner ended; retry using the same idempotency key".into()))?,
+            }
         }
     }
 
@@ -548,8 +850,8 @@ impl ControlCoordinator {
                         .await;
                 }
                 Err(error) => {
-                    self.fail_storage(&error.to_string());
-                    return Err(NGError::from(error));
+                    self.fail_storage(&error);
+                    return Err(error.into_received_error(&progress.receiving));
                 }
             }
         }
@@ -574,7 +876,7 @@ impl ControlCoordinator {
         loop {
             attempts += 1;
             let persisted = async {
-                let operation = if expired {
+                let state = if expired {
                     progress
                         .expire(context.cancellation().is_cancelled())
                         .await?
@@ -589,23 +891,44 @@ impl ControlCoordinator {
                 };
                 if !completion_recorded {
                     let evidence = match &result {
-                        Ok(outcome) => json!({"driverCompletion":outcome}),
-                        Err(error) => json!({"driverCompletionError":error.to_string()}),
+                        Ok(outcome) => json_copy::field(
+                            &progress.receiving,
+                            "driverCompletion",
+                            Source::Outcome(outcome),
+                        )?,
+                        Err(error) => {
+                            let text = progress
+                                .receiving
+                                .budget()
+                                .format(format_args!("{error}"))
+                                .map_err(|_| ControlError::ReceivingCapacity)?;
+                            json_copy::field(
+                                &progress.receiving,
+                                "driverCompletionError",
+                                Source::Text(&text),
+                            )?
+                        }
                     };
-                    ControlOperationRepository::record_completion_evidence(
-                        &owner.db,
-                        progress.id,
-                        evidence,
-                    )
-                    .await?;
+                    evidence
+                        .consume(|evidence| async {
+                            ControlOperationRepository::record_completion_evidence(
+                                &owner.db,
+                                progress.id,
+                                evidence,
+                                &progress.receiving,
+                            )
+                            .await
+                            .map(drop)
+                        })
+                        .await?;
                     completion_recorded = true;
                     progress.all_changed.notify_waiters();
                 }
-                Ok::<_, ControlError>(operation)
+                Ok::<_, ControlError>(state)
             }
             .await;
             match persisted {
-                Ok(operation) if operation.state == ControlOperationState::AwaitingTermination => {
+                Ok(ControlOperationState::AwaitingTermination) => {
                     tokio::select! {
                         biased;
                         _ = owner.cancel.cancelled() => { context.cancellation().cancel(); },
@@ -630,20 +953,20 @@ impl ControlCoordinator {
                 {
                     warn!(operation_id=%progress.id, %error, "Control evidence remains unconfirmed; retrying persistence only");
                     tokio::select! {
-                        _ = owner.cancel.cancelled() => return Err(NGError::from(error)),
+                        _ = owner.cancel.cancelled() => return Err(error.into_received_error(&progress.receiving)),
                         _ = tokio::time::sleep(Duration::from_millis(owner.settings.persistence_retry_ms)) => {}
                     }
                 }
                 Err(error) => {
-                    owner.fail_storage(&error.to_string());
+                    owner.fail_storage(&error);
                     if matches!(error, ControlError::Database(_)) {
-                        return Err(NGError::from(error));
+                        return Err(error.into_received_error(&progress.receiving));
                     }
                     return progress
-                        .quarantine(&error.to_string())
+                        .quarantine(&error)
                         .await
                         .map(|_| ())
-                        .map_err(NGError::from);
+                        .map_err(|error| error.into_received_error(&progress.receiving));
                 }
             }
         }
@@ -652,6 +975,7 @@ impl ControlCoordinator {
     async fn cancel_unacknowledged_registration(
         &self,
         registration: &ControlRegistration,
+        receiving: &Shared<DataLease>,
     ) -> NGResult<()> {
         let id = registration.operation_id;
         let mut attempts = 0;
@@ -665,6 +989,7 @@ impl ControlCoordinator {
                     &registration.idempotency_key,
                     &registration.client_request,
                     &self.capacity,
+                    receiving,
                 )
                 .await?
                 else {
@@ -686,6 +1011,7 @@ impl ControlCoordinator {
                             .into(),
                         evidence: None,
                     },
+                    receiving,
                 )
                 .await?;
                 Ok::<(), ControlError>(())
@@ -700,19 +1026,19 @@ impl ControlCoordinator {
                 {
                     warn!(operation_id=%id, %error, "Unacknowledged registration cleanup awaits durable storage");
                     tokio::select! {
-                        _ = self.cancel.cancelled() => return Err(NGError::from(error)),
+                        _ = self.cancel.cancelled() => return Err(error.into_received_error(receiving)),
                         _ = tokio::time::sleep(Duration::from_millis(self.settings.persistence_retry_ms)) => {},
                     }
                 }
                 Err(error) => {
-                    self.fail_storage(&error.to_string());
-                    return Err(NGError::from(error));
+                    self.fail_storage(&error);
+                    return Err(error.into_received_error(receiving));
                 }
             }
         }
     }
 
-    fn fail_storage(&self, reason: &str) {
+    fn fail_storage(&self, reason: &(impl fmt::Display + ?Sized)) {
         record_storage_fault(&self.ready, &self.fault, reason);
     }
 
@@ -723,39 +1049,92 @@ impl ControlCoordinator {
         let mut failure = None;
         while let Some(result) = tasks.join_next().await {
             match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    failure.get_or_insert_with(|| error.to_string());
+                Ok(result) if result.is_err() && failure.is_none() => {
+                    let receiving = result.retained().clone();
+                    let error = result.map(|result| match result {
+                        Err(error) => match receiving.format(format_args!("{error}")) {
+                            Ok(reason) => NGError::ShutdownError(reason),
+                            Err(_) => NGError::DataAdmission,
+                        },
+                        Ok(()) => NGError::DataAdmission,
+                    });
+                    failure = Some(NGError::StdError(Box::new(error)));
                 }
+                Ok(result) => drop(result),
                 Err(error) => {
-                    failure.get_or_insert_with(|| error.to_string());
+                    self.fail_storage(&format_args!("Control owner ended unexpectedly: {error}"));
+                    if failure.is_none() {
+                        // Formatting refusal must not interrupt joining the remaining real tasks.
+                        let received = (|| {
+                            let receiving = Shared::try_new(&self.original, || {
+                                DataLease::from(ByteLease::new(self.original.clone()))
+                            })
+                            .map_err(|_| NGError::DataAdmission)?;
+                            let reason = receiving
+                                .format(format_args!("{error}"))
+                                .map_err(|_| NGError::DataAdmission)?;
+                            Ok::<_, NGError>(BackingOwner::new(
+                                NGError::ShutdownError(reason),
+                                receiving,
+                            ))
+                        })();
+                        failure = Some(match received {
+                            Ok(error) => NGError::StdError(Box::new(error)),
+                            Err(error) => error,
+                        });
+                    }
                 }
             }
         }
+        tasks.close().map_err(|_| NGError::ServiceUnavailable)?;
         match failure {
-            Some(reason) => Err(NGError::ShutdownError(reason)),
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
 }
 
 struct OperationProgress {
-    user_authority: Option<ControlUserAuthorization>,
+    execution: ControlExecution,
     db: DatabaseConnection,
     id: Uuid,
     updates: Mutex<()>,
     changed: Notify,
     all_changed: Arc<Notify>,
-    fault: Arc<StdMutex<Option<String>>>,
+    fault: Arc<ControlFault>,
     cancellation: CancellationToken,
     owner_cancel: CancellationToken,
     ready: Arc<AtomicBool>,
     check_authority: Arc<dyn Fn() -> DriverResult<()> + Send + Sync>,
+    /// Original fingerprint data authority, retained with every progress/context clone.
+    receiving: Shared<DataLease>,
+}
+
+/// A transition either copies borrowed protocol evidence or receives an already admitted copy.
+enum TransitionEvidence<'a> {
+    Borrowed(Option<&'a Value>),
+    Received(BackingOwner<Value, ByteLease>),
+}
+impl TransitionEvidence<'_> {
+    fn receive(
+        self,
+        receiving: &Shared<DataLease>,
+    ) -> Result<BackingOwner<Option<Value>, ByteLease>, ControlError> {
+        match self {
+            Self::Borrowed(Some(value)) => Ok(json_copy::copy_value(receiving, value)?.map(Some)),
+            Self::Borrowed(None) => Ok(BackingOwner::new(
+                None,
+                ByteLease::new(receiving.budget().clone()),
+            )),
+            Self::Received(value) => Ok(value.map(Some)),
+        }
+    }
 }
 
 impl OperationProgress {
-    async fn load(&self) -> Result<ControlOperation, ControlError> {
-        ControlOperationRepository::get(&self.db, self.id)
+    /// Keep the complete read result owned until its final field or awaited consumer.
+    async fn load(&self) -> Result<BackingOwner<ControlOperation, ByteLease>, ControlError> {
+        ControlOperationRepository::read_operation(&self.db, self.id, &self.receiving)
             .await?
             .ok_or(ControlError::Missing(self.id))
     }
@@ -777,6 +1156,7 @@ impl OperationProgress {
                 reason,
                 evidence,
             },
+            &self.receiving,
         )
         .await?;
         self.changed.notify_one();
@@ -784,7 +1164,35 @@ impl OperationProgress {
         Ok(result)
     }
 
-    async fn quarantine(&self, reason: &str) -> Result<ControlOperation, ControlError> {
+    /// Keep the actual reason/evidence copies until the original persistence boundary consumes them.
+    /// The returned operation is a separate existing DB read, not certified by this input lease.
+    async fn transition_received(
+        &self,
+        operation: &ControlOperation,
+        state: ControlOperationState,
+        reason: &(impl fmt::Display + Sync + ?Sized),
+        evidence: TransitionEvidence<'_>,
+    ) -> Result<ControlOperation, ControlError> {
+        let reason = self
+            .receiving
+            .budget()
+            .format(format_args!("{reason}"))
+            .map_err(|_| ControlError::ReceivingCapacity)?;
+        let evidence = evidence.receive(&self.receiving)?;
+        reason
+            .consume(|reason| async {
+                evidence
+                    .consume(|evidence| self.transition(operation, state, reason, evidence))
+                    .await
+            })
+            .await
+    }
+
+    /// Project only the state consumed by the coordinator after full reads and persistence.
+    async fn quarantine(
+        &self,
+        reason: &(impl fmt::Display + Sync + ?Sized),
+    ) -> Result<ControlOperationState, ControlError> {
         let update_guard = self.updates.lock().await;
         let operation = self.load().await?;
         if operation.state.is_terminal()
@@ -793,21 +1201,30 @@ impl OperationProgress {
                 ControlOperationState::Indeterminate | ControlOperationState::ReleasePendingLate
             )
         {
-            return Ok(operation);
+            return Ok(operation.state);
         }
+        let evidence = {
+            let text = self
+                .receiving
+                .budget()
+                .format(format_args!("{}", DiagnosticPrefix(reason, 1024)))
+                .map_err(|_| ControlError::ReceivingCapacity)?;
+            json_copy::field(&self.receiving, "contractViolation", Source::Text(&text))?
+        };
         let result = self
-            .transition(
+            .transition_received(
                 &operation,
                 ControlOperationState::Indeterminate,
-                "Control evidence could not be accepted; no automatic retry is permitted".into(),
-                Some(json!({"contractViolation":reason.chars().take(1024).collect::<String>()})),
+                "Control evidence could not be accepted; no automatic retry is permitted",
+                TransitionEvidence::Received(evidence),
             )
             .await;
         drop(update_guard);
-        result
+        result.map(|operation| operation.state)
     }
 
-    async fn expire(&self, cancelled: bool) -> Result<ControlOperation, ControlError> {
+    /// Preserve full snapshot checks; callers consume only the final persisted state.
+    async fn expire(&self, cancelled: bool) -> Result<ControlOperationState, ControlError> {
         let update_guard = self.updates.lock().await;
         let operation = self.load().await?;
         if operation.state.is_terminal()
@@ -816,7 +1233,7 @@ impl OperationProgress {
                 ControlOperationState::Indeterminate | ControlOperationState::ReleasePendingLate
             )
         {
-            return Ok(operation);
+            return Ok(operation.state);
         }
         let state = if operation.state == ControlOperationState::Registered {
             if cancelled {
@@ -836,39 +1253,40 @@ impl OperationProgress {
             )
             .await;
         drop(update_guard);
-        result
+        result.map(|operation| operation.state)
     }
 
+    /// Keep the original complete read and mutation paths before projecting their Copy state.
     async fn finish(
         &self,
         outcome: &DriverResult<ControlOutcome>,
         deadline: Instant,
         cancelled: bool,
-    ) -> Result<ControlOperation, ControlError> {
+    ) -> Result<ControlOperationState, ControlError> {
         let update_guard = self.updates.lock().await;
         let operation = self.load().await?;
         if operation.state.is_terminal() {
-            return Ok(operation);
+            return Ok(operation.state);
         }
         if operation.state == ControlOperationState::ReleasePendingLate {
-            return Ok(operation);
+            return Ok(operation.state);
         }
         if operation.state == ControlOperationState::Indeterminate {
             if let Ok(ControlOutcome::SelectionCancelled { evidence }) = outcome {
                 if !evidence.is_null() {
-                    let operation = ControlOperationRepository::reconcile_unresolved(
+                    let operation = json_copy::copy_value(&self.receiving, evidence)?.consume(|received_evidence| ControlOperationRepository::reconcile_unresolved(
                         &self.db,
                         self.id,
                         ControlReconciliation::VerifiedCancelResponse {
-                            reason: "Correlated Cancel response arrived after the request deadline"
-                                .into(),
-                            evidence: evidence.clone(),
+                            reason: "Correlated Cancel response arrived after the request deadline".into(),
+                            evidence: received_evidence,
                         },
-                    )
+                        &self.receiving,
+                    ))
                     .await?;
                     self.changed.notify_one();
                     self.all_changed.notify_waiters();
-                    return Ok(operation);
+                    return Ok(operation.state);
                 }
             }
             if !operation.binding.requires_release {
@@ -889,25 +1307,25 @@ impl OperationProgress {
                 };
                 if let Some((state, evidence)) = completion {
                     if !evidence.is_null() {
-                        let operation = ControlOperationRepository::reconcile_unresolved(
+                        let operation = json_copy::copy_value(&self.receiving, evidence)?.consume(|received_evidence| ControlOperationRepository::reconcile_unresolved(
                             &self.db,
                             self.id,
                             ControlReconciliation::VerifiedCompletion {
                                 state,
                                 reason:
-                                    "Verified native completion arrived after the sending deadline"
-                                        .into(),
-                                evidence: evidence.clone(),
+                                    "Verified native completion arrived after the sending deadline".into(),
+                                evidence: received_evidence,
                             },
-                        )
+                            &self.receiving,
+                        ))
                         .await?;
                         self.changed.notify_one();
                         self.all_changed.notify_waiters();
-                        return Ok(operation);
+                        return Ok(operation.state);
                     }
                 }
             }
-            return Ok(operation);
+            return Ok(operation.state);
         }
         if operation.state == ControlOperationState::Registered {
             return match outcome {
@@ -919,15 +1337,24 @@ impl OperationProgress {
                     } else {
                         ControlOperationState::FailedBeforeDispatch
                     };
-                    self.transition(&operation, state, reason.clone(), Some(evidence.clone()))
-                        .await
+                    self.transition_received(
+                        &operation,
+                        state,
+                        reason,
+                        TransitionEvidence::Borrowed(Some(evidence)),
+                    )
+                    .await
                 }
                 Ok(outcome) => {
-                    self.transition(
+                    self.transition_received(
                         &operation,
                         ControlOperationState::Indeterminate,
-                        "Driver returned protocol evidence without a durable dispatch grant".into(),
-                        Some(json!({"contractViolation": outcome})),
+                        "Driver returned protocol evidence without a durable dispatch grant",
+                        TransitionEvidence::Received(json_copy::field(
+                            &self.receiving,
+                            "contractViolation",
+                            Source::Outcome(outcome),
+                        )?),
                     )
                     .await
                 }
@@ -939,62 +1366,83 @@ impl OperationProgress {
                     } else {
                         ControlOperationState::FailedBeforeDispatch
                     };
-                    self.transition(&operation, state, error.to_string(), None)
-                        .await
+                    self.transition_received(
+                        &operation,
+                        state,
+                        error,
+                        TransitionEvidence::Borrowed(None),
+                    )
+                    .await
                 }
-            };
+            }
+            .map(|operation| operation.state);
         }
         if operation.binding.requires_release
             && operation.phase_mask & ControlSendPhase::Operate.bit() != 0
         {
             let evidence = match outcome {
-                Ok(outcome) => json!({"unreleasedOutcome":outcome}),
-                Err(error) => json!({
-                    "unreleasedError":error.to_string().chars().take(1024).collect::<String>()
-                }),
+                Ok(outcome) => json_copy::field(
+                    &self.receiving,
+                    "unreleasedOutcome",
+                    Source::Outcome(outcome),
+                )?,
+                Err(error) => {
+                    let text = self
+                        .receiving
+                        .budget()
+                        .format(format_args!("{}", DiagnosticPrefix(error, 1024)))
+                        .map_err(|_| ControlError::ReceivingCapacity)?;
+                    json_copy::field(&self.receiving, "unreleasedError", Source::Text(&text))?
+                }
             };
             let result = self
-                .transition(
+                .transition_received(
                     &operation,
                     ControlOperationState::Indeterminate,
-                    "Operate result cannot complete while the remote selection is unreleased"
-                        .into(),
-                    Some(evidence),
+                    "Operate result cannot complete while the remote selection is unreleased",
+                    TransitionEvidence::Received(evidence),
                 )
                 .await;
             drop(update_guard);
-            return result;
+            return result.map(|operation| operation.state);
         }
         let result = match outcome {
             Ok(ControlOutcome::SelectionCancelled { evidence })
                 if operation.phase == Some(ControlSendPhase::Cancel) && !evidence.is_null() =>
             {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::Cancelled,
-                    "Correlated Cancel service accepted".into(),
-                    Some(evidence.clone()),
+                    "Correlated Cancel service accepted",
+                    TransitionEvidence::Borrowed(Some(evidence)),
                 )
                 .await
             }
             Ok(ControlOutcome::SelectionCancelled { evidence }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::Indeterminate,
-                    "Driver reported Cancel without its phase grant or valid response evidence"
-                        .into(),
-                    Some(json!({"contractViolation":evidence})),
+                    "Driver reported Cancel without its phase grant or valid response evidence",
+                    TransitionEvidence::Received(json_copy::field(
+                        &self.receiving,
+                        "contractViolation",
+                        Source::Value(evidence),
+                    )?),
                 )
                 .await
             }
             Ok(ControlOutcome::ServiceAccepted { response })
                 if operation.phase == Some(ControlSendPhase::Cancel) =>
             {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::Indeterminate,
-                    "Driver reported Operate acceptance during a Cancel phase".into(),
-                    Some(json!({"contractViolation":response})),
+                    "Driver reported Operate acceptance during a Cancel phase",
+                    TransitionEvidence::Received(json_copy::field(
+                        &self.receiving,
+                        "contractViolation",
+                        Source::Value(response.as_ref().unwrap_or(&Value::Null)),
+                    )?),
                 )
                 .await
             }
@@ -1002,22 +1450,26 @@ impl OperationProgress {
                 if operation.binding.requires_termination =>
             {
                 if operation.state == ControlOperationState::AwaitingTermination {
-                    return Ok(operation);
+                    return Ok(operation.state);
                 }
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::AwaitingTermination,
-                    "Service accepted; a correlated termination is still required".into(),
-                    Some(json!({"serviceResponse":response})),
+                    "Service accepted; a correlated termination is still required",
+                    TransitionEvidence::Received(json_copy::field(
+                        &self.receiving,
+                        "serviceResponse",
+                        Source::Value(response.as_ref().unwrap_or(&Value::Null)),
+                    )?),
                 )
                 .await
             }
             Ok(ControlOutcome::ServiceAccepted { response }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::ServiceAccepted,
-                    "Remote service accepted the request; field state is separate".into(),
-                    response.clone(),
+                    "Remote service accepted the request; field state is separate",
+                    TransitionEvidence::Borrowed(response.as_ref()),
                 )
                 .await
             }
@@ -1027,29 +1479,42 @@ impl OperationProgress {
                 | ControlOutcome::PartialProtocolCompletion { evidence }
                 | ControlOutcome::NotSent { evidence, .. },
             ) if evidence.is_null() => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::Indeterminate,
-                    "Driver supplied an empty protocol evidence object".into(),
-                    Some(json!({"contractViolation":"null protocol evidence"})),
+                    "Driver supplied an empty protocol evidence object",
+                    TransitionEvidence::Received(json_copy::field(
+                        &self.receiving,
+                        "contractViolation",
+                        Source::Text("null protocol evidence"),
+                    )?),
                 )
                 .await
             }
             Ok(ControlOutcome::ProtocolSucceeded { evidence, response }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::ProtocolSucceeded,
-                    "Correlated protocol termination succeeded".into(),
-                    Some(json!({"termination":evidence,"response":response})),
+                    "Correlated protocol termination succeeded",
+                    TransitionEvidence::Received(json_copy::fields(
+                        &self.receiving,
+                        &[
+                            ("termination", Source::Value(evidence)),
+                            (
+                                "response",
+                                Source::Value(response.as_ref().unwrap_or(&Value::Null)),
+                            ),
+                        ],
+                    )?),
                 )
                 .await
             }
             Ok(ControlOutcome::ProtocolRejected { evidence }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::ProtocolRejected,
-                    "Correlated protocol response rejected the request".into(),
-                    Some(evidence.clone()),
+                    "Correlated protocol response rejected the request",
+                    TransitionEvidence::Borrowed(Some(evidence)),
                 )
                 .await
             }
@@ -1059,72 +1524,84 @@ impl OperationProgress {
                 } else {
                     ControlOperationState::PartialServiceAccepted
                 };
-                self.transition(
+                self.transition_received(
                     &operation,
                     state,
-                    "Batch has partial service acceptance; no item is automatically repeated"
-                        .into(),
-                    Some(json!({"partialAcceptance":evidence})),
+                    "Batch has partial service acceptance; no item is automatically repeated",
+                    TransitionEvidence::Received(json_copy::field(
+                        &self.receiving,
+                        "partialAcceptance",
+                        Source::Value(evidence),
+                    )?),
                 )
                 .await
             }
             Ok(ControlOutcome::PartialProtocolCompletion { evidence }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::PartialProtocolCompleted,
-                    "Batch has positive completions and definitive rejected or unsent items".into(),
-                    Some(evidence.clone()),
+                    "Batch has positive completions and definitive rejected or unsent items",
+                    TransitionEvidence::Borrowed(Some(evidence)),
                 )
                 .await
             }
             Ok(ControlOutcome::NotSent { reason, evidence }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::FailedBeforeDispatch,
-                    reason.clone(),
-                    Some(evidence.clone()),
+                    reason,
+                    TransitionEvidence::Borrowed(Some(evidence)),
                 )
                 .await
             }
             Ok(ControlOutcome::Indeterminate { reason, evidence }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::Indeterminate,
-                    reason.clone(),
-                    evidence.clone(),
+                    reason,
+                    TransitionEvidence::Borrowed(evidence.as_ref()),
                 )
                 .await
             }
             Ok(ControlOutcome::SentWithoutConfirmation { reason }) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::Indeterminate,
-                    reason.clone(),
-                    Some(json!({"confirmation":"unavailable"})),
+                    reason,
+                    TransitionEvidence::Received(json_copy::field(
+                        &self.receiving,
+                        "confirmation",
+                        Source::Text("unavailable"),
+                    )?),
                 )
                 .await
             }
             Err(error) => {
-                self.transition(
+                self.transition_received(
                     &operation,
                     ControlOperationState::Indeterminate,
-                    error.to_string(),
-                    None,
+                    error,
+                    TransitionEvidence::Borrowed(None),
                 )
                 .await
             }
         };
         drop(update_guard);
-        result
+        result.map(|operation| operation.state)
     }
 }
 
 #[async_trait::async_trait]
 impl ControlProgress for OperationProgress {
     async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
-        ControlOperationRepository::validate_completion_evidence(&self.db, self.id, evidence)
-            .await
-            .map_err(progress_error)
+        ControlOperationRepository::validate_completion_evidence(
+            &self.db,
+            self.id,
+            evidence,
+            &self.receiving,
+        )
+        .await
+        .map_err(|error| error.into_received_driver_error(&self.receiving))
     }
     async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()> {
         let update_guard = self.updates.lock().await;
@@ -1137,16 +1614,19 @@ impl ControlProgress for OperationProgress {
             ));
         }
         (self.check_authority)()?;
-        let authorization = match &self.user_authority {
-            Some(user) => Some(
+        let authorization = match &self.execution {
+            ControlExecution::User(user) => Some(
                 user.authority
                     .dispatch_authorization(&user.lease)
                     .await
                     .map_err(|error| DriverError::InvalidStateError(error.to_string()))?,
             ),
-            None => None,
+            ControlExecution::App { .. } => None,
         };
-        let operation = self.load().await.map_err(progress_error)?;
+        let operation = self
+            .load()
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         if let Err(error) = ControlOperationRepository::record_dispatch(
             &self.db,
             self.id,
@@ -1154,6 +1634,7 @@ impl ControlProgress for OperationProgress {
             operation.phase,
             phase,
             authorization,
+            &self.receiving,
         )
         .await
         {
@@ -1161,9 +1642,9 @@ impl ControlProgress for OperationProgress {
                 error,
                 ControlError::Database(_) | ControlError::AuditReservationExhausted
             ) {
-                record_storage_fault(&self.ready, &self.fault, &error.to_string());
+                record_storage_fault(&self.ready, &self.fault, &error);
             }
-            return Err(progress_error(error));
+            return Err(error.into_received_driver_error(&self.receiving));
         }
         if !self.ready.load(Ordering::Acquire)
             || self.cancellation.is_cancelled()
@@ -1181,23 +1662,51 @@ impl ControlProgress for OperationProgress {
     }
 
     async fn record_selected(&self, evidence: Value) -> DriverResult<()> {
+        if evidence.is_null() {
+            return Err(DriverError::ValidationError(
+                "Null selection evidence is not accepted".into(),
+            ));
+        }
         let update_guard = self.updates.lock().await;
-        let operation = self.load().await.map_err(progress_error)?;
-        self.transition(
-            &operation,
-            ControlOperationState::Selected,
-            "Correlated selection accepted".into(),
-            Some(evidence),
-        )
-        .await
-        .map_err(progress_error)?;
+        let operation = self
+            .load()
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+        if operation.state == ControlOperationState::Indeterminate {
+            ControlOperationRepository::reconcile_unresolved(
+                &self.db,
+                self.id,
+                ControlReconciliation::VerifiedSelectionResponse {
+                    reason: "Correlated late Select accepted; sending authority remains closed"
+                        .into(),
+                    evidence,
+                },
+                &self.receiving,
+            )
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+            self.changed.notify_one();
+            self.all_changed.notify_waiters();
+        } else {
+            self.transition(
+                &operation,
+                ControlOperationState::Selected,
+                "Correlated selection accepted".into(),
+                Some(evidence),
+            )
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+        }
         drop(update_guard);
         Ok(())
     }
 
     async fn record_awaiting_termination(&self, evidence: Value) -> DriverResult<()> {
         let update_guard = self.updates.lock().await;
-        let operation = self.load().await.map_err(progress_error)?;
+        let operation = self
+            .load()
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         if operation.state.is_terminal()
             || matches!(
                 operation.state,
@@ -1213,7 +1722,7 @@ impl ControlProgress for OperationProgress {
             Some(evidence),
         )
         .await
-        .map_err(progress_error)?;
+        .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         drop(update_guard);
         Ok(())
     }
@@ -1229,22 +1738,33 @@ impl ControlProgress for OperationProgress {
             ));
         }
         let update_guard = self.updates.lock().await;
-        let operation = self.load().await.map_err(progress_error)?;
+        let operation = self
+            .load()
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+        let rejected_selection = completion == ProtocolCompletion::Rejected
+            && matches!(
+                operation.phase,
+                Some(ControlSendPhase::Select | ControlSendPhase::SelectWithValue)
+            );
         if !operation.binding.requires_termination
-            || !matches!(
+            || !(matches!(
                 operation.phase,
                 Some(
                     ControlSendPhase::Operate
                         | ControlSendPhase::Action
                         | ControlSendPhase::ParameterWrite
                 )
-            )
+            ) || rejected_selection)
             || operation
                 .phase
                 .is_none_or(|phase| operation.phase_mask & phase.bit() == 0)
             || (completion == ProtocolCompletion::Partial
                 && (operation.binding.requires_release
-                    || operation.phase != Some(ControlSendPhase::Action)))
+                    || !matches!(
+                        operation.phase,
+                        Some(ControlSendPhase::Action | ControlSendPhase::Operate)
+                    )))
         {
             return Err(DriverError::InvalidStateError(
                 "Protocol completion requires the original termination-bearing dispatch grant"
@@ -1261,7 +1781,7 @@ impl ControlProgress for OperationProgress {
         }
         let reason =
             "Verified termination bound to the original association and command".to_string();
-        if operation.binding.requires_release {
+        if operation.binding.requires_release && !rejected_selection {
             let outcome = if completion == ProtocolCompletion::Succeeded {
                 ControlOutcome::ProtocolSucceeded {
                     evidence,
@@ -1270,28 +1790,39 @@ impl ControlProgress for OperationProgress {
             } else {
                 ControlOutcome::ProtocolRejected { evidence }
             };
-            let retained = json!({"operateOutcome":outcome});
-            if operation.state == ControlOperationState::Indeterminate {
-                ControlOperationRepository::reconcile_unresolved(
-                    &self.db,
-                    self.id,
-                    ControlReconciliation::VerifiedRetainedOutcome {
-                        reason: "Verified termination retains the operate-many selection".into(),
-                        evidence: retained,
-                    },
-                )
-                .await
-                .map_err(progress_error)?;
-            } else {
-                self.transition(
-                    &operation,
-                    ControlOperationState::ReleasePending,
-                    "Verified termination retains the operate-many selection".into(),
-                    Some(retained),
-                )
-                .await
-                .map_err(progress_error)?;
-            }
+            let retained =
+                json_copy::field(&self.receiving, "operateOutcome", Source::Outcome(&outcome))
+                    .map_err(|error| {
+                        ControlError::from(error).into_received_driver_error(&self.receiving)
+                    })?;
+            retained
+                .consume(|retained| async {
+                    if operation.state == ControlOperationState::Indeterminate {
+                        ControlOperationRepository::reconcile_unresolved(
+                            &self.db,
+                            self.id,
+                            ControlReconciliation::VerifiedRetainedOutcome {
+                                reason: "Verified termination retains the operate-many selection"
+                                    .into(),
+                                evidence: retained,
+                            },
+                            &self.receiving,
+                        )
+                        .await
+                        .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+                    } else {
+                        self.transition(
+                            &operation,
+                            ControlOperationState::ReleasePending,
+                            "Verified termination retains the operate-many selection".into(),
+                            Some(retained),
+                        )
+                        .await
+                        .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+                    }
+                    Ok::<(), DriverError>(())
+                })
+                .await?;
             self.changed.notify_one();
             self.all_changed.notify_waiters();
             drop(update_guard);
@@ -1306,13 +1837,14 @@ impl ControlProgress for OperationProgress {
                     reason,
                     evidence,
                 },
+                &self.receiving,
             )
             .await
-            .map_err(progress_error)?;
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         } else {
             self.transition(&operation, state, reason, Some(evidence))
                 .await
-                .map_err(progress_error)?;
+                .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         }
         self.changed.notify_one();
         self.all_changed.notify_waiters();
@@ -1322,7 +1854,10 @@ impl ControlProgress for OperationProgress {
 
     async fn record_release_pending(&self, outcome: ControlOutcome) -> DriverResult<()> {
         let update_guard = self.updates.lock().await;
-        let operation = self.load().await.map_err(progress_error)?;
+        let operation = self
+            .load()
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         if !operation.binding.requires_release
             || operation.phase != Some(ControlSendPhase::Operate)
             || !matches!(
@@ -1340,28 +1875,38 @@ impl ControlProgress for OperationProgress {
                     .into(),
             ));
         }
-        let evidence = json!({"operateOutcome":outcome});
-        if operation.state == ControlOperationState::Indeterminate {
-            ControlOperationRepository::reconcile_unresolved(
-                &self.db,
-                self.id,
-                ControlReconciliation::VerifiedRetainedOutcome {
-                    reason: "Correlated Operate result retains the remote selection".into(),
-                    evidence,
-                },
-            )
-            .await
-            .map_err(progress_error)?;
-        } else {
-            self.transition(
-                &operation,
-                ControlOperationState::ReleasePending,
-                "Correlated Operate result retains the remote selection".into(),
-                Some(evidence),
-            )
-            .await
-            .map_err(progress_error)?;
-        }
+        let evidence =
+            json_copy::field(&self.receiving, "operateOutcome", Source::Outcome(&outcome))
+                .map_err(|error| {
+                    ControlError::from(error).into_received_driver_error(&self.receiving)
+                })?;
+        evidence
+            .consume(|evidence| async {
+                if operation.state == ControlOperationState::Indeterminate {
+                    ControlOperationRepository::reconcile_unresolved(
+                        &self.db,
+                        self.id,
+                        ControlReconciliation::VerifiedRetainedOutcome {
+                            reason: "Correlated Operate result retains the remote selection".into(),
+                            evidence,
+                        },
+                        &self.receiving,
+                    )
+                    .await
+                    .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+                } else {
+                    self.transition(
+                        &operation,
+                        ControlOperationState::ReleasePending,
+                        "Correlated Operate result retains the remote selection".into(),
+                        Some(evidence),
+                    )
+                    .await
+                    .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+                }
+                Ok::<(), DriverError>(())
+            })
+            .await?;
         self.changed.notify_one();
         self.all_changed.notify_waiters();
         drop(update_guard);
@@ -1375,7 +1920,10 @@ impl ControlProgress for OperationProgress {
             ));
         }
         let update_guard = self.updates.lock().await;
-        let operation = self.load().await.map_err(progress_error)?;
+        let operation = self
+            .load()
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         if !operation.binding.requires_release
             || operation.phase != Some(ControlSendPhase::Cancel)
             || operation.phase_mask & ControlSendPhase::Operate.bit() == 0
@@ -1386,26 +1934,39 @@ impl ControlProgress for OperationProgress {
         }
         let state = ControlOperationRepository::retained_outcome_state(&self.db, self.id)
             .await
-            .map_err(progress_error)?;
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         let reason = "Correlated Cancel released the selection after its recorded Operate result";
-        let release_evidence = json!({"cancel":evidence,"operateResultState":state});
-        if operation.state == ControlOperationState::Indeterminate {
-            ControlOperationRepository::reconcile_unresolved(
-                &self.db,
-                self.id,
-                ControlReconciliation::VerifiedReleaseResponse {
-                    state,
-                    reason: reason.into(),
-                    evidence: release_evidence,
-                },
-            )
-            .await
-            .map_err(progress_error)?;
-        } else {
-            self.transition(&operation, state, reason.into(), Some(release_evidence))
-                .await
-                .map_err(progress_error)?;
-        }
+        let release_evidence = json_copy::fields(
+            &self.receiving,
+            &[
+                ("cancel", Source::Value(&evidence)),
+                ("operateResultState", Source::State(&state)),
+            ],
+        )
+        .map_err(|error| ControlError::from(error).into_received_driver_error(&self.receiving))?;
+        release_evidence
+            .consume(|release_evidence| async {
+                if operation.state == ControlOperationState::Indeterminate {
+                    ControlOperationRepository::reconcile_unresolved(
+                        &self.db,
+                        self.id,
+                        ControlReconciliation::VerifiedReleaseResponse {
+                            state,
+                            reason: reason.into(),
+                            evidence: release_evidence,
+                        },
+                        &self.receiving,
+                    )
+                    .await
+                    .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+                } else {
+                    self.transition(&operation, state, reason.into(), Some(release_evidence))
+                        .await
+                        .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+                }
+                Ok::<(), DriverError>(())
+            })
+            .await?;
         self.changed.notify_one();
         self.all_changed.notify_waiters();
         drop(update_guard);
@@ -1419,7 +1980,10 @@ impl ControlProgress for OperationProgress {
             ));
         }
         let update_guard = self.updates.lock().await;
-        let operation = self.load().await.map_err(progress_error)?;
+        let operation = self
+            .load()
+            .await
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         if operation.phase != Some(ControlSendPhase::Cancel)
             || operation.phase_mask & ControlSendPhase::Cancel.bit() == 0
             || operation.phase_mask
@@ -1440,9 +2004,10 @@ impl ControlProgress for OperationProgress {
                     reason: reason.into(),
                     evidence,
                 },
+                &self.receiving,
             )
             .await
-            .map_err(progress_error)?;
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         } else {
             self.transition(
                 &operation,
@@ -1451,7 +2016,7 @@ impl ControlProgress for OperationProgress {
                 Some(evidence),
             )
             .await
-            .map_err(progress_error)?;
+            .map_err(|error| error.into_received_driver_error(&self.receiving))?;
         }
         self.changed.notify_one();
         self.all_changed.notify_waiters();
@@ -1460,18 +2025,99 @@ impl ControlProgress for OperationProgress {
     }
 }
 
-/// Freeze new sending after a durable-storage failure without discarding any current owner.
-fn record_storage_fault(ready: &AtomicBool, fault: &StdMutex<Option<String>>, reason: &str) {
-    ready.store(false, Ordering::Release);
-    let reason = reason.chars().take(1024).collect::<String>();
-    error!(%reason, "New control dispatch is blocked by a durable progress failure");
-    if let Ok(mut fault) = fault.lock() {
-        fault.get_or_insert(reason);
+/// Stream a bounded number of Unicode scalar values without an intermediate String.
+struct DiagnosticPrefix<'a, T: fmt::Display + ?Sized>(&'a T, usize);
+impl<T: fmt::Display + ?Sized> fmt::Display for DiagnosticPrefix<'_, T> {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct PrefixWriter<'a, W: fmt::Write + ?Sized> {
+            output: &'a mut W,
+            remaining: usize,
+        }
+        impl<W: fmt::Write + ?Sized> fmt::Write for PrefixWriter<'_, W> {
+            fn write_str(&mut self, value: &str) -> fmt::Result {
+                let end = value
+                    .char_indices()
+                    .nth(self.remaining)
+                    .map_or(value.len(), |(index, _)| index);
+                let prefix = &value[..end];
+                self.remaining = self.remaining.saturating_sub(prefix.chars().count());
+                self.output.write_str(prefix)
+            }
+        }
+        write!(
+            PrefixWriter {
+                output,
+                remaining: self.1
+            },
+            "{}",
+            self.0
+        )
     }
 }
 
-fn progress_error(error: ControlError) -> DriverError {
-    DriverError::ExecutionError(format!("Durable control progress failed: {error}"))
+/// One actual fixed-capacity receiver for the first bounded control fault.
+struct ControlFault {
+    state: StdMutex<(bool, String)>,
+    _capacity: ByteLease,
+}
+impl ControlFault {
+    fn new(original: &ByteBudget) -> NGResult<Self> {
+        // At most 1024 UTF-8 scalar values occupy at most 4096 bytes.
+        let capacity = original.reserve(4096).ok_or(NGError::DataAdmission)?;
+        let mut text = String::new();
+        text.try_reserve_exact(4096)
+            .map_err(|_| NGError::DataAdmission)?;
+        if text.capacity() != 4096 {
+            return Err(NGError::DataAdmission);
+        }
+        Ok(Self {
+            state: StdMutex::new((false, text)),
+            _capacity: capacity,
+        })
+    }
+    fn record(&self, reason: &(impl fmt::Display + ?Sized)) {
+        let prefix = DiagnosticPrefix(reason, 1024);
+        error!(reason=%prefix, "New control dispatch is blocked by a durable progress failure");
+        if let Ok(mut state) = self.state.lock() {
+            if !state.0 {
+                state.1.clear();
+                if write!(&mut state.1, "{prefix}").is_err() {
+                    state.1.clear();
+                    state
+                        .1
+                        .push_str("Control fault diagnostic formatting failed");
+                }
+                state.0 = true;
+            }
+        }
+    }
+    /// Admit the copied diagnostic before allocation while preserving the original lock scope.
+    fn snapshot(&self, receiving: &DataLease) -> NGResult<Option<String>> {
+        self.state
+            .lock()
+            .map(|state| {
+                state
+                    .0
+                    .then(|| receiving.format(format_args!("{}", state.1)))
+                    .transpose()
+            })
+            .unwrap_or_else(|_| {
+                receiving
+                    .format(format_args!("Control fault registry is unavailable"))
+                    .map(Some)
+            })
+            .map_err(|_| NGError::DataAdmission)
+    }
+}
+
+/// Freeze sending and hand the diagnostic into the actual bounded fault receiver.
+fn record_storage_fault(
+    ready: &AtomicBool,
+    fault: &ControlFault,
+    reason: &(impl fmt::Display + ?Sized),
+) {
+    ready.store(false, Ordering::Release);
+    fault.record(reason);
 }
 
 fn retryable_storage(error: &ControlError) -> bool {
@@ -1496,6 +2142,21 @@ struct HostControlProgress {
     inner: Arc<OperationProgress>,
 }
 
+impl HostControlProgress {
+    /// Only the existing eight native task labels reach this receiving diagnostic adapter.
+    fn task_error(
+        receiving: &DataLease,
+        label: &str,
+        error: tokio::task::JoinError,
+    ) -> DriverError {
+        receiving
+            .budget()
+            .format(format_args!("Host {label} task failed: {error}"))
+            .map(DriverError::ReceivedExecutionError)
+            .unwrap_or(DriverError::DataAdmission)
+    }
+}
+
 #[async_trait::async_trait]
 impl ControlProgress for HostControlProgress {
     async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
@@ -1505,9 +2166,7 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.validate_completion_evidence(evidence).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host audit preflight task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "audit preflight", error))?
     }
     async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
@@ -1516,9 +2175,7 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.record_dispatch(phase).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host dispatch journal task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "dispatch journal", error))?
     }
     async fn record_selected(&self, evidence: Value) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
@@ -1527,9 +2184,7 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.record_selected(evidence).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host selection journal task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "selection journal", error))?
     }
     async fn record_awaiting_termination(&self, evidence: Value) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
@@ -1538,9 +2193,7 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.record_awaiting_termination(evidence).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host acceptance journal task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "acceptance journal", error))?
     }
     async fn record_termination(
         &self,
@@ -1553,9 +2206,7 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.record_termination(completion, evidence).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host termination journal task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "termination journal", error))?
     }
 
     async fn record_release_pending(&self, outcome: ControlOutcome) -> DriverResult<()> {
@@ -1565,9 +2216,7 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.record_release_pending(outcome).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host retained-result task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "retained-result", error))?
     }
 
     async fn record_selection_released(&self, evidence: Value) -> DriverResult<()> {
@@ -1577,9 +2226,7 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.record_selection_released(evidence).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host selection-release task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "selection-release", error))?
     }
 
     async fn record_selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
@@ -1589,12 +2236,26 @@ impl ControlProgress for HostControlProgress {
                 .spawn(async move { inner.record_selection_cancelled(evidence).await }),
         )
         .await
-        .map_err(|error| {
-            DriverError::ExecutionError(format!("Host selection-cancel task failed: {error}"))
-        })?
+        .map_err(|error| Self::task_error(&self.inner.receiving, "selection-cancel", error))?
     }
 }
 
 #[cfg(test)]
 #[path = "control_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "control/status_tests.rs"]
+mod status_tests;
+
+#[cfg(test)]
+#[path = "control/history_preflight_tests.rs"]
+mod history_preflight_tests;
+
+#[cfg(test)]
+#[path = "control/read_tests.rs"]
+mod read_tests;
+
+#[cfg(test)]
+#[path = "control/finite_error_tests.rs"]
+mod finite_error_tests;

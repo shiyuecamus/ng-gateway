@@ -1,11 +1,12 @@
 use crate::array::values::Values;
-use std::{io::Write, sync::Arc};
+use std::io::Write;
 
+use crate::extension_object::ExtensionObject;
 use crate::{
     write_i32, write_u32, Array, BinaryDecodable, BinaryEncodable, ByteString, Context, DataValue,
-    DateTime, DiagnosticInfo, EncodingResult, Error, ExpandedMessageInfo, ExpandedNodeId,
-    ExtensionObject, Guid, LocalizedText, NodeId, QualifiedName, StatusCode, StructureType,
-    TypeLoader, UAString, UaNullable, Variant, XmlElement,
+    DateTime, DiagnosticInfo, EncodingResult, Error, ExpandedMessageInfo, ExpandedNodeId, Guid,
+    LocalizedText, NodeId, QualifiedName, StatusCode, StructureType, TypeLoader, UAString,
+    UaNullable, Variant, XmlElement,
 };
 
 use super::type_tree::{DataTypeTree, ParsedStructureField, StructTypeInfo};
@@ -28,9 +29,9 @@ use super::type_tree::{DataTypeTree, ParsedStructureField, StructTypeInfo};
 /// currently do. This includes structurs with optional fields, unions,
 /// and multi-dimensional arrays, none of which are used in the core types.
 pub struct DynamicStructure {
-    pub(super) type_def: Arc<StructTypeInfo>,
+    pub(super) type_def: StructTypeInfo,
     pub(super) discriminant: u32,
-    pub(super) type_tree: Arc<DataTypeTree>,
+    pub(super) type_tree: DataTypeTree,
     pub(super) data: Vec<Variant>,
 }
 
@@ -63,10 +64,11 @@ impl ExpandedMessageInfo for DynamicStructure {
 impl DynamicStructure {
     /// Create a new struct, validating that it matches the provided type definition.
     pub fn new_struct(
-        type_def: Arc<StructTypeInfo>,
-        type_tree: Arc<DataTypeTree>,
+        type_def: StructTypeInfo,
+        type_tree: DataTypeTree,
         data: Vec<Variant>,
     ) -> Result<Self, Error> {
+        Self::validate_schema(&type_def, &type_tree)?;
         if data.len() != type_def.fields.len() {
             return Err(Error::new(
                 StatusCode::BadInvalidArgument,
@@ -97,11 +99,12 @@ impl DynamicStructure {
 
     /// Create a new union, validating that it matches the provided type definition.
     pub fn new_union(
-        type_def: Arc<StructTypeInfo>,
-        type_tree: Arc<DataTypeTree>,
+        type_def: StructTypeInfo,
+        type_tree: DataTypeTree,
         data: Variant,
         discriminant: u32,
     ) -> Result<Self, Error> {
+        Self::validate_schema(&type_def, &type_tree)?;
         if discriminant == 0 {
             return Err(Error::new(
                 StatusCode::BadInvalidArgument,
@@ -131,13 +134,40 @@ impl DynamicStructure {
     }
 
     /// Create a new union, with value null.
-    pub fn new_null_union(type_def: Arc<StructTypeInfo>, type_tree: Arc<DataTypeTree>) -> Self {
-        Self {
+    pub fn new_null_union(
+        type_def: StructTypeInfo,
+        type_tree: DataTypeTree,
+    ) -> Result<Self, Error> {
+        Self::validate_schema(&type_def, &type_tree)?;
+        if type_def.structure_type != StructureType::Union {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Null union requires a union schema",
+            ));
+        }
+        Ok(Self {
             type_def,
             type_tree,
             discriminant: 0,
             data: Vec::new(),
+        })
+    }
+
+    /// Construction accepts only supported concrete metadata registered by the exact supplied snapshot.
+    fn validate_schema(type_def: &StructTypeInfo, type_tree: &DataTypeTree) -> Result<(), Error> {
+        if !type_tree.owns_structure(type_def) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Structure metadata belongs to a different snapshot",
+            ));
         }
+        if type_def.is_abstract || !type_def.is_supported() {
+            return Err(Error::new(
+                StatusCode::BadNotSupported,
+                "Structure schema cannot be instantiated",
+            ));
+        }
+        Ok(())
     }
 
     /// Get a reference to the fields in order.
@@ -153,9 +183,8 @@ impl DynamicStructure {
     /// Get a reference to the field with the given name.
     pub fn get_field_by_name(&self, name: &str) -> Option<&Variant> {
         self.type_def
-            .index_by_name
-            .get(name)
-            .and_then(|v| self.data.get(*v))
+            .field_index(name)
+            .and_then(|index| self.data.get(index))
     }
 
     fn field_variant_len(
@@ -197,10 +226,9 @@ impl DynamicStructure {
         ctx: &Context<'_>,
     ) -> usize {
         match self.type_tree.get_struct_type(&field.type_id) {
-            Some(definition) if !definition.is_abstract => object
-                .body
-                .as_ref()
-                .map_or(0, |body| body.byte_len_dyn(ctx)),
+            Some(definition) if !definition.is_abstract => {
+                object.body().map_or(0, |body| body.byte_len_dyn(ctx))
+            }
             _ => object.byte_len(ctx),
         }
     }
@@ -227,7 +255,7 @@ impl DynamicStructure {
                 if field_ty.is_abstract {
                     o.encode(stream, ctx)
                 } else {
-                    let Some(body) = &o.body else {
+                    let Some(body) = o.body() else {
                         return Err(Error::encoding(
                             "Dynamic type field is missing extension object body",
                         ));
@@ -261,7 +289,7 @@ impl DynamicStructure {
                         .ok_or_else(|| Error::encoding("Missing dynamic array element type"))?;
                     if !definition.is_abstract {
                         for object in objects {
-                            let body = object.body.as_ref().ok_or_else(|| {
+                            let body = object.body().ok_or_else(|| {
                                 Error::encoding("Missing concrete array element body")
                             })?;
                             body.encode_binary(&mut stream, ctx)?;
@@ -322,10 +350,10 @@ impl BinaryEncodable for DynamicStructure {
                 }
             }
             StructureType::StructureWithSubtypedValues => {
-                todo!("StructureWithSubtypedValues is unsupported")
+                return 0;
             }
             StructureType::UnionWithSubtypedValues => {
-                todo!("UnionWithSubtypedValues is unsupported")
+                return 0;
             }
         }
 
@@ -337,6 +365,9 @@ impl BinaryEncodable for DynamicStructure {
         stream: &mut S,
         ctx: &crate::Context<'_>,
     ) -> crate::EncodingResult<()> {
+        if !self.type_def.is_supported() {
+            return Err(Error::encoding("unsupported dynamic structure type"));
+        }
         let s = &self.type_def;
         match s.structure_type {
             StructureType::Structure => {
@@ -346,17 +377,19 @@ impl BinaryEncodable for DynamicStructure {
                 }
             }
             StructureType::StructureWithOptionalFields => {
-                let mut encoding_mask = 0u32;
+                let mut encoding_mask = s.binary_optional_fields.map_err(Error::encoding)?;
                 let mut optional_idx = 0;
                 for (value, field) in self.data.iter().zip(s.fields.iter()) {
                     if field.is_optional {
                         if !matches!(value, Variant::Empty) {
-                            encoding_mask |= 1 << optional_idx;
+                            encoding_mask
+                                .insert(optional_idx)
+                                .map_err(Error::encoding)?;
                         }
                         optional_idx += 1;
                     }
                 }
-                write_u32(stream, encoding_mask)?;
+                write_u32(stream, u32::from(encoding_mask))?;
                 for (value, field) in self.data.iter().zip(s.fields.iter()) {
                     if !field.is_optional || !matches!(value, Variant::Empty) {
                         self.encode_field(stream, value, field, ctx)?;
@@ -379,10 +412,12 @@ impl BinaryEncodable for DynamicStructure {
                 }
             }
             StructureType::StructureWithSubtypedValues => {
-                todo!("StructureWithSubtypedValues is unsupported")
+                return Err(Error::encoding(
+                    "StructureWithSubtypedValues is unsupported",
+                ));
             }
             StructureType::UnionWithSubtypedValues => {
-                todo!("UnionWithSubtypedValues is unsupported")
+                return Err(Error::encoding("UnionWithSubtypedValues is unsupported"));
             }
         }
 
@@ -392,13 +427,14 @@ impl BinaryEncodable for DynamicStructure {
 
 /// Type loader that can load types dynamically using data type definitions loaded at
 /// runtime.
+#[derive(Clone)]
 pub struct DynamicTypeLoader {
-    pub(super) type_tree: Arc<DataTypeTree>,
+    pub(super) type_tree: DataTypeTree,
 }
 
 impl DynamicTypeLoader {
     /// Create a new type loader that loads types from the given type tree.
-    pub fn new(type_tree: Arc<DataTypeTree>) -> Self {
+    pub fn new(type_tree: DataTypeTree) -> Self {
         Self { type_tree }
     }
 
@@ -529,7 +565,16 @@ impl DynamicTypeLoader {
                 } else {
                     1_usize
                 };
-                let mut final_dims = Vec::with_capacity(array_dims.len());
+                ctx.options().admit_array::<u32>(array_dims.len())?;
+                let mut final_dims = Vec::new();
+                final_dims
+                    .try_reserve_exact(array_dims.len())
+                    .map_err(|_| {
+                        Error::new(
+                            crate::StatusCode::BadOutOfMemory,
+                            "cannot allocate admitted matrix dimensions",
+                        )
+                    })?;
                 for dim in &array_dims {
                     let dimension = u32::try_from(*dim).unwrap_or(0);
                     len = len
@@ -565,6 +610,7 @@ impl DynamicTypeLoader {
                 if definition.is_abstract {
                     Values::decode(field.scalar_type, len, stream, ctx)?
                 } else {
+                    ctx.options().admit_array::<ExtensionObject>(len)?;
                     let mut values = Values::empty(field.scalar_type);
                     values.try_reserve_exact(len)?;
                     for _ in 0..len {
@@ -589,28 +635,49 @@ impl DynamicTypeLoader {
         &self,
         stream: &mut dyn std::io::Read,
         ctx: &Context<'_>,
-        t: &Arc<StructTypeInfo>,
-    ) -> crate::EncodingResult<Box<dyn crate::DynEncodable>> {
+        t: &StructTypeInfo,
+    ) -> crate::EncodingResult<DynamicStructure> {
+        if !t.is_supported() {
+            return Err(Error::decoding("unsupported dynamic structure type"));
+        }
+        let _depth = ctx.options().depth_lock()?;
         match t.structure_type {
             StructureType::Structure => {
-                let mut values = Vec::with_capacity(t.fields.len());
+                ctx.options().admit_array::<Variant>(t.fields.len())?;
+                let mut values = Vec::new();
+                values.try_reserve_exact(t.fields.len()).map_err(|_| {
+                    Error::new(
+                        crate::StatusCode::BadOutOfMemory,
+                        "cannot allocate admitted dynamic fields",
+                    )
+                })?;
                 for field in &t.fields {
                     values.push(self.decode_field(field, stream, ctx)?);
                 }
-                Ok(Box::new(DynamicStructure {
+                Ok(DynamicStructure {
                     type_def: t.clone(),
                     discriminant: 0,
                     type_tree: self.type_tree.clone(),
                     data: values,
-                }))
+                })
             }
             StructureType::StructureWithOptionalFields => {
-                let mask = <u32 as BinaryDecodable>::decode(stream, ctx)?;
-                let mut values = Vec::with_capacity(t.fields.len());
+                let original = t.binary_optional_fields.map_err(Error::decoding)?;
+                let mask = original
+                    .with_bits(<u32 as BinaryDecodable>::decode(stream, ctx)?)
+                    .map_err(Error::decoding)?;
+                ctx.options().admit_array::<Variant>(t.fields.len())?;
+                let mut values = Vec::new();
+                values.try_reserve_exact(t.fields.len()).map_err(|_| {
+                    Error::new(
+                        crate::StatusCode::BadOutOfMemory,
+                        "cannot allocate admitted dynamic fields",
+                    )
+                })?;
                 let mut optional_idx = 0;
                 for field in t.fields.iter() {
                     if field.is_optional {
-                        if (1 << optional_idx) & mask != 0 {
+                        if mask.contains(optional_idx).map_err(Error::decoding)? {
                             values.push(self.decode_field(field, stream, ctx)?);
                         } else {
                             values.push(Variant::Empty);
@@ -620,39 +687,44 @@ impl DynamicTypeLoader {
                         values.push(self.decode_field(field, stream, ctx)?);
                     }
                 }
-                Ok(Box::new(DynamicStructure {
+                Ok(DynamicStructure {
                     type_def: t.clone(),
                     discriminant: 0,
                     type_tree: self.type_tree.clone(),
                     data: values,
-                }))
+                })
             }
             StructureType::Union => {
                 let discriminant = <u32 as BinaryDecodable>::decode(stream, ctx)?;
                 if discriminant == 0 {
-                    return Ok(Box::new(DynamicStructure::new_null_union(
-                        t.clone(),
-                        self.type_tree.clone(),
-                    )));
+                    return DynamicStructure::new_null_union(t.clone(), self.type_tree.clone());
                 }
                 let Some(field) = t.fields.get(discriminant as usize - 1) else {
                     return Err(Error::decoding(format!(
                         "Invalid discriminant: {discriminant}"
                     )));
                 };
-                let values = vec![self.decode_field(field, stream, ctx)?];
-                Ok(Box::new(DynamicStructure {
+                ctx.options().admit_array::<Variant>(1)?;
+                let mut values = Vec::new();
+                values.try_reserve_exact(1).map_err(|_| {
+                    Error::new(
+                        crate::StatusCode::BadOutOfMemory,
+                        "cannot allocate admitted union field",
+                    )
+                })?;
+                values.push(self.decode_field(field, stream, ctx)?);
+                Ok(DynamicStructure {
                     type_def: t.clone(),
                     discriminant,
                     type_tree: self.type_tree.clone(),
                     data: values,
-                }))
+                })
             }
-            StructureType::StructureWithSubtypedValues => {
-                todo!("StructureWithSubtypedValues is unsupported")
-            }
+            StructureType::StructureWithSubtypedValues => Err(Error::decoding(
+                "StructureWithSubtypedValues is unsupported",
+            )),
             StructureType::UnionWithSubtypedValues => {
-                todo!("UnionWithSubtypedValues is unsupported")
+                Err(Error::decoding("UnionWithSubtypedValues is unsupported"))
             }
         }
     }
@@ -665,19 +737,21 @@ impl TypeLoader for DynamicTypeLoader {
         stream: &mut dyn std::io::Read,
         ctx: &Context<'_>,
         _length: Option<usize>,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
-        let ty_node_id = if let Some(mapped) = self.type_tree.encoding_to_data_type().get(node_id) {
-            mapped
-        } else {
-            node_id
-        };
-        let t = self.type_tree.get_struct_type(ty_node_id)?;
+    ) -> Option<crate::EncodingResult<ExtensionObject>> {
+        let t = self
+            .type_tree
+            .get_struct_type_for_encoding(node_id)
+            .or_else(|| self.type_tree.get_struct_type(node_id))?;
 
         if !t.is_supported() {
-            return None;
+            return Some(Err(Error::decoding("unsupported dynamic structure type")));
         }
 
-        Some(self.decode_type_inner(stream, ctx, t))
+        Some(ctx.allocation_scope().and_then(|scope| {
+            ExtensionObject::build(scope, |scope| {
+                self.decode_type_inner(stream, &ctx.with_decode_scope(scope), t)
+            })
+        }))
     }
 
     fn priority(&self) -> crate::TypeLoaderPriority {
@@ -688,22 +762,24 @@ impl TypeLoader for DynamicTypeLoader {
     fn load_from_xml(
         &self,
         node_id: &crate::NodeId,
-        stream: &mut crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
         ctx: &Context<'_>,
         _name: &str,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
-        let ty_node_id = if let Some(mapped) = self.type_tree.encoding_to_data_type().get(node_id) {
-            mapped
-        } else {
-            node_id
-        };
-        let t = self.type_tree.get_struct_type(ty_node_id)?;
+    ) -> Option<crate::EncodingResult<ExtensionObject>> {
+        let t = self
+            .type_tree
+            .get_struct_type_for_encoding(node_id)
+            .or_else(|| self.type_tree.get_struct_type(node_id))?;
 
         if !t.is_supported() {
-            return None;
+            return Some(Err(Error::decoding("unsupported dynamic structure type")));
         }
 
-        Some(self.xml_decode_type_inner(stream, ctx, t))
+        Some(ctx.allocation_scope().and_then(|scope| {
+            ExtensionObject::build(scope, |scope| {
+                self.xml_decode_type_inner(stream, &ctx.with_decode_scope(scope), t)
+            })
+        }))
     }
 
     #[cfg(feature = "json")]
@@ -712,19 +788,21 @@ impl TypeLoader for DynamicTypeLoader {
         node_id: &crate::NodeId,
         stream: &mut crate::json::JsonStreamReader<&mut dyn std::io::Read>,
         ctx: &Context<'_>,
-    ) -> Option<crate::EncodingResult<Box<dyn crate::DynEncodable>>> {
-        let ty_node_id = if let Some(mapped) = self.type_tree.encoding_to_data_type().get(node_id) {
-            mapped
-        } else {
-            node_id
-        };
-        let t = self.type_tree.get_struct_type(ty_node_id)?;
+    ) -> Option<crate::EncodingResult<ExtensionObject>> {
+        let t = self
+            .type_tree
+            .get_struct_type_for_encoding(node_id)
+            .or_else(|| self.type_tree.get_struct_type(node_id))?;
 
         if !t.is_supported() {
-            return None;
+            return Some(Err(Error::decoding("unsupported dynamic structure type")));
         }
 
-        Some(self.json_decode_type_inner(stream, ctx, t))
+        Some(ctx.allocation_scope().and_then(|scope| {
+            ExtensionObject::build(scope, |scope| {
+                self.json_decode_type_inner(stream, &ctx.with_decode_scope(scope), t)
+            })
+        }))
     }
 }
 
@@ -732,115 +810,183 @@ impl TypeLoader for DynamicTypeLoader {
 pub(crate) mod tests {
     use std::{
         io::{Cursor, Seek},
-        sync::{Arc, LazyLock},
+        sync::LazyLock,
     };
 
-    use opcua_macros::ua_encodable;
-
-    #[cfg(feature = "json")]
-    use crate::json_decode_to_enc;
-    #[cfg(feature = "xml")]
-    use crate::xml_decode_to_enc;
-
+    use crate::extension_object::ExtensionObject;
+    use crate::namespaces::NamespaceMap;
     use crate::{
-        binary_decode_to_enc, BinaryDecodable, BinaryEncodable, ContextOwned, DataTypeDefinition,
-        DataTypeId, DecodingOptions, EUInformation, Error, ExpandedMessageInfo, ExtensionObject,
-        LocalizedText, NamespaceMap, NodeId, ObjectId, StaticTypeLoader, StructureDefinition,
-        StructureField, TypeLoaderCollection, TypeLoaderInstance, UAString, Variant,
+        BinaryDecodable, BinaryEncodable, ContextOwned, DataTypeId, DecodingOptions, EUInformation,
+        Error, ExpandedMessageInfo, LocalizedText, NodeId, ObjectId, StaticTypeLoader,
+        StructureDefinition, StructureField, TypeLoaderCollection, TypeLoaderInstance, UAString,
+        Variant,
     };
 
-    use crate::custom::type_tree::{
-        DataTypeTree, EncodingIds, GenericTypeInfo, ParentIds, TypeInfo,
-    };
+    use crate::custom::{EncodingIds, GenericTypeInfo, ParentIds, TypeTreeBuilder};
 
     use super::{DynamicStructure, DynamicTypeLoader};
+    use crate::array::values::Values;
 
-    pub(crate) fn make_type_tree() -> DataTypeTree {
-        // Add a few builtins we need.
-        let mut type_tree = DataTypeTree::new(ParentIds::new());
-        type_tree.add_type(DataTypeId::Int32.into(), GenericTypeInfo::new(false));
-        type_tree.add_type(DataTypeId::Boolean.into(), GenericTypeInfo::new(false));
-        type_tree.add_type(
-            DataTypeId::LocalizedText.into(),
-            GenericTypeInfo::new(false),
+    #[test]
+    fn native_extension_dynamic_box_and_fields_require_admission(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut tree = make_type_tree();
+        tree = add_eu_information(tree);
+        let loader = DynamicTypeLoader::new(tree.finish().expect("native type cache must publish"));
+        let context = ContextOwned::new_default(
+            crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+            crate::DecodingOptions::default(),
         );
-        type_tree.add_type(DataTypeId::String.into(), GenericTypeInfo::new(false));
+        let base = context.context();
+        let mut encoded = Vec::new();
+        crate::BinaryEncodable::encode(&EUInformation::default(), &mut encoded, &base)?;
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(0).expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let scope = crate::admission::DecodeScope::new(&budget);
+        let ctx = base.with_decode_scope(&scope);
+        let length = encoded.len();
+        let mut wire = Cursor::new(encoded);
+        let result = <DynamicTypeLoader as crate::TypeLoader>::load_from_binary(
+            &loader,
+            &NodeId::from(DataTypeId::EuInformation),
+            &mut wire,
+            &ctx,
+            Some(length),
+        )
+        .ok_or("missing supported dynamic type")?;
+        assert!(
+            matches!(result, Err(error) if error.status() == crate::StatusCode::BadEncodingLimitsExceeded),
+            "dynamic ExtensionObject fields and box bypassed native byte admission"
+        );
+        assert_eq!(wire.position(), 0);
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    pub(crate) fn make_type_tree() -> TypeTreeBuilder {
+        // Add a few builtins we need.
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(64 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let mut type_tree = TypeTreeBuilder::new(ParentIds::new(&budget));
+        let prepared_type = GenericTypeInfo::new(false);
+        type_tree = type_tree
+            .add_type(&(DataTypeId::Int32.into()), prepared_type)
+            .expect("native type fixture must be valid");
+        let prepared_type = GenericTypeInfo::new(false);
+        type_tree = type_tree
+            .add_type(&(DataTypeId::Boolean.into()), prepared_type)
+            .expect("native type fixture must be valid");
+        let prepared_type = GenericTypeInfo::new(false);
+        type_tree = type_tree
+            .add_type(&(DataTypeId::LocalizedText.into()), prepared_type)
+            .expect("native type fixture must be valid");
+        let prepared_type = GenericTypeInfo::new(false);
+        type_tree = type_tree
+            .add_type(&(DataTypeId::String.into()), prepared_type)
+            .expect("native type fixture must be valid");
         type_tree
     }
 
-    pub(crate) fn add_eu_information(type_tree: &mut DataTypeTree) {
-        type_tree.parent_ids_mut().add_type(
-            DataTypeId::EUInformation.into(),
-            DataTypeId::Structure.into(),
-        );
-        type_tree.add_type(
-            DataTypeId::EUInformation.into(),
-            TypeInfo::from_type_definition(
-                DataTypeDefinition::Structure(StructureDefinition {
-                    default_encoding_id: NodeId::null(),
-                    base_data_type: DataTypeId::Structure.into(),
-                    structure_type: crate::StructureType::Structure,
-                    fields: Some(vec![
-                        StructureField {
-                            name: "NamespaceUri".into(),
-                            data_type: DataTypeId::String.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "UnitId".into(),
-                            data_type: DataTypeId::Int32.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "DisplayName".into(),
-                            data_type: DataTypeId::LocalizedText.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "Description".into(),
-                            data_type: DataTypeId::LocalizedText.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                    ]),
-                }),
-                "EUInformation".to_owned(),
-                Some(EncodingIds {
-                    binary_id: ObjectId::EUInformation_Encoding_DefaultBinary.into(),
-                    json_id: ObjectId::EUInformation_Encoding_DefaultJson.into(),
-                    xml_id: ObjectId::EUInformation_Encoding_DefaultXml.into(),
-                }),
-                false,
-                &DataTypeId::EUInformation.into(),
-                type_tree.parent_ids(),
+    pub(crate) fn add_eu_information(mut type_tree: TypeTreeBuilder) -> TypeTreeBuilder {
+        type_tree = type_tree
+            .add_parent(
+                &(DataTypeId::EuInformation.into()),
+                &(DataTypeId::Structure.into()),
             )
-            .unwrap(),
-        );
+            .expect("native parent fixture must be valid");
+        let prepared_type = crate::fixtures::structure_info(
+            &(StructureDefinition {
+                default_encoding_id: NodeId::null(),
+                base_data_type: DataTypeId::Structure.into(),
+                structure_type: crate::StructureType::Structure,
+                fields: Some(vec![
+                    StructureField {
+                        name: "NamespaceUri".into(),
+                        data_type: DataTypeId::String.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "UnitId".into(),
+                        data_type: DataTypeId::Int32.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "DisplayName".into(),
+                        data_type: DataTypeId::LocalizedText.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "Description".into(),
+                        data_type: DataTypeId::LocalizedText.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                ]),
+            }),
+            "EUInformation",
+            Some(EncodingIds {
+                binary_id: ObjectId::EuInformationEncodingDefaultBinary.into(),
+                json_id: ObjectId::EuInformationEncodingDefaultJson.into(),
+                xml_id: ObjectId::EuInformationEncodingDefaultXml.into(),
+            }),
+            false,
+            &DataTypeId::EuInformation.into(),
+            type_tree.parent_ids(),
+        )
+        .unwrap();
+        type_tree = type_tree
+            .add_type(&(DataTypeId::EuInformation.into()), prepared_type)
+            .expect("native type fixture must be valid");
+        type_tree
     }
 
     #[test]
     fn dynamic_struct_round_trip() {
         let mut type_tree = make_type_tree();
-        add_eu_information(&mut type_tree);
+        type_tree = add_eu_information(type_tree);
         // Add a structure for EUInformation
 
-        let loader = DynamicTypeLoader::new(Arc::new(type_tree));
+        let loader =
+            DynamicTypeLoader::new(type_tree.finish().expect("native type cache must publish"));
         let mut loaders = TypeLoaderCollection::new_empty();
         loaders.add_type_loader(loader);
-        let ctx = ContextOwned::new(NamespaceMap::new(), loaders, DecodingOptions::test());
+        let ctx = ContextOwned::new(
+            NamespaceMap::try_default().expect("test namespace root admission"),
+            loaders,
+            DecodingOptions::test(),
+        );
 
         let mut write_buf = Vec::<u8>::new();
         let mut cursor = Cursor::new(&mut write_buf);
 
-        let obj = ExtensionObject::from_message(EUInformation {
-            namespace_uri: "my.namespace.uri".into(),
-            unit_id: 5,
-            display_name: "Degrees Celsius".into(),
-            description: "Description".into(),
-        });
+        let obj = crate::fixtures::body(
+            &(EUInformation {
+                namespace_uri: "my.namespace.uri".into(),
+                unit_id: 5,
+                display_name: "Degrees Celsius".into(),
+                description: "Description".into(),
+            }),
+            &ctx.context(),
+        );
 
         // Encode the object, will use the regular encode implementation for EUInformation.
         BinaryEncodable::encode(&obj, &mut cursor, &ctx.context()).unwrap();
@@ -867,7 +1013,10 @@ pub(crate) mod tests {
         BinaryEncodable::encode(&obj2, &mut cursor, &ctx.context()).unwrap();
 
         // Make a new context, this time with the regular decoder for EUInformation
-        let ctx = ContextOwned::new_default(NamespaceMap::new(), DecodingOptions::test());
+        let ctx = ContextOwned::new_default(
+            NamespaceMap::try_default().expect("test namespace root admission"),
+            DecodingOptions::test(),
+        );
         cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
         let obj3: ExtensionObject = BinaryDecodable::decode(&mut cursor, &ctx.context()).unwrap();
 
@@ -877,86 +1026,99 @@ pub(crate) mod tests {
     #[test]
     fn dynamic_nested_struct_round_trip() {
         let mut type_tree = make_type_tree();
-        add_eu_information(&mut type_tree);
+        type_tree = add_eu_information(type_tree);
         let type_node_id = NodeId::new(1, 5);
-        type_tree
-            .parent_ids_mut()
-            .add_type(type_node_id.clone(), DataTypeId::Structure.into());
-        type_tree.add_type(
-            type_node_id.clone(),
-            TypeInfo::from_type_definition(
-                DataTypeDefinition::Structure(StructureDefinition {
-                    default_encoding_id: NodeId::null(),
-                    base_data_type: DataTypeId::Structure.into(),
-                    structure_type: crate::StructureType::Structure,
-                    fields: Some(vec![
-                        StructureField {
-                            name: "Info".into(),
-                            data_type: DataTypeId::EUInformation.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "InfoArray".into(),
-                            data_type: DataTypeId::EUInformation.into(),
-                            value_rank: 1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "AbstractField".into(),
-                            data_type: DataTypeId::BaseDataType.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "PrimitiveArray".into(),
-                            data_type: DataTypeId::Int32.into(),
-                            value_rank: 2,
-                            ..Default::default()
-                        },
-                    ]),
-                }),
-                "MyType".to_owned(),
-                Some(EncodingIds {
-                    binary_id: NodeId::new(1, 6),
-                    json_id: NodeId::new(1, 7),
-                    xml_id: NodeId::new(1, 8),
-                }),
-                false,
-                &type_node_id,
-                type_tree.parent_ids(),
-            )
-            .unwrap(),
-        );
-        let type_tree = Arc::new(type_tree);
+        type_tree = type_tree
+            .add_parent(&(type_node_id.clone()), &(DataTypeId::Structure.into()))
+            .expect("native parent fixture must be valid");
+        let prepared_type = crate::fixtures::structure_info(
+            &(StructureDefinition {
+                default_encoding_id: NodeId::null(),
+                base_data_type: DataTypeId::Structure.into(),
+                structure_type: crate::StructureType::Structure,
+                fields: Some(vec![
+                    StructureField {
+                        name: "Info".into(),
+                        data_type: DataTypeId::EuInformation.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "InfoArray".into(),
+                        data_type: DataTypeId::EuInformation.into(),
+                        value_rank: 1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "AbstractField".into(),
+                        data_type: DataTypeId::BaseDataType.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "PrimitiveArray".into(),
+                        data_type: DataTypeId::Int32.into(),
+                        value_rank: 2,
+                        ..Default::default()
+                    },
+                ]),
+            }),
+            "MyType",
+            Some(EncodingIds {
+                binary_id: NodeId::new(1, 6),
+                json_id: NodeId::new(1, 7),
+                xml_id: NodeId::new(1, 8),
+            }),
+            false,
+            &type_node_id,
+            type_tree.parent_ids(),
+        )
+        .unwrap();
+        type_tree = type_tree
+            .add_type(&(type_node_id.clone()), prepared_type)
+            .expect("native type fixture must be valid");
+        let type_tree = type_tree.finish().expect("native type cache must publish");
         let loader = DynamicTypeLoader::new(type_tree.clone());
         let mut loaders = TypeLoaderCollection::new();
         loaders.add_type_loader(loader);
-        let ctx = ContextOwned::new(NamespaceMap::new(), loaders, DecodingOptions::test());
+        let ctx = ContextOwned::new(
+            NamespaceMap::try_default().expect("test namespace root admission"),
+            loaders,
+            DecodingOptions::test(),
+        );
 
         let obj = DynamicStructure::new_struct(
             type_tree.get_struct_type(&type_node_id).unwrap().clone(),
             type_tree,
             vec![
-                Variant::from(ExtensionObject::from_message(EUInformation {
-                    namespace_uri: "my.namespace.uri".into(),
-                    unit_id: 5,
-                    display_name: "Degrees Celsius".into(),
-                    description: "Description".into(),
-                })),
-                Variant::from(vec![
-                    ExtensionObject::from_message(EUInformation {
+                Variant::from(crate::fixtures::body(
+                    &(EUInformation {
                         namespace_uri: "my.namespace.uri".into(),
                         unit_id: 5,
                         display_name: "Degrees Celsius".into(),
                         description: "Description".into(),
                     }),
-                    ExtensionObject::from_message(EUInformation {
-                        namespace_uri: "my.namespace.uri.2".into(),
-                        unit_id: 6,
-                        display_name: "Degrees Celsius 2".into(),
-                        description: "Description 2".into(),
-                    }),
+                    &ctx.context(),
+                )),
+                Variant::from(vec![
+                    crate::fixtures::body(
+                        &(EUInformation {
+                            namespace_uri: "my.namespace.uri".into(),
+                            unit_id: 5,
+                            display_name: "Degrees Celsius".into(),
+                            description: "Description".into(),
+                        }),
+                        &ctx.context(),
+                    ),
+                    crate::fixtures::body(
+                        &(EUInformation {
+                            namespace_uri: "my.namespace.uri.2".into(),
+                            unit_id: 6,
+                            display_name: "Degrees Celsius 2".into(),
+                            description: "Description 2".into(),
+                        }),
+                        &ctx.context(),
+                    ),
                 ]),
                 Variant::from(123),
                 Variant::try_from((vec![1_i32, 2, 3, 4, 5, 6], vec![2, 3]))
@@ -964,7 +1126,7 @@ pub(crate) mod tests {
             ],
         )
         .unwrap();
-        let obj = ExtensionObject::from_message(obj);
+        let obj = crate::fixtures::body(&(obj), &ctx.context());
 
         let mut write_buf = Vec::<u8>::new();
         let mut cursor = Cursor::new(&mut write_buf);
@@ -976,15 +1138,220 @@ pub(crate) mod tests {
         assert_eq!(obj, obj2);
     }
 
+    #[test]
+    fn native_typed_dynamic_matrix_charges_converted_dimensions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let value = Variant::try_from((vec![7_i32, 8], vec![1, 2])).map_err(Error::encoding)?;
+        let (object, context) = inline_field_fixture(DataTypeId::Int32, 2, value)?;
+        let base = context.context();
+        let mut encoded = Vec::new();
+        crate::BinaryEncodable::encode(&object, &mut encoded, &base)?;
+        let minimum_without_converted_dims = crate::fixtures::body_storage::<DynamicStructure>()
+            + std::mem::size_of::<Variant>() * object.type_def.fields.len()
+            + std::mem::size_of::<i32>() * 2
+            + std::mem::size_of::<i32>() * 2;
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(minimum_without_converted_dims)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let scope = crate::admission::DecodeScope::new(&budget);
+        let ctx = base.with_decode_scope(&scope);
+        let result = ctx.load_from_binary(
+            &object.type_def.node_id,
+            &mut Cursor::new(&encoded),
+            Some(encoded.len()),
+        );
+        assert!(
+            matches!(result, Err(error) if error.status() == crate::StatusCode::BadEncodingLimitsExceeded),
+            "dynamic matrix converted dimension storage bypassed native byte admission"
+        );
+        drop(scope);
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_typed_concrete_extension_array_charges_native_slots(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let input_context = ContextOwned::new_default(
+            crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+            crate::DecodingOptions::default(),
+        );
+        let value = Variant::from(vec![
+            crate::fixtures::body(&(EUInformation::default()), &input_context.context()),
+            crate::fixtures::body(&(EUInformation::default()), &input_context.context()),
+        ]);
+        let (object, context) = inline_field_fixture(DataTypeId::EuInformation, 1, value)?;
+        let base = context.context();
+        let mut encoded = Vec::new();
+        crate::BinaryEncodable::encode(&object, &mut encoded, &base)?;
+        let child = object
+            .type_tree
+            .get_struct_type(&NodeId::from(DataTypeId::EuInformation))
+            .ok_or("missing child type")?;
+        let parent_bytes = crate::fixtures::body_storage::<DynamicStructure>()
+            + std::mem::size_of::<Variant>() * object.type_def.fields.len();
+        let child_bytes = crate::fixtures::body_storage::<DynamicStructure>()
+            + std::mem::size_of::<Variant>() * child.fields.len();
+        let budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(parent_bytes + 2 * child_bytes)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let scope = crate::admission::DecodeScope::new(&budget);
+        let ctx = base.with_decode_scope(&scope);
+        let result = ctx.load_from_binary(
+            &object.type_def.node_id,
+            &mut Cursor::new(&encoded),
+            Some(encoded.len()),
+        );
+        assert!(
+            matches!(result, Err(error) if error.status() == crate::StatusCode::BadEncodingLimitsExceeded),
+            "concrete ExtensionObject array slots bypassed native byte admission"
+        );
+        drop(scope);
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_typed_dynamic_matrix_and_concrete_arrays_fit_full_storage(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let input_context = ContextOwned::new_default(
+            crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+            crate::DecodingOptions::default(),
+        );
+        let cases = [
+            (
+                DataTypeId::Int32,
+                2,
+                Variant::try_from((vec![7_i32, 8], vec![1, 2])).map_err(Error::encoding)?,
+                false,
+            ),
+            (
+                DataTypeId::EuInformation,
+                1,
+                Variant::from(vec![
+                    crate::fixtures::body(&(EUInformation::default()), &input_context.context()),
+                    crate::fixtures::body(&(EUInformation::default()), &input_context.context()),
+                ]),
+                true,
+            ),
+        ];
+        for (kind, rank, value, concrete) in cases {
+            let (object, context) = inline_field_fixture(kind, rank, value)?;
+            let base = context.context();
+            let mut encoded = Vec::new();
+            crate::BinaryEncodable::encode(&object, &mut encoded, &base)?;
+            let mut bytes = crate::fixtures::body_storage::<DynamicStructure>()
+                + std::mem::size_of::<Variant>() * object.type_def.fields.len();
+            if concrete {
+                let child = object
+                    .type_tree
+                    .get_struct_type(&NodeId::from(DataTypeId::EuInformation))
+                    .ok_or("missing child type")?;
+                bytes += std::mem::size_of::<ExtensionObject>() * 2;
+                bytes += 2
+                    * (crate::fixtures::body_storage::<DynamicStructure>()
+                        + std::mem::size_of::<Variant>() * child.fields.len());
+            } else {
+                bytes += std::mem::size_of::<i32>() * 2;
+                bytes += std::mem::size_of::<u32>() * 2;
+                bytes += std::mem::size_of::<i32>() * 2;
+            }
+            let budget = {
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(bytes).expect("test quota total"),
+                )
+                .expect("test budget admission")
+            };
+            let scope = crate::admission::DecodeScope::new(&budget);
+            let ctx = base.with_decode_scope(&scope);
+            let owner = ctx.load_from_binary(
+                &object.type_def.node_id,
+                &mut Cursor::new(&encoded),
+                Some(encoded.len()),
+            )?;
+            drop(scope);
+            assert_eq!(
+                budget.used_bytes(),
+                bytes
+                    + ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                        .expect("root layout")
+            );
+            let decoded = owner
+                .inner_as::<DynamicStructure>()
+                .ok_or("missing dynamic result")?;
+            assert_eq!(decoded.type_def.node_id, object.type_def.node_id);
+            assert_eq!(decoded.data.len(), object.data.len());
+            let mut roundtrip = Vec::new();
+            crate::BinaryEncodable::encode(decoded, &mut roundtrip, &base)?;
+            assert_eq!(roundtrip, encoded);
+            if !concrete {
+                assert_eq!(decoded, &object);
+            } else {
+                let Variant::Array(array) = &decoded.data[0] else {
+                    return Err("missing concrete native array".into());
+                };
+                let Values::ExtensionObject(elements) = array.values() else {
+                    return Err("concrete values lost native element storage".into());
+                };
+                assert_eq!(elements.len(), 2);
+                for element in elements {
+                    let child = element
+                        .inner_as::<DynamicStructure>()
+                        .ok_or("missing dynamic child")?;
+                    assert_eq!(
+                        child.type_def.node_id,
+                        NodeId::from(DataTypeId::EuInformation)
+                    );
+                    assert_eq!(
+                        child.data,
+                        vec![
+                            Variant::from(UAString::null()),
+                            Variant::Int32(0),
+                            Variant::from(LocalizedText::default()),
+                            Variant::from(LocalizedText::default()),
+                        ]
+                    );
+                }
+            }
+            drop(owner);
+            assert_eq!(
+                budget.used_bytes(),
+                ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn inline_field_fixture(
         data_type: DataTypeId,
         value_rank: i32,
         value: Variant,
     ) -> crate::EncodingResult<(DynamicStructure, ContextOwned)> {
         let mut tree = make_type_tree();
+        tree = add_eu_information(tree);
         let id = NodeId::new(1, 5);
-        let definition = TypeInfo::from_type_definition(
-            DataTypeDefinition::Structure(StructureDefinition {
+        let definition = crate::fixtures::structure_info(
+            &(StructureDefinition {
                 base_data_type: DataTypeId::Structure.into(),
                 fields: Some(vec![
                     StructureField {
@@ -1002,7 +1369,7 @@ pub(crate) mod tests {
                 ]),
                 ..Default::default()
             }),
-            "InlineField".into(),
+            "InlineField",
             Some(EncodingIds {
                 binary_id: NodeId::new(1, 6),
                 json_id: NodeId::new(1, 7),
@@ -1011,22 +1378,28 @@ pub(crate) mod tests {
             false,
             &id,
             tree.parent_ids(),
-        )
-        .map_err(Error::encoding)?;
-        tree.add_type(id.clone(), definition);
-        let tree = Arc::new(tree);
-        let definition = Arc::clone(
-            tree.get_struct_type(&id)
-                .ok_or_else(|| Error::encoding("Missing inline fixture definition"))?,
-        );
+        )?;
+        let prepared_type = definition;
+        tree = tree
+            .add_type(&(id.clone()), prepared_type)
+            .expect("native type fixture must be valid");
+        let tree = tree.finish().expect("native type cache must publish");
+        let definition = tree
+            .get_struct_type(&id)
+            .ok_or_else(|| Error::encoding("Missing inline fixture definition"))?
+            .clone();
         let value = DynamicStructure::new_struct(
             definition,
-            Arc::clone(&tree),
+            tree.clone(),
             vec![value, Variant::UInt32(0x4433_2211)],
         )?;
         let mut loaders = TypeLoaderCollection::new_empty();
         loaders.add_type_loader(DynamicTypeLoader::new(tree));
-        let context = ContextOwned::new(NamespaceMap::new(), loaders, DecodingOptions::test());
+        let context = ContextOwned::new(
+            NamespaceMap::try_default().expect("test namespace root admission"),
+            loaders,
+            DecodingOptions::test(),
+        );
         Ok((value, context))
     }
 
@@ -1128,66 +1501,67 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn get_namespaces() -> NamespaceMap {
-        let mut namespaces = NamespaceMap::new();
-        namespaces.add_namespace(TYPE_NAMESPACE);
+        let mut namespaces = NamespaceMap::try_default().expect("test namespace root admission");
+        namespaces
+            .add_namespace(TYPE_NAMESPACE)
+            .expect("valid native namespace fixture");
         namespaces
     }
 
     pub(crate) fn get_custom_union() -> ContextOwned {
         let mut type_tree = make_type_tree();
-        type_tree
-            .parent_ids_mut()
-            .add_type(NodeId::new(1, 1), DataTypeId::Structure.into());
-        type_tree.add_type(
-            NodeId::new(1, 1),
-            TypeInfo::from_type_definition(
-                DataTypeDefinition::Structure(StructureDefinition {
-                    default_encoding_id: NodeId::null(),
-                    base_data_type: DataTypeId::Structure.into(),
-                    structure_type: crate::StructureType::Union,
-                    fields: Some(vec![
-                        StructureField {
-                            name: "Integer".into(),
-                            data_type: DataTypeId::Int32.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "StringVariant".into(),
-                            data_type: DataTypeId::String.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                    ]),
-                }),
-                "MyUnion".to_owned(),
-                Some(EncodingIds {
-                    binary_id: NodeId::new(1, 2),
-                    json_id: NodeId::new(1, 3),
-                    xml_id: NodeId::new(1, 4),
-                }),
-                false,
-                &NodeId::new(1, 1),
-                type_tree.parent_ids(),
-            )
-            .unwrap(),
-        );
+        type_tree = type_tree
+            .add_parent(&(NodeId::new(1, 1)), &(DataTypeId::Structure.into()))
+            .expect("native parent fixture must be valid");
+        let prepared_type = crate::fixtures::structure_info(
+            &(StructureDefinition {
+                default_encoding_id: NodeId::null(),
+                base_data_type: DataTypeId::Structure.into(),
+                structure_type: crate::StructureType::Union,
+                fields: Some(vec![
+                    StructureField {
+                        name: "Integer".into(),
+                        data_type: DataTypeId::Int32.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "StringVariant".into(),
+                        data_type: DataTypeId::String.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                ]),
+            }),
+            "MyUnion",
+            Some(EncodingIds {
+                binary_id: NodeId::new(1, 2),
+                json_id: NodeId::new(1, 3),
+                xml_id: NodeId::new(1, 4),
+            }),
+            false,
+            &NodeId::new(1, 1),
+            type_tree.parent_ids(),
+        )
+        .unwrap();
+        type_tree = type_tree
+            .add_type(&(NodeId::new(1, 1)), prepared_type)
+            .expect("native type fixture must be valid");
 
-        let loader = DynamicTypeLoader::new(Arc::new(type_tree));
+        let loader =
+            DynamicTypeLoader::new(type_tree.finish().expect("native type cache must publish"));
         let mut loaders = TypeLoaderCollection::new_empty();
         loaders.add_type_loader(loader);
 
         ContextOwned::new(get_namespaces(), loaders, DecodingOptions::test())
     }
 
-    mod opcua {
-        pub(super) use crate as types;
-    }
-
     const TYPE_NAMESPACE: &str = "my.custom.namespace.uri";
 
     #[derive(Debug, Clone, PartialEq)]
-    #[ua_encodable]
+    #[::opcua_macros::ua_encodable]
+    #[derive(::opcua_macros::AdmittedClone)]
+    #[opcua(types = crate)]
     pub(crate) enum MyUnion {
         Null,
         Integer(i32),
@@ -1213,12 +1587,24 @@ pub(crate) mod tests {
     }
 
     static TYPES: LazyLock<TypeLoaderInstance> = LazyLock::new(|| {
-        let mut inst = opcua::types::TypeLoaderInstance::new();
-        inst.add_binary_type(1, 2, binary_decode_to_enc::<MyUnion>);
+        let mut inst = crate::TypeLoaderInstance::new();
+        inst.add_binary_type(
+            1,
+            2,
+            crate::extension_object::ExtensionObject::decode_binary::<MyUnion>,
+        );
         #[cfg(feature = "json")]
-        inst.add_json_type(1, 3, json_decode_to_enc::<MyUnion>);
+        inst.add_json_type(
+            1,
+            3,
+            crate::extension_object::ExtensionObject::decode_json::<MyUnion>,
+        );
         #[cfg(feature = "xml")]
-        inst.add_xml_type(1, 4, xml_decode_to_enc::<MyUnion>);
+        inst.add_xml_type(
+            1,
+            4,
+            crate::extension_object::ExtensionObject::decode_xml::<MyUnion>,
+        );
         inst
     });
 
@@ -1241,7 +1627,7 @@ pub(crate) mod tests {
         let mut write_buf = Vec::<u8>::new();
         let mut cursor = Cursor::new(&mut write_buf);
 
-        let obj = ExtensionObject::from_message(MyUnion::Integer(123));
+        let obj = crate::fixtures::body(&(MyUnion::Integer(123)), &ctx.context());
 
         // Encode the object, using the regular BinaryEncodable implementation
         BinaryEncodable::encode(&obj, &mut cursor, &ctx.context()).unwrap();
@@ -1275,7 +1661,7 @@ pub(crate) mod tests {
         let mut write_buf = Vec::<u8>::new();
         let mut cursor = Cursor::new(&mut write_buf);
 
-        let obj = ExtensionObject::from_message(MyUnion::Null);
+        let obj = crate::fixtures::body(&(MyUnion::Null), &ctx.context());
 
         // Encode the object, using the regular BinaryEncodable implementation
         BinaryEncodable::encode(&obj, &mut cursor, &ctx.context()).unwrap();
@@ -1298,5 +1684,69 @@ pub(crate) mod tests {
         let obj3: ExtensionObject = BinaryDecodable::decode(&mut cursor, &ctx.context()).unwrap();
 
         assert_eq!(obj, obj3);
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::{
+        custom::{DataTypeVariant, ParentIds, TypeTreeBuilder},
+        DataTypeId,
+    };
+    use ng_gateway_runtime::admission::ByteBudget;
+
+    /// A native loader cannot retain a metered tree after its original admission has retired.
+    #[test]
+    fn native_type_cache_loader_retains_original_tree_admission() -> crate::EncodingResult<()> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let id = NodeId::new(2, "x".repeat(20_000));
+        let parents = ParentIds::new(&budget).add_type(&id, &DataTypeId::Structure.into())?;
+        let tree = TypeTreeBuilder::new(parents).finish()?;
+        let loader = DynamicTypeLoader::new(tree.clone());
+        drop(tree);
+        assert!(
+            matches!(
+                loader.type_tree.parent_ids().get_data_type_variant(&id),
+                Some(DataTypeVariant::Structure)
+            ),
+            "actual loader lost its retained type metadata"
+        );
+        assert!(
+            budget.used_bytes()
+                >= 20_000
+                    + ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                        .expect("root layout"),
+            "native loader retained variable type metadata after its original credit retired"
+        );
+        drop(loader);
+        assert_eq!(
+            budget.used_bytes(),
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "optional_fields_tests.rs"]
+mod optional_fields_tests;
+
+#[cfg(test)]
+#[path = "codec_failure_contracts.rs"]
+mod codec_failure_contracts;
+
+impl crate::admission::cloning::AdmittedClone for DynamicStructure {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            type_def: self.type_def.clone(),
+            type_tree: self.type_tree.clone(),
+            discriminant: self.discriminant,
+            data: crate::admission::cloning::AdmittedClone::try_clone(&self.data, scope)?,
+        })
     }
 }

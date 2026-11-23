@@ -3,18 +3,32 @@
 //! This module provides a swappable sender handle so we can adjust the northward events
 //! queue capacity at runtime (rebuild bounded channel) without restarting the process.
 
+use self::capacity::{EventAdmission, EventCapacity, EventExecutionPermit, ValidationRefusal};
 use super::actor::AppActor;
 use arc_swap::ArcSwap;
 use ng_gateway_common::metrics::channel::InstrumentedSender;
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::settings::Northward;
-use ng_gateway_sdk::{northward::NorthwardEvent, value::NGValue};
+use ng_gateway_models::{
+    domain::resource_quota::{
+        northward_queue::NorthwardEventQueueQuotaSnapshot, NorthwardEventsQuotaSnapshot,
+    },
+    settings::{Northward, NorthwardEventQuotaLimits},
+};
+use ng_gateway_sdk::{
+    northward::{NorthwardEvent, NorthwardIngress},
+    value::NGValue,
+};
+use parking_lot::Mutex;
 use std::{
     io::{self, Write},
     sync::{Arc, Weak},
     time::Instant,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+mod capacity;
+pub(crate) mod processor;
 
 #[cfg(test)]
 #[path = "bus_tests.rs"]
@@ -29,47 +43,42 @@ pub struct NorthwardEventEnvelope {
     pub source: Weak<AppActor>,
     /// Protocol-independent command/RPC payload.
     pub event: NorthwardEvent,
+    /// Passed to the control handler for acknowledgement at durable registration.
+    pub(crate) control_receipt: Option<oneshot::Sender<Uuid>>,
     /// Host monotonic ingress time, retained through every queue wait.
     pub received_at: Instant,
-    admission: EventAdmission,
+    pub(crate) admission: EventAdmission,
 }
 
-impl NorthwardEventEnvelope {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (i32, Weak<AppActor>, NorthwardEvent, Instant, EventAdmission) {
-        (
-            self.app_id,
-            self.source,
-            self.event,
-            self.received_at,
-            self.admission,
-        )
+/// The source owns recoverable input until an admitted send takes the payload.
+pub(crate) struct NorthwardEventSubmission {
+    /// None records handoff to the send, including a subsequently cancelled send.
+    event: Option<NorthwardEvent>,
+    /// Retained with the event on refused submission.
+    control_receipt: Option<oneshot::Sender<Uuid>>,
+    /// Admission and queue waits never replace the original host ingress time.
+    received_at: Instant,
+}
+
+impl From<NorthwardIngress> for NorthwardEventSubmission {
+    fn from(ingress: NorthwardIngress) -> Self {
+        let (event, control_receipt) = ingress.into_parts();
+        Self {
+            event: Some(event),
+            control_receipt,
+            received_at: Instant::now(),
+        }
     }
 }
 
-/// Retained until gateway processing completes, including queue and lock waits.
-#[derive(Debug)]
-pub(crate) struct EventAdmission {
-    count_permit: OwnedSemaphorePermit,
-    byte_permit: OwnedSemaphorePermit,
-}
+impl TryFrom<NorthwardEventSubmission> for NorthwardEvent {
+    type Error = NGError;
 
-impl EventAdmission {
-    pub(crate) fn release(self) {
-        let Self {
-            count_permit,
-            byte_permit,
-        } = self;
-        drop(count_permit);
-        drop(byte_permit);
+    fn try_from(submission: NorthwardEventSubmission) -> NGResult<Self> {
+        submission.event.ok_or_else(|| {
+            NGError::InvalidStateError("Northward event payload was already handed off".into())
+        })
     }
-}
-
-/// An admission failure returns ownership so the source can issue an explicit rejection.
-pub(crate) struct RejectedNorthwardEvent {
-    pub event: NorthwardEvent,
-    pub reason: NGError,
 }
 
 /// A swappable northward events sender shared by all producers.
@@ -79,11 +88,9 @@ pub(crate) struct RejectedNorthwardEvent {
 #[derive(Debug)]
 pub struct NorthwardEventsBus {
     sender: ArcSwap<InstrumentedSender<NorthwardEventEnvelope>>,
-    pending: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
-    execution: Arc<Semaphore>,
-    max_event_bytes: usize,
-    max_depth: usize,
+    capacity: Arc<EventCapacity>,
+    queue_updates: mpsc::Sender<processor::QueueReplacement>,
+    queue_commands: Mutex<Option<mpsc::Receiver<processor::QueueReplacement>>>,
 }
 
 impl NorthwardEventsBus {
@@ -93,14 +100,44 @@ impl NorthwardEventsBus {
         settings: &Northward,
     ) -> NGResult<Self> {
         settings.validate_event_limits()?;
+        let (queue_updates, queue_commands) = mpsc::channel(1);
         Ok(Self {
             sender: ArcSwap::from_pointee(sender),
-            pending: Arc::new(Semaphore::new(settings.events_max_pending())),
-            bytes: Arc::new(Semaphore::new(settings.events_max_bytes())),
-            execution: Arc::new(Semaphore::new(settings.events_max_in_flight())),
-            max_event_bytes: settings.event_max_bytes(),
-            max_depth: settings.event_max_depth(),
+            capacity: Arc::new(EventCapacity::new(settings.into())),
+            queue_updates,
+            queue_commands: Mutex::new(Some(queue_commands)),
         })
+    }
+
+    /// Coherent sample of active and draining queues from one owner.
+    pub fn quota_snapshot(&self) -> NorthwardEventsQuotaSnapshot {
+        self.capacity.snapshot(!self.sender.load().is_closed())
+    }
+
+    /// Read slot facts and capacity revision from the same live mailbox generation.
+    pub(crate) fn queue_quota_snapshot(&self) -> NorthwardEventQueueQuotaSnapshot {
+        self.capacity.queue_snapshot(|| {
+            let sender = self.sender.load();
+            let (limit, available) = sender.mailbox_slots();
+            (limit, available, !sender.is_closed())
+        })
+    }
+
+    /// Publish a policy on the original domain while retaining every accepted lease.
+    pub fn publish_quota(
+        &self,
+        expected_owner: Uuid,
+        expected_revision: u64,
+        limits: NorthwardEventQuotaLimits,
+    ) -> NGResult<u64> {
+        limits.validate()?;
+        if self.sender.load().is_closed() {
+            return Err(NGError::InvalidStateError(
+                "Northward event receiver is closed".into(),
+            ));
+        }
+        self.capacity
+            .publish(expected_owner, expected_revision, limits)
     }
 
     /// Count and encoded-payload limits apply across current and draining queues.
@@ -108,42 +145,59 @@ impl NorthwardEventsBus {
         &self,
         app_id: i32,
         source: Weak<AppActor>,
-        mut event: NorthwardEvent,
-    ) -> Result<(), RejectedNorthwardEvent> {
-        let received_at = Instant::now();
-        let admission = match self.reserve(&event) {
-            Ok(admission) => admission,
-            Err(reason) => return Err(RejectedNorthwardEvent { event, reason }),
-        };
-        // Compact retained strings/JSON and detach binary slices from oversized backing buffers.
-        event = event.clone();
-        if let NorthwardEvent::WritePoint(request) = &mut event {
-            if let NGValue::Binary(bytes) = &mut request.value {
-                *bytes = bytes::Bytes::copy_from_slice(bytes);
+        submission: &mut NorthwardEventSubmission,
+    ) -> NGResult<()> {
+        let original = submission.event.as_ref().ok_or_else(|| {
+            NGError::InvalidStateError("Northward event payload was already handed off".into())
+        })?;
+        let admission = self.reserve(original)?;
+        let event = match original {
+            NorthwardEvent::CommandReceived(_) => submission.event.take().ok_or_else(|| {
+                NGError::InvalidStateError("Northward command was already handed off".into())
+            })?,
+            _ => {
+                // Binary and server-response compaction retains its existing allocation semantics.
+                let event = original.clone();
+                drop(submission.event.take());
+                event
             }
-        }
-        self.sender
+        };
+        let sent = self
+            .sender
             .load_full()
             .send(NorthwardEventEnvelope {
                 app_id,
                 source,
                 event,
-                received_at,
+                control_receipt: submission.control_receipt.take(),
+                received_at: submission.received_at,
                 admission,
             })
-            .await
-            .map_err(|error| RejectedNorthwardEvent {
-                event: error.0.event,
-                reason: NGError::InvalidStateError(
-                    "Northward event processor is unavailable".into(),
-                ),
-            })
+            .await;
+        if let Err(error) = sent {
+            let NorthwardEventEnvelope {
+                event,
+                control_receipt,
+                admission,
+                ..
+            } = error.0;
+            submission.event = Some(event);
+            submission.control_receipt = control_receipt;
+            drop(admission);
+            return Err(NGError::InvalidStateError(
+                "Northward event processor is unavailable".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn reserve(&self, event: &NorthwardEvent) -> NGResult<EventAdmission> {
+        let (max_event_bytes, max_depth) = self.capacity.validation_budget();
         if let NorthwardEvent::WritePoint(request) = event {
-            if matches!(&request.value, NGValue::Binary(bytes) if bytes.len() > self.max_event_bytes / 2)
+            if matches!(&request.value, NGValue::Binary(bytes) if bytes.len() > max_event_bytes / 2)
             {
+                self.capacity
+                    .record_validation_refusal(ValidationRefusal::Encoding);
                 return Err(NGError::ConfigurationError(
                     "Binary command exceeds the single-event encoding budget".into(),
                 ));
@@ -155,38 +209,29 @@ impl NorthwardEventsBus {
             NorthwardEvent::WritePoint(_) => None,
         };
         if let Some(json) = json {
-            let mut remaining_nodes = self.max_event_bytes;
-            validate_json_work(json, self.max_depth, &mut remaining_nodes)?;
+            let mut remaining_nodes = max_event_bytes;
+            validate_json_work(json, max_depth, &mut remaining_nodes).inspect_err(|_| {
+                self.capacity
+                    .record_validation_refusal(ValidationRefusal::JsonWork);
+            })?;
         }
         let mut size = EventSize {
             used: 0,
-            limit: self.max_event_bytes,
+            limit: max_event_bytes,
         };
         serde_json::to_writer(&mut size, event).map_err(|error| {
+            self.capacity
+                .record_validation_refusal(ValidationRefusal::Encoding);
             NGError::ConfigurationError(format!(
                 "Northward event exceeds its encoding budget: {error}"
             ))
         })?;
-        let count = Arc::clone(&self.pending).try_acquire_owned().map_err(|_| {
-            NGError::ResourceExhausted("Northward pending event capacity exhausted".into())
-        })?;
-        let bytes = Arc::clone(&self.bytes)
-            .try_acquire_many_owned(u32::try_from(size.used)?)
-            .map_err(|_| {
-                NGError::ResourceExhausted("Northward event byte capacity exhausted".into())
-            })?;
-        Ok(EventAdmission {
-            count_permit: count,
-            byte_permit: bytes,
-        })
+        EventCapacity::admit(&self.capacity, size.used)
     }
 
     /// The same execution budget is shared by all current/draining processors.
-    pub(crate) async fn acquire_execution(&self) -> NGResult<OwnedSemaphorePermit> {
-        Arc::clone(&self.execution)
-            .acquire_owned()
-            .await
-            .map_err(|_| NGError::InvalidStateError("Northward event execution stopped".into()))
+    pub(crate) async fn acquire_execution(&self) -> EventExecutionPermit {
+        EventCapacity::execute(&self.capacity).await
     }
 
     #[inline]

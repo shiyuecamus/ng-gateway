@@ -7,10 +7,12 @@ use crate::{
     southward::{RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint},
     value::NGValue,
 };
-use sea_orm::{sea_query::StringLen, DeriveActiveEnum, EnumIter};
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    fmt,
+    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -116,6 +118,7 @@ pub trait ControlProgress: Send + Sync + 'static {
     /// Commit a unique dispatch phase before the caller performs the side effect.
     async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()>;
     /// Persist a verified selection response while retaining target occupancy.
+    /// A late response preserves Indeterminate and cannot grant another send.
     async fn record_selected(&self, evidence: Value) -> DriverResult<()>;
     /// Enhanced security acceptance retains occupancy until termination or reconciliation.
     async fn record_awaiting_termination(&self, evidence: Value) -> DriverResult<()>;
@@ -142,6 +145,8 @@ pub struct ControlContext {
     deadline: Instant,
     cancel: CancellationToken,
     progress: Arc<dyn ControlProgress>,
+    /// The exact host data receipt follows protocol work and its derived data.
+    receiving: Shared<DataLease>,
 }
 
 impl ControlContext {
@@ -168,12 +173,18 @@ impl ControlContext {
         &self.cancel
     }
 
+    /// Borrow the original host data capability before creating derived protocol data.
+    pub fn receiving(&self) -> &Shared<DataLease> {
+        &self.receiving
+    }
+
     pub fn new(
         identity: ControlIdentity,
         target: ControlTarget,
         deadline: Instant,
         cancel: CancellationToken,
         progress: Arc<dyn ControlProgress>,
+        receiving: Shared<DataLease>,
     ) -> Self {
         Self {
             identity,
@@ -181,6 +192,7 @@ impl ControlContext {
             deadline,
             cancel,
             progress,
+            receiving,
         }
     }
 
@@ -245,24 +257,36 @@ impl ControlContext {
 
 /// Every control phase requires a durable grant before any of its declared side effects.
 /// An Action grant covers one fully validated batch; it never authorizes automatic replay.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, Serialize, Deserialize,
-)]
-#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(24))")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ControlSendPhase {
-    #[sea_orm(string_value = "parameterWrite")]
     ParameterWrite,
-    #[sea_orm(string_value = "action")]
     Action,
-    #[sea_orm(string_value = "select")]
     Select,
-    #[sea_orm(string_value = "selectWithValue")]
     SelectWithValue,
-    #[sea_orm(string_value = "operate")]
     Operate,
-    #[sea_orm(string_value = "cancel")]
     Cancel,
+}
+
+impl fmt::Display for ControlSendPhase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ParameterWrite => "parameterWrite",
+            Self::Action => "action",
+            Self::Select => "select",
+            Self::SelectWithValue => "selectWithValue",
+            Self::Operate => "operate",
+            Self::Cancel => "cancel",
+        })
+    }
+}
+
+impl FromStr for ControlSendPhase {
+    type Err = serde::de::value::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(serde::de::value::StrDeserializer::<Self::Err>::new(value))
+    }
 }
 
 impl ControlSendPhase {

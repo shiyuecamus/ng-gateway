@@ -1,7 +1,9 @@
 //! Exact IEC104 application identities; reserved octets never become another supported type.
 
 use crate::command::{Message, Request, MAX_BYTES};
+use bitfield_struct::bitfield;
 use bytes::{Bytes, BytesMut};
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 /// An unsupported wire identity cannot become an accepted application value.
@@ -16,9 +18,15 @@ pub enum Error {
     /// A raw or requested VSQ count exceeds the protocol's seven-bit envelope.
     #[error("IEC104 information object count {0} exceeds127")]
     Count(usize),
-    /// A cause octet has no established standardized meaning.
+    /// The unflagged cause value has no established standardized meaning.
     #[error("unsupported IEC104 cause of transmission {0}")]
     Cause(u8),
+    /// An unsupported COT retains its full octet, including the test and negative flags.
+    #[error("unsupported IEC104 cause in transmission octet 0x{0:02X}")]
+    Transmission(u8),
+    /// An unsupported COT in an ASDU retains the original identifier and addresses.
+    #[error("unsupported IEC104 cause in identifier {0:02X?}")]
+    IdentifierTransmission([u8; IDENTIFIER_BYTES]),
     /// The complete six-octet identifier is absent or has extra bytes.
     #[error("IEC104 identifier length {0} must be6")]
     Identifier(usize),
@@ -84,7 +92,8 @@ impl std::fmt::Display for Address {
 
 /// Standard IEC type mnemonics retain their exact one-octet assignments.
 #[allow(non_camel_case_types)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, IntoPrimitive, TryFromPrimitive)]
+#[num_enum(error_type(name = Error, constructor = Error::TypeId))]
 #[repr(u8)]
 pub enum TypeId {
     M_SP_NA_1 = 1,
@@ -232,108 +241,16 @@ impl TypeId {
     }
 }
 
-impl TryFrom<u8> for TypeId {
-    type Error = Error;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::M_SP_NA_1),
-            2 => Ok(Self::M_SP_TA_1),
-            3 => Ok(Self::M_DP_NA_1),
-            4 => Ok(Self::M_DP_TA_1),
-            5 => Ok(Self::M_ST_NA_1),
-            6 => Ok(Self::M_ST_TA_1),
-            7 => Ok(Self::M_BO_NA_1),
-            8 => Ok(Self::M_BO_TA_1),
-            9 => Ok(Self::M_ME_NA_1),
-            10 => Ok(Self::M_ME_TA_1),
-            11 => Ok(Self::M_ME_NB_1),
-            12 => Ok(Self::M_ME_TB_1),
-            13 => Ok(Self::M_ME_NC_1),
-            14 => Ok(Self::M_ME_TC_1),
-            15 => Ok(Self::M_IT_NA_1),
-            16 => Ok(Self::M_IT_TA_1),
-            17 => Ok(Self::M_EP_TA_1),
-            18 => Ok(Self::M_EP_TB_1),
-            19 => Ok(Self::M_EP_TC_1),
-            20 => Ok(Self::M_PS_NA_1),
-            21 => Ok(Self::M_ME_ND_1),
-            30 => Ok(Self::M_SP_TB_1),
-            31 => Ok(Self::M_DP_TB_1),
-            32 => Ok(Self::M_ST_TB_1),
-            33 => Ok(Self::M_BO_TB_1),
-            34 => Ok(Self::M_ME_TD_1),
-            35 => Ok(Self::M_ME_TE_1),
-            36 => Ok(Self::M_ME_TF_1),
-            37 => Ok(Self::M_IT_TB_1),
-            38 => Ok(Self::M_EP_TD_1),
-            39 => Ok(Self::M_EP_TE_1),
-            40 => Ok(Self::M_EP_TF_1),
-            41 => Ok(Self::S_IT_TC_1),
-            45 => Ok(Self::C_SC_NA_1),
-            46 => Ok(Self::C_DC_NA_1),
-            47 => Ok(Self::C_RC_NA_1),
-            48 => Ok(Self::C_SE_NA_1),
-            49 => Ok(Self::C_SE_NB_1),
-            50 => Ok(Self::C_SE_NC_1),
-            51 => Ok(Self::C_BO_NA_1),
-            58 => Ok(Self::C_SC_TA_1),
-            59 => Ok(Self::C_DC_TA_1),
-            60 => Ok(Self::C_RC_TA_1),
-            61 => Ok(Self::C_SE_TA_1),
-            62 => Ok(Self::C_SE_TB_1),
-            63 => Ok(Self::C_SE_TC_1),
-            64 => Ok(Self::C_BO_TA_1),
-            70 => Ok(Self::M_EI_NA_1),
-            81 => Ok(Self::S_CH_NA_1),
-            82 => Ok(Self::S_RP_NA_1),
-            83 => Ok(Self::S_AR_NA_1),
-            84 => Ok(Self::S_KR_NA_1),
-            85 => Ok(Self::S_KS_NA_1),
-            86 => Ok(Self::S_KC_NA_1),
-            87 => Ok(Self::S_ER_NA_1),
-            90 => Ok(Self::S_US_NA_1),
-            91 => Ok(Self::S_UQ_NA_1),
-            92 => Ok(Self::S_UR_NA_1),
-            93 => Ok(Self::S_UK_NA_1),
-            94 => Ok(Self::S_UA_NA_1),
-            95 => Ok(Self::S_UC_NA_1),
-            100 => Ok(Self::C_IC_NA_1),
-            101 => Ok(Self::C_CI_NA_1),
-            102 => Ok(Self::C_RD_NA_1),
-            103 => Ok(Self::C_CS_NA_1),
-            104 => Ok(Self::C_TS_NA_1),
-            105 => Ok(Self::C_RP_NA_1),
-            106 => Ok(Self::C_CD_NA_1),
-            107 => Ok(Self::C_TS_TA_1),
-            110 => Ok(Self::P_ME_NA_1),
-            111 => Ok(Self::P_ME_NB_1),
-            112 => Ok(Self::P_ME_NC_1),
-            113 => Ok(Self::P_AC_NA_1),
-            120 => Ok(Self::F_FR_NA_1),
-            121 => Ok(Self::F_SR_NA_1),
-            122 => Ok(Self::F_SC_NA_1),
-            123 => Ok(Self::F_LS_NA_1),
-            124 => Ok(Self::F_AF_NA_1),
-            125 => Ok(Self::F_SG_NA_1),
-            126 => Ok(Self::F_DR_TA_1),
-            127 => Ok(Self::F_SC_NB_1),
-            _ => Err(Error::TypeId(value)),
-        }
-    }
-}
-
-impl From<TypeId> for u8 {
-    fn from(value: TypeId) -> Self {
-        value as u8
-    }
-}
-
-/// VSQ owns the sequence flag and an exactly bounded information-object count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// VSQ retains its raw sequence flag and exact bounded information-object count.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct VariableStructure {
-    sequence: bool,
-    count: u8,
+    /// Exact count precedes type-specific cardinality validation.
+    #[bits(7, access = RO)]
+    pub count: usize,
+    /// SQ does not grant type-specific applicability.
+    #[bits(1, access = RO)]
+    pub sequence: bool,
 }
 
 impl TryFrom<(bool, usize)> for VariableStructure {
@@ -342,38 +259,15 @@ impl TryFrom<(bool, usize)> for VariableStructure {
         if count > 127 {
             return Err(Error::Count(count));
         }
-        Ok(Self {
-            sequence,
-            count: count as u8,
-        })
-    }
-}
-impl From<u8> for VariableStructure {
-    fn from(value: u8) -> Self {
-        Self {
-            sequence: value & 0x80 != 0,
-            count: value & 0x7f,
-        }
-    }
-}
-impl From<VariableStructure> for u8 {
-    fn from(value: VariableStructure) -> Self {
-        value.count | if value.sequence { 0x80 } else { 0 }
-    }
-}
-impl VariableStructure {
-    /// The complete sequence flag; it does not imply type-specific applicability.
-    pub fn sequence(self) -> bool {
-        self.sequence
-    }
-    /// Exact count, before type-specific cardinality validation.
-    pub fn count(self) -> usize {
-        usize::from(self.count)
+        Ok(Self(
+            ((count as u8) << Self::COUNT_OFFSET) | (u8::from(sequence) << Self::SEQUENCE_OFFSET),
+        ))
     }
 }
 
 /// Exact standardized low-six-bit cause identity, excluding unassigned values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, IntoPrimitive, TryFromPrimitive)]
+#[num_enum(error_type(name = Error, constructor = Error::Cause))]
 #[repr(u8)]
 pub enum Cause {
     Periodic = 1,
@@ -419,60 +313,19 @@ pub enum Cause {
     UnknownCA = 46,
     UnknownIOA = 47,
 }
-impl TryFrom<u8> for Cause {
-    type Error = Error;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Periodic),
-            2 => Ok(Self::Background),
-            3 => Ok(Self::Spontaneous),
-            4 => Ok(Self::Initialized),
-            5 => Ok(Self::Request),
-            6 => Ok(Self::Activation),
-            7 => Ok(Self::ActivationCon),
-            8 => Ok(Self::Deactivation),
-            9 => Ok(Self::DeactivationCon),
-            10 => Ok(Self::ActivationTerm),
-            11 => Ok(Self::ReturnInfoRemote),
-            12 => Ok(Self::ReturnInfoLocal),
-            13 => Ok(Self::FileTransfer),
-            14 => Ok(Self::Authentication),
-            15 => Ok(Self::SessionKey),
-            16 => Ok(Self::UserRoleAndUpdateKey),
-            20 => Ok(Self::InterrogatedByStation),
-            21 => Ok(Self::InterrogatedByGroup1),
-            22 => Ok(Self::InterrogatedByGroup2),
-            23 => Ok(Self::InterrogatedByGroup3),
-            24 => Ok(Self::InterrogatedByGroup4),
-            25 => Ok(Self::InterrogatedByGroup5),
-            26 => Ok(Self::InterrogatedByGroup6),
-            27 => Ok(Self::InterrogatedByGroup7),
-            28 => Ok(Self::InterrogatedByGroup8),
-            29 => Ok(Self::InterrogatedByGroup9),
-            30 => Ok(Self::InterrogatedByGroup10),
-            31 => Ok(Self::InterrogatedByGroup11),
-            32 => Ok(Self::InterrogatedByGroup12),
-            33 => Ok(Self::InterrogatedByGroup13),
-            34 => Ok(Self::InterrogatedByGroup14),
-            35 => Ok(Self::InterrogatedByGroup15),
-            36 => Ok(Self::InterrogatedByGroup16),
-            37 => Ok(Self::RequestByGeneralCounter),
-            38 => Ok(Self::RequestByGroup1Counter),
-            39 => Ok(Self::RequestByGroup2Counter),
-            40 => Ok(Self::RequestByGroup3Counter),
-            41 => Ok(Self::RequestByGroup4Counter),
-            44 => Ok(Self::UnknownTypeId),
-            45 => Ok(Self::UnknownCOT),
-            46 => Ok(Self::UnknownCA),
-            47 => Ok(Self::UnknownIOA),
-            _ => Err(Error::Cause(value)),
-        }
-    }
-}
-impl From<Cause> for u8 {
-    fn from(value: Cause) -> Self {
-        value as u8
-    }
+/// The complete transmission octet is decoded before admitting a typed cause.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+struct TransmissionBits {
+    /// The six-bit raw cause is independent of PN and Test.
+    #[bits(6, access = RO)]
+    cause: u8,
+    /// PN remains an original reply fact.
+    #[bits(1, access = RO)]
+    negative: bool,
+    /// Test is not measurement validity.
+    #[bits(1, access = RO)]
+    test: bool,
 }
 
 /// Test and negative confirmation flags are independent of the cause identity.
@@ -485,18 +338,19 @@ pub struct Transmission {
 impl TryFrom<u8> for Transmission {
     type Error = Error;
     fn try_from(value: u8) -> Result<Self, Self::Error> {
+        let bits = TransmissionBits::from(value);
         Ok(Self {
-            test: value & 0x80 != 0,
-            negative: value & 0x40 != 0,
-            cause: Cause::try_from(value & 0x3f)?,
+            test: bits.test(),
+            negative: bits.negative(),
+            cause: Cause::try_from(bits.cause()).map_err(|_| Error::Transmission(value))?,
         })
     }
 }
 impl From<Transmission> for u8 {
     fn from(value: Transmission) -> Self {
-        u8::from(value.cause)
-            | if value.test { 0x80 } else { 0 }
-            | if value.negative { 0x40 } else { 0 }
+        (u8::from(value.cause) << TransmissionBits::CAUSE_OFFSET)
+            | (u8::from(value.negative) << TransmissionBits::NEGATIVE_OFFSET)
+            | (u8::from(value.test) << TransmissionBits::TEST_OFFSET)
     }
 }
 
@@ -514,15 +368,17 @@ pub const IDENTIFIER_BYTES: usize = 6;
 impl TryFrom<&[u8]> for Identifier {
     type Error = Error;
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        if value.len() != IDENTIFIER_BYTES {
-            return Err(Error::Identifier(value.len()));
-        }
+        let octets: [u8; IDENTIFIER_BYTES] = value
+            .try_into()
+            .map_err(|_| Error::Identifier(value.len()))?;
+        let [type_id, variable, transmission, originator, ca_low, ca_high] = octets;
         Ok(Self {
-            type_id: TypeId::try_from(value[0])?,
-            variable: VariableStructure::from(value[1]),
-            transmission: Transmission::try_from(value[2])?,
-            originator: value[3],
-            common_address: u16::from_le_bytes([value[4], value[5]]),
+            type_id: TypeId::try_from(type_id)?,
+            variable: VariableStructure::from(variable),
+            transmission: Transmission::try_from(transmission)
+                .map_err(|_| Error::IdentifierTransmission(octets))?,
+            originator,
+            common_address: u16::from_le_bytes([ca_low, ca_high]),
         })
     }
 }

@@ -4,90 +4,62 @@ use quote::quote;
 use super::{enums::SimpleEnum, unions::AdvancedEnum, EncodingStruct};
 
 pub(super) fn generate_binary_encode_impl(strct: EncodingStruct) -> syn::Result<TokenStream> {
-    let mut byte_len_body = quote! {};
+    let types = strct.attribute.types_path()?;
+    let optional_count = strct.binary_optional_field_count()?;
+    let mut byte_len = if optional_count == 0 {
+        None
+    } else {
+        Some(quote!(4usize))
+    };
     let mut encode_body = quote! {};
-
-    let any_optional = strct
-        .fields
-        .iter()
-        .any(|f| f.attr.optional && !f.attr.ignore);
-
-    if any_optional {
-        let mut optional_index = 0;
-
-        // Add 4 for the byte length of the 32-bit encoding mask.
-        byte_len_body.extend(quote! {
-            size += 4;
-        });
+    if optional_count != 0 {
         encode_body.extend(quote! {
-            let mut encoding_mask = 0u32;
+            let mut __opcua_mask = #types::encoding::optional_fields::OptionalFieldMask::try_from((0, #optional_count)).map_err(#types::Error::encoding)?;
         });
-        for field in &strct.fields {
-            if !field.attr.optional {
-                continue;
-            }
+        for (index, field) in strct
+            .fields
+            .iter()
+            .filter(|field| field.attr.optional && !field.attr.ignore)
+            .enumerate()
+        {
             let ident = &field.ident;
             encode_body.extend(quote! {
                 if self.#ident.is_some() {
-                    encoding_mask |= 1 << #optional_index;
+                    __opcua_mask.insert(#index).map_err(#types::Error::encoding)?;
                 }
             });
-            optional_index += 1;
         }
         encode_body.extend(quote! {
-            opcua::types::BinaryEncodable::encode(&encoding_mask, stream, ctx)?;
+            #types::BinaryEncodable::encode(&u32::from(__opcua_mask), _stream, _ctx)?;
         });
     }
-
     for field in strct.fields {
         if field.attr.ignore {
             continue;
         }
-
         let ident = field.ident;
+        let term;
         if field.attr.optional {
-            byte_len_body.extend(quote! {
-                if let Some(item) = &self.#ident {
-                    size += item.byte_len(ctx);
-                }
-            });
+            term = quote! { self.#ident.as_ref().map_or(0usize, |item| #types::BinaryEncodable::byte_len(item, _ctx)) };
             encode_body.extend(quote! {
-                if let Some(item) = &self.#ident {
-                    opcua::types::BinaryEncodable::encode(item, stream, ctx)?;
-                }
+                if let Some(item) = &self.#ident { #types::BinaryEncodable::encode(item, _stream, _ctx)?; }
             });
         } else {
-            byte_len_body.extend(quote! {
-                size += self.#ident.byte_len(ctx);
-            });
-            encode_body.extend(quote! {
-                opcua::types::BinaryEncodable::encode(&self.#ident, stream, ctx)?;
-            });
+            term = quote! { #types::BinaryEncodable::byte_len(&self.#ident, _ctx) };
+            encode_body
+                .extend(quote! { #types::BinaryEncodable::encode(&self.#ident, _stream, _ctx)?; });
         }
+        byte_len = Some(match byte_len {
+            Some(prior) => quote! { #prior + #term },
+            None => term,
+        });
     }
+    let byte_len = byte_len.unwrap_or_else(|| quote!(0usize));
     let ident = strct.ident;
-
-    if any_optional {
-        encode_body = quote! {
-
-            #encode_body
-        }
-    }
-
     Ok(quote! {
-        impl opcua::types::BinaryEncodable for #ident {
-            #[allow(unused)]
-            fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
-                let mut size = 0usize;
-                #byte_len_body
-                size
-            }
-            #[allow(unused)]
-            fn encode<S: std::io::Write + ?Sized>(
-                &self,
-                stream: &mut S,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<()> {
+        impl #types::BinaryEncodable for #ident {
+            fn byte_len(&self, _ctx: &#types::Context<'_>) -> usize { #byte_len }
+            fn encode<S: std::io::Write + ?Sized>(&self, _stream: &mut S, _ctx: &#types::Context<'_>) -> #types::EncodingResult<()> {
                 #encode_body
                 Ok(())
             }
@@ -96,24 +68,23 @@ pub(super) fn generate_binary_encode_impl(strct: EncodingStruct) -> syn::Result<
 }
 
 pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<TokenStream> {
+    let types = strct.attribute.types_path()?;
     let mut decode_impl = quote! {};
     let mut decode_build = quote! {};
 
     let mut has_context = false;
-    let any_optional = strct
-        .fields
-        .iter()
-        .any(|f| f.attr.optional && !f.attr.ignore);
-
-    if any_optional {
+    let optional_count = strct.binary_optional_field_count()?;
+    if optional_count != 0 {
         decode_impl.extend(quote! {
-            let encoding_mask = <u32 as opcua::types::BinaryDecodable>::decode(stream, ctx)?;
+            let encoding_mask = #types::encoding::optional_fields::OptionalFieldMask::try_from((<u32 as #types::BinaryDecodable>::decode(_stream, _ctx)?, #optional_count)).map_err(#types::Error::decoding)?;
         });
     }
 
     let mut optional_idx = 0;
     for field in strct.fields {
         if field.attr.ignore {
+            let ident = field.ident;
+            decode_build.extend(quote! { #ident: Default::default(), });
             continue;
         }
 
@@ -121,7 +92,7 @@ pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<
         let ident_string = ident.to_string();
         let inner = if ident_string == "request_header" {
             decode_impl.extend(quote! {
-                let request_header: opcua::types::RequestHeader = opcua::types::BinaryDecodable::decode(stream, ctx)?;
+                let request_header: #types::RequestHeader = #types::BinaryDecodable::decode(_stream, _ctx)?;
                 let __request_handle = request_header.request_handle;
             });
             decode_build.extend(quote! {
@@ -131,7 +102,7 @@ pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<
             continue;
         } else if ident_string == "response_header" {
             decode_impl.extend(quote! {
-                let response_header: opcua::types::ResponseHeader = opcua::types::BinaryDecodable::decode(stream, ctx)?;
+                let response_header: #types::ResponseHeader = #types::BinaryDecodable::decode(_stream, _ctx)?;
                 let __request_handle = response_header.request_handle;
             });
             decode_build.extend(quote! {
@@ -141,18 +112,18 @@ pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<
             continue;
         } else if has_context {
             quote! {
-                opcua::types::BinaryDecodable::decode(stream, ctx)
+                #types::BinaryDecodable::decode(_stream, _ctx)
                     .map_err(|e| e.with_request_handle(__request_handle))?
             }
         } else {
             quote! {
-                opcua::types::BinaryDecodable::decode(stream, ctx)?
+                #types::BinaryDecodable::decode(_stream, _ctx)?
             }
         };
 
         if field.attr.optional {
             decode_build.extend(quote! {
-                #ident: if (encoding_mask & (1 << #optional_idx)) != 0 {
+                #ident: if (u32::from(encoding_mask) & (1u32 << #optional_idx)) != 0 {
                     Some(#inner)
                 } else {
                     None
@@ -169,9 +140,8 @@ pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<
     let ident = strct.ident;
 
     Ok(quote! {
-        impl opcua::types::BinaryDecodable for #ident {
-            #[allow(unused_variables)]
-            fn decode<S: std::io::Read + ?Sized>(stream: &mut S, ctx: &opcua::types::Context<'_>) -> opcua::types::EncodingResult<Self> {
+        impl #types::BinaryDecodable for #ident {
+                        fn decode<S: std::io::Read + ?Sized>(_stream: &mut S, _ctx: &#types::Context<'_>) -> #types::EncodingResult<Self> {
                 #decode_impl
                 Ok(Self {
                     #decode_build
@@ -182,14 +152,14 @@ pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<
 }
 
 pub(super) fn generate_simple_enum_binary_decode_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
     let repr = en.repr;
 
     Ok(quote! {
-        impl opcua::types::BinaryDecodable for #ident {
-            #[allow(unused_variables)]
-            fn decode<S: std::io::Read + ?Sized>(stream: &mut S, ctx: &opcua::types::Context<'_>) -> opcua::types::EncodingResult<Self> {
-                let val = #repr::decode(stream, ctx)?;
+        impl #types::BinaryDecodable for #ident {
+                        fn decode<S: std::io::Read + ?Sized>(_stream: &mut S, _ctx: &#types::Context<'_>) -> #types::EncodingResult<Self> {
+                let val = <#repr as #types::BinaryDecodable>::decode(_stream, _ctx)?;
                 Self::try_from(val)
             }
         }
@@ -197,28 +167,28 @@ pub(super) fn generate_simple_enum_binary_decode_impl(en: SimpleEnum) -> syn::Re
 }
 
 pub(super) fn generate_simple_enum_binary_encode_impl(en: SimpleEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
     let repr = en.repr;
 
     Ok(quote! {
-        impl opcua::types::BinaryEncodable for #ident {
-            #[allow(unused)]
-            fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
-                (*self as #repr).byte_len(ctx)
+        impl #types::BinaryEncodable for #ident {
+                        fn byte_len(&self, _ctx: &#types::Context<'_>) -> usize {
+                (*self as #repr).byte_len(_ctx)
             }
-            #[allow(unused)]
-            fn encode<S: std::io::Write + ?Sized>(
+                        fn encode<S: std::io::Write + ?Sized>(
                 &self,
-                stream: &mut S,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<()> {
-                opcua::types::BinaryEncodable::encode(&(*self as #repr), stream, ctx)
+                _stream: &mut S,
+                _ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<()> {
+                #types::BinaryEncodable::encode(&(*self as #repr), _stream, _ctx)
             }
         }
     })
 }
 
 pub(super) fn generate_union_binary_decode_impl(en: AdvancedEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     let mut decode_arms = quote! {};
@@ -234,7 +204,7 @@ pub(super) fn generate_union_binary_decode_impl(en: AdvancedEnum) -> syn::Result
         let name = &variant.name;
 
         decode_arms.extend(quote! {
-            #idx => Self::#name(opcua::types::BinaryDecodable::decode(stream, ctx)?),
+            #idx => Self::#name(#types::BinaryDecodable::decode(_stream, _ctx)?),
         });
     }
 
@@ -245,13 +215,12 @@ pub(super) fn generate_union_binary_decode_impl(en: AdvancedEnum) -> syn::Result
     }
 
     Ok(quote! {
-        impl opcua::types::BinaryDecodable for #ident {
-            #[allow(unused_variables)]
-            fn decode<S: std::io::Read + ?Sized>(stream: &mut S, ctx: &opcua::types::Context<'_>) -> opcua::types::EncodingResult<Self> {
-                let disc = u32::decode(stream, ctx)?;
+        impl #types::BinaryDecodable for #ident {
+                        fn decode<S: std::io::Read + ?Sized>(_stream: &mut S, _ctx: &#types::Context<'_>) -> #types::EncodingResult<Self> {
+                let disc = <u32 as #types::BinaryDecodable>::decode(_stream, _ctx)?;
                 Ok(match disc {
                     #decode_arms
-                    _ => return Err(opcua::types::Error::decoding(format!("Unknown discriminant: {disc}"))),
+                    _ => return Err(#types::Error::decoding(format!("Unknown discriminant: {disc}"))),
                 })
             }
         }
@@ -259,6 +228,7 @@ pub(super) fn generate_union_binary_decode_impl(en: AdvancedEnum) -> syn::Result
 }
 
 pub(super) fn generate_union_binary_encode_impl(en: AdvancedEnum) -> syn::Result<TokenStream> {
+    let types = en.attr.types_path()?;
     let ident = en.ident;
 
     let mut byte_len_arms = quote! {};
@@ -271,7 +241,7 @@ pub(super) fn generate_union_binary_encode_impl(en: AdvancedEnum) -> syn::Result
         if variant.is_null {
             encode_arms.extend(quote! {
                 Self::#name => {
-                    opcua::types::BinaryEncodable::encode(&0u32, stream, ctx)?;
+                    #types::BinaryEncodable::encode(&0u32, _stream, _ctx)?;
                 }
             });
             byte_len_arms.extend(quote! {
@@ -282,33 +252,29 @@ pub(super) fn generate_union_binary_encode_impl(en: AdvancedEnum) -> syn::Result
         idx += 1;
 
         byte_len_arms.extend(quote! {
-            Self::#name(inner) => inner.byte_len(ctx),
+            Self::#name(inner) => inner.byte_len(_ctx),
         });
 
         encode_arms.extend(quote! {
             Self::#name(inner) => {
-                opcua::types::BinaryEncodable::encode(&#idx, stream, ctx)?;
-                opcua::types::BinaryEncodable::encode(inner, stream, ctx)?;
+                #types::BinaryEncodable::encode(&#idx, _stream, _ctx)?;
+                #types::BinaryEncodable::encode(inner, _stream, _ctx)?;
             },
         });
     }
 
     Ok(quote! {
-        impl opcua::types::BinaryEncodable for #ident {
-            #[allow(unused)]
-            fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
-                let mut byte_len = 4;
-                byte_len += match self {
+        impl #types::BinaryEncodable for #ident {
+                        fn byte_len(&self, _ctx: &#types::Context<'_>) -> usize {
+                4usize + match self {
                     #byte_len_arms
-                };
-                byte_len
+                }
             }
-            #[allow(unused)]
-            fn encode<S: std::io::Write + ?Sized>(
+                        fn encode<S: std::io::Write + ?Sized>(
                 &self,
-                stream: &mut S,
-                ctx: &opcua::types::Context<'_>,
-            ) -> opcua::types::EncodingResult<()> {
+                _stream: &mut S,
+                _ctx: &#types::Context<'_>,
+            ) -> #types::EncodingResult<()> {
                 match self {
                     #encode_arms
                 }

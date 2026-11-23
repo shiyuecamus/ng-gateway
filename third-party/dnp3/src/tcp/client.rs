@@ -3,11 +3,13 @@ use crate::tcp::{
     ClientConnectionHandler, ClientState, ConnectionInfo, EndpointInner, PostConnectionHandler,
 };
 use crate::util::phys::PhysLayer;
-use crate::util::session::{RunError, Session, StopReason};
+use crate::util::session::{Enabled, RunError, Session, StopReason};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpSocket;
+#[cfg(feature = "unstable")]
+use {crate::util::shutdown::until_cancelled, tokio_util::sync::CancellationToken};
 
 pub(crate) struct ClientTask {
     session: Session,
@@ -36,23 +38,41 @@ impl ClientTask {
         self.listener.update(ClientState::Shutdown).get().await;
     }
 
+    #[cfg(feature = "unstable")]
     /// One physical connection per owner; the external supervisor owns retries.
-    pub(crate) async fn run_single_connection(&mut self) {
-        self.listener.update(ClientState::Disabled).get().await;
-        if self.session.wait_for_enabled().await.is_ok() {
+    pub(crate) async fn run_single_connection(&mut self, stop: Option<&CancellationToken>) {
+        let connect = async {
+            if self.session.enabled() == Enabled::No {
+                self.listener.update(ClientState::Disabled).get().await;
+                self.session.wait_for_enabled().await.ok()?;
+            }
             self.listener.update(ClientState::Connecting).get().await;
-            if let Ok((mut physical, _, _)) = self.connect().await {
+            self.connect().await.ok().map(|(physical, _, _)| physical)
+        };
+        if let Some(Some(mut physical)) = until_cancelled(stop, connect).await {
+            let session = async {
                 self.listener.update(ClientState::Connected).get().await;
-                let _ = self.session.run(&mut physical).await;
+                self.session.run(&mut physical).await
+            };
+            if matches!(
+                until_cancelled(stop, session).await,
+                None | Some(RunError::Stop(_))
+            ) {
+                physical.close_tls().await;
             }
         }
-        self.listener.update(ClientState::Shutdown).get().await;
+        let _ = until_cancelled(stop, async {
+            self.listener.update(ClientState::Shutdown).get().await;
+        })
+        .await;
     }
 
     async fn run_impl(&mut self) -> Result<(), Shutdown> {
         loop {
-            self.listener.update(ClientState::Disabled).get().await;
-            self.session.wait_for_enabled().await?;
+            if self.session.enabled() == Enabled::No {
+                self.listener.update(ClientState::Disabled).get().await;
+                self.session.wait_for_enabled().await?;
+            }
             if let Err(StopReason::Shutdown) = self.run_connection().await {
                 return Err(Shutdown);
             }
@@ -217,7 +237,10 @@ impl ClientTask {
         hostname: Option<Arc<String>>,
     ) -> Result<(), StopReason> {
         match self.session.run(&mut phys).await {
-            RunError::Stop(s) => Err(s),
+            RunError::Stop(s) => {
+                phys.close_tls().await;
+                Err(s)
+            }
             RunError::Link(err) => {
                 tracing::warn!("connection to {addr} failed: {err}");
                 let hostname = hostname.as_ref().map(|x| x.as_str());
@@ -236,5 +259,76 @@ impl ClientTask {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{parse::options::ParseOptions, ConnectStrategy, NullListener},
+        link::{reader::LinkModes, EndpointAddress, LinkErrorMode},
+        outstation::{
+            database::EventBufferConfig, task::OutstationTask, DefaultControlHandler,
+            OutstationApplication, OutstationConfig, OutstationInformation,
+        },
+        tcp::EndpointList,
+        util::phys::PhysAddr,
+    };
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    struct Application;
+    impl OutstationApplication for Application {}
+    struct Information;
+    impl OutstationInformation for Information {}
+
+    #[tokio::test]
+    async fn outstation_client_retains_reconnect_while_master_attempts_retire(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let config = OutstationConfig::new(
+            EndpointAddress::try_new(1024)?,
+            EndpointAddress::try_new(1)?,
+            EventBufferConfig::all_types(0),
+        );
+        let (native, handle) = OutstationTask::create(
+            Enabled::Yes,
+            LinkModes::stream(LinkErrorMode::Close),
+            ParseOptions::default(),
+            config,
+            PhysAddr::None,
+            Box::new(Application),
+            Box::new(Information),
+            DefaultControlHandler::create(),
+        );
+        let delay = Duration::from_millis(1);
+        let mut client = ClientTask::new(
+            Session::outstation(native),
+            EndpointList::single(listener.local_addr()?.to_string())
+                .into_connect_handler(ConnectStrategy::new(delay, delay, delay)),
+            PostConnectionHandler::Tcp,
+            NullListener::create(),
+        );
+        let task = tokio::spawn(async move { client.run().await });
+        let (first, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
+        drop(first);
+        let (mut second, _) =
+            tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(1), task).await??;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut buffer = [0; 256];
+            let mut received = 0;
+            loop {
+                let bytes = second.read(&mut buffer).await?;
+                if bytes == 0 {
+                    return Ok::<_, std::io::Error>(());
+                }
+                received += bytes;
+                assert!(received <= 4096);
+            }
+        })
+        .await??;
+        Ok(())
     }
 }

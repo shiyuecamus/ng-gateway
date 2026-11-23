@@ -1,12 +1,12 @@
 //! A transient arena populated by streaming tokens, with namespace-safe lookup.
 
 use quick_xml::{
-    escape::unescape_with,
-    events::{BytesStart, Event},
+    escape::resolve_xml_entity,
+    events::{attributes::Attribute as XmlAttribute, BytesStart, Event},
     name::{Namespace, NamespaceResolver, PrefixDeclaration, QName, ResolveResult},
-    Reader,
+    Reader, XmlVersion,
 };
-use std::{borrow::Cow, mem::size_of, str};
+use std::{collections::BinaryHeap, mem::size_of, str};
 
 /// The semantic owner supplies exact root/namespace and schema string facets.
 pub(crate) struct Dialect<'a> {
@@ -158,8 +158,8 @@ fn add(used: &mut usize, amount: usize, limit: usize, resource: &'static str) ->
     Ok(())
 }
 
-const XML_NAMESPACE: &[u8] = b"http://www.w3.org/XML/1998/namespace";
-const XMLNS_NAMESPACE: &[u8] = b"http://www.w3.org/2000/xmlns/";
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
 pub(crate) struct Attribute {
     /// Original unqualified attribute name after XML normalization.
@@ -290,14 +290,18 @@ impl<'a> Document<'a> {
                 });
             }
         }
-        let mut reader = Reader::from_reader(input);
+        // A slice reader discards its BOM without including it in buffer_position.
+        // Strip exactly one here and explicitly retain original-asset offsets.
+        let token_source = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let source_offset = source.len() - token_source.len();
+        let mut reader = Reader::from_str(token_source);
         reader.config_mut().enable_all_checks(true);
         let mut document = Self {
             nodes: Vec::new(),
             charged_bytes: size_of::<Self>(),
             charged_work: 0,
         };
-        // quick-xml 0.39.3 retains its own open-name/index stacks even if end
+        // quick-xml 0.42.0 retains its own open-name/index stacks even if end
         // checking is disabled. Admit their complete geometric construction
         // before read_event, plus the resolver's two built-in namespace tables.
         add(
@@ -311,6 +315,14 @@ impl<'a> Document<'a> {
             "tokenizer construction bytes",
         )?;
         let mut namespaces = NamespaceResolver::default();
+        // The actual policy bounds live bindings independently of upstream defaults.
+        namespaces.set_max_namespace_bindings(
+            input.len().min(
+                limits
+                    .max_xml_depth
+                    .saturating_mul(limits.max_attributes_per_node),
+            ),
+        );
         let mut stack: Vec<usize> = Vec::new();
         let mut scope_bindings: Vec<usize> = Vec::new();
         let mut active_bindings = 2_usize;
@@ -321,19 +333,23 @@ impl<'a> Document<'a> {
         let mut root_closed = false;
         loop {
             checkpoint()?;
-            let offset = reader.buffer_position() as usize;
+            let position = reader.buffer_position() as usize;
+            let offset = position + source_offset;
             let event = reader.read_event().map_err(|_| Error::Xml {
-                offset: reader.error_position() as usize,
+                offset: reader.error_position() as usize + source_offset,
                 reason: "malformed XML token or element boundary",
             })?;
             add(&mut events, 1, limits.max_events, "events")?;
             document.charged_work = events.saturating_add(namespace_work);
             check(document.charged_work, limits.max_work, "complete XML work")?;
             check(
-                reader.buffer_position() as usize - offset,
+                reader.buffer_position() as usize - position,
                 limits.max_token_bytes,
                 "token bytes",
             )?;
+            let namespace_limit = limits
+                .max_namespace_work
+                .min(limits.max_work.saturating_sub(events));
             let empty = matches!(&event, Event::Empty(_));
             match event {
                 Event::Start(start) | Event::Empty(start) => {
@@ -349,7 +365,7 @@ impl<'a> Document<'a> {
                     let name_length = start.name().as_ref().len();
                     // Slice-reader tokens retain the original bytes. Recover their
                     // verified span so names can borrow the asset beyond this event.
-                    let end = (reader.buffer_position() as usize)
+                    let end = (reader.buffer_position() as usize + source_offset)
                         .checked_sub(if empty { 2 } else { 1 })
                         .ok_or(Error::Xml {
                             offset,
@@ -359,31 +375,34 @@ impl<'a> Document<'a> {
                         offset,
                         reason: "invalid element span",
                     })?;
-                    let content = input
+                    let content = source
                         .get(begin..end)
                         .filter(|content| *content == start.as_ref())
                         .ok_or(Error::Xml {
                             offset,
                             reason: "element span differs from its token",
                         })?;
-                    let raw_name =
-                        str::from_utf8(&content[..name_length]).map_err(|_| Error::Xml {
-                            offset,
-                            reason: "invalid name encoding",
-                        })?;
+                    let raw_name = content.get(..name_length).ok_or(Error::Xml {
+                        offset,
+                        reason: "invalid name span",
+                    })?;
                     qname(raw_name, offset)?;
-                    let start = BytesStart::from_content(
-                        str::from_utf8(content).map_err(|_| Error::Xml {
+                    if raw_name.starts_with("xmlns:") {
+                        return Err(Error::Xml {
                             offset,
-                            reason: "invalid token encoding",
-                        })?,
-                        name_length,
-                    );
+                            reason: "xmlns cannot prefix an element",
+                        });
+                    }
+                    let start = BytesStart::from_content(content, name_length);
                     let mut attributes = Vec::new();
+                    let mut raw_names = Vec::new();
+                    let mut raw_comparison_bytes = 0;
+                    let mut previous_end = name_length;
                     let mut introduced_bindings = 0;
                     // Decode bindings before resolving names; character references in
                     // xmlns values must compare by their normalized namespace value.
-                    for (count, attribute) in start.attributes().enumerate() {
+                    for (count, attribute) in start.attributes().with_checks(false).enumerate() {
+                        checkpoint()?;
                         check(
                             count + 1,
                             limits.max_attributes_per_node,
@@ -393,27 +412,43 @@ impl<'a> Document<'a> {
                             offset,
                             reason: "malformed or duplicate attribute",
                         })?;
-                        let key =
-                            str::from_utf8(attribute.key.as_ref()).map_err(|_| Error::Xml {
-                                offset,
-                                reason: "invalid attribute name encoding",
-                            })?;
+                        previous_end = attribute_end(content, &attribute, previous_end, offset)?;
+                        let key = attribute.key.into_inner();
                         qname(key, offset)?;
-                        // Normalization/unescape can allocate before a retained value exists.
-                        // XML 1.0 references cannot expand beyond their original UTF-8 bytes.
+                        reserve(
+                            &mut raw_names,
+                            1,
+                            &mut document.charged_bytes,
+                            limits.max_allocation_bytes,
+                        )?;
+                        raw_names.push(key);
+                        raw_comparison_bytes = raw_comparison_bytes.max(key.len());
+                        if attribute.value.contains('<') {
+                            return Err(Error::Xml {
+                                offset,
+                                reason: "literal '<' in attribute",
+                            });
+                        }
+                        // The normalizer's output and an owned error can coexist.
+                        // XML-only, one-level references never expand past raw bytes.
                         add(
                             &mut document.charged_bytes,
-                            attribute.value.len(),
+                            attribute.value.len().saturating_mul(2),
                             limits.max_allocation_bytes,
                             "attribute normalization bytes",
                         )?;
-                        let value = normalize_attribute(
-                            str::from_utf8(&attribute.value).map_err(|_| Error::Xml {
+                        let value = attribute
+                            .normalized_value_with(XmlVersion::Explicit1_0, 1, resolve_xml_entity)
+                            .map_err(|_| Error::Xml {
                                 offset,
-                                reason: "invalid attribute encoding",
-                            })?,
-                            offset,
-                        )?;
+                                reason: "invalid or undeclared attribute entity",
+                            })?;
+                        if value.chars().any(|character| !xml_character(character)) {
+                            return Err(Error::Xml {
+                                offset,
+                                reason: "forbidden attribute character reference",
+                            });
+                        }
                         add(
                             &mut decoded_bytes,
                             key.len() + value.len(),
@@ -427,7 +462,7 @@ impl<'a> Document<'a> {
                             "allocation bytes",
                         )?;
                         if let Some(prefix) = attribute.key.as_namespace_binding() {
-                            validate_binding(prefix, value.as_bytes(), offset)?;
+                            validate_binding(prefix, &value, offset)?;
                             // Resolver-owned byte/table growth is geometric. Retain a
                             // conservative old/new construction allowance per binding.
                             add(
@@ -437,7 +472,7 @@ impl<'a> Document<'a> {
                                 "namespace resolver bytes",
                             )?;
                             namespaces
-                                .add(prefix, Namespace(value.as_bytes()))
+                                .add(prefix, Namespace(&value))
                                 .map_err(|_| Error::Xml {
                                     offset,
                                     reason: "invalid namespace binding",
@@ -456,16 +491,24 @@ impl<'a> Document<'a> {
                             value.into_owned().into_boxed_str(),
                         ));
                     }
+                    check_unique_names(
+                        raw_names,
+                        raw_comparison_bytes,
+                        &mut namespace_work,
+                        namespace_limit,
+                        offset,
+                        "duplicate raw attribute name",
+                    )?;
                     add(
                         &mut namespace_work,
                         active_bindings,
-                        limits.max_namespace_work,
+                        namespace_limit,
                         "namespace work",
                     )?;
-                    let (namespace, _) = namespaces.resolve_element(QName(raw_name.as_bytes()));
+                    let (namespace, _) = namespaces.resolve_element(QName(raw_name));
                     let name = match namespace {
                         ResolveResult::Bound(namespace)
-                            if namespace.as_ref() == dialect.namespace.as_bytes() =>
+                            if namespace.as_ref() == dialect.namespace =>
                         {
                             Some(
                                 raw_name
@@ -477,68 +520,59 @@ impl<'a> Document<'a> {
                             return Err(Error::Xml {
                                 offset,
                                 reason: "undeclared element prefix",
-                            })
+                            });
                         }
                         _ => None,
                     };
                     let mut retained = Vec::new();
                     let mut expanded = Vec::new();
+                    let mut expanded_comparison_bytes = 0;
                     for (key, value) in &attributes {
-                        if QName(key.as_bytes()).as_namespace_binding().is_some() {
+                        checkpoint()?;
+                        if QName(key).as_namespace_binding().is_some() {
                             continue;
                         }
-                        add(
-                            &mut namespace_work,
-                            active_bindings,
-                            limits.max_namespace_work,
-                            "namespace work",
-                        )?;
-                        let (namespace, local) =
-                            namespaces.resolve_attribute(QName(key.as_bytes()));
-                        let uri = match namespace {
-                            ResolveResult::Bound(namespace) => namespace.into_inner(),
-                            ResolveResult::Unbound => b"",
-                            ResolveResult::Unknown(_) => {
-                                return Err(Error::Xml {
-                                    offset,
-                                    reason: "undeclared attribute prefix",
-                                })
-                            }
-                        };
-                        // Charge inherited URI reuse before comparing it.
-                        // A long root binding plus many short prefixed attributes
-                        // must not amplify work beyond the document byte budget.
-                        add(
-                            &mut decoded_bytes,
-                            uri.len(),
-                            limits.max_decoded_bytes,
-                            "decoded bytes",
-                        )?;
-                        let name = (uri, local.into_inner());
-                        add(
-                            &mut namespace_work,
-                            expanded
-                                .len()
-                                .saturating_mul(1 + uri.len() + local.as_ref().len()),
-                            limits.max_namespace_work,
-                            "expanded attribute work",
-                        )?;
-                        if expanded.contains(&name) {
-                            return Err(Error::Xml {
-                                offset,
-                                reason: "duplicate expanded attribute name",
-                            });
+                        let name = QName(key);
+                        let (local, prefix) = name.decompose();
+                        // Default namespaces never apply to unprefixed attributes.
+                        // Their expanded uniqueness follows from raw QName uniqueness.
+                        if prefix.is_some() {
+                            add(
+                                &mut namespace_work,
+                                active_bindings,
+                                namespace_limit,
+                                "namespace work",
+                            )?;
+                            let (namespace, _) = namespaces.resolve_attribute(name);
+                            let uri = match namespace {
+                                ResolveResult::Bound(namespace) => namespace.into_inner(),
+                                ResolveResult::Unbound | ResolveResult::Unknown(_) => {
+                                    return Err(Error::Xml {
+                                        offset,
+                                        reason: "undeclared attribute prefix",
+                                    });
+                                }
+                            };
+                            // Inherited URI reuse is admitted before comparison.
+                            add(
+                                &mut decoded_bytes,
+                                uri.len(),
+                                limits.max_decoded_bytes,
+                                "decoded bytes",
+                            )?;
+                            expanded_comparison_bytes = expanded_comparison_bytes
+                                .max(uri.len().saturating_add(local.as_ref().len()));
+                            reserve(
+                                &mut expanded,
+                                1,
+                                &mut document.charged_bytes,
+                                limits.max_allocation_bytes,
+                            )?;
+                            expanded.push((uri, local.into_inner()));
+                            document.charged_work = events.saturating_add(namespace_work);
+                            check(document.charged_work, limits.max_work, "complete XML work")?;
                         }
-                        reserve(
-                            &mut expanded,
-                            1,
-                            &mut document.charged_bytes,
-                            limits.max_allocation_bytes,
-                        )?;
-                        expanded.push(name);
-                        document.charged_work = events.saturating_add(namespace_work);
-                        check(document.charged_work, limits.max_work, "complete XML work")?;
-                        if local.as_ref() == b"mustUnderstand"
+                        if local.as_ref() == "mustUnderstand"
                             && matches!(value.as_ref(), "true" | "1")
                         {
                             return Err(Error::Unsupported {
@@ -547,6 +581,16 @@ impl<'a> Document<'a> {
                             });
                         }
                     }
+                    check_unique_names(
+                        expanded,
+                        expanded_comparison_bytes,
+                        &mut namespace_work,
+                        namespace_limit,
+                        offset,
+                        "duplicate expanded attribute name",
+                    )?;
+                    checkpoint()?;
+                    document.charged_work = events.saturating_add(namespace_work);
                     // Every expanded name has been checked while its attributes and
                     // resolver are borrowed. Move only unqualified semantic facts.
                     for (key, value) in attributes {
@@ -620,7 +664,7 @@ impl<'a> Document<'a> {
                     root_closed = stack.is_empty();
                 }
                 Event::Text(text) => {
-                    if text.as_ref().windows(3).any(|window| window == b"]]>") {
+                    if text.as_ref().contains("]]>") {
                         return Err(Error::Xml {
                             offset,
                             reason: "CDATA terminator in ordinary text",
@@ -632,10 +676,7 @@ impl<'a> Document<'a> {
                         limits.max_allocation_bytes,
                         "text normalization bytes",
                     )?;
-                    let text = text.xml10_content().map_err(|_| Error::Xml {
-                        offset,
-                        reason: "invalid text encoding",
-                    })?;
+                    let text = text.xml_content(XmlVersion::Explicit1_0);
                     document.text(
                         &stack,
                         &text,
@@ -658,10 +699,7 @@ impl<'a> Document<'a> {
                         limits.max_allocation_bytes,
                         "CDATA normalization bytes",
                     )?;
-                    let text = text.xml10_content().map_err(|_| Error::Xml {
-                        offset,
-                        reason: "invalid CDATA encoding",
-                    })?;
+                    let text = text.xml_content(XmlVersion::Explicit1_0);
                     document.text(
                         &stack,
                         &text,
@@ -692,11 +730,7 @@ impl<'a> Document<'a> {
                         }
                         character.encode_utf8(&mut buffer)
                     } else {
-                        let name = reference.decode().map_err(|_| Error::Xml {
-                            offset,
-                            reason: "invalid reference encoding",
-                        })?;
-                        xml_entity(&name).ok_or(Error::Xml {
+                        resolve_xml_entity(reference.as_ref()).ok_or(Error::Xml {
                             offset,
                             reason: "only predefined XML entities are allowed",
                         })?
@@ -714,7 +748,7 @@ impl<'a> Document<'a> {
                     return Err(Error::Unsupported {
                         offset,
                         feature: "DTD or entity declarations",
-                    })
+                    });
                 }
                 Event::Decl(xml) => {
                     if declaration
@@ -733,7 +767,7 @@ impl<'a> Document<'a> {
                             reason: "invalid XML declaration",
                         })?
                         .as_ref()
-                        != b"1.0"
+                        != "1.0"
                     {
                         return Err(Error::Unsupported {
                             offset,
@@ -745,35 +779,34 @@ impl<'a> Document<'a> {
                             offset,
                             reason: "invalid encoding declaration",
                         })?;
-                        if !encoding.eq_ignore_ascii_case(b"UTF-8") {
+                        if !encoding.eq_ignore_ascii_case("UTF-8") {
                             return Err(Error::Unsupported {
                                 offset,
                                 feature: "non-UTF-8 asset encoding",
                             });
                         }
                     }
-                    let body = str::from_utf8(xml.as_ref()).map_err(|_| Error::Xml {
-                        offset,
-                        reason: "invalid XML declaration encoding",
-                    })?;
+                    let body = xml.as_ref();
                     let attributes = BytesStart::from_content(body, 3);
                     let mut previous = 0;
-                    for (index, attribute) in attributes.attributes().enumerate() {
+                    let mut previous_end = 3;
+                    for (index, attribute) in attributes.attributes().with_checks(false).enumerate()
+                    {
+                        checkpoint()?;
                         let attribute = attribute.map_err(|_| Error::Xml {
                             offset,
                             reason: "malformed or duplicate XML declaration attribute",
                         })?;
+                        previous_end = attribute_end(body, &attribute, previous_end, offset)?;
                         let order = match attribute.key.as_ref() {
-                            b"version" if index == 0 => 1,
-                            b"encoding" => 2,
-                            b"standalone" if matches!(attribute.value.as_ref(), b"yes" | b"no") => {
-                                3
-                            }
+                            "version" if index == 0 => 1,
+                            "encoding" => 2,
+                            "standalone" if matches!(attribute.value.as_ref(), "yes" | "no") => 3,
                             _ => {
                                 return Err(Error::Xml {
                                     offset,
                                     reason: "unknown or invalid XML declaration attribute",
-                                })
+                                });
                             }
                         };
                         if order <= previous {
@@ -787,10 +820,7 @@ impl<'a> Document<'a> {
                     declaration = true;
                 }
                 Event::PI(instruction) => {
-                    let target = str::from_utf8(instruction.target()).map_err(|_| Error::Xml {
-                        offset,
-                        reason: "invalid instruction target",
-                    })?;
+                    let target = instruction.target();
                     if !xml_name(target) || target.eq_ignore_ascii_case("xml") {
                         return Err(Error::Xml {
                             offset,
@@ -849,7 +879,7 @@ impl<'a> Document<'a> {
                     .max(8);
                 add(
                     &mut self.charged_bytes,
-                    capacity - self.nodes[id].text.capacity(),
+                    capacity,
                     limits.max_allocation_bytes,
                     "text storage",
                 )?;
@@ -858,6 +888,14 @@ impl<'a> Document<'a> {
                     .text
                     .try_reserve_exact(additional)
                     .map_err(|_| Error::AllocationFailed)?;
+                if self.nodes[id].text.capacity() > capacity {
+                    add(
+                        &mut self.charged_bytes,
+                        self.nodes[id].text.capacity() - capacity,
+                        limits.max_allocation_bytes,
+                        "text storage",
+                    )?;
+                }
             }
             if self.nodes[id]
                 .name
@@ -890,64 +928,89 @@ impl<'a> Document<'a> {
     }
 }
 
-fn normalize_attribute(raw: &str, offset: usize) -> Result<Cow<'_, str>, Error> {
-    if raw.contains('<') {
-        return Err(Error::Xml {
-            offset,
-            reason: "literal '<' in attribute",
-        });
-    }
-    let normalized = if raw.contains(['\r', '\n', '\t']) {
-        let mut value = String::with_capacity(raw.len());
-        let mut chars = raw.chars().peekable();
-        while let Some(character) = chars.next() {
-            if character == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            value.push(if matches!(character, '\r' | '\n' | '\t') {
-                ' '
-            } else {
-                character
-            });
-        }
-        Cow::Owned(value)
-    } else {
-        Cow::Borrowed(raw)
-    };
-    let value = match unescape_with(&normalized, xml_entity).map_err(|_| Error::Xml {
+/// Enforce XML's separating whitespace using the original, still-escaped token.
+fn attribute_end(
+    content: &str,
+    attribute: &XmlAttribute<'_>,
+    previous_end: usize,
+    offset: usize,
+) -> Result<usize, Error> {
+    let invalid = || Error::Xml {
         offset,
-        reason: "invalid or undeclared attribute entity",
-    })? {
-        Cow::Borrowed(_) => normalized,
-        Cow::Owned(value) => Cow::Owned(value),
+        reason: "attributes require original quoted spans and separating whitespace",
     };
-    if value.chars().any(|character| !xml_character(character)) {
-        return Err(Error::Xml {
-            offset,
-            reason: "forbidden attribute character reference",
-        });
+    let key = attribute.key.into_inner();
+    let key_start = (key.as_ptr() as usize)
+        .checked_sub(content.as_ptr() as usize)
+        .ok_or_else(invalid)?;
+    let key_end = key_start.checked_add(key.len()).ok_or_else(invalid)?;
+    let value = attribute.value.as_ref();
+    let value_start = (value.as_ptr() as usize)
+        .checked_sub(content.as_ptr() as usize)
+        .ok_or_else(invalid)?;
+    let value_end = value_start.checked_add(value.len()).ok_or_else(invalid)?;
+    let end = value_end.checked_add(1).ok_or_else(invalid)?;
+    let quote = value_start
+        .checked_sub(1)
+        .and_then(|index| content.as_bytes().get(index));
+    if content.get(key_start..key_end) != Some(key)
+        || content.get(value_start..value_end) != Some(value)
+        || !content.get(previous_end..key_start).is_some_and(|gap| {
+            !gap.is_empty()
+                && gap
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\r' | b'\n' | b'\t'))
+        })
+        || value_start <= key_end
+        || !matches!(quote, Some(b'\'' | b'"'))
+        || content.as_bytes().get(value_end) != quote
+    {
+        return Err(invalid());
     }
-    Ok(value)
+    Ok(end)
 }
 
-fn xml_entity(name: &str) -> Option<&'static str> {
-    match name {
-        "amp" => Some("&"),
-        "lt" => Some("<"),
-        "gt" => Some(">"),
-        "quot" => Some("\""),
-        "apos" => Some("'"),
-        _ => None,
+/// Validate both raw and expanded names with admitted, allocation-free heapsort.
+fn check_unique_names<T: Ord>(
+    names: Vec<T>,
+    comparison_bytes: usize,
+    work: &mut usize,
+    limit: usize,
+    offset: usize,
+    reason: &'static str,
+) -> Result<(), Error> {
+    if names.len() < 2 {
+        return Ok(());
     }
+    // Rust 1.99.1 BinaryHeap::from and into_sorted_vec reuse this exact Vec.
+    // Heapify and each removal use at most two comparisons per tree level.
+    // The envelope includes moves and the final adjacent equality checks.
+    let count = names.len();
+    let height = (count - 1).ilog2() as usize;
+    let comparisons = count
+        .saturating_mul(2)
+        .saturating_add((count - 1).saturating_mul(height.saturating_mul(2).saturating_add(1)));
+    let moves = count
+        .saturating_mul(2)
+        .saturating_add((count - 1).saturating_mul(height.saturating_add(5)));
+    let amount = comparisons
+        .saturating_mul(comparison_bytes.saturating_add(1))
+        .saturating_add(moves);
+    add(work, amount, limit, "attribute name index work")?;
+    let names = BinaryHeap::from(names).into_sorted_vec();
+    if names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::Xml { offset, reason });
+    }
+    Ok(())
 }
 
 fn validate_binding(
     prefix: PrefixDeclaration<'_>,
-    value: &[u8],
+    value: &str,
     offset: usize,
 ) -> Result<(), Error> {
     if value == XMLNS_NAMESPACE
-        || value == XML_NAMESPACE && prefix != PrefixDeclaration::Named(b"xml")
+        || value == XML_NAMESPACE && prefix != PrefixDeclaration::Named("xml")
         || matches!(prefix, PrefixDeclaration::Named(_)) && value.is_empty()
     {
         return Err(Error::Xml {
@@ -997,3 +1060,7 @@ fn xml_name(name: &str) -> bool {
         .is_some_and(|character| character == ':' || name_start(character))
         && chars.all(|character| character == ':' || name_char(character))
 }
+
+#[cfg(test)]
+#[path = "xml_tests.rs"]
+mod tests;

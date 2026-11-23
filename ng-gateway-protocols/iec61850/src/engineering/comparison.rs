@@ -49,13 +49,36 @@ pub enum Error {
     #[error("invalid engineering comparison: {0}")]
     Invalid(&'static str),
     #[error("engineering comparison exceeds {0}")]
-    Limit(&'static str),
+    Limit(Limit),
     #[error("engineering comparison allocation failed")]
     Allocation,
     #[error("engineering comparison cancelled")]
     Cancelled,
     #[error("engineering comparison deadline expired")]
     Deadline,
+}
+
+/// Exhausted native comparison boundary before the next operation or allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Limit {
+    /// Count of retained descriptors.
+    #[error("descriptors")]
+    Descriptors,
+    /// Count ceiling prevented the next result allocation.
+    #[error("result capacity")]
+    Results,
+    /// Comparison scratch byte ceiling.
+    #[error("bytes")]
+    ScratchBytes,
+    /// Cumulative semantic work ceiling.
+    #[error("work")]
+    Work,
+    /// Recursion of native alternate-access evidence.
+    #[error("native access depth")]
+    NativeAccessDepth,
+    /// Depth of the exact compared declaration path.
+    #[error("path depth")]
+    PathDepth,
 }
 
 /// Distinct evidence outcomes; unknown facts cannot become agreement by inference.
@@ -152,7 +175,7 @@ impl Budget<'_> {
             .work
             .checked_add(value)
             .filter(|n| *n <= self.limits.max_work)
-            .ok_or(Error::Limit("work"))?;
+            .ok_or(Error::Limit(Limit::Work))?;
         Ok(())
     }
     fn admit<T>(&mut self, count: usize) -> Result<(), Error> {
@@ -160,16 +183,16 @@ impl Budget<'_> {
             .items
             .checked_add(count)
             .filter(|n| *n <= self.limits.max_items)
-            .ok_or(Error::Limit("descriptors"))?;
+            .ok_or(Error::Limit(Limit::Descriptors))?;
         self.bytes = self
             .bytes
             .checked_add(
                 count
                     .checked_mul(size_of::<T>())
-                    .ok_or(Error::Limit("bytes"))?,
+                    .ok_or(Error::Limit(Limit::ScratchBytes))?,
             )
             .filter(|n| *n <= self.limits.max_bytes)
-            .ok_or(Error::Limit("bytes"))?;
+            .ok_or(Error::Limit(Limit::ScratchBytes))?;
         Ok(())
     }
     fn path<'a>(&mut self, path: &[&'a str]) -> Result<Box<[&'a str]>, Error> {
@@ -194,7 +217,7 @@ impl Budget<'_> {
     }
     fn access(&mut self, value: &AlternateAccess<'_>, depth: usize) -> Result<(), Error> {
         if depth > self.limits.max_depth {
-            return Err(Error::Limit("native access depth"));
+            return Err(Error::Limit(Limit::NativeAccessDepth));
         }
         if value.entries.is_empty() {
             return Err(Error::Invalid("empty native access"));
@@ -225,7 +248,7 @@ impl Budget<'_> {
                 findings
                     .capacity()
                     .checked_mul(2)
-                    .ok_or(Error::Limit("result capacity"))?
+                    .ok_or(Error::Limit(Limit::Results))?
             };
             self.admit::<Finding<'_>>(capacity - findings.capacity())?;
             findings
@@ -421,7 +444,7 @@ impl<'model> Indexer<'model, '_, '_> {
         let depth = depth
             .checked_add(node.array_dimensions.len() + 1)
             .filter(|depth| *depth <= self.budget.limits.max_depth)
-            .ok_or(Error::Limit("path depth"))?;
+            .ok_or(Error::Limit(Limit::PathDepth))?;
         self.budget.admit::<&str>(1)?;
         self.path
             .try_reserve_exact(1)

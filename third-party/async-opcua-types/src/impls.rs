@@ -92,6 +92,24 @@ impl UserTokenPolicy {
 }
 
 impl EndpointDescription {
+    /// Construct the original None-policy default endpoint with admission before each text copy.
+    pub fn unsecured(
+        url: &str,
+        scope: crate::admission::DecodeScope,
+    ) -> crate::EncodingResult<crate::admission::Decoded<Self>> {
+        let value = Self {
+            endpoint_url: UAString::copy_from(url, &scope)?,
+            security_policy_uri: UAString::copy_from(constants::SECURITY_POLICY_NONE_URI, &scope)?,
+            security_mode: MessageSecurityMode::None,
+            server: ApplicationDescription::default(),
+            security_level: 0,
+            server_certificate: ByteString::null(),
+            transport_profile_uri: UAString::null(),
+            user_identity_tokens: None,
+        };
+        Ok(scope.finish(value))
+    }
+
     /// Returns a reference to a policy that matches the supplied token type, otherwise None
     pub fn find_policy(&self, token_type: UserTokenType) -> Option<&UserTokenPolicy> {
         if let Some(ref policies) = self.user_identity_tokens {

@@ -23,6 +23,7 @@ use ng_proto_iec61850::{
 use std::{
     borrow::Cow,
     fmt::Display,
+    io,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -309,6 +310,33 @@ impl Link {
             size: self.size,
         })
     }
+
+    /// Keep both transport halves through a planned TLS close without flushing pending MMS data.
+    pub(crate) async fn close_tls(
+        self,
+        mut writer: Writer,
+        unfinished_write: bool,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        if self.security.is_none() || self.poisoned || unfinished_write {
+            return Ok(());
+        }
+        let timed_out = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TLS close_notify exceeded its deadline",
+            )
+        };
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline.into()) => Err(timed_out()),
+            result = writer.stream.shutdown() => result,
+        }
+    }
+
     async fn read_transport(&mut self, bytes: &mut [u8]) -> DriverResult<usize> {
         if let Some(reader) = self.reader.as_mut() {
             reader.read(bytes).await.map_err(error)

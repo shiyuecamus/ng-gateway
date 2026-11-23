@@ -18,6 +18,10 @@ use crate::{
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::Shared,
+};
 use ng_gateway_sdk::{
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
@@ -93,6 +97,8 @@ const GENERATION: IngressGeneration = IngressGeneration {
 mod control_peer_tests;
 #[path = "query.rs"]
 mod query_tests;
+#[path = "report_material.rs"]
+mod report_material_tests;
 
 fn closed_control_queue() -> mpsc::Receiver<ControlJob> {
     let (sender, receiver) = mpsc::channel(1);
@@ -310,10 +316,25 @@ impl SampleIngress for Ingress {
             return Err(IngressError::ObsoleteGeneration);
         }
         let count = data.iter().map(|item| samples(item).len()).sum();
-        self.accepted
+        let mut accepted = self
+            .accepted
             .lock()
-            .map_err(|_| IngressError::Unavailable)?
-            .extend(data.iter().cloned().map(Arc::new));
+            .map_err(|_| IngressError::Unavailable)?;
+        // This ingress fixture accepts complete observation batches only.
+        let received = data
+            .iter()
+            .map(|envelope| match envelope {
+                NorthwardData::Telemetry(value) => {
+                    Ok(Arc::new(NorthwardData::Telemetry(value.clone())))
+                }
+                NorthwardData::Attributes(value) => {
+                    Ok(Arc::new(NorthwardData::Attributes(value.clone())))
+                }
+                _ => Err(IngressError::UnsupportedEnvelope),
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        accepted.extend(received);
+        drop(accepted);
         self.changed.notify_one();
         Ok(IngressReceipt {
             accepted_samples: count,
@@ -341,7 +362,20 @@ impl SampleIngress for Ingress {
             return Err(IngressError::Unavailable);
         }
         let count = data.iter().map(|item| samples(item).len()).sum();
-        accepted.extend(data.iter().cloned().map(Arc::new));
+        // Keep the complete observation payloads and their original sample times.
+        let received = data
+            .iter()
+            .map(|envelope| match envelope {
+                NorthwardData::Telemetry(value) => {
+                    Ok(Arc::new(NorthwardData::Telemetry(value.clone())))
+                }
+                NorthwardData::Attributes(value) => {
+                    Ok(Arc::new(NorthwardData::Attributes(value.clone())))
+                }
+                _ => Err(IngressError::UnsupportedEnvelope),
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        accepted.extend(received);
         drop(accepted);
         self.changed.notify_one();
         Ok(TimedIngressReceipt {
@@ -352,6 +386,26 @@ impl SampleIngress for Ingress {
             admitted_at,
         })
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         generation: IngressGeneration,
@@ -735,7 +789,7 @@ async fn reference_peer_product_control_catalog_verifies_each_online_model() -> 
         .downcast_arc::<MmsChannel>()
         .map_err(|_| anyhow!("control channel"))?;
     let catalog = Arc::new(MmsCatalog::new(&context, &channel)?);
-    let handle = MmsHandle::new(channel, catalog, ingress);
+    let handle = MmsHandle::new(channel, catalog, ingress, context.pending_ingress.clone());
     let (mut link, deadline) = report_link(address.port(), &handle).await?;
     let verified = session::verify(&mut link, &handle, deadline, &CancellationToken::new()).await?;
     assert_eq!(verified.controls.len(), 4);
@@ -780,6 +834,7 @@ async fn reference_peer_product_control_catalog_verifies_each_online_model() -> 
         wrong_channel,
         wrong_catalog,
         Arc::clone(&wrong_context.ingress),
+        wrong_context.pending_ingress.clone(),
     );
     let (mut wrong_link, deadline) = report_link(address.port(), &wrong_handle).await?;
     assert!(session::verify(
@@ -3431,6 +3486,10 @@ fn parameter_context(
             value,
         },
     )?;
+    // Reuse the passed fixture handle's original domain; no replacement root.
+    let receiving = Shared::try_new(&handle.pending_ingress, || {
+        DataLease::from(ByteLease::new(handle.pending_ingress.clone()))
+    })?;
     Ok(ControlContext::new(
         ControlIdentity {
             operation_id: Uuid::from_u128(2),
@@ -3449,6 +3508,7 @@ fn parameter_context(
         Instant::now() + Duration::from_secs(3),
         CancellationToken::new(),
         progress as Arc<dyn ControlProgress>,
+        receiving,
     ))
 }
 
@@ -3469,6 +3529,10 @@ fn co_context(
             value,
         },
     )?;
+    // Reuse the passed fixture handle's original domain; no replacement root.
+    let receiving = Shared::try_new(&handle.pending_ingress, || {
+        DataLease::from(ByteLease::new(handle.pending_ingress.clone()))
+    })?;
     Ok(ControlContext::new(
         ControlIdentity {
             operation_id: Uuid::new_v4(),
@@ -3487,6 +3551,7 @@ fn co_context(
         Instant::now() + timeout,
         CancellationToken::new(),
         progress as Arc<dyn ControlProgress>,
+        receiving,
     ))
 }
 
@@ -3504,7 +3569,7 @@ async fn parameter_queue_byte_budget_rejects_before_durable_dispatch() -> Result
         .downcast_arc::<MmsChannel>()
         .map_err(|_| anyhow!("IEC parameter channel"))?;
     let catalog = Arc::new(MmsCatalog::new(&context, &channel)?);
-    let handle = MmsHandle::new(channel, catalog, ingress);
+    let handle = MmsHandle::new(channel, catalog, ingress, context.pending_ingress.clone());
     handle.live.store(Some(Arc::new(crate::handle::Live {
         generation: GENERATION,
         calling_window: 1,
@@ -3547,7 +3612,12 @@ async fn control_count_budget_remains_charged_until_a_caller_ended_job_is_draine
         .downcast_arc::<MmsChannel>()
         .map_err(|_| anyhow!("bounded control channel type changed"))?;
     let catalog = Arc::new(MmsCatalog::new(&context, &channel)?);
-    let handle = Arc::new(MmsHandle::new(channel, catalog, ingress));
+    let handle = Arc::new(MmsHandle::new(
+        channel,
+        catalog,
+        ingress,
+        context.pending_ingress.clone(),
+    ));
     let (control_tx, mut controls) = mpsc::channel(1);
     let count = Arc::new(tokio::sync::Semaphore::new(1));
     handle.live.store(Some(Arc::new(crate::handle::Live {
@@ -3653,9 +3723,24 @@ fn fixture(
     let ingress = Arc::new(Ingress::default());
     Ok((
         SouthwardInitContext {
-            pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-                64 * 1024 * 1024,
-            )),
+            allocation_budget: {
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(256 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            },
+            pending_ingress: {
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(64 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            },
             prepared: None,
             revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
             ethernet_captures:
@@ -3689,6 +3774,7 @@ async fn logical_devices_are_independent_collector_groups_and_unready_profile_is
         channel,
         catalog,
         Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+        ctx.pending_ingress.clone(),
     );
     assert!(handle.collection_group_key(items[0].0.as_ref()).is_none());
     assert_eq!(handle.collector_concurrency_profile().get(), 1);
@@ -4005,14 +4091,14 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     )
     .map_err(|cause| config_error(cause.to_string()))?;
     assert!(ScalarCodec { shape: &bits }
-        .encode_write(&NGValue::Binary(bytes::Bytes::from_static(&[
-            3, 0x80, 0x00
-        ])))
+        .encode_write(&NGValue::Binary(
+            ng_gateway_sdk::value::binary::BinaryValue::from(&[3, 0x80, 0x00])
+        ))
         .is_ok());
     assert!(ScalarCodec { shape: &bits }
-        .encode_write(&NGValue::Binary(bytes::Bytes::from_static(&[
-            3, 0x80, 0x07
-        ])))
+        .encode_write(&NGValue::Binary(
+            ng_gateway_sdk::value::binary::BinaryValue::from(&[3, 0x80, 0x07])
+        ))
         .is_err());
 
     let time = Shape::compile(
@@ -4022,14 +4108,14 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     )
     .map_err(|cause| config_error(cause.to_string()))?;
     assert!(ScalarCodec { shape: &time }
-        .encode_write(&NGValue::Binary(bytes::Bytes::from_static(&[
-            0x05, 0x26, 0x5b, 0xff
-        ])))
+        .encode_write(&NGValue::Binary(
+            ng_gateway_sdk::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5b, 0xff])
+        ))
         .is_ok());
     assert!(ScalarCodec { shape: &time }
-        .encode_write(&NGValue::Binary(bytes::Bytes::from_static(&[
-            0x05, 0x26, 0x5c, 0x00
-        ])))
+        .encode_write(&NGValue::Binary(
+            ng_gateway_sdk::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5c, 0x00])
+        ))
         .is_err());
 
     let utc = Shape::compile(&TypeSpecification::UtcTime, (&limits).into(), &mut charged)
@@ -4037,7 +4123,9 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     assert!(ScalarCodec { shape: &utc }
         .encode_write(&NGValue::Timestamp(1_700_000_000_000))
         .is_err());
-    let raw_time = NGValue::Binary(bytes::Bytes::from_static(&[0, 0, 0, 1, 0, 0, 0, 0x20]));
+    let raw_time = NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&[
+        0, 0, 0, 1, 0, 0, 0, 0x20,
+    ]));
     assert_eq!(
         ScalarCodec { shape: &utc }.encode_write(&raw_time)?,
         Data::UtcTime([0, 0, 0, 1, 0, 0, 0, 0x20])
@@ -4122,8 +4210,13 @@ fn quality_wire_bits_timestamp_fraction_and_absent_source_fields_are_independent
     let root = Data::Structure(vec![invalid, Data::UtcTime([0, 0, 0, 1, 0x80, 0, 0, 0xe7])]);
     shape.validate(&root)?;
     let explicit = point(3, DataType::Binary, true)?;
-    let sample =
-        Mapping::new(&shape, &explicit)?.sample(&explicit, &root, Utc::now(), GENERATION)?;
+    let sample = Mapping::new(&shape, &explicit)?.sample(
+        &explicit,
+        &root,
+        Utc::now(),
+        GENERATION,
+        Arc::clone(&explicit.key),
+    )?;
     assert_eq!(sample.source_quality.validity, QualityValidity::Invalid);
     assert_eq!(
         sample
@@ -4140,13 +4233,18 @@ fn quality_wire_bits_timestamp_fraction_and_absent_source_fields_are_independent
     );
     assert_eq!(quality.accuracy, Some(7));
     let implicit = point(4, DataType::Binary, false)?;
-    let sample =
-        Mapping::new(&shape, &implicit)?.sample(&implicit, &root, Utc::now(), GENERATION)?;
+    let sample = Mapping::new(&shape, &implicit)?.sample(
+        &implicit,
+        &root,
+        Utc::now(),
+        GENERATION,
+        Arc::clone(&implicit.key),
+    )?;
     assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
     assert_eq!(sample.source_time, None);
     assert_eq!(sample.time_quality, None);
     assert_eq!(sample.value, Some(NGValue::Binary(vec![3, 0x40, 0].into())));
-    let marker = mapping::stale(&implicit, GENERATION);
+    let marker = mapping::stale(&implicit, GENERATION, Arc::clone(&implicit.key));
     assert_eq!(marker.update_kind, SampleUpdateKind::Freshness);
     assert_eq!(marker.freshness, Freshness::Stale);
     assert_eq!(marker.value, None);
@@ -4184,7 +4282,13 @@ fn int128_mapping_does_not_round_through_float_or_accept_a_narrow_type() -> Resu
     for value in [i128::MIN, i128::MAX] {
         assert_eq!(
             mapping
-                .sample(&point, &Data::Integer(value), Utc::now(), GENERATION)?
+                .sample(
+                    &point,
+                    &Data::Integer(value),
+                    Utc::now(),
+                    GENERATION,
+                    Arc::clone(&point.key)
+                )?
                 .value,
             Some(NGValue::Int128(value))
         );
@@ -4207,6 +4311,7 @@ async fn full_admission_quota_returns_failure_without_bypassing_host_admission()
         channel,
         catalog,
         Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+        ctx.pending_ingress.clone(),
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     handle.live.store(Some(Arc::new(crate::handle::Live {
@@ -4645,12 +4750,17 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
             generation: GENERATION,
             attempt: 2,
         },
-        ng_gateway_sdk::collection::CollectionPoint::from_items(&items)?,
+        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(3),
         CancellationToken::new(),
-        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            16 * 1024 * 1024,
-        )),
     )?;
     reverse_next_pair.store(true, Ordering::SeqCst);
     let (first, second) = tokio::join!(
@@ -4782,24 +4892,34 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
             generation: GENERATION,
             attempt: 1,
         },
-        ng_gateway_sdk::collection::CollectionPoint::from_items(&items)?,
+        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(3),
         first_cancel.clone(),
-        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            16 * 1024 * 1024,
-        )),
     )?;
     let second_context = ng_gateway_sdk::collection::CollectionContext::new(
         ng_gateway_sdk::collection::CollectionIdentity {
             generation: GENERATION,
             attempt: 2,
         },
-        ng_gateway_sdk::collection::CollectionPoint::from_items(&items)?,
+        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_secs(3),
         CancellationToken::new(),
-        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            16 * 1024 * 1024,
-        )),
     )?;
     withhold.store(true, Ordering::SeqCst);
     let first_items = items.clone();
@@ -4931,12 +5051,17 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
             generation: GENERATION,
             attempt: 2,
         },
-        ng_gateway_sdk::collection::CollectionPoint::from_items(&items)?,
+        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         Instant::now() + Duration::from_millis(150),
         CancellationToken::new(),
-        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            16 * 1024 * 1024,
-        )),
     )?;
     assert!(matches!(
         handle.collect_data(&items, short).await,
@@ -5075,9 +5200,9 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
         &fcda,
         &mut 0,
         &base.config.limits,
+        ctx.pending_ingress.clone(),
     )?;
-    let mut staged =
-        StagedFields::new(projection.point_count(), base.config.limits.max_batch_bytes)?;
+    let mut staged = StagedFields::new(&projection)?;
     let raw = captured_report_vector("information_report_urcb_ed2")?;
     let frame = UnconfirmedFrame::decode(
         &raw,
@@ -5125,9 +5250,13 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
         &mut staged,
         &fcda,
     )?;
-    let projected = projection.baseline_samples(staged, &fcda, GENERATION, 5)?;
-    assert_eq!(projected.len(), 1);
-    let sample = &projected[0].1;
+    let projected = projection.baseline(staged, &fcda, GENERATION, 5)?;
+    let [NorthwardData::Telemetry(data)] = projected.data() else {
+        return Err(anyhow!("GI baseline did not preserve telemetry grouping"));
+    };
+    let [sample] = data.values.as_slice() else {
+        return Err(anyhow!("GI baseline did not preserve complete point count"));
+    };
     assert_eq!(sample.value, Some(NGValue::Boolean(false)));
     assert_eq!(
         sample
@@ -5141,8 +5270,7 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
     assert_eq!(sample.source_time.context("source time")?.timestamp(), 1);
     assert_eq!(sample.origin.source_epoch, Some(5));
     assert!(sample.protocol_time.is_some());
-    let mut scratch =
-        StagedFields::new(projection.point_count(), base.config.limits.max_batch_bytes)?;
+    let mut scratch = StagedFields::new(&projection)?;
     let frame = UnconfirmedFrame::decode(
         &raw,
         mms::Limits::default(),
@@ -5160,16 +5288,18 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
         &mut scratch,
         &fcda,
     )?;
-    let [quality_patch] = projection
-        .take_patches(&mut scratch, &fcda, GENERATION, 5)?
-        .try_into()
-        .map_err(|_| anyhow!("quality report did not produce one patch"))?;
+    let patches = projection.take_patches(&mut scratch, &fcda, GENERATION, 5)?;
+    let [quality_patch] = patches.data() else {
+        return Err(anyhow!("quality report did not produce one patch"));
+    };
     assert_eq!(quality_patch.point_id, 3);
     assert!(quality_patch.value.is_none());
     assert!(quality_patch.source_quality.is_some());
     assert!(quality_patch.source_time.is_none());
+    drop(patches);
     assert!(projection
         .take_patches(&mut scratch, &fcda, GENERATION, 5)?
+        .data()
         .is_empty());
     let frame = UnconfirmedFrame::decode(
         &raw,
@@ -5190,14 +5320,16 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
         &mut scratch,
         &fcda,
     )?;
-    let [time_patch] = projection
-        .take_patches(&mut scratch, &fcda, GENERATION, 5)?
-        .try_into()
-        .map_err(|_| anyhow!("source-time report did not produce one patch"))?;
+    let time_patches = projection.take_patches(&mut scratch, &fcda, GENERATION, 5)?;
+    let [time_patch] = time_patches.data() else {
+        return Err(anyhow!("source-time report did not produce one patch"));
+    };
     assert!(time_patch.value.is_none());
     assert!(time_patch.source_quality.is_none());
-    let SourceTimeUpdate::Provided(source_time) =
-        time_patch.source_time.context("patch source time")?
+    let SourceTimeUpdate::Provided(source_time) = time_patch
+        .source_time
+        .as_ref()
+        .context("patch source time")?
     else {
         return Err(anyhow!(
             "source-time report did not carry a supplied timestamp"
@@ -5296,6 +5428,7 @@ fn report_handle(
         channel,
         catalog,
         Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+        ctx.pending_ingress.clone(),
     );
     Ok((handle, ingress))
 }
@@ -5376,6 +5509,7 @@ fn segmented_report_handle(
             channel,
             catalog,
             Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+            context.pending_ingress.clone(),
         ),
         ingress,
     ))
@@ -5468,6 +5602,7 @@ fn two_source_report_handle(
             channel,
             catalog,
             Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+            ctx.pending_ingress.clone(),
         ),
         ingress,
     ))
@@ -5519,7 +5654,9 @@ fn captured_report_vector(name: &str) -> Result<Vec<u8>> {
     }
     encoded
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let text = std::str::from_utf8(pair)?;
             Ok(u8::from_str_radix(text, 16)?)
@@ -5571,6 +5708,7 @@ fn report_before_enable_write_bytes_is_rejected_then_retained_when_sent() -> Res
         &handle.catalog,
         &mut 0,
         &handle.channel.config.limits,
+        handle.pending_ingress.clone(),
     )?;
     let mut setup = report_owner::ReportActivation {
         source_index: 0,
@@ -5749,7 +5887,6 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
             &handle.catalog,
             handle.ingress.as_ref(),
             GENERATION,
-            &handle.channel.config.limits,
         )?;
         assert_eq!(active.source_index, 0);
         let context = report_stream::Context {
@@ -5893,7 +6030,6 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
             &handle.catalog,
             handle.ingress.as_ref(),
             GENERATION,
-            &handle.channel.config.limits,
         )?;
         let mut sources = [active];
         let stream_cancel = CancellationToken::new();
@@ -6055,7 +6191,6 @@ async fn reference_peer_segmented_gi_admits_only_after_the_final_network_fragmen
         &handle.catalog,
         handle.ingress.as_ref(),
         GENERATION,
-        &handle.channel.config.limits,
     )?;
     assert_eq!(active.source_index, 0);
     let accepted = ingress
@@ -6177,7 +6312,6 @@ async fn reference_peer_segmented_brcb_gi_preserves_entry_identity_across_fragme
         &handle.catalog,
         handle.ingress.as_ref(),
         GENERATION,
-        &handle.channel.config.limits,
     )?;
     let accepted = ingress
         .accepted
@@ -7062,7 +7196,6 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
             &handle.catalog,
             handle.ingress.as_ref(),
             GENERATION,
-            &handle.channel.config.limits,
         )?);
     }
     assert!(early.frames.is_empty());
@@ -7263,7 +7396,6 @@ async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave()
             &handle.catalog,
             handle.ingress.as_ref(),
             GENERATION,
-            &handle.channel.config.limits,
         )?);
     }
     assert!(early.frames.is_empty());
@@ -8256,6 +8388,7 @@ async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> Result<()
         short,
         catalog,
         Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+        ctx.pending_ingress.clone(),
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let quota = Arc::new(tokio::sync::Semaphore::new(1));
@@ -8481,7 +8614,13 @@ fn variable_quality_keeps_missing_validity_unknown_and_string_sizes_do_not_widen
             Data::UtcTime([0; 8]),
         ]);
         shape.validate(&value)?;
-        let sample = mapping.sample(&point, &value, Utc::now(), GENERATION)?;
+        let sample = mapping.sample(
+            &point,
+            &value,
+            Utc::now(),
+            GENERATION,
+            Arc::clone(&point.key),
+        )?;
         assert_eq!(sample.source_quality.validity, expected);
         assert_eq!(
             sample.source_quality.raw.context("raw q")?.bit_len,
@@ -8752,12 +8891,17 @@ fn collection_context(
             generation: GENERATION,
             attempt: 1,
         },
-        ng_gateway_sdk::collection::CollectionPoint::from_items(items)?,
+        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         std::time::Instant::now() + Duration::from_secs(3),
         tokio_util::sync::CancellationToken::new(),
-        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            16 * 1024 * 1024,
-        )),
     )
 }
 
@@ -9329,6 +9473,7 @@ fn engineering_report_handle(port: u16, nested_arrays: bool) -> Result<(MmsHandl
             channel,
             catalog,
             Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+            context.pending_ingress.clone(),
         ),
         ingress,
     ))
@@ -9518,7 +9663,6 @@ async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_preci
         &handle.catalog,
         handle.ingress.as_ref(),
         GENERATION,
-        &handle.channel.config.limits,
     )?;
     assert_eq!(active.source_index, 0);
     let accepted = ingress
@@ -9603,5 +9747,204 @@ async fn reference_peer_incomplete_array_dataref_is_rejected_before_any_current_
         .is_empty());
     drop(writer);
     drop(link);
+    Ok(())
+}
+
+/// A real report source may not bypass the host's global projection budget.
+#[tokio::test]
+#[ignore = "requires a dedicated fixed-commit libIEC61850 report peer"]
+async fn reference_peer_report_pending_budget_precedes_projection_and_connected() -> Result<()> {
+    let address: SocketAddr = std::env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
+    assert!(address.ip().is_loopback());
+    let (mut context, ingress) =
+        two_source_report_context(address.port(), ReservationPolicy::BrTimed { seconds: 60 })?;
+    let budget = {
+        let root =
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+        ng_gateway_runtime::admission::ByteBudget::try_new(
+            root.checked_add(0).expect("test quota total"),
+        )
+        .expect("test budget admission")
+    };
+    context.pending_ingress = budget.clone();
+    let connector = MmsConnector::new(context).await?;
+    let params = SupervisorParams {
+        retry_policy: ng_gateway_sdk::retry::RetryPolicy::no_retry(),
+        ..SupervisorParams::default()
+    };
+    let (supervisor, mut states) = SupervisorLoop::new_noop(
+        connector,
+        params,
+        Some(Arc::clone(&ingress) as Arc<dyn SampleIngress>),
+    );
+    let supervisor = Arc::new(supervisor);
+    let task = Arc::clone(&supervisor).start();
+    let observed = timeout(Duration::from_secs(8), async {
+        loop {
+            let phase = states.borrow().phase;
+            if matches!(phase, Phase::Connected | Phase::Failed) {
+                return Ok::<_, anyhow::Error>(phase);
+            }
+            states.changed().await?;
+        }
+    })
+    .await;
+    let terminal = states.borrow().clone();
+    task.stop().await?;
+    let phase = observed.context("report pending-budget startup deadline")??;
+    assert_ne!(
+        phase,
+        Phase::Connected,
+        "MMS report became Connected without pending ingress admission"
+    );
+    assert_eq!(phase, Phase::Failed);
+    assert!(
+        format!("{terminal:?}").contains("pending ingress"),
+        "startup failed for an unrelated prerequisite: {terminal:?}"
+    );
+    assert!(supervisor.load_handle().is_none());
+    assert!(ingress
+        .accepted
+        .lock()
+        .map_err(|_| anyhow!("report ingress poisoned"))?
+        .is_empty());
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    Ok(())
+}
+
+/// Live report descriptor credit belongs to the actual association owner.
+#[tokio::test]
+#[ignore = "requires a dedicated fixed-commit libIEC61850 report peer"]
+async fn reference_peer_report_global_staging_credit_lives_until_native_owner_stop() -> Result<()> {
+    let address: SocketAddr = std::env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
+    assert!(address.ip().is_loopback());
+    let (context, ingress) =
+        two_source_report_context(address.port(), ReservationPolicy::BrTimed { seconds: 60 })?;
+    let budget = context.pending_ingress.clone();
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+    );
+    let (supervisor, task, handle) = ready(context).await?;
+    let live_charge = budget.used_bytes();
+    let baselines = ingress
+        .accepted
+        .lock()
+        .map_err(|_| anyhow!("live report baselines poisoned"))?
+        .len();
+    task.stop().await?;
+    assert!(
+        live_charge
+            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout"),
+        "live report descriptors had no actual global admission owner"
+    );
+    assert_eq!(baselines, 2);
+    assert!(supervisor.load_handle().is_none());
+    assert!(handle.live.load().is_none());
+    assert_eq!(
+        budget.used_bytes(),
+        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout"),
+        "native report owner retained credit after joined shutdown"
+    );
+    Ok(())
+}
+
+/// One native member remains one immutable binary allocation across logical aliases.
+#[test]
+fn report_physical_binary_aliases_share_one_admitted_backing() -> Result<()> {
+    let (mut context, _) =
+        report_context(102, ReportKind::Unbuffered, ReservationPolicy::UrUnreserved)?;
+    let points = context
+        .points_by_device
+        .get_mut(&2)
+        .context("report alias device")?;
+    points.push(point(4, DataType::Binary, false)? as Arc<dyn RuntimePoint>);
+    points.push(point(5, DataType::Binary, false)? as Arc<dyn RuntimePoint>);
+    let previous = Arc::clone(&context.runtime_channel)
+        .downcast_arc::<MmsChannel>()
+        .map_err(|_| anyhow!("report alias channel"))?;
+    let mut config = previous.config.clone();
+    for point_id in [4, 5] {
+        config.report_sources[0].points.push(ReportPoint {
+            point_id,
+            value_member: 0,
+            quality_member: None,
+            time_member: None,
+        });
+    }
+    let channel = MmsChannel {
+        id: previous.id,
+        name: previous.name.clone(),
+        driver_id: previous.driver_id,
+        collection_type: CollectionType::Report,
+        report_type: previous.report_type,
+        period: None,
+        status: previous.status,
+        connection_policy: previous.connection_policy.clone(),
+        config,
+    };
+    let catalog = MmsCatalog::new(&context, &channel)?;
+    let projection = ReportProjection::compile(
+        vec![Shape::Bits(-13), Shape::Bits(-13), Shape::Signed(8)]
+            .into_iter()
+            .map(|shape| MemberType::new(Arc::new(shape), &[], &channel.config.limits, &mut 0))
+            .collect::<DriverResult<Vec<_>>>()?,
+        &catalog.reports[0],
+        &catalog,
+        &mut 0,
+        &channel.config.limits,
+        context.pending_ingress.clone(),
+    )?;
+    let mut staged = StagedFields::new(&projection)?;
+    let descriptor_charge = context.pending_ingress.used_bytes();
+    let raw = captured_report_vector("information_report_urcb_ed2")?;
+    let frame = UnconfirmedFrame::decode(
+        &raw,
+        mms::Limits::default(),
+        &mut crate::association::budget()?,
+    )?;
+    let mut report = report::decode(frame.into_report(), 3, report::Limits::default())?;
+    report.members.retain(|member| member.index == 0);
+    projection.stage(
+        &[report],
+        &[report::order::Decision {
+            member_index: 0,
+            disposition: report::order::Disposition::Use,
+        }],
+        Utc::now(),
+        &mut staged,
+        &catalog,
+    )?;
+    // BitString quality is two payload octets plus its unused-bit prefix.
+    let one_body = 3 + 4 * std::mem::size_of::<usize>();
+    assert_eq!(
+        context.pending_ingress.used_bytes(),
+        descriptor_charge + one_body,
+        "aliases charged the same physical MMS report body more than once"
+    );
+    let baseline = projection.baseline(staged, &catalog, GENERATION, 1)?;
+    let [NorthwardData::Telemetry(data)] = baseline.data() else {
+        return Err(anyhow!("report aliases lost telemetry grouping"));
+    };
+    assert_eq!(data.values.len(), 3);
+    let mut pointer = None;
+    for sample in &data.values {
+        let Some(NGValue::Binary(value)) = &sample.value else {
+            return Err(anyhow!("report alias lost binary representation"));
+        };
+        assert!(!value.is_empty());
+        if let Some(pointer) = pointer {
+            assert_eq!(
+                value.as_ptr(),
+                pointer,
+                "aliases copied the same physical MMS report field"
+            );
+        } else {
+            pointer = Some(value.as_ptr());
+        }
+    }
     Ok(())
 }

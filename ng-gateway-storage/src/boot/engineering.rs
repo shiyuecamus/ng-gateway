@@ -23,7 +23,7 @@ pub(super) async fn create(db: &DatabaseTransaction) -> Result<(), DbErr> {
         "CREATE TRIGGER engineering_publication_dependency_delete BEFORE DELETE ON engineering_publication_dependency WHEN EXISTS(SELECT 1 FROM engineering_publication WHERE channel_id=OLD.channel_id AND desired_revision=OLD.desired_revision) BEGIN SELECT RAISE(ABORT,'source dependencies remain owned by their publication'); END",
         "CREATE TRIGGER engineering_publication_delete AFTER DELETE ON engineering_publication BEGIN UPDATE engineering_publication_capacity SET used_count=used_count-1,used_bytes=used_bytes-OLD.charged_bytes WHERE singleton=1; END",
     ] {
-        db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql)).await?;
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql)).await?;
     }
     Ok(())
 }

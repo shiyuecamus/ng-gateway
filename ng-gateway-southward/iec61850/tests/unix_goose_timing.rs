@@ -5,8 +5,9 @@ use ng_driver_iec61850::goose::{
     group, receiver,
     runtime::Runtime,
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    ingress::{IngressGeneration, PendingIngressBudget, SampleIngress},
+    ingress::{IngressGeneration, SampleIngress},
     sample::Freshness,
     southward::{
         transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
@@ -102,7 +103,11 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
     let members: Arc<[Shape]> =
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);
     let host = Arc::new(receiver_fixture::Host::default());
-    let pending = Arc::new(PendingIngressBudget::new(128 * 1024));
+    let pending = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
     let device: Arc<dyn RuntimeDevice> = Arc::new(receiver_fixture::Device);
     let point: Arc<dyn RuntimePoint> = Arc::new(receiver_fixture::Point {
         id: 7,
@@ -183,7 +188,7 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
             },
             clock_origin,
             ingress: Arc::clone(&host) as Arc<dyn SampleIngress>,
-            pending_samples: Arc::clone(&pending),
+            pending_samples: pending.clone(),
             ethernet: Arc::clone(&registry),
         },
         group::Limits {
@@ -254,7 +259,10 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
         .await?;
     opener.shutdown().await?;
     assert_eq!(registry.reserved_bytes()?, 0);
-    assert_eq!(pending.used_bytes(), 0);
+    assert_eq!(
+        pending.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
     assert!(
         processed > 0,
         "the genuine queued source frame must be examined"

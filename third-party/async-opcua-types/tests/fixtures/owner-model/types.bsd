@@ -1,0 +1,15 @@
+<TypeDictionary
+    xmlns="http://opcfoundation.org/BinarySchema/"
+    xmlns:opc="http://opcfoundation.org/BinarySchema/"
+    xmlns:ua="http://opcfoundation.org/UA/"
+    TargetNamespace="urn:ng-gateway:type-owner-contract"
+    DefaultByteOrder="LittleEndian">
+  <EnumeratedType Name="Choice" LengthInBits="32">
+    <EnumeratedValue Name="Off" Value="0"/>
+    <EnumeratedValue Name="On" Value="1"/>
+  </EnumeratedType>
+  <StructuredType Name="Counter" BaseType="ua:ExtensionObject">
+    <Field Name="Count" TypeName="opc:UInt32"/>
+    <Field Name="Label" TypeName="opc:String"/>
+  </StructuredType>
+</TypeDictionary>

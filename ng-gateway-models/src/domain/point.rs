@@ -7,7 +7,7 @@ use ng_gateway_sdk::{
     error::DriverError,
     ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
 };
-use sea_orm::{DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, ModelTrait};
+use sea_orm::DeriveIntoActiveModel;
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::*;
 use serde_json::Value as Json;
@@ -48,8 +48,7 @@ pub struct PointPageParams {
 }
 
 /// Point information used for read-only responses
-#[derive(Debug, Serialize, Deserialize, DerivePartialModel, FromQueryResult)]
-#[sea_orm(entity = "<crate::entities::prelude::PointModel as ModelTrait>::Entity")]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PointInfo {
     /// Point id

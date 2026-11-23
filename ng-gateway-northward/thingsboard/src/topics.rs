@@ -116,13 +116,6 @@ impl Topics {
         )
     }
 
-    pub fn device_rpc_response_topic(request_id: &str) -> String {
-        format!(
-            "{}{}{}",
-            BASE_DEVICE_API_TOPIC, DEVICE_RPC_RESPONSE, request_id
-        )
-    }
-
     pub fn device_rpc_request_topic(request_id: &str) -> String {
         format!(
             "{}{}{}",
@@ -138,17 +131,6 @@ impl Topics {
     }
 
     // Gateway API topic builders
-    pub fn gateway_connect() -> String {
-        format!("{}{}", BASE_GATEWAY_API_TOPIC, CONNECT)
-    }
-
-    pub fn gateway_disconnect() -> String {
-        format!("{}{}", BASE_GATEWAY_API_TOPIC, DISCONNECT)
-    }
-
-    pub fn gateway_telemetry() -> String {
-        format!("{}{}", BASE_GATEWAY_API_TOPIC, TELEMETRY)
-    }
 
     pub fn gateway_attributes() -> String {
         format!("{}{}", BASE_GATEWAY_API_TOPIC, ATTRIBUTES)
@@ -209,24 +191,60 @@ mod tests {
     }
 
     #[test]
-    fn test_device_topic_builders() {
+    fn test_device_topic_builders() -> Result<(), Box<dyn std::error::Error>> {
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4096)?;
         assert_eq!(Topics::device_telemetry(), "v1/devices/me/telemetry");
         assert_eq!(Topics::device_attributes(), "v1/devices/me/attributes");
         assert_eq!(Topics::device_claim(), "v1/devices/me/claim");
 
         let request_id = "123";
         assert_eq!(
-            Topics::device_rpc_response_topic(request_id),
+            crate::handle::MqttPublish::new(
+                &original,
+                format_args!("{BASE_DEVICE_API_TOPIC}{DEVICE_RPC_RESPONSE}{request_id}"),
+                bytes::Bytes::new(),
+                false
+            )?
+            .topic,
             "v1/devices/me/rpc/response/123"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_gateway_topic_builders() {
-        assert_eq!(Topics::gateway_telemetry(), "v1/gateway/telemetry");
+    fn test_gateway_topic_builders() -> Result<(), Box<dyn std::error::Error>> {
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4096)?;
+        assert_eq!(
+            crate::handle::MqttPublish::new(
+                &original,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{TELEMETRY}"),
+                bytes::Bytes::new(),
+                false
+            )?
+            .topic,
+            "v1/gateway/telemetry"
+        );
         assert_eq!(Topics::gateway_attributes(), "v1/gateway/attributes");
-        assert_eq!(Topics::gateway_connect(), "v1/gateway/connect");
-        assert_eq!(Topics::gateway_disconnect(), "v1/gateway/disconnect");
+        assert_eq!(
+            crate::handle::MqttPublish::new(
+                &original,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{CONNECT}"),
+                bytes::Bytes::new(),
+                false
+            )?
+            .topic,
+            "v1/gateway/connect"
+        );
+        assert_eq!(
+            crate::handle::MqttPublish::new(
+                &original,
+                format_args!("{BASE_GATEWAY_API_TOPIC}{DISCONNECT}"),
+                bytes::Bytes::new(),
+                false
+            )?
+            .topic,
+            "v1/gateway/disconnect"
+        );
         assert_eq!(Topics::gateway_rpc(), "v1/gateway/rpc");
         assert_eq!(
             Topics::gateway_attributes_request(),
@@ -236,6 +254,7 @@ mod tests {
             Topics::gateway_attributes_response(),
             "v1/gateway/attributes/response"
         );
+        Ok(())
     }
 
     #[test]

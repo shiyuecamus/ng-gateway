@@ -1,13 +1,18 @@
 use crate::array::values::Values;
-use std::{collections::HashMap, io::Write, sync::Arc};
+use std::io::Write;
 
-use crate::{
-    xml::*, Array, ByteString, DataValue, DateTime, DiagnosticInfo, DynEncodable, ExpandedNodeId,
-    ExtensionObject, Guid, LocalizedText, NodeId, QualifiedName, StatusCode, StructureType,
-    UAString, Variant, VariantScalarTypeId, XmlElement,
+use crate::extension_object::ExtensionObject;
+use {
+    crate::xml::encoding::*, crate::Array, crate::ByteString, crate::Context, crate::DataValue,
+    crate::DateTime, crate::DiagnosticInfo, crate::EncodingResult, crate::Error,
+    crate::ExpandedNodeId, crate::Guid, crate::LocalizedText, crate::NodeId, crate::QualifiedName,
+    crate::StatusCode, crate::StructureType, crate::UAString, crate::Variant,
+    crate::VariantScalarTypeId, crate::XmlElement,
 };
 
-use super::{DynamicStructure, DynamicTypeLoader, ParsedStructureField, StructTypeInfo};
+use super::decode_fields::DecodedFields;
+use super::type_tree::{ParsedStructureField, StructTypeInfo};
+use super::{DynamicStructure, DynamicTypeLoader};
 
 impl XmlType for DynamicStructure {
     // Should never be used, kept as a fallback.
@@ -20,7 +25,7 @@ impl XmlType for DynamicStructure {
 impl DynamicStructure {
     fn xml_encode_field(
         &self,
-        stream: &mut XmlStreamWriter<&mut dyn Write>,
+        stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
         f: &Variant,
         field: &ParsedStructureField,
         ctx: &Context<'_>,
@@ -32,6 +37,7 @@ impl DynamicStructure {
             return Ok(());
         }
         match f {
+            Variant::Reserved(_) => Err(Error::encoding("reserved Variant IDs cannot be encoded")),
             Variant::ExtensionObject(o) => {
                 let Some(field_ty) = self.type_tree.get_struct_type(&field.type_id) else {
                     return Err(Error::encoding(format!(
@@ -42,7 +48,7 @@ impl DynamicStructure {
                 if field_ty.is_abstract {
                     o.encode(stream, ctx)
                 } else {
-                    let Some(body) = &o.body else {
+                    let Some(body) = o.body() else {
                         return Err(Error::encoding(
                             "Dynamic type field is missing extension object body",
                         ));
@@ -76,7 +82,7 @@ impl DynamicStructure {
                                     || Error::encoding("Missing dynamic array element type"),
                                 )?;
                             if !field_type.is_abstract {
-                                let body = object.body.as_ref().ok_or_else(|| {
+                                let body = object.body().ok_or_else(|| {
                                     Error::encoding("Missing concrete array element body")
                                 })?;
                                 stream.write_start(&field_type.name)?;
@@ -96,7 +102,7 @@ impl DynamicStructure {
                                     || Error::encoding("Missing dynamic array element type"),
                                 )?;
                             if !field_type.is_abstract {
-                                let body = object.body.as_ref().ok_or_else(|| {
+                                let body = object.body().ok_or_else(|| {
                                     Error::encoding("Missing concrete array element body")
                                 })?;
                                 stream.write_start(&field_type.name)?;
@@ -144,7 +150,7 @@ impl DynamicTypeLoader {
     fn xml_decode_field_value(
         &self,
         field: &ParsedStructureField,
-        stream: &mut crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
         ctx: &Context<'_>,
     ) -> EncodingResult<Variant> {
         match field.scalar_type {
@@ -244,7 +250,7 @@ impl DynamicTypeLoader {
     fn xml_decode_field(
         &self,
         field: &ParsedStructureField,
-        stream: &mut crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
         ctx: &Context<'_>,
     ) -> EncodingResult<Variant> {
         if field.value_rank > 1 {
@@ -332,49 +338,37 @@ impl DynamicTypeLoader {
 
     pub(super) fn xml_decode_type_inner(
         &self,
-        stream: &mut crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
+        stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
         ctx: &Context<'_>,
-        t: &Arc<StructTypeInfo>,
-    ) -> EncodingResult<Box<dyn DynEncodable>> {
+        t: &StructTypeInfo,
+    ) -> EncodingResult<DynamicStructure> {
+        if !t.is_supported() {
+            return Err(Error::decoding("unsupported dynamic structure type"));
+        }
+        let _depth = ctx.options().depth_lock()?;
         match t.structure_type {
             StructureType::Structure | StructureType::StructureWithOptionalFields => {
-                let mut by_name = HashMap::new();
+                let mut fields = DecodedFields::new(ctx, t.fields.len())?;
                 stream.iter_children(
                     |key, stream, ctx| {
-                        let Some(field) = t.get_field_by_name(&key) else {
+                        let Some(index) = t.field_index(&key) else {
                             stream.skip_value()?;
                             return Ok(());
                         };
-                        by_name.insert(
-                            field.name.as_str(),
-                            self.xml_decode_field(field, stream, ctx)?,
-                        );
-                        Ok(())
+                        fields.read(index, || {
+                            self.xml_decode_field(&t.fields[index], stream, ctx)
+                        })
                     },
                     ctx,
                 )?;
+                let data = fields.finish(t)?;
 
-                let mut data = Vec::with_capacity(by_name.len());
-                for field in &t.fields {
-                    let Some(f) = by_name.remove(field.name.as_str()) else {
-                        if field.is_optional {
-                            data.push(Variant::Empty);
-                            continue;
-                        }
-                        return Err(Error::decoding(format!(
-                            "Missing required field {}",
-                            field.name
-                        )));
-                    };
-                    data.push(f);
-                }
-
-                Ok(Box::new(DynamicStructure {
+                Ok(DynamicStructure {
                     type_def: t.clone(),
                     discriminant: 0,
                     type_tree: self.type_tree.clone(),
                     data,
-                }))
+                })
             }
             StructureType::Union => {
                 let mut value: Option<Variant> = None;
@@ -414,31 +408,26 @@ impl DynamicTypeLoader {
                 )?;
 
                 let (Some(value), Some(discriminant)) = (value, discriminant) else {
-                    return Ok(Box::new(DynamicStructure::new_null_union(
-                        t.clone(),
-                        self.type_tree.clone(),
-                    )));
+                    return DynamicStructure::new_null_union(t.clone(), self.type_tree.clone());
                 };
 
                 if discriminant == 0 {
-                    return Ok(Box::new(DynamicStructure::new_null_union(
-                        t.clone(),
-                        self.type_tree.clone(),
-                    )));
+                    return DynamicStructure::new_null_union(t.clone(), self.type_tree.clone());
                 }
 
-                Ok(Box::new(DynamicStructure {
+                ctx.options().admit_array::<Variant>(1)?;
+                Ok(DynamicStructure {
                     type_def: t.clone(),
                     discriminant,
                     type_tree: self.type_tree.clone(),
                     data: vec![value],
-                }))
+                })
             }
-            StructureType::StructureWithSubtypedValues => {
-                todo!("StructureWithSubtypedValues is unsupported")
-            }
+            StructureType::StructureWithSubtypedValues => Err(Error::decoding(
+                "StructureWithSubtypedValues is unsupported",
+            )),
             StructureType::UnionWithSubtypedValues => {
-                todo!("UnionWithSubtypedValues is unsupported")
+                Err(Error::decoding("UnionWithSubtypedValues is unsupported"))
             }
         }
     }
@@ -447,9 +436,12 @@ impl DynamicTypeLoader {
 impl XmlEncodable for DynamicStructure {
     fn encode(
         &self,
-        stream: &mut XmlStreamWriter<&mut dyn std::io::Write>,
+        stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
         ctx: &Context<'_>,
     ) -> EncodingResult<()> {
+        if !self.type_def.is_supported() {
+            return Err(Error::encoding("unsupported dynamic structure type"));
+        }
         let s = &self.type_def;
         match s.structure_type {
             StructureType::Structure => {
@@ -488,10 +480,12 @@ impl XmlEncodable for DynamicStructure {
                 self.xml_encode_field(stream, value, field, ctx)?;
             }
             StructureType::StructureWithSubtypedValues => {
-                todo!("StructureWithSubtypedValues is unsupported")
+                return Err(Error::encoding(
+                    "StructureWithSubtypedValues is unsupported",
+                ));
             }
             StructureType::UnionWithSubtypedValues => {
-                todo!("UnionWithSubtypedValues is unsupported")
+                return Err(Error::encoding("UnionWithSubtypedValues is unsupported"));
             }
         }
 
@@ -501,25 +495,25 @@ impl XmlEncodable for DynamicStructure {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{Cursor, Read, Seek, Write},
-        sync::Arc,
+    use std::io::{Cursor, Seek, Write};
+
+    use crate::extension_object::ExtensionObject;
+    use crate::namespaces::NamespaceMap;
+    use {
+        crate::custom::custom_struct::tests::get_custom_union,
+        crate::custom::custom_struct::tests::get_namespaces,
+        crate::custom::custom_struct::tests::inline_field_fixture,
+        crate::custom::custom_struct::tests::MyUnion,
+        crate::custom::custom_struct::tests::MyUnionTypeLoader, crate::xml::encoding::*,
+        crate::ContextOwned, crate::DataTypeId, crate::DecodingOptions, crate::EUInformation,
+        crate::LocalizedText, crate::NodeId, crate::StructureDefinition, crate::StructureField,
+        crate::TypeLoaderCollection, crate::Variant,
     };
 
-    use crate::{
-        custom::custom_struct::tests::{
-            get_custom_union, get_namespaces, inline_field_fixture, MyUnion, MyUnionTypeLoader,
-        },
-        xml::*,
-        ContextOwned, DataTypeDefinition, DataTypeId, DecodingOptions, EUInformation,
-        ExtensionObject, LocalizedText, NamespaceMap, NodeId, StructureDefinition, StructureField,
-        TypeLoaderCollection, Variant,
-    };
-
+    use crate::custom::EncodingIds;
     use crate::custom::{
         custom_struct::tests::{add_eu_information, make_type_tree},
-        type_tree::TypeInfo,
-        DynamicStructure, DynamicTypeLoader, EncodingIds,
+        DynamicStructure, DynamicTypeLoader,
     };
 
     #[test]
@@ -552,14 +546,13 @@ mod tests {
         ];
         for (kind, rank, value) in cases {
             let (structure, context) = inline_field_fixture(kind, rank, value)?;
-            let object = ExtensionObject::from_message(structure);
+            let object = crate::fixtures::body(&(structure), &context.context());
             let ctx = context.context();
             let mut encoded = Vec::new();
-            let mut writer = XmlStreamWriter::new(&mut encoded as &mut dyn Write);
+            let mut writer =
+                opcua_xml::encoding::writer::XmlStreamWriter::new(&mut encoded as &mut dyn Write);
             XmlEncodable::encode(&object, &mut writer, &ctx)?;
-            let mut bytes = encoded.as_slice();
-            let mut reader = XmlStreamReader::new(&mut bytes as &mut dyn Read);
-            let decoded = <ExtensionObject as XmlDecodable>::decode(&mut reader, &ctx)?;
+            let decoded = crate::fixtures::decode_xml_body::<ExtensionObject>(&encoded, &ctx)?;
             assert_eq!(decoded, object);
         }
         Ok(())
@@ -576,9 +569,10 @@ mod tests {
                 Variant::try_from((values, vec![1, 3])).map_err(crate::Error::encoding)?
             };
             let (structure, mut context) = inline_field_fixture(DataTypeId::String, rank, value)?;
-            let object = ExtensionObject::from_message(structure);
+            let object = crate::fixtures::body(&(structure), &context.context());
             let mut encoded = Vec::new();
-            let mut writer = XmlStreamWriter::new(&mut encoded as &mut dyn Write);
+            let mut writer =
+                opcua_xml::encoding::writer::XmlStreamWriter::new(&mut encoded as &mut dyn Write);
             XmlEncodable::encode(&object, &mut writer, &context.context())?;
             let expanded = String::from_utf8(encoded).map_err(crate::Error::decoding)?;
             assert_eq!(expanded.matches("<String></String>").count(), 3);
@@ -587,11 +581,12 @@ mod tests {
                 expanded.clone(),
                 expanded.replace("<String></String>", "<String/>"),
             ] {
-                let mut bytes = xml.as_bytes();
-                let mut reader = XmlStreamReader::new(&mut bytes as &mut dyn Read);
                 assert!(
-                    <ExtensionObject as XmlDecodable>::decode(&mut reader, &context.context())
-                        .is_err(),
+                    crate::fixtures::decode_xml_body::<ExtensionObject>(
+                        xml.as_bytes(),
+                        &context.context()
+                    )
+                    .is_err(),
                     "rank {rank}, {xml}"
                 );
             }
@@ -602,30 +597,39 @@ mod tests {
     #[test]
     fn xml_dynamic_struct_round_trip() {
         let mut type_tree = make_type_tree();
-        add_eu_information(&mut type_tree);
+        type_tree = add_eu_information(type_tree);
 
-        let loader = DynamicTypeLoader::new(Arc::new(type_tree));
+        let loader =
+            DynamicTypeLoader::new(type_tree.finish().expect("native type cache must publish"));
         let mut loaders = TypeLoaderCollection::new_empty();
         loaders.add_type_loader(loader);
-        let ctx = ContextOwned::new(NamespaceMap::new(), loaders, DecodingOptions::test());
+        let ctx = ContextOwned::new(
+            NamespaceMap::try_default().expect("test namespace root admission"),
+            loaders,
+            DecodingOptions::test(),
+        );
 
         let mut write_buf = Vec::<u8>::new();
         let mut cursor = Cursor::new(&mut write_buf);
-        let mut writer = XmlStreamWriter::new(&mut cursor as &mut dyn Write);
+        let mut writer =
+            opcua_xml::encoding::writer::XmlStreamWriter::new(&mut cursor as &mut dyn Write);
 
-        let obj = ExtensionObject::from_message(EUInformation {
-            namespace_uri: "my.namespace.uri".into(),
-            unit_id: 5,
-            display_name: "Degrees Celsius".into(),
-            description: "Description".into(),
-        });
+        let obj = crate::fixtures::body(
+            &(EUInformation {
+                namespace_uri: "my.namespace.uri".into(),
+                unit_id: 5,
+                display_name: "Degrees Celsius".into(),
+                description: "Description".into(),
+            }),
+            &ctx.context(),
+        );
 
         XmlEncodable::encode(&obj, &mut writer, &ctx.context()).unwrap();
         cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
 
-        let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-
-        let obj2: ExtensionObject = XmlDecodable::decode(&mut reader, &ctx.context()).unwrap();
+        let obj2: ExtensionObject =
+            crate::fixtures::decode_xml_body(cursor.get_ref().as_slice(), &ctx.context())
+                .expect("valid current XML body fixture");
 
         // Decode it back, resulting in a dynamic structure.
         let value = obj2.inner_as::<DynamicStructure>().unwrap();
@@ -643,14 +647,19 @@ mod tests {
 
         // Re-encode it
         cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
-        let mut writer = XmlStreamWriter::new(&mut cursor as &mut dyn Write);
+        let mut writer =
+            opcua_xml::encoding::writer::XmlStreamWriter::new(&mut cursor as &mut dyn Write);
         XmlEncodable::encode(&obj2, &mut writer, &ctx.context()).unwrap();
 
         // Make a new context, this time with the regular decoder for EUInformation
-        let ctx = ContextOwned::new_default(NamespaceMap::new(), DecodingOptions::test());
+        let ctx = ContextOwned::new_default(
+            NamespaceMap::try_default().expect("test namespace root admission"),
+            DecodingOptions::test(),
+        );
         cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
-        let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-        let obj3: ExtensionObject = XmlDecodable::decode(&mut reader, &ctx.context()).unwrap();
+        let obj3: ExtensionObject =
+            crate::fixtures::decode_xml_body(cursor.get_ref().as_slice(), &ctx.context())
+                .expect("valid current XML body fixture");
 
         assert_eq!(obj, obj3);
     }
@@ -658,86 +667,99 @@ mod tests {
     #[test]
     fn xml_dynamic_nested_struct_round_trip() {
         let mut type_tree = make_type_tree();
-        add_eu_information(&mut type_tree);
+        type_tree = add_eu_information(type_tree);
         let type_node_id = NodeId::new(1, 5);
-        type_tree
-            .parent_ids_mut()
-            .add_type(type_node_id.clone(), DataTypeId::Structure.into());
-        type_tree.add_type(
-            type_node_id.clone(),
-            TypeInfo::from_type_definition(
-                DataTypeDefinition::Structure(StructureDefinition {
-                    default_encoding_id: NodeId::null(),
-                    base_data_type: DataTypeId::Structure.into(),
-                    structure_type: crate::StructureType::Structure,
-                    fields: Some(vec![
-                        StructureField {
-                            name: "Info".into(),
-                            data_type: DataTypeId::EUInformation.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "InfoArray".into(),
-                            data_type: DataTypeId::EUInformation.into(),
-                            value_rank: 1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "AbstractField".into(),
-                            data_type: DataTypeId::BaseDataType.into(),
-                            value_rank: -1,
-                            ..Default::default()
-                        },
-                        StructureField {
-                            name: "PrimitiveArray".into(),
-                            data_type: DataTypeId::Int32.into(),
-                            value_rank: 2,
-                            ..Default::default()
-                        },
-                    ]),
-                }),
-                "EUInformation".to_owned(),
-                Some(EncodingIds {
-                    binary_id: NodeId::new(1, 6),
-                    json_id: NodeId::new(1, 7),
-                    xml_id: NodeId::new(1, 8),
-                }),
-                false,
-                &type_node_id,
-                type_tree.parent_ids(),
-            )
-            .unwrap(),
-        );
-        let type_tree = Arc::new(type_tree);
+        type_tree = type_tree
+            .add_parent(&(type_node_id.clone()), &(DataTypeId::Structure.into()))
+            .expect("native parent fixture must be valid");
+        let prepared_type = crate::fixtures::structure_info(
+            &(StructureDefinition {
+                default_encoding_id: NodeId::null(),
+                base_data_type: DataTypeId::Structure.into(),
+                structure_type: crate::StructureType::Structure,
+                fields: Some(vec![
+                    StructureField {
+                        name: "Info".into(),
+                        data_type: DataTypeId::EuInformation.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "InfoArray".into(),
+                        data_type: DataTypeId::EuInformation.into(),
+                        value_rank: 1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "AbstractField".into(),
+                        data_type: DataTypeId::BaseDataType.into(),
+                        value_rank: -1,
+                        ..Default::default()
+                    },
+                    StructureField {
+                        name: "PrimitiveArray".into(),
+                        data_type: DataTypeId::Int32.into(),
+                        value_rank: 2,
+                        ..Default::default()
+                    },
+                ]),
+            }),
+            "EUInformation",
+            Some(EncodingIds {
+                binary_id: NodeId::new(1, 6),
+                json_id: NodeId::new(1, 7),
+                xml_id: NodeId::new(1, 8),
+            }),
+            false,
+            &type_node_id,
+            type_tree.parent_ids(),
+        )
+        .unwrap();
+        type_tree = type_tree
+            .add_type(&(type_node_id.clone()), prepared_type)
+            .expect("native type fixture must be valid");
+        let type_tree = type_tree.finish().expect("native type cache must publish");
         let loader = DynamicTypeLoader::new(type_tree.clone());
         let mut loaders = TypeLoaderCollection::new();
         loaders.add_type_loader(loader);
-        let ctx = ContextOwned::new(NamespaceMap::new(), loaders, DecodingOptions::test());
+        let ctx = ContextOwned::new(
+            NamespaceMap::try_default().expect("test namespace root admission"),
+            loaders,
+            DecodingOptions::test(),
+        );
 
         let obj = DynamicStructure::new_struct(
             type_tree.get_struct_type(&type_node_id).unwrap().clone(),
             type_tree,
             vec![
-                Variant::from(ExtensionObject::from_message(EUInformation {
-                    namespace_uri: "my.namespace.uri".into(),
-                    unit_id: 5,
-                    display_name: "Degrees Celsius".into(),
-                    description: "Description".into(),
-                })),
-                Variant::from(vec![
-                    ExtensionObject::from_message(EUInformation {
+                Variant::from(crate::fixtures::body(
+                    &(EUInformation {
                         namespace_uri: "my.namespace.uri".into(),
                         unit_id: 5,
                         display_name: "Degrees Celsius".into(),
                         description: "Description".into(),
                     }),
-                    ExtensionObject::from_message(EUInformation {
-                        namespace_uri: "my.namespace.uri.2".into(),
-                        unit_id: 6,
-                        display_name: "Degrees Celsius 2".into(),
-                        description: "Description 2".into(),
-                    }),
+                    &ctx.context(),
+                )),
+                Variant::from(vec![
+                    crate::fixtures::body(
+                        &(EUInformation {
+                            namespace_uri: "my.namespace.uri".into(),
+                            unit_id: 5,
+                            display_name: "Degrees Celsius".into(),
+                            description: "Description".into(),
+                        }),
+                        &ctx.context(),
+                    ),
+                    crate::fixtures::body(
+                        &(EUInformation {
+                            namespace_uri: "my.namespace.uri.2".into(),
+                            unit_id: 6,
+                            display_name: "Degrees Celsius 2".into(),
+                            description: "Description 2".into(),
+                        }),
+                        &ctx.context(),
+                    ),
                 ]),
                 Variant::from(123),
                 Variant::try_from((vec![1_i32, 2, 3, 4, 5, 6], vec![2, 3]))
@@ -745,11 +767,12 @@ mod tests {
             ],
         )
         .unwrap();
-        let obj = ExtensionObject::from_message(obj);
+        let obj = crate::fixtures::body(&(obj), &ctx.context());
 
         let mut write_buf = Vec::<u8>::new();
         let mut cursor = Cursor::new(&mut write_buf);
-        let mut writer = XmlStreamWriter::new(&mut cursor as &mut dyn Write);
+        let mut writer =
+            opcua_xml::encoding::writer::XmlStreamWriter::new(&mut cursor as &mut dyn Write);
 
         XmlEncodable::encode(&obj, &mut writer, &ctx.context()).unwrap();
 
@@ -757,8 +780,9 @@ mod tests {
 
         println!("{}", std::str::from_utf8(cursor.get_ref()).unwrap());
 
-        let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-        let obj2: ExtensionObject = XmlDecodable::decode(&mut reader, &ctx.context()).unwrap();
+        let obj2: ExtensionObject =
+            crate::fixtures::decode_xml_body(cursor.get_ref().as_slice(), &ctx.context())
+                .expect("valid current XML body fixture");
 
         assert_eq!(obj, obj2);
     }
@@ -770,17 +794,18 @@ mod tests {
         let mut write_buf = Vec::<u8>::new();
         let mut cursor = Cursor::new(&mut write_buf);
 
-        let obj = ExtensionObject::from_message(MyUnion::Integer(123));
+        let obj = crate::fixtures::body(&(MyUnion::Integer(123)), &ctx.context());
 
-        let mut writer = XmlStreamWriter::new(&mut cursor as &mut dyn Write);
+        let mut writer =
+            opcua_xml::encoding::writer::XmlStreamWriter::new(&mut cursor as &mut dyn Write);
 
         // Encode the object, using the regular XmlEncodable implementation
         XmlEncodable::encode(&obj, &mut writer, &ctx.context()).unwrap();
         cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
 
-        let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-
-        let obj2: ExtensionObject = XmlDecodable::decode(&mut reader, &ctx.context()).unwrap();
+        let obj2: ExtensionObject =
+            crate::fixtures::decode_xml_body(cursor.get_ref().as_slice(), &ctx.context())
+                .expect("valid current XML body fixture");
 
         // Decode it back, resulting in a dynamic structure.
         let value = obj2.inner_as::<DynamicStructure>().unwrap();
@@ -790,15 +815,17 @@ mod tests {
         assert_eq!(value.discriminant, 1);
 
         cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
-        let mut writer = XmlStreamWriter::new(&mut cursor as &mut dyn Write);
+        let mut writer =
+            opcua_xml::encoding::writer::XmlStreamWriter::new(&mut cursor as &mut dyn Write);
         XmlEncodable::encode(&obj2, &mut writer, &ctx.context()).unwrap();
 
         // Make a new context, this time with the regular decoder for MyUnion
         let mut ctx = ContextOwned::new_default(get_namespaces(), DecodingOptions::test());
         ctx.loaders_mut().add_type_loader(MyUnionTypeLoader);
         cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
-        let mut reader = XmlStreamReader::new(&mut cursor as &mut dyn Read);
-        let obj3: ExtensionObject = XmlDecodable::decode(&mut reader, &ctx.context()).unwrap();
+        let obj3: ExtensionObject =
+            crate::fixtures::decode_xml_body(cursor.get_ref().as_slice(), &ctx.context())
+                .expect("valid current XML body fixture");
 
         assert_eq!(obj, obj3);
     }

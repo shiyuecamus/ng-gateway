@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use validator::Validate;
 
-use crate::domain::prelude::{NewAction, NewDevice, NewPoint};
+use crate::domain::{action::NewAction, device::NewDevice, point::NewPoint};
 
 /// A grouping accumulator for `FlattenEntity::DevicePoints` imports.
 ///
@@ -56,14 +56,12 @@ pub struct PreparedDevicePointsCommit {
     pub total_rows: usize,
     /// Warning count produced by validation/normalization.
     pub warn_count: usize,
-    /// Locale resolved from template metadata.
-    pub locale: String,
     /// Devices mapped from validated rows (one per device group).
     pub devices: Vec<NewDevice>,
     /// Map: `device_name` -> `device_type` (used to match created device IDs).
     pub device_name_to_type: HashMap<String, String>,
-    /// Map: `device_name` -> point rows (after removing device-level fields).
-    pub points_by_device: HashMap<String, Vec<ValidatedRow>>,
+    /// Map: `device_name` -> original row and fully converted point, awaiting only its device ID.
+    pub points_by_device: HashMap<String, Vec<(usize, NewPoint)>>,
     /// Row/field errors collected during parsing/validation/mapping.
     pub errors: Vec<FieldError>,
 }

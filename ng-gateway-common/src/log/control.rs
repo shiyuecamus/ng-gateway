@@ -7,13 +7,12 @@
 
 use dashmap::DashMap;
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{domain::prelude::LogLevel, settings::LoggingControl};
-use once_cell::sync::OnceCell;
+use ng_gateway_models::{domain::system_settings::LogLevel, settings::LoggingControl};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -47,7 +46,7 @@ pub trait LogOverrideChangeSink: Send + Sync + 'static {
     fn on_effective_level_change(&self, scope: LogOverrideScope, level: LogLevel);
 }
 
-static CHANGE_SINK: OnceCell<Arc<dyn LogOverrideChangeSink>> = OnceCell::new();
+static CHANGE_SINK: OnceLock<Arc<dyn LogOverrideChangeSink>> = OnceLock::new();
 
 /// Install a global change sink (best-effort, single assignment).
 ///
@@ -426,7 +425,7 @@ pub struct LogControlRuntime {
     overrides: Arc<LogOverrideManager>,
 }
 
-static GLOBAL: OnceCell<Arc<LogControlRuntime>> = OnceCell::new();
+static GLOBAL: OnceLock<Arc<LogControlRuntime>> = OnceLock::new();
 
 /// Initialize the runtime (idempotent).
 ///

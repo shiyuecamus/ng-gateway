@@ -1,7 +1,7 @@
 # Default gateway config for Linux deb/rpm distribution.
 #
 # Key differences vs repo root `gateway.toml`:
-# - UI uses `embedded_zip` because Linux packages are built with `ui-embedded` and ship a single
+# - UI uses `embedded` because Linux packages are built with `ui-embedded` and ship a single
 #   binary that can serve UI without any filesystem dist directory.
 # - Ports use the product default (8978/8979) to align with Docker and Homebrew distributions.
 #
@@ -14,8 +14,6 @@
 [general]
 shutdown_timeout_ms = 60000
 runtime_dir = "."
-ca_cert_path = "ca.crt"
-ca_key_path = "ca.key"
 
 # Southward communication configuration
 # Offline IEC engineering has separate job/model/output and durable-source budgets.
@@ -181,18 +179,50 @@ port = 8978
 workers = 0
 
 # Web UI (served by the gateway process)
+# Template import/export uses original-arrival deadlines and the existing native join owner.
+# Capacity is a reservation, distinct from opaque library/RSS measurements.
+[web.template_import]
+max_jobs = 2
+timeout_ms = 30000
+capacity_bytes = 50331648
+max_export_bytes = 4194304
+
+[web.template_import.limits]
+max_file_bytes = 4194304
+max_entries = 512
+max_expanded_bytes = 16777216
+max_entry_bytes = 8388608
+max_compression_ratio = 256
+max_sheets = 64
+max_rows = 100001
+max_columns = 256
+max_cells = 131072
+max_cell_bytes = 65536
+max_cell_data_bytes = 8388608
+max_mapped_bytes = 8388608
+max_validation_work = 64000000
+max_errors = 50
+max_error_bytes = 131072
+max_shared_strings = 50000
+max_shared_string_bytes = 1048576
+max_styles = 4096
+max_style_bytes = 262144
+max_xml_nodes = 1000000
+max_xml_depth = 64
+max_xml_token_bytes = 262144
+
 [web.ui]
 enabled = true
-# Mode: embedded_zip | filesystem | disabled
-mode = "embedded_zip"
+# Mode: embedded | filesystem; use ENABLED=false for headless operation
+mode = "embedded"
 filesystem_root = "./ng-gateway-ui/apps/web-antd/dist"
 
-[web.ssl]
-enabled = true
+[web.tls]
+mode = "managed"
 port = 8979
-type = "auto"
-cert = "./certs/cert.pem"
-key = "./certs/key.pem"
+store = "./pki/web"
+dns_names = ["ng.local", "localhost"]
+ip_addresses = ["127.0.0.1"]
 
 [web.cors]
 mode = "allow_all"
@@ -266,3 +296,12 @@ idle_timeout = 5000
 max_lifetime = 5000
 max_connections = 100
 auto_create = true
+
+# Startup-only DB data limits. Result storage is shared by all physical pool
+# connections and remains charged while native rows are retained by consumers.
+# This is separate from general.runtime.storage_bytes, decoded application data,
+# SQLite VM/cache memory, and process RSS. Output refusal does not imply rollback.
+max_value_bytes = 16777216
+max_result_rows = 1000000
+max_result_bytes = 67108864
+result_storage_bytes = 268435456

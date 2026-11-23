@@ -4,10 +4,11 @@ use crate::{
     association::{error, Link, PendingWrite, RequestDeadlines},
     query::Query,
 };
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_gateway_sdk::{
+    capability::{Context, Reply},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
-    southward::capability::{Context, Reply},
 };
 use ng_proto_iec61850::mms::{
     codec as mms,
@@ -90,7 +91,7 @@ impl Owner {
         &mut self,
         mut job: Job,
         generation: IngressGeneration,
-    ) -> Option<(CancellationToken, CancellationToken)> {
+    ) -> Option<(Cancellation, CancellationToken)> {
         if job.generation != generation || job.abandoned() {
             job.respond(Err(DriverError::ServiceUnavailable));
             return None;
@@ -141,6 +142,7 @@ impl Owner {
                 .context
                 .check()
                 .err()
+                .map(DriverError::from)
                 .unwrap_or(DriverError::ServiceUnavailable);
             self.works[index].job.respond(Err(cause));
             self.works[index].done.cancel();
@@ -170,7 +172,7 @@ impl Owner {
     ) -> DriverResult<Option<PendingWrite>> {
         while let Some(index) = self.works.iter().position(|work| work.ticket.is_none()) {
             if let Err(cause) = self.works[index].job.context.check() {
-                self.works.swap_remove(index).job.respond(Err(cause));
+                self.works.swap_remove(index).job.respond(Err(cause.into()));
                 continue;
             }
             let request = self.works[index].job.query.request();
@@ -215,7 +217,9 @@ impl Owner {
             .respond(&work.job.context, work.job.generation, pdu);
         let invalid = matches!(
             &result,
-            Err(DriverError::ExecutionError(_) | DriverError::SessionError(_))
+            Err(DriverError::ExecutionError(_)
+                | DriverError::ReceivedExecutionError(_)
+                | DriverError::SessionError(_))
         );
         work.job.respond(result);
         if invalid {

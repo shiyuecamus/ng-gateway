@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/7.7.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ContentFilterElement {
     pub filter_operator: super::enums::FilterOperator,
-    pub filter_operands: Option<Vec<opcua::types::extension_object::ExtensionObject>>,
+    pub filter_operands: Option<Vec<crate::extension_object::ExtensionObject>>,
 }
-impl opcua::types::MessageInfo for ContentFilterElement {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ContentFilterElement_Encoding_DefaultBinary
+impl crate::MessageInfo for ContentFilterElement {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ContentFilterElementEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ContentFilterElement_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ContentFilterElementEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ContentFilterElement_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ContentFilterElementEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ContentFilterElement
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ContentFilterElement
     }
 }

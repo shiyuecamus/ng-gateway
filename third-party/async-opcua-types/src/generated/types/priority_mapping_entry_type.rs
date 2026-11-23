@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part22/5.3.2/#5.3.2.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PriorityMappingEntryType {
-    pub mapping_uri: opcua::types::string::UAString,
-    pub priority_label: opcua::types::string::UAString,
+    pub mapping_uri: crate::string::UAString,
+    pub priority_label: crate::string::UAString,
     pub priority_value_pcp: u8,
     pub priority_value_dscp: u32,
 }
-impl opcua::types::MessageInfo for PriorityMappingEntryType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PriorityMappingEntryType_Encoding_DefaultBinary
+impl crate::MessageInfo for PriorityMappingEntryType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PriorityMappingEntryTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PriorityMappingEntryType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PriorityMappingEntryTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PriorityMappingEntryType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PriorityMappingEntryTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::PriorityMappingEntryType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::PriorityMappingEntryType
     }
 }

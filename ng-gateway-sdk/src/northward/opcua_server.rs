@@ -4,11 +4,8 @@
 //! by the gateway host and the dynamically loaded `opcua-server` plugin to
 //! exchange control-plane data via `Plugin::invoke_capability`.
 //!
-//! # Why JSON / `serde_json::Value`
-//! Capability payloads are routed through `Plugin::invoke_capability(&str, Value)`
-//! to keep the FFI surface free of trait-object lifetime / vtable concerns.
-//! Latency cost of JSON encoding is irrelevant on this control-plane path
-//! (single-shot per export request, never per-telemetry).
+//! Capability JSON is encoded into admitted bytes by the common invocation Context.
+//! Temporary native material and final reply backing use that original host domain.
 //!
 //! # Source-of-truth boundary
 //! All OPC UA wire-format derivations (NodeId construction, BrowsePath,
@@ -22,6 +19,10 @@
 //! Capability identifiers use the `:boot` contract. The host and plugin
 //! must share one exact build identity; there is no older payload decoder.
 
+use crate::{
+    bin_inspect::BinaryOsType,
+    capability::{Definition, ResourcePermission},
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,48 @@ pub const CAPABILITY_INSPECTOR_BOOT: &str = "ng:northward:opcua-server:inspector
 /// Read-only export of the server's public application certificate.
 pub const CAPABILITY_PUBLIC_CERTIFICATE_BOOT: &str =
     "ng:northward:opcua-server:public-certificate:boot";
+
+/// Registered native observations; exports keep protocol derivations inside this plugin.
+pub const CAPABILITIES: &[Definition] = &[
+    Definition {
+        id: CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
+        permission_scope: "northward-app:read",
+        resource_permission: Some(ResourcePermission {
+            resource: "NORTHWARD_APP",
+            operation: "READ",
+        }),
+        platforms: &[
+            BinaryOsType::Linux,
+            BinaryOsType::Mac,
+            BinaryOsType::Windows,
+        ],
+        request_schema: r#"{"type":"null"}"#,
+        response_schema: r#"{"type":"object","required":["der_base64","sha256_hex","summary"],"additionalProperties":false}"#,
+        max_request_bytes: 4,
+        max_response_bytes: 512 * 1024,
+        timeout_ms: 5000,
+        requires_ready: false,
+    },
+    Definition {
+        id: CAPABILITY_INSPECTOR_BOOT,
+        permission_scope: "northward-app:read",
+        resource_permission: Some(ResourcePermission {
+            resource: "NORTHWARD_APP",
+            operation: "READ",
+        }),
+        platforms: &[
+            BinaryOsType::Linux,
+            BinaryOsType::Mac,
+            BinaryOsType::Windows,
+        ],
+        request_schema: r#"{"type":"null"}"#,
+        response_schema: r#"{"type":"object"}"#,
+        max_request_bytes: 4,
+        max_response_bytes: 4 * 1024 * 1024,
+        timeout_ms: 30000,
+        requires_ready: false,
+    },
+];
 
 /// Public certificate bytes and identity metadata. No private key is present.
 #[derive(Debug, Clone, Serialize, Deserialize)]

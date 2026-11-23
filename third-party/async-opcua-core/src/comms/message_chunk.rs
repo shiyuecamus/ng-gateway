@@ -159,51 +159,6 @@ impl SimpleBinaryEncodable for MessageChunk {
     }
 }
 
-impl SimpleBinaryDecodable for MessageChunk {
-    fn decode<S: Read + ?Sized>(
-        in_stream: &mut S,
-        decoding_options: &DecodingOptions,
-    ) -> EncodingResult<Self> {
-        // Read the header out first
-        let chunk_header =
-            MessageChunkHeader::decode(in_stream, decoding_options).map_err(|err| {
-                Error::new(
-                    StatusCode::BadCommunicationError,
-                    format!("Cannot decode chunk header {err:?}"),
-                )
-            })?;
-
-        let message_size = chunk_header.message_size as usize;
-        if decoding_options.max_message_size > 0 && message_size > decoding_options.max_message_size
-        {
-            // Message_size should be sanity checked and rejected if too large.
-            Err(Error::new(
-                StatusCode::BadTcpMessageTooLarge,
-                format!(
-                    "Message size {} exceeds maximum message size {}",
-                    message_size, decoding_options.max_message_size
-                ),
-            ))
-        } else {
-            // Now make a buffer to write the header and message into
-            let data = vec![0u8; message_size];
-            let mut stream = Cursor::new(data);
-
-            // Write header to a buffer
-            let chunk_header_size = chunk_header.byte_len();
-            chunk_header.encode(&mut stream)?;
-
-            // Get the data (with header written to it)
-            let mut data = stream.into_inner();
-
-            // Read remainder of stream into slice after the header
-            in_stream.read_exact(&mut data[chunk_header_size..])?;
-
-            Ok(MessageChunk { data })
-        }
-    }
-}
-
 #[derive(Debug)]
 /// Error returned if the chunk is too small, this indicates
 /// an error somewhere else.
@@ -216,11 +171,10 @@ impl MessageChunk {
         request_id: u32,
         message_type: MessageChunkType,
         is_final: MessageIsFinalType,
-        secure_channel: &SecureChannel,
+        security_header: &SecurityHeader,
+        secure_channel_id: u32,
         data: &[u8],
     ) -> EncodingResult<MessageChunk> {
-        // security header depends on message type
-        let security_header = secure_channel.make_security_header(message_type);
         let sequence_header = SequenceHeader {
             sequence_number,
             request_id,
@@ -236,7 +190,6 @@ impl MessageChunk {
             "Creating a chunk with a size of {}, data excluding padding & signature",
             message_size
         );
-        let secure_channel_id = secure_channel.secure_channel_id();
         let chunk_header = MessageChunkHeader {
             message_type,
             is_final,
@@ -244,7 +197,16 @@ impl MessageChunk {
             secure_channel_id,
         };
 
-        let mut buf = vec![0u8; message_size];
+        let _wire_size = u32::try_from(message_size).map_err(|_| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "chunk wire length overflow",
+            )
+        })?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(message_size)
+            .map_err(|_| Error::new(StatusCode::BadOutOfMemory, "chunk allocation failed"))?;
+        buf.resize(message_size, 0);
         let buf_ref = &mut buf as &mut [u8];
         let mut stream = Cursor::new(buf_ref);
         // write chunk header
@@ -267,60 +229,54 @@ impl MessageChunk {
         secure_channel: &SecureChannel,
         max_chunk_size: usize,
     ) -> Result<usize, Error> {
+        let context = secure_channel.context();
+        let header =
+            secure_channel.make_security_header(message_type, context.allocation_budget())?;
+        Self::body_size_with_header(message_type, secure_channel, &header, max_chunk_size)
+    }
+
+    pub(crate) fn body_size_with_header(
+        message_type: MessageChunkType,
+        channel: &SecureChannel,
+        header: &SecurityHeader,
+        max_chunk_size: usize,
+    ) -> Result<usize, Error> {
         if max_chunk_size < MIN_CHUNK_SIZE {
             return Err(Error::new(
                 StatusCode::BadTcpInternalError,
-                format!(
-                    "chunk size {} is less than minimum allowed by the spec",
-                    max_chunk_size
-                ),
+                "chunk size is below the supported profile minimum",
             ));
         }
-        // First, get the size of the various message chunk headers.
-        let security_header = secure_channel.make_security_header(message_type);
-
-        let mut header_size = MESSAGE_CHUNK_HEADER_SIZE;
-        header_size += security_header.byte_len();
-        header_size += (SequenceHeader {
-            sequence_number: 0,
-            request_id: 0,
-        })
-        .byte_len();
-
-        // Next, get the size of the signature, which may be zero if the
-        // header isn't signed.
-        let signature_size = secure_channel.signature_size(&security_header);
-
-        // Get the encryption block size, and the minimum padding length.
-        // The minimum padding depends on the key length.
-        let (plain_text_block_size, minimum_padding) =
-            secure_channel.get_padding_block_sizes(&security_header, message_type)?;
-
-        // Compute the max chunk size aligned to an encryption block.
-        // When encrypting, the size must be a whole multiple of `plain_text_block_size`,
-        // we round the max chunk size down to the nearest such chunk.
-        let aligned_max_chunk_size = if plain_text_block_size > 0 {
-            max_chunk_size - (max_chunk_size % plain_text_block_size)
+        let prefix = MESSAGE_CHUNK_HEADER_SIZE
+            .checked_add(header.byte_len())
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "chunk header overflow",
+                )
+            })?;
+        let signature = channel.outgoing_signature_size(message_type)?;
+        let (plain_block, cipher_block, padding) = channel.outgoing_padding_info(message_type)?;
+        let body = if cipher_block > 0 {
+            max_chunk_size
+                .checked_sub(prefix)
+                .map(|bytes| bytes / cipher_block)
+                .and_then(|blocks| blocks.checked_mul(plain_block))
+                .and_then(|plain| plain.checked_sub(8))
+                .and_then(|plain| plain.checked_sub(signature))
+                .and_then(|plain| plain.checked_sub(padding))
         } else {
             max_chunk_size
+                .checked_sub(prefix)
+                .and_then(|n| n.checked_sub(8))
+                .and_then(|n| n.checked_sub(signature))
         };
-        // So, the total maximum chunk body size is
-        // - the aligned chunk size,
-        // - minus the size of the message chunk headers.
-        // - minus the size of the signature.
-        // - minus the minimum padding.
-
-        // This means that if the chunk size is 8191, with 32 bytes header and 32 bytes signature,
-        // 1 minimum padding and 16 bytes block size,
-        // we get a chunk size of 8111. Add the header, 8143, add the signature
-        // 8175, pad with a minimum padding of 1 -> 8176.
-
-        // Note that if we used a chunk size of 8112 instead, we would end up with
-        // 8176 bytes after header and signature, and we would need to pad _16_ bytes,
-        // which would put us at 8192, which exceeds the configured limit.
-        // So 8111 is the largest the chunk can possibly be with this chunk size.
-
-        Ok(aligned_max_chunk_size - header_size - signature_size - minimum_padding)
+        body.filter(|body| *body > 0).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "chunk cannot contain a message body",
+            )
+        })
     }
 
     /// Decode the message header from the inner data.
@@ -343,23 +299,10 @@ impl MessageChunk {
     }
 
     /// Decode info about this chunk.
-    pub fn chunk_info(&self, secure_channel: &SecureChannel) -> EncodingResult<ChunkInfo> {
-        ChunkInfo::new(self, secure_channel)
-    }
-
-    pub(crate) fn encrypted_data_offset(
+    pub fn chunk_info(
         &self,
-        decoding_options: &DecodingOptions,
-    ) -> EncodingResult<usize> {
-        // Fetch just the encrypted data offset, which may be slightly more efficient than
-        // fetching the entire ChunkInfo struct.
-        let mut stream = Cursor::new(&self.data);
-        let message_header = MessageChunkHeader::decode(&mut stream, decoding_options)?;
-        SecurityHeader::decode_from_stream(
-            &mut stream,
-            message_header.message_type.is_open_secure_channel(),
-            decoding_options,
-        )?;
-        Ok(stream.position() as usize)
+        secure_channel: &SecureChannel,
+    ) -> EncodingResult<opcua_types::admission::Decoded<ChunkInfo>> {
+        ChunkInfo::new(self, secure_channel)
     }
 }

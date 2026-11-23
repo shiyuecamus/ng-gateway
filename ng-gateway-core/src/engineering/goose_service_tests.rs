@@ -2,7 +2,7 @@
 //! This suite proves host preflight behavior, not independent IED conformance.
 
 use super::super::goose::{Input, Planner};
-use super::{EngineeringService, Source, SourceCommit};
+use super::{EngineeringService, Job, PageReservation, Source, SourceCommit};
 use bytes::Bytes;
 use chrono::Utc;
 use ng_gateway_error::{engineering::EngineeringError, NGError};
@@ -139,11 +139,13 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let raw = captured_source()?;
     let (raw, graph) = service
         .compile(
+            &mut Job::admit(&service.jobs, None)?,
             raw,
             service.reserve_model(service.settings.max_model_bytes)?,
         )
@@ -152,7 +154,8 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
         ng_proto_iec61850::scl::Document::parse(SCL, ng_proto_iec61850::scl::Limits::default())?
             .compile()?;
     let digest = AssetDigest::from([1; 32]);
-    let observation = raw.digest;
+    let observation = raw.as_ref().digest;
+    drop(raw);
     // Documentary ownership is explicit input to this compiler test; native qualification stays a separate gate.
     let contract = IedContract {
         substitution: vec![],
@@ -322,12 +325,15 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let declaration = service.import_scl(SCL.to_vec(), principal.clone()).await?;
     let source = captured_source()?;
+    let mut host_job = Job::admit(&service.jobs, None)?;
     let (source, model) = service
         .compile(
+            &mut host_job,
             source,
             service.reserve_model(service.settings.max_model_bytes)?,
         )
@@ -335,6 +341,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     drop(model);
     let observation = service
         .persist(
+            &mut host_job,
             source,
             &CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
@@ -345,8 +352,9 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
             },
         )
         .await?;
+    drop(host_job);
     let page = service
-        .plan_goose_source(request(declaration.digest, observation.digest))
+        .plan_goose_source_fixture(request(declaration.digest, observation.digest))
         .await?;
     assert_eq!(page.page.observation.source, observation.source);
     assert_eq!(page.page.members.len(), 5);
@@ -395,11 +403,12 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     );
     assert!(matches!(
         service
-            .plan_goose_source(request(declaration.digest, observation.digest))
+            .plan_goose_source_fixture(request(declaration.digest, observation.digest))
             .await,
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
     ));
-    let encoded = page.encode_json(&page.page)?;
+    let output_owner = crate::request_input_fixture::output(&auth.original_runtime)?;
+    let encoded = output_owner.sync_scope(|| page.encode_json(&page.page))?;
     let body = page.into_body(encoded)?;
     let retained = body.clone();
     drop(body);
@@ -408,7 +417,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
         settings.max_source_bytes - retained.len()
     );
     let another = service
-        .plan_goose_source(request(declaration.digest, observation.digest))
+        .plan_goose_source_fixture(request(declaration.digest, observation.digest))
         .await;
     assert!(matches!(
         another,
@@ -417,7 +426,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     drop(retained);
     assert_eq!(
         service.source_outputs.available_permits(),
-        settings.max_source_bytes
+        PageReservation::pool_capacity(settings.max_source_bytes, settings.max_jobs)?
     );
     service.shutdown().await?;
     drop(service);
@@ -426,10 +435,11 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let reloaded = restored
-        .plan_goose_source(request(declaration.digest, observation.digest))
+        .plan_goose_source_fixture(request(declaration.digest, observation.digest))
         .await?;
     assert_eq!(serde_json::to_value(&reloaded.page)?, value);
     drop(reloaded);
@@ -443,7 +453,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     *changed.first_mut().ok_or("empty captured original")? = b'[';
     std::fs::write(&path, changed)?;
     let rejected = restored
-        .plan_goose_source(request(declaration.digest, observation.digest))
+        .plan_goose_source_fixture(request(declaration.digest, observation.digest))
         .await;
     std::fs::write(&path, original)?;
     assert!(matches!(
@@ -463,7 +473,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     *changed.first_mut().ok_or("empty declared original")? = b'[';
     std::fs::write(&path, changed)?;
     let rejected = restored
-        .plan_goose_source(request(declaration.digest, observation.digest))
+        .plan_goose_source_fixture(request(declaration.digest, observation.digest))
         .await;
     std::fs::write(&path, original)?;
     assert!(matches!(
@@ -477,6 +487,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     assert!(matches!(
         restored
             .load_model(
+                &mut Job::admit(&restored.jobs, None)?,
                 &forged,
                 &CancellationToken::new(),
                 Instant::now() + Duration::from_secs(3)
@@ -489,6 +500,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     assert!(matches!(
         restored
             .load_model(
+                &mut Job::admit(&restored.jobs, None)?,
                 &declaration,
                 &CancellationToken::new(),
                 Instant::now() - Duration::from_millis(1)
@@ -756,12 +768,15 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let declaration = service.import_scl(SCL.to_vec(), principal.clone()).await?;
     let source = captured_source()?;
+    let mut host_job = Job::admit(&service.jobs, None)?;
     let (source, model) = service
         .compile(
+            &mut host_job,
             source,
             service.reserve_model(service.settings.max_model_bytes)?,
         )
@@ -769,6 +784,7 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
     drop(model);
     let observation = service
         .persist(
+            &mut host_job,
             source,
             &CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
@@ -779,6 +795,7 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
             },
         )
         .await?;
+    drop(host_job);
     let reference = ng_driver_iec61850::goose::catalog::Reference {
         declaration: ng_driver_iec61850::goose::catalog::AssetSelection {
             digest: declaration.digest,
@@ -1023,12 +1040,15 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let declaration = service.import_scl(SCL.to_vec(), principal.clone()).await?;
     let source = captured_source()?;
+    let mut host_job = Job::admit(&service.jobs, None)?;
     let (source, owner) = service
         .compile(
+            &mut host_job,
             source,
             service.reserve_model(service.settings.max_model_bytes)?,
         )
@@ -1036,6 +1056,7 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
     drop(owner);
     let observation = service
         .persist(
+            &mut host_job,
             source,
             &CancellationToken::new(),
             Instant::now() + Duration::from_secs(30),
@@ -1046,6 +1067,7 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
             },
         )
         .await?;
+    drop(host_job);
     let data = service
         .import_nsd(NsdRole::Data, DATA.to_vec(), principal.clone())
         .await?;
@@ -1066,7 +1088,7 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
         });
         selected
     };
-    let first = service.plan_goose_source(selected()).await?;
+    let first = service.plan_goose_source_fixture(selected()).await?;
     let value = serde_json::to_value(&first.page)?;
     assert_eq!(
         value["namespaces"]["originals"]
@@ -1102,7 +1124,7 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
     wrong.namespaces.services[0].service = applicability.digest;
     wrong.namespaces.services[0].applicability = mapping.digest;
     assert!(matches!(
-        service.plan_goose_source(wrong).await,
+        service.plan_goose_source_fixture(wrong).await,
         Err(NGError::Engineering(EngineeringError::Integrity(_)))
     ));
     service.shutdown().await?;
@@ -1112,9 +1134,10 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
-    let replay = restored.plan_goose_source(selected()).await?;
+    let replay = restored.plan_goose_source_fixture(selected()).await?;
     assert_eq!(serde_json::to_value(&replay.page)?, value);
     drop(replay);
     restored.shutdown().await?;
@@ -1401,6 +1424,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     let declaration = service.import_scl(SCL.to_vec(), principal.clone()).await?;
@@ -1483,8 +1507,10 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         metadata,
         ng_proto_iec61850::scl::Limits::default(),
     )?;
+    let mut host_job = Job::admit(&service.jobs, None)?;
     let (source, model) = service
         .compile(
+            &mut host_job,
             source,
             service.reserve_model(service.settings.max_model_bytes)?,
         )
@@ -1492,6 +1518,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     drop(model);
     let observation = service
         .persist(
+            &mut host_job,
             source,
             &CancellationToken::new(),
             Instant::now() + Duration::from_secs(5),
@@ -1502,6 +1529,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             },
         )
         .await?;
+    drop(host_job);
     let context = || ReadContext {
         deadline: std::time::Instant::now() + Duration::from_secs(5),
         cancel: CancellationToken::new(),
@@ -1588,8 +1616,10 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         foreign_metadata,
         ng_proto_iec61850::scl::Limits::default(),
     )?;
+    let mut host_job = Job::admit(&service.jobs, None)?;
     let (foreign, graph) = service
         .compile(
+            &mut host_job,
             foreign,
             service.reserve_model(service.settings.max_model_bytes)?,
         )
@@ -1597,6 +1627,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     drop(graph);
     let foreign = service
         .persist(
+            &mut host_job,
             foreign,
             &CancellationToken::new(),
             Instant::now() + Duration::from_secs(5),
@@ -1607,6 +1638,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             },
         )
         .await?;
+    drop(host_job);
     let wrong_scope = ng_driver_iec61850::goose::catalog::Catalog::compile(
         ng_driver_iec61850::goose::catalog::Reference {
             declaration: ng_driver_iec61850::goose::catalog::AssetSelection {
@@ -1717,6 +1749,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
     let settings = EngineeringSettings {
         validator_path: crate::engineering::tests::Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
+        max_jobs: 1,
         ..EngineeringSettings::default()
     };
     let service = EngineeringService::new(
@@ -1724,6 +1757,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         auth.db.clone(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
     )
     .await?;
     // These synthetic standard identities exercise ownership, not normative model certification.
@@ -1894,8 +1928,10 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 metadata,
                 ng_proto_iec61850::scl::Limits::default(),
             )?;
+            let mut host_job = Job::admit(&service.jobs, None)?;
             let (capture, graph) = service
                 .compile(
+                    &mut host_job,
                     capture,
                     service.reserve_model(service.settings.max_model_bytes)?,
                 )
@@ -1904,6 +1940,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             Ok::<_, Box<dyn Error>>(
                 service
                     .persist(
+                        &mut host_job,
                         capture,
                         &CancellationToken::new(),
                         Instant::now() + Duration::from_secs(5),
@@ -2288,7 +2325,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
         let publication_fixture = super::super::goose_publication_fixture::coordinator(
             auth.db.clone(),
-            Arc::clone(&service) as Arc<dyn ng_gateway_sdk::engineering::Originals>,
+            Arc::clone(&service),
         )
         .await?;
         let coordinator = Arc::clone(&publication_fixture.coordinator);
@@ -2361,7 +2398,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             acquisition,
         };
         let preview = service
-            .prepare_publication(
+            .prepare_publication_fixture(
                 declaration.digest,
                 request.clone(),
                 Arc::clone(&coordinator),
@@ -2375,7 +2412,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         let preview_digest = preview.page.preview_digest;
         drop(preview);
         let mut proposal = service
-            .prepare_publication(
+            .prepare_publication_fixture(
                 declaration.digest,
                 request.clone(),
                 Arc::clone(&coordinator),
@@ -2392,11 +2429,11 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             )
             .await?;
         proposal.authorize(preview_digest, principal.clone(), decision)?;
-        auth.db.execute(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_dependency_failure BEFORE INSERT ON engineering_publication_dependency BEGIN SELECT RAISE(ABORT,'injected source dependency failure'); END")).await?;
-        assert!(coordinator.publish(proposal).await.is_err());
+        auth.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_dependency_failure BEFORE INSERT ON engineering_publication_dependency BEGIN SELECT RAISE(ABORT,'injected source dependency failure'); END")).await?;
+        assert!(coordinator.publish_fixture(proposal).await.is_err());
         let absent = auth
             .db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT count(*) AS count FROM channel WHERE name='qualified-goose-publication'",
             ))
@@ -2408,25 +2445,25 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             "failed dependency rolls back complete candidate topology"
         );
         auth.db
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "DROP TRIGGER injected_dependency_failure",
             ))
             .await?;
         let mut proposal = service
-            .prepare_publication(
+            .prepare_publication_fixture(
                 declaration.digest,
                 request.clone(),
                 Arc::clone(&coordinator),
             )
             .await?;
         proposal.authorize(preview_digest, principal.clone(), decision)?;
-        let receipt = coordinator.publish(proposal).await?;
+        let receipt = coordinator.publish_fixture(proposal).await?;
         assert!(receipt.contract.is_none());
         let published_channel = receipt.publication.channel_id;
         let row = auth
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "SELECT driver_config FROM channel WHERE id=?",
                 vec![published_channel.into()],
@@ -2441,13 +2478,17 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         assert!(
             matches!(
                 service
-                    .prepare_publication(declaration.digest, conflicting, Arc::clone(&coordinator))
+                    .prepare_publication_fixture(
+                        declaration.digest,
+                        conflicting,
+                        Arc::clone(&coordinator)
+                    )
                     .await,
                 Err(NGError::ConfigurationConflict(_))
             ),
             "business-device name conflicts must reject preview before desired mutation"
         );
-        let dependencies=auth.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"SELECT count(*) AS count FROM engineering_publication_dependency WHERE channel_id=?",vec![published_channel.into()])).await?.ok_or("dependency count")?;
+        let dependencies=auth.db.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"SELECT count(*) AS count FROM engineering_publication_dependency WHERE channel_id=?",vec![published_channel.into()])).await?.ok_or("dependency count")?;
         assert_eq!(dependencies.try_get::<i64>("", "count")?, 6);
         for digest in [
             observed.digest,
@@ -2458,7 +2499,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         ] {
             assert!(
                 auth.db
-                    .execute(Statement::from_sql_and_values(
+                    .execute_raw(Statement::from_sql_and_values(
                         DatabaseBackend::Sqlite,
                         "DELETE FROM engineering_asset WHERE digest=?",
                         vec![digest.to_string().into()]
@@ -2484,7 +2525,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 };
                 enabled.channel.status = ng_gateway_models::enums::common::Status::Enabled;
                 let reviewed = service
-                    .prepare_publication(
+                    .prepare_publication_fixture(
                         declaration.digest,
                         enabled.clone(),
                         Arc::clone(&coordinator),
@@ -2494,13 +2535,17 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 let expected = reviewed.page.preview_digest;
                 drop(reviewed);
                 let mut candidate = service
-                    .prepare_publication(declaration.digest, enabled, Arc::clone(&coordinator))
+                    .prepare_publication_fixture(
+                        declaration.digest,
+                        enabled,
+                        Arc::clone(&coordinator),
+                    )
                     .await?;
                 candidate.authorize(expected, principal.clone(), decision)?;
                 let peer = std::env::var("NG_IEC61850_PREPARED_PEER")?;
                 let peer_interface = std::env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
                 let (committed, observed) = tokio::join!(
-                    coordinator.publish(candidate),
+                    coordinator.publish_fixture(candidate),
                     publication_fixture.observe_publisher(
                         published_channel,
                         &peer,
@@ -2524,7 +2569,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         if native.is_some() {
             let fresh = super::super::goose_publication_fixture::Fixture::attach(
                 auth.db.clone(),
-                Arc::clone(&service) as Arc<dyn ng_gateway_sdk::engineering::Originals>,
+                Arc::clone(&service),
             )
             .await?;
             let restored=async {

@@ -3,6 +3,7 @@ use crate::{
     asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES},
     information::NormalizedValue,
 };
+use bitfield_struct::bitfield;
 
 /// Parameter layout failures never substitute another ASDU or silently truncate its values.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -17,31 +18,25 @@ pub enum Error {
     Buffer { required: usize, available: usize },
 }
 
-/// QPM is its complete octet; interpretation does not admit reserved/private kinds as requests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Qualifier(u8);
-impl From<u8> for Qualifier {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
+/// QPM retains the complete source octet without admitting a parameter-loading request.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Qualifier {
+    /// KPA excludes both local-change and not-in-operation flags.
+    #[bits(6, access = RO)]
+    pub kind: u8,
+    /// LPC is independent of KPA.
+    #[bits(1, access = RO)]
+    pub locally_changed: bool,
+    /// POP1 explicitly means not in operation.
+    #[bits(1, access = RO)]
+    not_in_operation: bool,
 }
-impl From<Qualifier> for u8 {
-    fn from(value: Qualifier) -> Self {
-        value.0
-    }
-}
+
 impl Qualifier {
-    /// KPA occupies the low six bits.
-    pub fn kind(self) -> u8 {
-        self.0 & 0x3f
-    }
-    /// LPC marks local parameter change, independently of KPA.
-    pub fn locally_changed(self) -> bool {
-        self.0 & 0x40 != 0
-    }
-    /// POP=1 means not in operation; the original flag is not inverted into KPA.
+    /// POP is the inverse of the semantic in-operation predicate.
     pub fn in_operation(self) -> bool {
-        self.0 & 0x80 == 0
+        !self.not_in_operation()
     }
 }
 

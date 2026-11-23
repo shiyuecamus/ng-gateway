@@ -1,6 +1,5 @@
 //! Exact native scalar projection, logical transforms and source metadata.
 
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -12,34 +11,21 @@ use ng_gateway_sdk::{
     transform::Transform,
     value::NGValue,
 };
-use opcua::types::{ByteString, DataValue, StatusCode, UAString, Variant};
-use std::{cell::OnceCell, sync::Arc};
+use opcua_types::{ByteString, DataValue, StatusCode, UAString, Variant};
+use std::{alloc::Layout, mem, sync::Arc};
 
-/// One decoded native scalar keeps large data borrowed until a matching wire
-/// declaration needs ownership. Aliases clone the same admitted String/Binary.
-pub(crate) struct NativeValue<'a>(NativeStorage<'a>);
-
-/// Borrow native variable data until the declared wire representation admits it.
-enum NativeStorage<'a> {
-    /// Exact fixed-size scalar, including the original IEEE float bits.
+/// Exact physical material remains borrowed until a declared alias needs ownership.
+pub(crate) enum NativeValue<'a> {
+    /// Original built-in scalar bits.
     Inline(NGValue),
-    Text {
-        /// Native UTF-8 characters with their original null/empty distinction.
-        text: &'a str,
-        /// One host owner shared by all admitted String aliases.
-        owned: OnceCell<NGValue>,
-    },
-    Binary {
-        /// Native bytes borrowed only for this observation's lifetime.
-        bytes: &'a [u8],
-        /// One compact host copy, never an unmetered native backing allocation.
-        owned: OnceCell<NGValue>,
-    },
+    /// Native UTF-8, including the distinction from a null UAString.
+    Text(&'a str),
+    /// Native bytes, including the distinction from a null ByteString.
+    Binary(&'a [u8]),
 }
 
 impl<'a> TryFrom<&'a Variant> for NativeValue<'a> {
     type Error = DriverError;
-
     fn try_from(value: &'a Variant) -> DriverResult<Self> {
         let value = match value {
             Variant::Boolean(value) => NGValue::Boolean(*value),
@@ -54,17 +40,9 @@ impl<'a> TryFrom<&'a Variant> for NativeValue<'a> {
             Variant::Float(value) => NGValue::Float32(*value),
             Variant::Double(value) => NGValue::Float64(*value),
             Variant::DateTime(value) => NGValue::Timestamp(value.as_chrono().timestamp_millis()),
-            Variant::String(value) if !value.is_null() => {
-                return Ok(Self(NativeStorage::Text {
-                    text: value.as_ref(),
-                    owned: OnceCell::new(),
-                }))
-            }
+            Variant::String(value) if !value.is_null() => return Ok(Self::Text(value.as_ref())),
             Variant::ByteString(value) if !value.is_null() => {
-                return Ok(Self(NativeStorage::Binary {
-                    bytes: value.as_ref(),
-                    owned: OnceCell::new(),
-                }))
+                return Ok(Self::Binary(value.as_ref()))
             }
             _ => {
                 return Err(DriverError::ValidationError(
@@ -72,40 +50,122 @@ impl<'a> TryFrom<&'a Variant> for NativeValue<'a> {
                 ))
             }
         };
-        Ok(Self(NativeStorage::Inline(value)))
+        Ok(Self::Inline(value))
     }
 }
 
-impl NativeValue<'_> {
-    /// Validate native wire identity before applying exactly one explicit logical
-    /// transform. Native integers never take a preliminary floating-point path.
-    pub(crate) fn project(
-        &self,
-        wire: DataType,
-        logical: DataType,
-        transform: &Transform,
-    ) -> DriverResult<NGValue> {
-        let extended;
-        let raw = match &self.0 {
-            NativeStorage::Inline(value) if value.data_type() == wire => value,
-            NativeStorage::Text { text, owned } if wire == DataType::String => {
-                owned.get_or_init(|| NGValue::String(Arc::from(*text)))
+impl<'a> NativeValue<'a> {
+    /// Select a real declared wire representation before allocating host backing.
+    /// String aliases take precedence; Int128-only aliases parse borrowed decimal UTF-8.
+    pub(crate) fn prepare(self, wires: impl Iterator<Item = DataType>) -> DriverResult<Self> {
+        let mut int128 = false;
+        for wire in wires {
+            match (&self, wire) {
+                (Self::Inline(value), wire) if value.data_type() == wire => return Ok(self),
+                (Self::Text(_), DataType::String) | (Self::Binary(_), DataType::Binary) => {
+                    return Ok(self)
+                }
+                (Self::Text(_), DataType::Int128) => int128 = true,
+                _ => {}
             }
-            // Int128 is an explicit gateway scalar profile carried as decimal UA
-            // String, because the UA built-in scalar set ends at 64-bit integers.
-            NativeStorage::Text { text, .. } if wire == DataType::Int128 => {
-                extended = NGValue::Int128(text.parse().map_err(|_| DriverError::ValidationError(
-                    "OPC UA Int128 profile requires an exact decimal String".into(),
-                ))?);
+        }
+        if int128 {
+            if let Self::Text(value) = self {
+                return Ok(Self::Inline(NGValue::Int128(value.parse().map_err(
+                    |_| {
+                        DriverError::ValidationError(
+                            "OPC UA Int128 profile requires an exact decimal String".into(),
+                        )
+                    },
+                )?)));
+            }
+        }
+        Err(DriverError::ValidationError(
+            "Configured OPC UA wire type differs from the native scalar".into(),
+        ))
+    }
+
+    /// Simultaneous host backing and binary compaction layouts.
+    pub(crate) fn heap_bytes(&self) -> DriverResult<usize> {
+        match self {
+            Self::Inline(_) => Ok(0),
+            Self::Text(value) => arc_bytes(value.len()),
+            Self::Binary(value) => value
+                .len()
+                .checked_mul(2)
+                .and_then(|bytes| bytes.checked_add(4 * mem::size_of::<usize>()))
+                .ok_or_else(|| DriverError::ResourceExhausted {
+                    resource: "OPC UA binary host layout".into(),
+                }),
+        }
+    }
+}
+
+impl From<NativeValue<'_>> for NGValue {
+    fn from(value: NativeValue<'_>) -> Self {
+        match value {
+            NativeValue::Inline(value) => value,
+            NativeValue::Text(value) => Self::String(Arc::from(value)),
+            NativeValue::Binary(value) => {
+                Self::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(value))
+            }
+        }
+    }
+}
+
+/// One alias's exact declared context over an already admitted physical value.
+pub(crate) struct ScalarProjection<'a> {
+    /// Admitted material, never an unowned native receive frame.
+    pub value: &'a NGValue,
+    /// Exact configured wire representation.
+    pub wire: DataType,
+    /// Explicit logical target.
+    pub logical: DataType,
+    /// One configured uplink transform.
+    pub transform: &'a Transform,
+}
+
+impl TryFrom<ScalarProjection<'_>> for NGValue {
+    type Error = DriverError;
+    fn try_from(projection: ScalarProjection<'_>) -> DriverResult<Self> {
+        let extended;
+        let value = match (projection.value, projection.wire) {
+            (NGValue::String(value), DataType::Int128) => {
+                extended = NGValue::Int128(value.parse().map_err(|_| {
+                    DriverError::ValidationError(
+                        "OPC UA Int128 profile requires an exact decimal String".into(),
+                    )
+                })?);
                 &extended
             }
-            NativeStorage::Binary { bytes, owned } if wire == DataType::Binary => {
-                owned.get_or_init(|| NGValue::Binary(Bytes::copy_from_slice(bytes)))
+            (value, wire) if value.data_type() == wire => value,
+            _ => {
+                return Err(DriverError::ValidationError(
+                    "Configured OPC UA wire type differs from admitted physical material".into(),
+                ))
             }
-            _ => return Err(DriverError::ValidationError("Configured OPC UA wire type differs from the native scalar; use an explicit logical datatype mapping".into())),
         };
-        ValueCodec::wire_to_logical_value(raw, wire, logical, transform)
+        ValueCodec::wire_to_logical_value(
+            value,
+            projection.wire,
+            projection.logical,
+            projection.transform,
+        )
     }
+}
+
+/// Layout of an owned Arc payload under the declared Rust Global allocator contract.
+pub(super) fn arc_bytes(length: usize) -> DriverResult<usize> {
+    Layout::new::<[usize; 2]>()
+        .extend(
+            Layout::array::<u8>(length).map_err(|_| DriverError::ResourceExhausted {
+                resource: "OPC UA Arc payload layout".into(),
+            })?,
+        )
+        .map(|(layout, _)| layout.pad_to_align().size())
+        .map_err(|_| DriverError::ResourceExhausted {
+            resource: "OPC UA Arc aggregate layout".into(),
+        })
 }
 
 /// OPC UA sample metadata and control-value adaptation. Binary encoding,
@@ -113,6 +173,15 @@ impl NativeValue<'_> {
 pub struct OpcUaCodec;
 
 impl OpcUaCodec {
+    /// Effective native status evidence consists of one protocol Arc and four raw bytes.
+    pub(super) fn sample_heap_bytes() -> DriverResult<usize> {
+        arc_bytes("opcua-status-code".len())?
+            .checked_add(arc_bytes(4)?)
+            .ok_or_else(|| DriverError::ResourceExhausted {
+                resource: "OPC UA status evidence".into(),
+            })
+    }
+
     /// Preserve OPC UA source quality and its distinct source/server timestamps.
     pub fn point_sample(
         point_id: i32,
@@ -122,6 +191,14 @@ impl OpcUaCodec {
         received: DateTime<Utc>,
     ) -> PointSample {
         let now = received;
+        // Part 4 DataValue requires ignoring the value when source severity is Bad.
+        // Keep the real status and timestamps even if a nonconforming server sent
+        // a value with an incompatible native representation.
+        let value = if data.status.is_some_and(|status| status.is_bad()) {
+            Ok(None)
+        } else {
+            value
+        };
         let value = match value {
             Ok(value) => value,
             Err(_) => {
@@ -211,7 +288,7 @@ impl OpcUaCodec {
                 .map(|b: Vec<u8>| Variant::ByteString(ByteString::from(b))),
             DataType::Timestamp => i64::try_from(v).ok().and_then(|ms| {
                 chrono::DateTime::<Utc>::from_timestamp_millis(ms)
-                    .map(|dt| Variant::DateTime(Box::new(opcua::types::DateTime::from(dt))))
+                    .map(|dt| Variant::DateTime(Box::new(opcua_types::DateTime::from(dt))))
             }),
         }
     }

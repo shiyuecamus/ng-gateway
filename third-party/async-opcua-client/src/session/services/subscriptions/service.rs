@@ -1,36 +1,35 @@
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use super::{ItemModificationSnapshot, ItemProperties, PreparedItemModification};
+use crate::callback::SubscriptionCallback;
+use opcua_types::admission::{buffer::StagedVec, cloning::AdmittedClone, DecodeScope, Decoded};
+use opcua_types::session::SessionAuthenticationToken;
+use opcua_types::Error;
+use std::time::{Duration, Instant};
 
 use crate::{
     session::{
         process_service_result, process_unexpected_response,
         request_builder::{builder_base, builder_debug, builder_error, RequestHeaderBuilder},
-        services::subscriptions::{
-            callbacks::OnSubscriptionNotificationCore, ModifyMonitoredItem,
-            PreInsertMonitoredItems, Subscription,
-        },
-        session_debug, session_error, session_warn,
+        services::subscriptions::{PreInsertMonitoredItems, Subscription},
+        session_error,
     },
     Session, UARequest,
 };
 use opcua_core::{handle::AtomicHandle, sync::Mutex, trace_lock, ResponseMessage};
 use opcua_types::{
-    AttributeId, CreateMonitoredItemsRequest, CreateSubscriptionRequest,
-    CreateSubscriptionResponse, DeleteMonitoredItemsRequest, DeleteMonitoredItemsResponse,
-    DeleteSubscriptionsRequest, DeleteSubscriptionsResponse, DiagnosticInfo, IntegerId,
-    ModifyMonitoredItemsRequest, ModifyMonitoredItemsResponse, ModifySubscriptionRequest,
-    ModifySubscriptionResponse, MonitoredItemCreateRequest, MonitoredItemCreateResult,
-    MonitoredItemModifyRequest, MonitoredItemModifyResult, MonitoringMode, MonitoringParameters,
-    NodeId, NotificationMessage, PublishRequest, PublishResponse, ReadValueId, RepublishRequest,
-    RepublishResponse, ResponseHeader, SetMonitoringModeRequest, SetMonitoringModeResponse,
-    SetPublishingModeRequest, SetPublishingModeResponse, SetTriggeringRequest,
-    SetTriggeringResponse, StatusCode, SubscriptionAcknowledgement, TimestampsToReturn,
-    TransferResult, TransferSubscriptionsRequest, TransferSubscriptionsResponse,
+    CreateMonitoredItemsRequest, CreateSubscriptionRequest, CreateSubscriptionResponse,
+    DeleteMonitoredItemsRequest, DeleteMonitoredItemsResponse, DeleteSubscriptionsRequest,
+    DeleteSubscriptionsResponse, DiagnosticInfo, IntegerId, ModifyMonitoredItemsRequest,
+    ModifyMonitoredItemsResponse, ModifySubscriptionRequest, ModifySubscriptionResponse,
+    MonitoredItemCreateRequest, MonitoredItemCreateResult, MonitoredItemModifyRequest,
+    MonitoredItemModifyResult, MonitoringMode, MonitoringParameters, NotificationMessage,
+    PublishRequest, PublishResponse, ReadValueId, RepublishRequest, RepublishResponse,
+    ResponseHeader, SetMonitoringModeRequest, SetMonitoringModeResponse, SetPublishingModeRequest,
+    SetPublishingModeResponse, SetTriggeringRequest, SetTriggeringResponse, StatusCode,
+    SubscriptionAcknowledgement, TimestampsToReturn, TransferResult, TransferSubscriptionsRequest,
+    TransferSubscriptionsResponse,
 };
-use tracing::enabled;
 
+use super::revision::SubscriptionRevision;
 use super::state::SubscriptionState;
 
 /// Create a subscription by sending a [`CreateSubscriptionRequest`] to the server.
@@ -69,7 +68,7 @@ impl CreateSubscription {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -156,38 +155,50 @@ impl CreateSubscription {
 impl UARequest for CreateSubscription {
     type Out = CreateSubscriptionResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        let request = CreateSubscriptionRequest {
-            request_header: self.header.header,
-            requested_publishing_interval: self.publishing_interval.as_millis() as f64,
-            requested_lifetime_count: self.lifetime_count,
-            requested_max_keep_alive_count: self.keep_alive_count,
-            max_notifications_per_publish: self.max_notifications_per_publish,
-            publishing_enabled: self.publishing_enabled,
-            priority: self.priority,
-        };
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let request = CreateSubscriptionRequest {
+                request_header: self.header.header,
+                requested_publishing_interval: self.publishing_interval.as_millis() as f64,
+                requested_lifetime_count: self.lifetime_count,
+                requested_max_keep_alive_count: self.keep_alive_count,
+                max_notifications_per_publish: self.max_notifications_per_publish,
+                publishing_enabled: self.publishing_enabled,
+                priority: self.priority,
+            };
 
-        let deadline = self
-            .deadline
-            .or_else(|| Instant::now().checked_add(self.header.timeout))
-            .ok_or(StatusCode::BadTimeout)?;
-        let response = channel.send_until(request, deadline).await?;
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .ok_or(StatusCode::BadTimeout)?;
+            let response = channel.send_until(request, deadline).await?;
 
-        if let ResponseMessage::CreateSubscription(response) = response {
-            process_service_result(&response.response_header)?;
-            builder_debug!(
-                self,
-                "create_subscription, created a subscription with id {}",
-                response.subscription_id
-            );
-            Ok(*response)
-        } else {
-            builder_error!(self, "create_subscription failed {:?}", response);
-            Err(process_unexpected_response(response))
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::CreateSubscription(response) = response {
+                        process_service_result(&response.response_header)?;
+                        builder_debug!(
+                            self,
+                            "create_subscription, created a subscription with id {}",
+                            response.subscription_id
+                        );
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "create_subscription failed {:?}", response);
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -227,7 +238,7 @@ impl ModifySubscription {
         subscription_id: u32,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -294,42 +305,54 @@ impl ModifySubscription {
 impl UARequest for ModifySubscription {
     type Out = ModifySubscriptionResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.subscription_id == 0 {
-            builder_error!(
-                self,
-                "modify_subscription, subscription id must be non-zero"
-            );
-            return Err(StatusCode::BadInvalidArgument);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            if self.subscription_id == 0 {
+                builder_error!(
+                    self,
+                    "modify_subscription, subscription id must be non-zero"
+                );
+                return Err(StatusCode::BadInvalidArgument.into());
+            }
+
+            let request = ModifySubscriptionRequest {
+                request_header: self.header.header,
+                subscription_id: self.subscription_id,
+                requested_publishing_interval: self.publishing_interval.as_millis() as f64,
+                requested_lifetime_count: self.lifetime_count,
+                requested_max_keep_alive_count: self.keep_alive_count,
+                max_notifications_per_publish: self.max_notifications_per_publish,
+                priority: self.priority,
+            };
+
+            let response = channel.send(request, self.header.timeout).await?;
+
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::ModifySubscription(response) = response {
+                        process_service_result(&response.response_header)?;
+                        builder_debug!(
+                            self,
+                            "modify_subscription success for {}",
+                            self.subscription_id
+                        );
+                        Ok(*response)
+                    } else {
+                        builder_debug!(self, "modify_subscription failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-
-        let request = ModifySubscriptionRequest {
-            request_header: self.header.header,
-            subscription_id: self.subscription_id,
-            requested_publishing_interval: self.publishing_interval.as_millis() as f64,
-            requested_lifetime_count: self.lifetime_count,
-            requested_max_keep_alive_count: self.keep_alive_count,
-            max_notifications_per_publish: self.max_notifications_per_publish,
-            priority: self.priority,
-        };
-
-        let response = channel.send(request, self.header.timeout).await?;
-
-        if let ResponseMessage::ModifySubscription(response) = response {
-            process_service_result(&response.response_header)?;
-            builder_debug!(
-                self,
-                "modify_subscription success for {}",
-                self.subscription_id
-            );
-            Ok(*response)
-        } else {
-            builder_debug!(self, "modify_subscription failed");
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -361,7 +384,7 @@ impl SetPublishingMode {
         publishing_enabled: bool,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -387,10 +410,15 @@ impl SetPublishingMode {
 impl UARequest for SetPublishingMode {
     type Out = SetPublishingModeResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
+        let request_handle = self.header.header.request_handle;
+        async move {
         builder_debug!(
             self,
             "set_publishing_mode, for subscriptions {:?}, publishing enabled {}",
@@ -402,7 +430,7 @@ impl UARequest for SetPublishingMode {
                 self,
                 "set_publishing_mode, no subscription ids were provided"
             );
-            return Err(StatusCode::BadNothingToDo);
+            return Err(StatusCode::BadNothingToDo.into());
         }
 
         let request = SetPublishingModeRequest {
@@ -411,6 +439,7 @@ impl UARequest for SetPublishingMode {
             subscription_ids: Some(self.subscription_ids.clone()),
         };
         let response = channel.send(request, self.header.timeout).await?;
+        response.try_map(|response| {
         if let ResponseMessage::SetPublishingMode(response) = response {
             process_service_result(&response.response_header)?;
             let num_results = response
@@ -433,93 +462,133 @@ impl UARequest for SetPublishingMode {
             Ok(*response)
         } else {
             builder_error!(self, "set_publishing_mode failed {:?}", response);
-            Err(process_unexpected_response(response))
+            Err(process_unexpected_response(&response))
         }
+        }).map_err(Error::from)
+
+        }.await.map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Clone)]
-/// Send a [`PublishRequest`] to the server to receive notifications from subscriptions.
-///
-/// See OPC UA Part 4 - Services 5.13.5 for complete description of the service and error responses.
+/// Receive notifications while retaining actual acknowledged-input ownership through encoding.
 pub struct Publish {
     header: RequestHeaderBuilder,
-    acks: Vec<SubscriptionAcknowledgement>,
+    acks: Option<Decoded<Vec<SubscriptionAcknowledgement>>>,
+    deadline: Option<Instant>,
 }
 
 builder_base!(Publish);
 
 impl Publish {
-    /// Construct a new call to the `Publish` service.
+    /// Construct a Publish in the original managed session.
     pub fn new(session: &Session) -> Self {
         Self {
             header: RequestHeaderBuilder::new_from_session(session),
-            acks: Vec::new(),
+            acks: None,
+            deadline: None,
         }
         .timeout(session.publish_timeout)
     }
 
-    /// Construct a new call to the `Publish` service, setting header parameters manually.
+    /// Construct a Publish with an explicit original credential and relative timeout.
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
-            acks: Vec::new(),
+            acks: None,
+            deadline: None,
         }
     }
 
-    /// Set the subscription acknowledgements to send, overwriting any that were added previously.
-    pub fn acks(mut self, acks: Vec<SubscriptionAcknowledgement>) -> Self {
-        self.acks = acks;
+    /// Transfer a fully admitted original-domain wire vector; no raw or clone-before-admission path exists.
+    pub fn acks(mut self, acks: Decoded<Vec<SubscriptionAcknowledgement>>) -> Self {
+        self.acks = Some(acks);
         self
     }
 
-    /// Add a subscription acknowledgement to send.
-    pub fn ack(mut self, subscription_id: u32, sequence_number: u32) -> Self {
-        self.acks.push(SubscriptionAcknowledgement {
-            subscription_id,
-            sequence_number,
-        });
+    /// Bind all preparation, renewal, queueing and I/O to the original absolute deadline.
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
+        self.deadline = Some(deadline);
         self
     }
 }
 
 impl UARequest for Publish {
     type Out = PublishResponse;
-
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if enabled!(tracing::Level::DEBUG) {
-            let sequence_nrs: Vec<u32> = self.acks.iter().map(|ack| ack.sequence_number).collect();
-            builder_debug!(
-                self,
-                "publish, acknowledging subscription acknowledgements with sequence nrs {:?}",
-                sequence_nrs
-            );
-        }
-        let request = PublishRequest {
-            request_header: self.header.header,
-            subscription_acknowledgements: if self.acks.is_empty() {
-                None
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            let count = self.acks.as_ref().map_or(0, |acks| acks.len());
+            builder_debug!(self, "publish, acknowledgement count {}", count);
+            let request = if let Some(mut acks) = self.acks {
+                if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    acks.allocation_budget(),
+                    &budget,
+                ) {
+                    return Err(Error::new(
+                        StatusCode::BadInvalidArgument,
+                        "Publish acknowledgements belong to another allocation domain",
+                    ));
+                }
+                acks.reserve_array::<PublishRequest>(1)?;
+                acks.map(|acks| PublishRequest {
+                    request_header: self.header.header,
+                    subscription_acknowledgements: if acks.is_empty() { None } else { Some(acks) },
+                })
             } else {
-                Some(self.acks)
-            },
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::Publish(response) = response {
-            process_service_result(&response.response_header)?;
-            builder_debug!(self, "publish success");
-            Ok(*response)
-        } else {
-            builder_error!(self, "publish failed {:?}", response);
-            Err(process_unexpected_response(response))
+                let scope = opcua_types::admission::DecodeScope::new(&budget);
+                scope.reserve_array::<PublishRequest>(1)?;
+                scope.finish(PublishRequest {
+                    request_header: self.header.header,
+                    subscription_acknowledgements: None,
+                })
+            };
+            let response = channel
+                .send_admitted_until(request.map(Into::into), deadline)
+                .await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::Publish(response) = response {
+                        process_service_result(&response.response_header)?;
+                        if response.results.as_ref().map_or(0, Vec::len) != count {
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+                        Ok(*response)
+                    } else {
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -530,6 +599,7 @@ pub struct Republish {
     subscription_id: u32,
     retransmit_sequence_number: u32,
 
+    deadline: Option<Instant>,
     header: RequestHeaderBuilder,
 }
 
@@ -541,6 +611,7 @@ impl Republish {
         Self {
             subscription_id,
             retransmit_sequence_number,
+            deadline: None,
             header: RequestHeaderBuilder::new_from_session(session),
         }
     }
@@ -551,43 +622,93 @@ impl Republish {
         retransmit_sequence_number: u32,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
             subscription_id,
             retransmit_sequence_number,
+            deadline: None,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
         }
+    }
+    /// Preserve the original finite request/recovery deadline through every native queue and I/O stage.
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
+        self.deadline = Some(deadline);
+        self
     }
 }
 
 impl UARequest for Republish {
     type Out = RepublishResponse;
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        let request = RepublishRequest {
-            request_header: self.header.header,
-            subscription_id: self.subscription_id,
-            retransmit_sequence_number: self.retransmit_sequence_number,
-        };
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
+            if self.subscription_id == 0 || self.retransmit_sequence_number == 0 {
+                return Err(Error::from(StatusCode::BadInvalidArgument));
+            }
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            let scope = DecodeScope::new(&budget);
+            scope.reserve_array::<RepublishRequest>(1)?;
+            let sequence = self.retransmit_sequence_number;
+            let request = RepublishRequest {
+                request_header: self.header.header,
+                subscription_id: self.subscription_id,
+                retransmit_sequence_number: self.retransmit_sequence_number,
+            };
 
-        let response = channel.send(request, self.header.timeout).await?;
+            let response = channel
+                .send_admitted_until(scope.finish(request).map(Into::into), deadline)
+                .await?;
 
-        if let ResponseMessage::Republish(response) = response {
-            process_service_result(&response.response_header)?;
-            builder_debug!(self, "republish success");
-            Ok(*response)
-        } else {
-            builder_error!(self, "republish failed {:?}", response);
-            Err(process_unexpected_response(response))
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::Republish(response) = response {
+                        process_service_result(&response.response_header)?;
+                        if response.notification_message.sequence_number != sequence
+                            || !response
+                                .notification_message
+                                .notification_data
+                                .as_ref()
+                                .is_some_and(|data| !data.is_empty())
+                        {
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "republish failed {:?}", response);
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Clone)]
 /// Transfers Subscriptions and their MonitoredItems from one Session to another. For example,
 /// a Client may need to reopen a Session and then transfer its Subscriptions to that Session.
 /// It may also be used by one Client to take over a Subscription from another Client by
@@ -600,7 +721,8 @@ impl UARequest for Republish {
 /// See OPC UA Part 4 - Services 5.13.7 for complete description of the service and error responses.
 ///
 pub struct TransferSubscriptions {
-    subscription_ids: Vec<u32>,
+    subscription_ids: Option<Decoded<Vec<u32>>>,
+    deadline: Option<Instant>,
     send_initial_values: bool,
 
     header: RequestHeaderBuilder,
@@ -612,7 +734,8 @@ impl TransferSubscriptions {
     /// Construct a new call to the `TransferSubscriptions` service.
     pub fn new(session: &Session) -> Self {
         Self {
-            subscription_ids: Vec::new(),
+            subscription_ids: None,
+            deadline: None,
             send_initial_values: false,
             header: RequestHeaderBuilder::new_from_session(session),
         }
@@ -622,11 +745,12 @@ impl TransferSubscriptions {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
-            subscription_ids: Vec::new(),
+            subscription_ids: None,
+            deadline: None,
             send_initial_values: false,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
         }
@@ -641,56 +765,95 @@ impl TransferSubscriptions {
     }
 
     /// Set the subscription IDs to transfer, overwriting any that were added previously.
-    pub fn subscription_ids(mut self, subscription_ids: Vec<u32>) -> Self {
-        self.subscription_ids = subscription_ids;
+    pub fn subscription_ids(mut self, subscription_ids: Decoded<Vec<u32>>) -> Self {
+        self.subscription_ids = Some(subscription_ids);
         self
     }
 
-    /// Add a subscription ID to transfer.
-    pub fn subscription(mut self, subscription_id: u32) -> Self {
-        self.subscription_ids.push(subscription_id);
+    /// Bound preparation, renewal, queueing and native I/O by one original finite deadline.
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
+        self.deadline = Some(deadline);
         self
     }
 }
 
 impl UARequest for TransferSubscriptions {
     type Out = TransferSubscriptionsResponse;
-
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.subscription_ids.is_empty() {
-            builder_error!(
-                self,
-                "transfer_subscriptions, no subscription ids were provided"
-            );
-            return Err(StatusCode::BadNothingToDo);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
+            let mut ids = self
+                .subscription_ids
+                .filter(|ids| !ids.is_empty())
+                .ok_or(StatusCode::BadNothingToDo)?;
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                ids.allocation_budget(),
+                &budget,
+            ) {
+                return Err(Error::new(
+                    StatusCode::BadInvalidArgument,
+                    "Transfer IDs belong to another allocation domain",
+                ));
+            }
+            let count = ids.len();
+            ids.reserve_array::<TransferSubscriptionsRequest>(1)?;
+            let request = ids.map(|ids| TransferSubscriptionsRequest {
+                request_header: self.header.header,
+                subscription_ids: Some(ids),
+                send_initial_values: self.send_initial_values,
+            });
+            let response = channel
+                .send_admitted_until(request.map(Into::into), deadline)
+                .await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::TransferSubscriptions(response) = response {
+                        process_service_result(&response.response_header)?;
+                        if response.results.as_ref().map_or(0, Vec::len) != count {
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+                        Ok(*response)
+                    } else {
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        let request = TransferSubscriptionsRequest {
-            request_header: self.header.header,
-            subscription_ids: Some(self.subscription_ids),
-            send_initial_values: self.send_initial_values,
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::TransferSubscriptions(response) = response {
-            process_service_result(&response.response_header)?;
-            builder_debug!(self, "transfer_subscriptions success");
-            Ok(*response)
-        } else {
-            builder_error!(self, "transfer_subscriptions failed {:?}", response);
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Clone)]
 /// Deletes subscriptions by sending a [`DeleteSubscriptionsRequest`] to the server with the list
 /// of subscriptions to delete.
 ///
 /// See OPC UA Part 4 - Services 5.13.8 for complete description of the service and error responses.
 pub struct DeleteSubscriptions {
-    subscription_ids: Vec<u32>,
+    subscription_ids: Option<Decoded<Vec<u32>>>,
+    deadline: Option<Instant>,
 
     header: RequestHeaderBuilder,
 }
@@ -701,7 +864,8 @@ impl DeleteSubscriptions {
     /// Construct a new call to the `DeleteSubscriptions` service.
     pub fn new(session: &Session) -> Self {
         Self {
-            subscription_ids: Vec::new(),
+            subscription_ids: None,
+            deadline: None,
             header: RequestHeaderBuilder::new_from_session(session),
         }
     }
@@ -710,24 +874,32 @@ impl DeleteSubscriptions {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
-            subscription_ids: Vec::new(),
+            subscription_ids: None,
+            deadline: None,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
         }
     }
 
     /// Set the subscription IDs to delete, overwriting any that were added previously.
-    pub fn subscription_ids(mut self, subscription_ids: Vec<u32>) -> Self {
-        self.subscription_ids = subscription_ids;
+    pub fn subscription_ids(mut self, subscription_ids: Decoded<Vec<u32>>) -> Self {
+        self.subscription_ids = Some(subscription_ids);
         self
     }
 
-    /// Add a subscription ID to delete.
-    pub fn subscription(mut self, subscription_id: u32) -> Self {
-        self.subscription_ids.push(subscription_id);
+    /// Bound input preparation, security renewal, queueing and I/O by one original deadline.
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
+        self.deadline = Some(deadline);
         self
     }
 }
@@ -735,40 +907,76 @@ impl DeleteSubscriptions {
 impl UARequest for DeleteSubscriptions {
     type Out = DeleteSubscriptionsResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.subscription_ids.is_empty() {
-            builder_error!(self, "delete_subscriptions called with no subscription IDs");
-            return Err(StatusCode::BadNothingToDo);
-        }
-        let request = DeleteSubscriptionsRequest {
-            request_header: self.header.header,
-            subscription_ids: Some(self.subscription_ids.clone()),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::DeleteSubscriptions(response) = response {
-            process_service_result(&response.response_header)?;
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
 
-            builder_debug!(self, "delete_subscriptions success");
-            Ok(*response)
-        } else {
-            builder_error!(self, "delete_subscriptions failed {:?}", response);
-            Err(process_unexpected_response(response))
+            let mut values = self
+                .subscription_ids
+                .filter(|values| !values.is_empty())
+                .ok_or(StatusCode::BadNothingToDo)?;
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                values.allocation_budget(),
+                &budget,
+            ) {
+                return Err(Error::new(
+                    StatusCode::BadInvalidArgument,
+                    "Item request belongs to another allocation domain",
+                ));
+            }
+            let count = values.len();
+            values.reserve_array::<DeleteSubscriptionsRequest>(1)?;
+            let request = values.map(|values| DeleteSubscriptionsRequest {
+                request_header: self.header.header,
+                subscription_ids: Some(values),
+            });
+            let response = channel
+                .send_admitted_until(request.map(Into::into), deadline)
+                .await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::DeleteSubscriptions(response) = response {
+                        process_service_result(&response.response_header)?;
+                        if response.results.as_ref().map_or(0, Vec::len) != count {
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+                        Ok(*response)
+                    } else {
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Clone)]
 /// Creates monitored items on a subscription by sending a [`CreateMonitoredItemsRequest`] to the server.
 ///
 /// See OPC UA Part 4 - Services 5.12.2 for complete description of the service and error responses.
 pub struct CreateMonitoredItems<'a> {
     subscription_id: u32,
     timestamps_to_return: TimestampsToReturn,
-    items_to_create: Vec<MonitoredItemCreateRequest>,
+    items_to_create: Option<Decoded<Vec<MonitoredItemCreateRequest>>>,
     handle: &'a AtomicHandle,
+    assign_client_handles: bool,
 
     header: RequestHeaderBuilder,
     deadline: Option<Instant>,
@@ -782,10 +990,11 @@ impl<'a> CreateMonitoredItems<'a> {
         Self {
             subscription_id,
             timestamps_to_return: TimestampsToReturn::Neither,
-            items_to_create: Vec::new(),
+            items_to_create: None,
             handle: &session.monitored_item_handle,
             header: RequestHeaderBuilder::new_from_session(session),
             deadline: None,
+            assign_client_handles: true,
         }
     }
 
@@ -795,17 +1004,24 @@ impl<'a> CreateMonitoredItems<'a> {
         monitored_item_handle: &'a AtomicHandle,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
             subscription_id,
             timestamps_to_return: TimestampsToReturn::Neither,
-            items_to_create: Vec::new(),
+            items_to_create: None,
             handle: monitored_item_handle,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
             deadline: None,
+            assign_client_handles: true,
         }
+    }
+
+    /// Recovery retains every explicitly assigned handle, including legal wire value zero.
+    pub(super) fn preserve_client_handles(mut self) -> Self {
+        self.assign_client_handles = false;
+        self
     }
 
     /// An enumeration that specifies the timestamp Attributes to be transmitted for each MonitoredItem.
@@ -815,50 +1031,29 @@ impl<'a> CreateMonitoredItems<'a> {
     }
 
     /// Set the monitored items to create, overwriting any that were added previously.
-    pub fn items_to_create(mut self, items_to_create: Vec<MonitoredItemCreateRequest>) -> Self {
-        self.items_to_create = items_to_create;
+    pub fn items_to_create(
+        mut self,
+        items_to_create: Decoded<Vec<MonitoredItemCreateRequest>>,
+    ) -> Self {
+        self.items_to_create = Some(items_to_create);
         self
     }
 
     /// Bound every native stage by the caller's unchanged initialization deadline.
     pub fn deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
-        self.header.header.timeout_hint = deadline
-            .saturating_duration_since(Instant::now())
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
             .as_millis()
-            .min(u32::MAX as u128) as u32;
-        self
-    }
-
-    /// Add a monitored item to create.
-    pub fn item(mut self, item: MonitoredItemCreateRequest) -> Self {
-        self.items_to_create.push(item);
-        self
-    }
-
-    /// Add a monitored item to create, subscribing to values on `node_id` with the
-    /// given `sampling_interval` and `queue_size`.
-    pub fn value(mut self, node_id: NodeId, sampling_interval: f64, queue_size: u32) -> Self {
-        self.items_to_create.push(MonitoredItemCreateRequest {
-            item_to_monitor: ReadValueId {
-                node_id,
-                attribute_id: AttributeId::Value as u32,
-                ..Default::default()
-            },
-            monitoring_mode: MonitoringMode::Reporting,
-            requested_parameters: MonitoringParameters {
-                client_handle: self.handle.next(),
-                sampling_interval,
-                queue_size,
-                discard_oldest: true,
-                ..Default::default()
-            },
-        });
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
         self
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 /// The result of a [`CreateMonitoredItems`] request, including
 /// the requested parameters.
 pub struct CreatedMonitoredItem {
@@ -872,7 +1067,7 @@ pub struct CreatedMonitoredItem {
     pub item_to_monitor: ReadValueId,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 /// The result of a [`CreateMonitoredItems`] request, including
 /// the requested items.
 pub struct CreateMonitoredItemsResult {
@@ -886,106 +1081,119 @@ pub struct CreateMonitoredItemsResult {
 
 impl UARequest for CreateMonitoredItems<'_> {
     type Out = CreateMonitoredItemsResult;
-
     async fn send<'a>(
         mut self,
         channel: &'a crate::AsyncSecureChannel,
-    ) -> Result<Self::Out, StatusCode>
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        builder_debug!(
-            self,
-            "create_monitored_items, for subscription {}, {} items",
-            self.subscription_id,
-            self.items_to_create.len()
-        );
-        if self.subscription_id == 0 {
-            builder_error!(self, "create_monitored_items, subscription id 0 is invalid");
-            return Err(StatusCode::BadSubscriptionIdInvalid);
-        }
-
-        if self.items_to_create.is_empty() {
-            builder_error!(
-                self,
-                "create_monitored_items, called with no items to create"
-            );
-            return Err(StatusCode::BadNothingToDo);
-        }
-        for item in &mut self.items_to_create {
-            if item.requested_parameters.client_handle == 0 {
-                item.requested_parameters.client_handle = self.handle.next();
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
+            if self.subscription_id == 0 {
+                return Err(Error::from(StatusCode::BadSubscriptionIdInvalid));
             }
-        }
-
-        let num_items = self.items_to_create.len();
-        let request = CreateMonitoredItemsRequest {
-            request_header: self.header.header,
-            subscription_id: self.subscription_id,
-            timestamps_to_return: self.timestamps_to_return,
-            items_to_create: Some(self.items_to_create.clone()),
-        };
-
-        let deadline = self
-            .deadline
-            .or_else(|| Instant::now().checked_add(self.header.timeout))
-            .ok_or(StatusCode::BadTimeout)?;
-        let response = channel.send_until(request, deadline).await?;
-
-        if let ResponseMessage::CreateMonitoredItems(response) = response {
-            process_service_result(&response.response_header)?;
-            if let Some(ref results) = response.results {
-                if results.len() != num_items {
-                    builder_error!(
-                        self,
-                        "create_monitored_items, unexpected number of results. Got {}, expected {}",
-                        results.len(),
-                        num_items
-                    );
-                    return Err(StatusCode::BadUnexpectedError);
+            let original = self
+                .items_to_create
+                .take()
+                .filter(|items| !items.is_empty())
+                .ok_or(StatusCode::BadNothingToDo)?;
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                original.allocation_budget(),
+                &budget,
+            ) {
+                return Err(Error::new(
+                    StatusCode::BadInvalidArgument,
+                    "CreateMonitoredItems input belongs to another domain",
+                ));
+            }
+            let original = original.map(|mut items| {
+                for item in &mut items {
+                    if self.assign_client_handles && item.requested_parameters.client_handle == 0 {
+                        item.requested_parameters.client_handle = self.handle.next();
+                    }
                 }
-                builder_debug!(self, "create_monitored_items, {} items created", num_items);
-            } else {
-                builder_error!(
-                    self,
-                    "create_monitored_items, success but no monitored items were created"
-                );
-                return Err(StatusCode::BadUnexpectedError);
+                items
+            });
+            let count = original.len();
+            let scope = DecodeScope::new(&budget);
+            let mut wire = scope.vector::<MonitoredItemCreateRequest>(count)?;
+            for item in original.iter() {
+                wire.push(item.try_clone(&scope)?);
             }
-
-            let created = response
-                .results
-                .unwrap_or_default()
-                .into_iter()
-                .zip(self.items_to_create)
-                .map(|(result, item)| CreatedMonitoredItem {
-                    result,
-                    requested_parameters: item.requested_parameters,
-                    monitoring_mode: item.monitoring_mode,
-                    item_to_monitor: item.item_to_monitor,
+            scope.reserve_array::<CreateMonitoredItemsRequest>(1)?;
+            let wire = scope.finish(CreateMonitoredItemsRequest {
+                request_header: self.header.header,
+                subscription_id: self.subscription_id,
+                timestamps_to_return: self.timestamps_to_return,
+                items_to_create: Some(wire),
+            });
+            let mut response = channel
+                .send_admitted_until(wire.map(Into::into), deadline)
+                .await?;
+            if let ResponseMessage::CreateMonitoredItems(body) = response.as_ref() {
+                process_service_result(&body.response_header)?;
+                if body.results.as_ref().map_or(0, Vec::len) != count {
+                    return Err(Error::from(StatusCode::BadUnexpectedError));
+                }
+            } else {
+                return Err(Error::from(process_unexpected_response(&response)));
+            }
+            response.reserve_array::<CreatedMonitoredItem>(count)?;
+            response
+                .merge(original, |response, items| (response, items))?
+                .try_map(|(response, items)| {
+                    let ResponseMessage::CreateMonitoredItems(response) = response else {
+                        return Err(StatusCode::BadUnexpectedError);
+                    };
+                    let mut created = Vec::new();
+                    created
+                        .try_reserve_exact(count)
+                        .map_err(|_| StatusCode::BadOutOfMemory)?;
+                    created.extend(
+                        response
+                            .results
+                            .unwrap_or_default()
+                            .into_iter()
+                            .zip(items)
+                            .map(|(result, item)| CreatedMonitoredItem {
+                                result,
+                                requested_parameters: item.requested_parameters,
+                                monitoring_mode: item.monitoring_mode,
+                                item_to_monitor: item.item_to_monitor,
+                            }),
+                    );
+                    Ok(CreateMonitoredItemsResult {
+                        response_header: response.response_header,
+                        diagnostic_infos: response.diagnostic_infos,
+                        results: created,
+                    })
                 })
-                .collect();
-
-            Ok(CreateMonitoredItemsResult {
-                response_header: response.response_header,
-                diagnostic_infos: response.diagnostic_infos,
-                results: created,
-            })
-        } else {
-            builder_error!(self, "create_monitored_items failed {:?}", response);
-            Err(process_unexpected_response(response))
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Clone)]
 /// Modifies monitored items on a subscription by sending a [`ModifyMonitoredItemsRequest`] to the server.
 ///
 /// See OPC UA Part 4 - Services 5.12.3 for complete description of the service and error responses.
 pub struct ModifyMonitoredItems {
     subscription_id: u32,
     timestamps_to_return: TimestampsToReturn,
-    items_to_modify: Vec<MonitoredItemModifyRequest>,
+    items_to_modify: Option<Decoded<Vec<MonitoredItemModifyRequest>>>,
+    deadline: Option<Instant>,
 
     header: RequestHeaderBuilder,
 }
@@ -998,7 +1206,8 @@ impl ModifyMonitoredItems {
         Self {
             subscription_id,
             timestamps_to_return: TimestampsToReturn::Neither,
-            items_to_modify: Vec::new(),
+            items_to_modify: None,
+            deadline: None,
             header: RequestHeaderBuilder::new_from_session(session),
         }
     }
@@ -1008,13 +1217,14 @@ impl ModifyMonitoredItems {
         subscription_id: u32,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
             subscription_id,
             timestamps_to_return: TimestampsToReturn::Neither,
-            items_to_modify: Vec::new(),
+            items_to_modify: None,
+            deadline: None,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
         }
     }
@@ -1026,14 +1236,24 @@ impl ModifyMonitoredItems {
     }
 
     /// Set the monitored items to modify, overwriting any that were added previously.
-    pub fn items_to_modify(mut self, items_to_modify: Vec<MonitoredItemModifyRequest>) -> Self {
-        self.items_to_modify = items_to_modify;
+    pub fn items_to_modify(
+        mut self,
+        items_to_modify: Decoded<Vec<MonitoredItemModifyRequest>>,
+    ) -> Self {
+        self.items_to_modify = Some(items_to_modify);
         self
     }
 
-    /// Add a monitored item to modify.
-    pub fn item(mut self, item: MonitoredItemModifyRequest) -> Self {
-        self.items_to_modify.push(item);
+    /// Bound input preparation, security renewal, queueing and I/O by one original deadline.
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
+        self.deadline = Some(deadline);
         self
     }
 }
@@ -1041,57 +1261,68 @@ impl ModifyMonitoredItems {
 impl UARequest for ModifyMonitoredItems {
     type Out = ModifyMonitoredItemsResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        builder_debug!(
-            self,
-            "modify_monitored_items, for subscription {}, {} items",
-            self.subscription_id,
-            self.items_to_modify.len()
-        );
-        if self.subscription_id == 0 {
-            builder_error!(self, "modify_monitored_items, subscription id 0 is invalid");
-            return Err(StatusCode::BadInvalidArgument);
-        }
-        if self.items_to_modify.is_empty() {
-            builder_error!(
-                self,
-                "modify_monitored_items, called with no items to modify"
-            );
-            return Err(StatusCode::BadNothingToDo);
-        }
-        let num_items = self.items_to_modify.len();
-        let request = ModifyMonitoredItemsRequest {
-            request_header: self.header.header,
-            subscription_id: self.subscription_id,
-            timestamps_to_return: self.timestamps_to_return,
-            items_to_modify: Some(self.items_to_modify),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::ModifyMonitoredItems(response) = response {
-            process_service_result(&response.response_header)?;
-            let Some(results) = &response.results else {
-                builder_error!(self, "modify_monitored_items, got empty response");
-                return Err(StatusCode::BadUnexpectedError);
-            };
-            if results.len() != num_items {
-                builder_error!(
-                    self,
-                    "modify_monitored_items, unexpected number of results. Expected {}, got {}",
-                    num_items,
-                    results.len()
-                );
-                return Err(StatusCode::BadUnexpectedError);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
+            if self.subscription_id == 0 {
+                return Err(Error::from(StatusCode::BadInvalidArgument));
             }
-
-            builder_debug!(self, "modify_monitored_items, success");
-            Ok(*response)
-        } else {
-            builder_error!(self, "modify_monitored_items failed {:?}", response);
-            Err(process_unexpected_response(response))
+            let mut values = self
+                .items_to_modify
+                .filter(|values| !values.is_empty())
+                .ok_or(StatusCode::BadNothingToDo)?;
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                values.allocation_budget(),
+                &budget,
+            ) {
+                return Err(Error::new(
+                    StatusCode::BadInvalidArgument,
+                    "Item request belongs to another allocation domain",
+                ));
+            }
+            let count = values.len();
+            values.reserve_array::<ModifyMonitoredItemsRequest>(1)?;
+            let request = values.map(|values| ModifyMonitoredItemsRequest {
+                request_header: self.header.header,
+                subscription_id: self.subscription_id,
+                timestamps_to_return: self.timestamps_to_return,
+                items_to_modify: Some(values),
+            });
+            let response = channel
+                .send_admitted_until(request.map(Into::into), deadline)
+                .await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::ModifyMonitoredItems(response) = response {
+                        process_service_result(&response.response_header)?;
+                        if response.results.as_ref().map_or(0, Vec::len) != count {
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+                        Ok(*response)
+                    } else {
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -1127,7 +1358,7 @@ impl SetMonitoringMode {
         monitoring_mode: MonitoringMode,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -1154,57 +1385,68 @@ impl SetMonitoringMode {
 impl UARequest for SetMonitoringMode {
     type Out = SetMonitoringModeResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        builder_debug!(
-            self,
-            "set_monitoring_mode, for subscription {}, {} items",
-            self.subscription_id,
-            self.monitored_item_ids.len()
-        );
-        if self.subscription_id == 0 {
-            builder_error!(self, "set_monitoring_mode, subscription id 0 is invalid");
-            return Err(StatusCode::BadInvalidArgument);
-        }
-        if self.monitored_item_ids.is_empty() {
-            builder_error!(self, "set_monitoring_mode, called with no items to modify");
-            return Err(StatusCode::BadNothingToDo);
-        }
-
-        let num_items = self.monitored_item_ids.len();
-        let request = SetMonitoringModeRequest {
-            request_header: self.header.header,
-            subscription_id: self.subscription_id,
-            monitoring_mode: self.monitoring_mode,
-            monitored_item_ids: Some(self.monitored_item_ids),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::SetMonitoringMode(response) = response {
-            let Some(results) = &response.results else {
-                builder_error!(self, "set_monitoring_mode, got empty response");
-                return Err(StatusCode::BadUnexpectedError);
-            };
-            if results.len() != num_items {
-                builder_error!(
-                    self,
-                    "set_monitoring_mode, unexpected number of results. Expected {}, got {}",
-                    num_items,
-                    results.len()
-                );
-                return Err(StatusCode::BadUnexpectedError);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            builder_debug!(
+                self,
+                "set_monitoring_mode, for subscription {}, {} items",
+                self.subscription_id,
+                self.monitored_item_ids.len()
+            );
+            if self.subscription_id == 0 {
+                builder_error!(self, "set_monitoring_mode, subscription id 0 is invalid");
+                return Err(StatusCode::BadInvalidArgument.into());
+            }
+            if self.monitored_item_ids.is_empty() {
+                builder_error!(self, "set_monitoring_mode, called with no items to modify");
+                return Err(StatusCode::BadNothingToDo.into());
             }
 
-            Ok(*response)
-        } else {
-            builder_error!(self, "set_monitoring_mode failed {:?}", response);
-            Err(process_unexpected_response(response))
+            let num_items = self.monitored_item_ids.len();
+            let request = SetMonitoringModeRequest {
+                request_header: self.header.header,
+                subscription_id: self.subscription_id,
+                monitoring_mode: self.monitoring_mode,
+                monitored_item_ids: Some(self.monitored_item_ids),
+            };
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::SetMonitoringMode(response) = response {
+                        let Some(results) = &response.results else {
+                            builder_error!(self, "set_monitoring_mode, got empty response");
+                            return Err(StatusCode::BadUnexpectedError);
+                        };
+                        if results.len() != num_items {
+                            builder_error!(
+                        self,
+                        "set_monitoring_mode, unexpected number of results. Expected {}, got {}",
+                        num_items,
+                        results.len()
+                    );
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "set_monitoring_mode failed {:?}", response);
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Clone)]
 /// Sets a monitored item so it becomes the trigger that causes other monitored items to send
 /// change events in the same update. Sends a [`SetTriggeringRequest`] to the server.
 /// Note that `items_to_remove` is applied before `items_to_add`.
@@ -1213,9 +1455,10 @@ impl UARequest for SetMonitoringMode {
 pub struct SetTriggering {
     subscription_id: u32,
     triggering_item_id: u32,
-    links_to_add: Vec<u32>,
-    links_to_remove: Vec<u32>,
+    links_to_add: Option<Decoded<Vec<u32>>>,
+    links_to_remove: Option<Decoded<Vec<u32>>>,
 
+    deadline: Option<Instant>,
     header: RequestHeaderBuilder,
 }
 
@@ -1227,8 +1470,9 @@ impl SetTriggering {
         Self {
             subscription_id,
             triggering_item_id,
-            links_to_add: Vec::new(),
-            links_to_remove: Vec::new(),
+            links_to_add: None,
+            links_to_remove: None,
+            deadline: None,
             header: RequestHeaderBuilder::new_from_session(session),
         }
     }
@@ -1239,120 +1483,135 @@ impl SetTriggering {
         triggering_item_id: u32,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
             subscription_id,
             triggering_item_id,
-            links_to_add: Vec::new(),
-            links_to_remove: Vec::new(),
+            links_to_add: None,
+            links_to_remove: None,
+            deadline: None,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
         }
     }
 
-    /// Set the links to add, overwriting any that were added previously.
-    pub fn links_to_add(mut self, links_to_add: Vec<u32>) -> Self {
-        self.links_to_add = links_to_add;
+    /// Transfer the original admitted array of server-assigned trigger targets.
+    pub fn links_to_add(mut self, links: Decoded<Vec<u32>>) -> Self {
+        self.links_to_add = Some(links);
         self
     }
 
-    /// Add a new trigger target.
-    pub fn add_link(mut self, item: u32) -> Self {
-        self.links_to_add.push(item);
+    /// Transfer the original admitted array of server-assigned targets to remove.
+    pub fn links_to_remove(mut self, links: Decoded<Vec<u32>>) -> Self {
+        self.links_to_remove = Some(links);
         self
     }
 
-    /// Set the links to add, overwriting any that were added previously.
-    pub fn links_to_remove(mut self, links_to_remove: Vec<u32>) -> Self {
-        self.links_to_remove = links_to_remove;
-        self
-    }
-
-    /// Add a new trigger to remove.
-    pub fn remove_link(mut self, item: u32) -> Self {
-        self.links_to_remove.push(item);
+    /// Retain one original finite deadline through preparation, renewal, queueing and I/O.
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
+        self.deadline = Some(deadline);
         self
     }
 }
 
 impl UARequest for SetTriggering {
     type Out = SetTriggeringResponse;
-
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        builder_debug!(
-            self,
-            "set_triggering, for subscription {}, {} links to add, {} links to remove",
-            self.subscription_id,
-            self.links_to_add.len(),
-            self.links_to_remove.len()
-        );
-        if self.subscription_id == 0 {
-            builder_error!(self, "set_triggering, subscription id 0 is invalid");
-            return Err(StatusCode::BadInvalidArgument);
-        }
-
-        if self.links_to_add.is_empty() && self.links_to_remove.is_empty() {
-            builder_error!(self, "set_triggering, called with nothing to add or remove");
-            return Err(StatusCode::BadNothingToDo);
-        }
-        let request = SetTriggeringRequest {
-            request_header: self.header.header,
-            subscription_id: self.subscription_id,
-            triggering_item_id: self.triggering_item_id,
-            links_to_add: if self.links_to_add.is_empty() {
-                None
-            } else {
-                Some(self.links_to_add.clone())
-            },
-            links_to_remove: if self.links_to_remove.is_empty() {
-                None
-            } else {
-                Some(self.links_to_remove.clone())
-            },
-        };
-
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::SetTriggering(response) = response {
-            let to_add_res = response.add_results.as_deref().unwrap_or(&[]);
-            let to_remove_res = response.remove_results.as_deref().unwrap_or(&[]);
-            if to_add_res.len() != self.links_to_add.len() {
-                builder_error!(
-                    self,
-                    "set_triggering, got unexpected number of add results: {}, expected {}",
-                    to_add_res.len(),
-                    self.links_to_add.len()
-                );
-                return Err(StatusCode::BadUnexpectedError);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
+            if self.subscription_id == 0 || self.triggering_item_id == 0 {
+                return Err(Error::from(StatusCode::BadInvalidArgument));
             }
-            if to_remove_res.len() != self.links_to_remove.len() {
-                builder_error!(
-                    self,
-                    "set_triggering, got unexpected number of remove results: {}, expected {}",
-                    to_remove_res.len(),
-                    self.links_to_add.len()
-                );
-                return Err(StatusCode::BadUnexpectedError);
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            let mut adds = self
+                .links_to_add
+                .unwrap_or_else(|| DecodeScope::new(&budget).finish(Vec::new()));
+            let removes = self
+                .links_to_remove
+                .unwrap_or_else(|| DecodeScope::new(&budget).finish(Vec::new()));
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                adds.allocation_budget(),
+                &budget,
+            ) || !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                removes.allocation_budget(),
+                &budget,
+            ) {
+                return Err(Error::new(
+                    StatusCode::BadInvalidArgument,
+                    "Trigger arrays belong to another original domain",
+                ));
             }
-
-            Ok(*response)
-        } else {
-            builder_error!(self, "set_triggering failed {:?}", response);
-            Err(process_unexpected_response(response))
+            let add_count = adds.len();
+            let remove_count = removes.len();
+            if add_count == 0 && remove_count == 0 {
+                return Err(Error::from(StatusCode::BadNothingToDo));
+            }
+            adds.reserve_array::<SetTriggeringRequest>(1)?;
+            let request = adds.merge(removes, |adds, removes| SetTriggeringRequest {
+                request_header: self.header.header,
+                subscription_id: self.subscription_id,
+                triggering_item_id: self.triggering_item_id,
+                links_to_add: if adds.is_empty() { None } else { Some(adds) },
+                links_to_remove: if removes.is_empty() {
+                    None
+                } else {
+                    Some(removes)
+                },
+            })?;
+            let response = channel
+                .send_admitted_until(request.map(Into::into), deadline)
+                .await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::SetTriggering(response) = response {
+                        process_service_result(&response.response_header)?;
+                        if response.add_results.as_ref().map_or(0, Vec::len) != add_count
+                            || response.remove_results.as_ref().map_or(0, Vec::len) != remove_count
+                        {
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+                        Ok(*response)
+                    } else {
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: Error| error.with_request_handle(request_handle))
     }
 }
 
-#[derive(Clone)]
 /// Deletes monitored items from a subscription by sending a [`DeleteMonitoredItemsRequest`] to the server.
 ///
 /// See OPC UA Part 4 - Services 5.12.6 for complete description of the service and error responses.
 pub struct DeleteMonitoredItems {
     subscription_id: u32,
-    items_to_delete: Vec<u32>,
+    items_to_delete: Option<Decoded<Vec<u32>>>,
+    deadline: Option<Instant>,
 
     header: RequestHeaderBuilder,
 }
@@ -1364,7 +1623,8 @@ impl DeleteMonitoredItems {
     pub fn new(subscription_id: u32, session: &Session) -> Self {
         Self {
             subscription_id,
-            items_to_delete: Vec::new(),
+            items_to_delete: None,
+            deadline: None,
             header: RequestHeaderBuilder::new_from_session(session),
         }
     }
@@ -1374,25 +1634,33 @@ impl DeleteMonitoredItems {
         subscription_id: u32,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
             subscription_id,
-            items_to_delete: Vec::new(),
+            items_to_delete: None,
+            deadline: None,
             header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
         }
     }
 
     /// Set the items to delete, overwriting any that were added previously.
-    pub fn items_to_delete(mut self, items_to_delete: Vec<u32>) -> Self {
-        self.items_to_delete = items_to_delete;
+    pub fn items_to_delete(mut self, items_to_delete: Decoded<Vec<u32>>) -> Self {
+        self.items_to_delete = Some(items_to_delete);
         self
     }
 
-    /// Add a new item to delete.
-    pub fn item(mut self, item: u32) -> Self {
-        self.items_to_delete.push(item);
+    /// Bound input preparation, security renewal, queueing and I/O by one original deadline.
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.header.header.timeout_hint = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .min(u128::from(u32::MAX)) as u32;
+        self.deadline = Some(deadline);
         self
     }
 }
@@ -1400,46 +1668,83 @@ impl DeleteMonitoredItems {
 impl UARequest for DeleteMonitoredItems {
     type Out = DeleteMonitoredItemsResponse;
 
-    async fn send<'a>(self, channel: &'a crate::AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(
+        self,
+        channel: &'a crate::AsyncSecureChannel,
+    ) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        builder_debug!(
-            self,
-            "delete_monitored_items, subscription {} for {} items",
-            self.subscription_id,
-            self.items_to_delete.len(),
-        );
-        if self.subscription_id == 0 {
-            builder_error!(self, "delete_monitored_items, subscription id 0 is invalid");
-            return Err(StatusCode::BadInvalidArgument);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .filter(|deadline| *deadline > Instant::now())
+                .ok_or(StatusCode::BadTimeout)?;
+            if self.subscription_id == 0 {
+                return Err(Error::from(StatusCode::BadInvalidArgument));
+            }
+            let mut values = self
+                .items_to_delete
+                .filter(|values| !values.is_empty())
+                .ok_or(StatusCode::BadNothingToDo)?;
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                values.allocation_budget(),
+                &budget,
+            ) {
+                return Err(Error::new(
+                    StatusCode::BadInvalidArgument,
+                    "Item request belongs to another allocation domain",
+                ));
+            }
+            let count = values.len();
+            values.reserve_array::<DeleteMonitoredItemsRequest>(1)?;
+            let request = values.map(|values| DeleteMonitoredItemsRequest {
+                request_header: self.header.header,
+                subscription_id: self.subscription_id,
+                monitored_item_ids: Some(values),
+            });
+            let response = channel
+                .send_admitted_until(request.map(Into::into), deadline)
+                .await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::DeleteMonitoredItems(response) = response {
+                        process_service_result(&response.response_header)?;
+                        if response.results.as_ref().map_or(0, Vec::len) != count {
+                            return Err(StatusCode::BadUnexpectedError);
+                        }
+                        Ok(*response)
+                    } else {
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        if self.items_to_delete.is_empty() {
-            builder_error!(
-                self,
-                "delete_monitored_items, called with no items to delete"
-            );
-            return Err(StatusCode::BadNothingToDo);
-        }
-
-        let request = DeleteMonitoredItemsRequest {
-            request_header: self.header.header,
-            subscription_id: self.subscription_id,
-            monitored_item_ids: Some(self.items_to_delete.clone()),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::DeleteMonitoredItems(response) = response {
-            process_service_result(&response.response_header)?;
-            builder_debug!(self, "delete_monitored_items, success");
-            Ok(*response)
-        } else {
-            builder_error!(self, "delete_monitored_items failed {:?}", response);
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: Error| error.with_request_handle(request_handle))
     }
 }
 
 impl Session {
+    /// Register a subscription created on this server session under its actual original cache authority.
+    /// Missing session credentials are refused before any resident publication or application capture transfer.
+    pub fn install_subscription(&self, subscription: Subscription) -> Result<(), Error> {
+        if self.channel.server_session().is_none() {
+            return Err(Error::new(
+                StatusCode::BadSessionIdInvalid,
+                "Subscription registration requires the original server session",
+            ));
+        }
+        SubscriptionState::install(&self.subscription_state, subscription)
+    }
+
     /// Get the internal state of subscriptions registered on the session.
     pub fn subscription_state(&self) -> &Mutex<SubscriptionState> {
         &self.subscription_state
@@ -1447,7 +1752,7 @@ impl Session {
 
     /// Trigger a publish to fire immediately.
     pub fn trigger_publish_now(&self) {
-        let _ = self.trigger_publish_tx.send(Instant::now());
+        self.publication.request_publish(Instant::now());
     }
 
     /// Send a session-bound subscription request and retain its callback only
@@ -1456,40 +1761,43 @@ impl Session {
     pub async fn create_subscription(
         &self,
         request: CreateSubscription,
-        callback: Box<dyn OnSubscriptionNotificationCore>,
-    ) -> Result<u32, StatusCode> {
+        callback: SubscriptionCallback,
+    ) -> Result<u32, Error> {
+        self.subscription_state.lock().ensure_available()?;
+        let callback_budget = self.encoding_context().read().allocation_budget().clone();
+        if !callback.is_admitted_by(&callback_budget) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Subscription callback is not owned by this client domain",
+            ));
+        }
         if request.header.session_id != self.session_id() {
-            return Err(StatusCode::BadSessionIdInvalid);
+            return Err(StatusCode::BadSessionIdInvalid.into());
         }
         let max_notifications = request.max_notifications_per_publish;
         let priority = request.priority;
         let publishing_enabled = request.publishing_enabled;
         let response = request.send(&self.channel).await?;
-        if response.subscription_id == 0
-            || !response.revised_publishing_interval.is_finite()
-            || response.revised_publishing_interval <= 0.0
-        {
-            return Err(StatusCode::BadUnexpectedError);
+        if response.subscription_id == 0 {
+            return Err(StatusCode::BadUnexpectedError.into());
         }
-        let interval = Duration::try_from_secs_f64(response.revised_publishing_interval / 1000.0)
-            .map_err(|_| StatusCode::BadUnexpectedError)?;
-        if Instant::now().checked_add(interval).is_none() {
-            return Err(StatusCode::BadUnexpectedError);
-        }
-        let subscription = Subscription::new(
-            response.subscription_id,
-            interval,
+        let revision = SubscriptionRevision::try_from((
+            response.revised_publishing_interval,
             response.revised_lifetime_count,
             response.revised_max_keep_alive_count,
+        ))?;
+        revision.ensure_schedulable(Instant::now())?;
+        let subscription = Subscription::new(
+            response.subscription_id,
+            revision.publishing_interval,
+            revision.lifetime_count,
+            revision.max_keep_alive_count,
             max_notifications,
             priority,
             publishing_enabled,
             callback,
         );
-        {
-            let mut state = trace_lock!(self.subscription_state);
-            state.add_subscription(subscription);
-        }
+        self.install_subscription(subscription)?;
         self.trigger_publish_now();
         Ok(response.subscription_id)
     }
@@ -1535,7 +1843,7 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(())` - Success
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn modify_subscription(
         &self,
@@ -1545,10 +1853,11 @@ impl Session {
         max_keep_alive_count: u32,
         max_notifications_per_publish: u32,
         priority: u8,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), Error> {
+        self.subscription_state.lock().ensure_available()?;
         if !self.subscription_exists(subscription_id) {
             session_error!(self, "modify_subscription, subscription id does not exist");
-            return Err(StatusCode::BadInvalidArgument);
+            return Err(StatusCode::BadInvalidArgument.into());
         }
 
         let response = ModifySubscription::new(subscription_id, self)
@@ -1562,14 +1871,17 @@ impl Session {
 
         {
             let mut subscription_state = trace_lock!(self.subscription_state);
-            subscription_state.modify_subscription(
-                subscription_id,
-                Duration::from_millis(response.revised_publishing_interval.max(0.0).floor() as u64),
+            let revision = SubscriptionRevision::try_from((
+                response.revised_publishing_interval,
                 response.revised_lifetime_count,
                 response.revised_max_keep_alive_count,
+            ))?;
+            subscription_state.modify_subscription(
+                subscription_id,
+                revision,
                 max_notifications_per_publish,
                 priority,
-            );
+            )?;
         }
 
         Ok(())
@@ -1588,19 +1900,19 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<StatusCode>)` - Service return code for the action for each id, `Good` or `BadSubscriptionIdInvalid`
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn set_publishing_mode(
         &self,
         subscription_ids: &[u32],
         publishing_enabled: bool,
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
+        self.subscription_state.lock().ensure_available()?;
         let results = SetPublishingMode::new(publishing_enabled, self)
             .subscription_ids(subscription_ids.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default();
+            .map(|response| response.results.unwrap_or_default());
 
         {
             // Update all subscriptions where the returned status is good.
@@ -1611,7 +1923,7 @@ impl Session {
                 .filter(|(_, s)| s.is_good())
                 .map(|(v, _)| *v)
                 .collect::<Vec<_>>();
-            subscription_state.set_publishing_mode(&ids, publishing_enabled);
+            subscription_state.set_publishing_mode(&ids, publishing_enabled)?;
         }
 
         if publishing_enabled {
@@ -1640,21 +1952,34 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<TransferResult>)` - The [`TransferResult`] for each transfer subscription.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn transfer_subscriptions(
         &self,
         subscription_ids: &[u32],
         send_initial_values: bool,
-    ) -> Result<Vec<TransferResult>, StatusCode> {
+    ) -> Result<Decoded<Vec<TransferResult>>, Error> {
+        self.subscription_state.lock().ensure_available()?;
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
+        let budget = self.encoding_context().read().allocation_budget().clone();
+        let scope = DecodeScope::new(&budget);
+        let mut ids = scope.vector::<u32>(subscription_ids.len())?;
+        ids.extend_from_slice(subscription_ids);
         let r = TransferSubscriptions::new(self)
             .send_initial_values(send_initial_values)
-            .subscription_ids(subscription_ids.to_vec())
+            .subscription_ids(scope.finish(ids))
+            .deadline(deadline)
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default();
+            .map(|response| response.results.unwrap_or_default());
 
+        {
+            let mut state = self.subscription_state.lock();
+            state.ensure_available()?;
+            state.acknowledgements.transferred(subscription_ids, &r)?;
+        }
         self.trigger_publish_now();
 
         Ok(r)
@@ -1671,22 +1996,19 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(StatusCode)` - Service return code for the delete action, `Good` or `BadSubscriptionIdInvalid`
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
-    pub async fn delete_subscription(
-        &self,
-        subscription_id: u32,
-    ) -> Result<StatusCode, StatusCode> {
+    pub async fn delete_subscription(&self, subscription_id: u32) -> Result<StatusCode, Error> {
         if subscription_id == 0 {
             session_error!(self, "delete_subscription, subscription id 0 is invalid");
-            Err(StatusCode::BadInvalidArgument)
+            Err(StatusCode::BadInvalidArgument.into())
         } else if !self.subscription_exists(subscription_id) {
             session_error!(
                 self,
                 "delete_subscription, subscription id {} does not exist",
                 subscription_id
             );
-            Err(StatusCode::BadInvalidArgument)
+            Err(StatusCode::BadInvalidArgument.into())
         } else {
             let result = self.delete_subscriptions(&[subscription_id]).await?;
             Ok(result[0])
@@ -1706,25 +2028,42 @@ impl Session {
     ///
     /// * `Ok(Vec<StatusCode>)` - List of result for delete action on each id, `Good` or `BadSubscriptionIdInvalid`
     ///   The size and order of the list matches the size and order of the input.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn delete_subscriptions(
         &self,
         subscription_ids: &[u32],
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
+        self.subscription_state.lock().ensure_available()?;
+        self.subscription_state.lock().ensure_available()?;
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
+        let budget = self.encoding_context().read().allocation_budget().clone();
+        let scope = DecodeScope::new(&budget);
+        let mut ids = scope.vector::<u32>(subscription_ids.len())?;
+        ids.extend_from_slice(subscription_ids);
         let result = DeleteSubscriptions::new(self)
-            .subscription_ids(subscription_ids.to_vec())
+            .subscription_ids(scope.finish(ids))
+            .deadline(deadline)
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default();
+            .map(|response| response.results.unwrap_or_default());
+        let retired_scope = DecodeScope::new(&budget);
+        let mut retired = retired_scope.vector::<Subscription>(subscription_ids.len())?;
         {
-            // Clear out deleted subscriptions, assuming the delete worked
-            let mut subscription_state = trace_lock!(self.subscription_state);
-            for id in subscription_ids {
-                subscription_state.delete_subscription(*id);
+            let mut state = self.subscription_state.lock();
+            state.ensure_available()?;
+            for (id, status) in subscription_ids.iter().zip(result.iter()) {
+                if status.is_good() {
+                    if let Some(subscription) = state.delete_subscription(*id) {
+                        retired.push(subscription);
+                    }
+                }
             }
         }
+        // Application callback captures retire only after the original cache lock is released.
+        drop(retired_scope.finish(retired));
 
         Ok(result)
     }
@@ -1742,16 +2081,17 @@ impl Session {
     ///
     /// * `Ok(Vec<MonitoredItemCreateResult>)` - A list of [`MonitoredItemCreateResult`] corresponding to the items to create.
     ///   The size and order of the list matches the size and order of the `items_to_create` request parameter.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn create_monitored_items(
         &self,
         mut request: CreateMonitoredItems<'_>,
-    ) -> Result<Vec<CreatedMonitoredItem>, StatusCode> {
+    ) -> Result<Decoded<Vec<CreatedMonitoredItem>>, Error> {
+        self.subscription_state.lock().ensure_available()?;
         if !std::ptr::eq(request.handle, &self.monitored_item_handle)
             || request.header.session_id != self.session_id()
         {
-            return Err(StatusCode::BadSessionIdInvalid);
+            return Err(StatusCode::BadSessionIdInvalid.into());
         }
         let subscription_id = request.subscription_id;
         {
@@ -1762,31 +2102,53 @@ impl Session {
                     "create_monitored_items, subscription id {} does not exist",
                     subscription_id
                 );
-                return Err(StatusCode::BadSubscriptionIdInvalid);
+                return Err(StatusCode::BadSubscriptionIdInvalid.into());
             }
         }
 
-        for item in &mut request.items_to_create {
-            if item.requested_parameters.client_handle == 0 {
-                item.requested_parameters.client_handle = self.monitored_item_handle.next();
-            }
+        let deadline = request
+            .deadline
+            .or_else(|| Instant::now().checked_add(request.header.timeout))
+            .filter(|deadline| *deadline > Instant::now())
+            .ok_or(StatusCode::BadTimeout)?;
+        let budget = self.encoding_context().read().allocation_budget().clone();
+        let items = request
+            .items_to_create
+            .take()
+            .filter(|items| !items.is_empty())
+            .ok_or(StatusCode::BadNothingToDo)?;
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            items.allocation_budget(),
+            &budget,
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Managed creation input belongs to another domain",
+            ));
         }
-
-        // Add the monitored items _before_ making the request, to avoid
-        // race conditions where publish responses arrive before the monitored items
-        // are added to the internal state.
+        let items = items.map(|mut items| {
+            for item in &mut items {
+                if item.requested_parameters.client_handle == 0 {
+                    item.requested_parameters.client_handle = self.monitored_item_handle.next();
+                }
+            }
+            items
+        });
         let pre_insert = PreInsertMonitoredItems::new(
             &self.subscription_state,
             subscription_id,
-            &request.items_to_create,
-        );
+            &items,
+            &budget,
+        )?;
+        request.items_to_create = Some(items);
+        request = request.deadline(deadline);
 
         let result = request.send(&self.channel).await?;
 
         // Set the items in our internal state
-        pre_insert.finish(&result.results);
+        pre_insert.finish(&result.results)?;
 
-        Ok(result.results)
+        Ok(result.map(|result| result.results))
     }
 
     /// Modifies monitored items on a subscription by sending a [`ModifyMonitoredItemsRequest`] to the server.
@@ -1803,14 +2165,15 @@ impl Session {
     ///
     /// * `Ok(Vec<MonitoredItemModifyResult>)` - A list of [`MonitoredItemModifyResult`] corresponding to the MonitoredItems to modify.
     ///   The size and order of the list matches the size and order of the `items_to_modify` request parameter.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn modify_monitored_items(
         &self,
         subscription_id: u32,
         timestamps_to_return: TimestampsToReturn,
         items_to_modify: &[MonitoredItemModifyRequest],
-    ) -> Result<Vec<MonitoredItemModifyResult>, StatusCode> {
+    ) -> Result<Decoded<Vec<MonitoredItemModifyResult>>, Error> {
+        self.subscription_state.lock().ensure_available()?;
         {
             let state = trace_lock!(self.subscription_state);
             if !state.subscription_exists(subscription_id) {
@@ -1819,34 +2182,95 @@ impl Session {
                     "modify_monitored_items, subscription id {} does not exist",
                     subscription_id
                 );
-                return Err(StatusCode::BadSubscriptionIdInvalid);
+                return Err(StatusCode::BadSubscriptionIdInvalid.into());
             }
         }
-        let ids = items_to_modify
-            .iter()
-            .map(|i| i.monitored_item_id)
-            .collect::<Vec<_>>();
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
+        let budget = self.encoding_context().read().allocation_budget().clone();
+        let staging = DecodeScope::new(&budget);
+        let mut snapshots =
+            StagedVec::<ItemModificationSnapshot>::new(&staging, items_to_modify.len())?;
+        snapshots.reserve(items_to_modify.len())?;
+        {
+            self.subscription_state.lock().snapshot_item_modifications(
+                subscription_id,
+                items_to_modify,
+                &mut snapshots,
+            )?;
+        }
+        let scope = DecodeScope::new(&budget);
+        let mut values = scope.vector::<MonitoredItemModifyRequest>(items_to_modify.len())?;
+        for item in items_to_modify {
+            values.push(item.try_clone(&scope)?);
+        }
         let results = ModifyMonitoredItems::new(subscription_id, self)
             .timestamps_to_return(timestamps_to_return)
-            .items_to_modify(items_to_modify.to_vec())
+            .items_to_modify(scope.finish(values))
+            .deadline(deadline)
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default();
-
-        let items_to_modify = ids
-            .iter()
-            .zip(results.iter())
-            .map(|(id, r)| ModifyMonitoredItem {
-                id: *id,
-                queue_size: r.revised_queue_size,
-                sampling_interval: r.revised_sampling_interval,
-            })
-            .collect::<Vec<ModifyMonitoredItem>>();
-        {
-            let mut subscription_state = trace_lock!(self.subscription_state);
-            subscription_state.modify_monitored_items(subscription_id, &items_to_modify);
+            .map(|response| response.results.unwrap_or_default());
+        if results.iter().any(|result| {
+            result.status_code.is_good()
+                && (!result.revised_sampling_interval.is_finite()
+                    || result.revised_sampling_interval < 0.0
+                    || result.revised_queue_size == 0)
+        }) {
+            return Err(Error::new(
+                StatusCode::BadUnexpectedError,
+                "Invalid corresponding monitored-item revisions",
+            ));
         }
+        let mut prepared =
+            StagedVec::<PreparedItemModification>::new(&staging, snapshots.as_slice().len())?;
+        prepared.reserve(snapshots.as_slice().len())?;
+        for snapshot in snapshots {
+            let request = &items_to_modify[snapshot.index];
+            let result = &results[snapshot.index];
+            if !result.status_code.is_good() {
+                continue;
+            }
+            prepared.push_with(|| {
+                Ok(PreparedItemModification {
+                    id: snapshot.id,
+                    client_handle: request.requested_parameters.client_handle,
+                    discard_oldest: request.requested_parameters.discard_oldest,
+                    sampling_interval: result.revised_sampling_interval,
+                    queue_size: result.revised_queue_size as usize,
+                    replacement: ItemProperties::build(
+                        &snapshot.properties.item_to_monitor,
+                        &request.requested_parameters.filter,
+                        &result.filter_result,
+                        &budget,
+                    )?,
+                    expected: snapshot.properties,
+                })
+            })?;
+        }
+        prepared.as_mut().sort_unstable_by_key(|item| item.id);
+        let mut handles = staging.vector::<u32>(prepared.as_slice().len())?;
+        handles.extend(prepared.as_slice().iter().map(|item| item.client_handle));
+        handles.sort_unstable();
+        if prepared
+            .as_slice()
+            .windows(2)
+            .any(|items| items[0].id == items[1].id)
+            || handles.windows(2).any(|handles| handles[0] == handles[1])
+        {
+            return Err(Error::new(
+                StatusCode::BadUnexpectedError,
+                "Conflicting accepted monitored-item revisions",
+            ));
+        }
+        {
+            self.subscription_state
+                .lock()
+                .commit_item_modifications(subscription_id, prepared.as_mut())?;
+        }
+        // Replaced payloads and the identity snapshots retire after releasing the cache mutex.
+        drop(prepared);
 
         Ok(results)
     }
@@ -1865,14 +2289,15 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<StatusCode>)` - Individual result for each monitored item.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn set_monitoring_mode(
         &self,
         subscription_id: u32,
         monitoring_mode: MonitoringMode,
         monitored_item_ids: &[u32],
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
+        self.subscription_state.lock().ensure_available()?;
         {
             let state = trace_lock!(self.subscription_state);
             if !state.subscription_exists(subscription_id) {
@@ -1881,15 +2306,14 @@ impl Session {
                     "set_monitoring_mode, subscription id {} does not exist",
                     subscription_id
                 );
-                return Err(StatusCode::BadSubscriptionIdInvalid);
+                return Err(StatusCode::BadSubscriptionIdInvalid.into());
             }
         }
         let results = SetMonitoringMode::new(subscription_id, monitoring_mode, self)
             .monitored_item_ids(monitored_item_ids.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default();
+            .map(|response| response.results.unwrap_or_default());
 
         let ok_ids: Vec<_> = monitored_item_ids
             .iter()
@@ -1899,7 +2323,7 @@ impl Session {
             .collect();
         {
             let mut subscription_state = trace_lock!(self.subscription_state);
-            subscription_state.set_monitoring_mode(subscription_id, &ok_ids, monitoring_mode);
+            subscription_state.set_monitoring_mode(subscription_id, &ok_ids, monitoring_mode)?;
         }
 
         Ok(results)
@@ -1921,7 +2345,7 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok((Option<Vec<StatusCode>>, Option<Vec<StatusCode>>))` - Individual result for each item added / removed for the SetTriggering call.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn set_triggering(
         &self,
@@ -1929,7 +2353,8 @@ impl Session {
         triggering_item_id: u32,
         links_to_add: &[u32],
         links_to_remove: &[u32],
-    ) -> Result<(Option<Vec<StatusCode>>, Option<Vec<StatusCode>>), StatusCode> {
+    ) -> Result<Decoded<(Option<Vec<StatusCode>>, Option<Vec<StatusCode>>)>, Error> {
+        self.subscription_state.lock().ensure_available()?;
         {
             let state = trace_lock!(self.subscription_state);
             if !state.subscription_exists(subscription_id) {
@@ -1938,42 +2363,36 @@ impl Session {
                     "set_triggering, subscription id {} does not exist",
                     subscription_id
                 );
-                return Err(StatusCode::BadSubscriptionIdInvalid);
+                return Err(StatusCode::BadSubscriptionIdInvalid.into());
             }
         }
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
+        let budget = self.encoding_context().read().allocation_budget().clone();
+        let add_scope = DecodeScope::new(&budget);
+        let remove_scope = DecodeScope::new(&budget);
+        let mut adds = add_scope.vector::<u32>(links_to_add.len())?;
+        adds.extend_from_slice(links_to_add);
+        let mut removes = remove_scope.vector::<u32>(links_to_remove.len())?;
+        removes.extend_from_slice(links_to_remove);
         let response = SetTriggering::new(subscription_id, triggering_item_id, self)
-            .links_to_add(links_to_add.to_vec())
-            .links_to_remove(links_to_remove.to_vec())
+            .links_to_add(add_scope.finish(adds))
+            .links_to_remove(remove_scope.finish(removes))
+            .deadline(deadline)
             .send(&self.channel)
             .await?;
-
-        let to_add_res = response.add_results.as_deref().unwrap_or(&[]);
-        let to_remove_res = response.remove_results.as_deref().unwrap_or(&[]);
-
-        let ok_adds = to_add_res
-            .iter()
-            .zip(links_to_add)
-            .filter(|(s, _)| s.is_good())
-            .map(|(_, v)| v)
-            .copied()
-            .collect::<Vec<_>>();
-        let ok_removes = to_remove_res
-            .iter()
-            .zip(links_to_remove)
-            .filter(|(s, _)| s.is_good())
-            .map(|(_, v)| v)
-            .copied()
-            .collect::<Vec<_>>();
-
-        // Update client side state
-        let mut subscription_state = trace_lock!(self.subscription_state);
-        subscription_state.set_triggering(
-            subscription_id,
-            triggering_item_id,
-            &ok_adds,
-            &ok_removes,
-        );
-        Ok((response.add_results, response.remove_results))
+        {
+            self.subscription_state.lock().set_triggering(
+                subscription_id,
+                triggering_item_id,
+                links_to_add,
+                links_to_remove,
+                response.add_results.as_deref().unwrap_or(&[]),
+                response.remove_results.as_deref().unwrap_or(&[]),
+            )?;
+        }
+        Ok(response.map(|response| (response.add_results, response.remove_results)))
     }
 
     /// Deletes monitored items from a subscription by sending a [`DeleteMonitoredItemsRequest`] to the server.
@@ -1989,13 +2408,14 @@ impl Session {
     ///
     /// * `Ok(Vec<StatusCode>)` - List of StatusCodes for the MonitoredItems to delete. The size and
     ///   order of the list matches the size and order of the `items_to_delete` request parameter.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn delete_monitored_items(
         &self,
         subscription_id: u32,
         items_to_delete: &[u32],
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
+        self.subscription_state.lock().ensure_available()?;
         {
             let state = trace_lock!(self.subscription_state);
             if !state.subscription_exists(subscription_id) {
@@ -2004,17 +2424,35 @@ impl Session {
                     "delete_monitored_items, subscription id {} does not exist",
                     subscription_id
                 );
-                return Err(StatusCode::BadSubscriptionIdInvalid);
+                return Err(StatusCode::BadSubscriptionIdInvalid.into());
             }
         }
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
+        let budget = self.encoding_context().read().allocation_budget().clone();
+        let scope = DecodeScope::new(&budget);
+        let mut ids = scope.vector::<u32>(items_to_delete.len())?;
+        ids.extend_from_slice(items_to_delete);
         let response = DeleteMonitoredItems::new(subscription_id, self)
-            .items_to_delete(items_to_delete.to_vec())
+            .items_to_delete(scope.finish(ids))
+            .deadline(deadline)
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default();
-        let mut subscription_state = trace_lock!(self.subscription_state);
-        subscription_state.delete_monitored_items(subscription_id, items_to_delete);
+            .map(|response| response.results.unwrap_or_default());
+        let retired_scope = DecodeScope::new(&budget);
+        let mut retired = retired_scope.vector::<super::MonitoredItem>(items_to_delete.len())?;
+        {
+            let mut state = self.subscription_state.lock();
+            state.delete_monitored_items(
+                subscription_id,
+                items_to_delete,
+                &response,
+                &mut retired,
+            )?;
+        }
+        drop(retired_scope.finish(retired));
+
         Ok(response)
     }
 
@@ -2028,35 +2466,38 @@ impl Session {
 
     /// Send a publish request, returning `true` if the session should send a new request
     /// immediately.
-    pub(crate) async fn publish(&self) -> Result<bool, StatusCode> {
-        let acks = {
-            let mut subscription_state = trace_lock!(self.subscription_state);
-            let acks = subscription_state.take_acknowledgements();
-            if !acks.is_empty() {
-                Some(acks)
-            } else {
-                None
-            }
-        };
-
-        match Publish::new(self)
-            .acks(acks.clone().unwrap_or_default())
+    pub(crate) async fn publish(&self) -> Result<bool, Error> {
+        self.subscription_state.lock().ensure_available()?;
+        let deadline = Instant::now()
+            .checked_add(self.publish_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
+        let snapshot = { self.subscription_state.lock().acknowledgements.snapshot()? };
+        let acks = snapshot.request_values()?;
+        // Pending records remain in their owner if this observer is cancelled or the request fails.
+        let response = Publish::new(self)
+            .acks(acks)
+            .deadline(deadline)
             .send(&self.channel)
-            .await
-        {
-            Ok(r) => {
-                let mut subscription_state = trace_lock!(self.subscription_state);
-                subscription_state.handle_notification(r.subscription_id, r.notification_message);
-                Ok(r.more_notifications)
-            }
-            Err(e) => {
-                if let Some(acks) = acks {
-                    let mut subscription_state = trace_lock!(self.subscription_state);
-                    subscription_state.re_queue_acknowledgements(acks);
-                }
-                Err(e)
-            }
+            .await?;
+        let dispatch = {
+            let mut state = self.subscription_state.lock();
+            state.ensure_available()?;
+            state
+                .acknowledgements
+                .commit(&snapshot, response.results.as_deref().unwrap_or(&[]))?;
+            state.prepare_notification(
+                response.subscription_id,
+                &response.notification_message,
+                response
+                    .available_sequence_numbers
+                    .as_deref()
+                    .unwrap_or(&[]),
+            )?
+        };
+        if let Some(dispatch) = dispatch {
+            dispatch.dispatch(&response.notification_message);
         }
+        Ok(response.more_notifications)
     }
 
     /// Send a request to re-publish an unacknowledged notification message from the server.
@@ -2071,139 +2512,29 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(NotificationMessage)` - Re-published notification message.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn republish(
         &self,
         subscription_id: u32,
         sequence_number: u32,
-    ) -> Result<NotificationMessage, StatusCode> {
+    ) -> Result<Decoded<NotificationMessage>, Error> {
+        self.subscription_state.lock().ensure_available()?;
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
         let res = Republish::new(subscription_id, sequence_number, self)
+            .deadline(deadline)
             .send(&self.channel)
             .await?;
 
         {
             let mut lck = trace_lock!(self.subscription_state);
-            lck.add_acknowledgement(subscription_id, sequence_number);
+            lck.ensure_available()?;
+            lck.acknowledgements
+                .insert(subscription_id, sequence_number)?;
         }
 
-        Ok(res.notification_message)
-    }
-
-    /// This code attempts to take the existing subscriptions created by a previous session and
-    /// either transfer them to this session, or construct them from scratch.
-    pub(crate) async fn transfer_subscriptions_from_old_session(&self) {
-        let subscription_ids = {
-            let subscription_state = trace_lock!(self.subscription_state);
-            subscription_state.subscription_ids()
-        };
-
-        let Some(subscription_ids) = subscription_ids else {
-            return;
-        };
-
-        // Start by getting the subscription ids
-        // Try to use TransferSubscriptions to move subscriptions_ids over. If this
-        // works then there is nothing else to do.
-        let mut subscription_ids_to_recreate =
-            subscription_ids.iter().copied().collect::<HashSet<u32>>();
-        if let Ok(transfer_results) = self.transfer_subscriptions(&subscription_ids, true).await {
-            session_debug!(self, "transfer_results = {:?}", transfer_results);
-            transfer_results.iter().enumerate().for_each(|(i, r)| {
-                if r.status_code.is_good() {
-                    // Subscription was transferred so it does not need to be recreated
-                    subscription_ids_to_recreate.remove(&subscription_ids[i]);
-                }
-            });
-        }
-
-        // But if it didn't work, then some or all subscriptions have to be remade.
-        if !subscription_ids_to_recreate.is_empty() {
-            session_warn!(self, "Some or all of the existing subscriptions could not be transferred and must be created manually");
-        }
-
-        for subscription_id in subscription_ids_to_recreate {
-            session_debug!(self, "Recreating subscription {}", subscription_id);
-
-            let deleted_subscription = {
-                let mut subscription_state = trace_lock!(self.subscription_state);
-                subscription_state.delete_subscription(subscription_id)
-            };
-
-            let Some(subscription) = deleted_subscription else {
-                session_warn!(
-                    self,
-                    "Subscription removed from session while transfer in progress"
-                );
-                continue;
-            };
-
-            let Ok(subscription_id) = self
-                .create_subscription(
-                    CreateSubscription::new(self)
-                        .publishing_interval(subscription.publishing_interval)
-                        .max_lifetime_count(subscription.lifetime_count)
-                        .max_keep_alive_count(subscription.max_keep_alive_count)
-                        .max_notifications_per_publish(subscription.max_notifications_per_publish)
-                        .publishing_enabled(subscription.publishing_enabled)
-                        .priority(subscription.priority),
-                    subscription.callback,
-                )
-                .await
-            else {
-                session_warn!(
-                    self,
-                    "Could not create a subscription from the existing subscription {}",
-                    subscription_id
-                );
-                continue;
-            };
-
-            let items_to_create = subscription
-                .monitored_items
-                .values()
-                .map(|item| MonitoredItemCreateRequest {
-                    item_to_monitor: item.item_to_monitor().clone(),
-                    monitoring_mode: item.monitoring_mode,
-                    requested_parameters: MonitoringParameters {
-                        client_handle: item.client_handle(),
-                        sampling_interval: item.sampling_interval(),
-                        filter: item.filter.clone(),
-                        queue_size: item.queue_size() as u32,
-                        discard_oldest: item.discard_oldest(),
-                    },
-                })
-                .collect::<Vec<MonitoredItemCreateRequest>>();
-
-            let mut iter = items_to_create.into_iter();
-
-            loop {
-                let chunk = (&mut iter)
-                    .take(self.recreate_monitored_items_chunk)
-                    .collect::<Vec<_>>();
-
-                if chunk.is_empty() {
-                    break;
-                }
-
-                let _ = self
-                    .create_monitored_items(
-                        CreateMonitoredItems::new(subscription_id, self)
-                            .timestamps_to_return(TimestampsToReturn::Both)
-                            .items_to_create(chunk),
-                    )
-                    .await;
-            }
-
-            for item in subscription.monitored_items.values() {
-                let triggered_items = item.triggered_items();
-                if !triggered_items.is_empty() {
-                    let links_to_add = triggered_items.iter().copied().collect::<Vec<u32>>();
-                    let _ = self
-                        .set_triggering(subscription_id, item.id(), links_to_add.as_slice(), &[])
-                        .await;
-                }
-            }
-        }
+        Ok(res.map(|res| res.notification_message))
     }
 }

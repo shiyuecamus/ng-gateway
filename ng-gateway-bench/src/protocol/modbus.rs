@@ -179,9 +179,10 @@ pub async fn build_modbus_channel_runtime(
     let channel_id = runtime_channel.id();
 
     let ctx = SouthwardInitContext {
-        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            64 * 1024 * 1024,
-        )),
+        allocation_budget: ng_gateway_runtime::admission::ByteBudget::try_new(256 * 1024 * 1024)
+            .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
+        pending_ingress: ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)
+            .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
         prepared: None,
         revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
         ethernet_captures:
@@ -201,6 +202,14 @@ pub async fn build_modbus_channel_runtime(
         observer_factory: Arc::new(NoopObserverFactory),
     };
 
+    let output_storage = ng_gateway_runtime::allocation::PreparedShared::<
+        SupervisedDriver<ModbusConnector>,
+    >::try_new(&ctx.allocation_budget)
+    .map_err(|error| {
+        ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+            "benchmark driver output admission refused: {error}"
+        ))
+    })?;
     let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <ModbusConnector as Connector>::new(ctx).await?;
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
@@ -213,7 +222,14 @@ pub async fn build_modbus_channel_runtime(
         loop_,
         CollectorConcurrencyProfile::concurrent(args.tcp_pool_size as usize),
     );
-    let driver: Arc<dyn Driver> = Arc::new(driver);
+    let driver: ng_gateway_runtime::allocation::Shared<dyn Driver> = output_storage
+        .initialize(driver)
+        .map_err(|error| {
+            ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+                "driver output initialization failed: {error}"
+            ))
+        })?
+        .map(|value| value as &dyn Driver);
 
     Ok(ChannelRuntime {
         channel_idx: args.channel_idx,

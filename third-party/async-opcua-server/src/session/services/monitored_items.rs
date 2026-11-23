@@ -1,166 +1,164 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     node_manager::{
         DynNodeManager, MonitoredItemRef, MonitoredItemUpdateRef, NodeManagers, RequestContext,
     },
     session::{
-        controller::Response,
         message_handler::Request,
+        response::Response,
         services::{
             invoke_service_concurrently, invoke_service_concurrently_mut, ServiceCb, ServiceCbRef,
         },
     },
     subscriptions::CreateMonitoredItem,
 };
-use opcua_core::ResponseMessage;
+use opcua_types::admission::{DecodeScope, Decoded};
 use opcua_types::{
     AttributeId, BrowsePath, CreateMonitoredItemsRequest, CreateMonitoredItemsResponse,
     DataChangeFilter, DeadbandType, DeleteMonitoredItemsRequest, DeleteMonitoredItemsResponse,
-    ModifyMonitoredItemsRequest, ModifyMonitoredItemsResponse, MonitoringMode, NodeId, Range,
-    ReadRequest, ReferenceTypeId, RelativePath, RelativePathElement, RequestHeader, ResponseHeader,
-    SetMonitoringModeRequest, SetMonitoringModeResponse, StatusCode, TimestampsToReturn,
-    TranslateBrowsePathsToNodeIdsRequest, Variant,
+    DiagnosticBits, EncodingResult, Error, ModifyMonitoredItemsRequest,
+    ModifyMonitoredItemsResponse, MonitoringMode, NodeId, QualifiedName, Range, ReadValueId,
+    ReferenceTypeId, RelativePath, RelativePathElement, ResponseHeader, SetMonitoringModeRequest,
+    SetMonitoringModeResponse, StatusCode, TimestampsToReturn, UAString, Variant,
 };
 use tracing::debug_span;
 use tracing_futures::Instrument;
 
-use super::{read, translate_browse_paths};
+use super::{read_values, translate_paths, ReadSettings};
 
-// OPC-UA is sometimes very painful. In order to actually implement percent-deadband, we need to
-// fetch the EURange property from the node hierarchy. This method does that by calling TranslateBrowsePaths
-// and then Read.
+/// Resolve and read EURange through actual typed operations with one original context/deadline.
 async fn get_eu_range(
-    items: &[&NodeId],
+    items: &[(usize, &NodeId)],
+    output_count: usize,
     context: &RequestContext,
-    node_managers: &NodeManagers,
-) -> HashMap<NodeId, (f64, f64)> {
-    let mut res = HashMap::with_capacity(items.len());
+    managers: &NodeManagers,
+) -> EncodingResult<Decoded<Vec<Option<(f64, f64)>>>> {
+    let budget = &context.info.allocation_budget;
+    let result_scope = DecodeScope::new(budget);
+    let mut ranges = result_scope.vector::<Option<(f64, f64)>>(output_count)?;
+    ranges.resize(output_count, None);
     if items.is_empty() {
-        return res;
+        return Ok(result_scope.finish(ranges));
     }
-
-    // First we call TranslateBrowsePathsToNodeIds to get the node ID of each EURange item.
-    let req = Request {
-        request: Box::new(TranslateBrowsePathsToNodeIdsRequest {
-            request_header: RequestHeader::dummy(),
-            browse_paths: Some(
-                items
-                    .iter()
-                    .map(|i| BrowsePath {
-                        starting_node: (**i).clone(),
-                        relative_path: RelativePath {
-                            elements: Some(vec![RelativePathElement {
-                                reference_type_id: ReferenceTypeId::HasProperty.into(),
-                                is_inverse: false,
-                                include_subtypes: true,
-                                target_name: "EURange".into(),
-                            }]),
-                        },
-                    })
-                    .collect(),
-            ),
-        }),
-        request_id: 0,
-        request_handle: 0,
-        info: context.info.clone(),
-        session: context.session.clone(),
-        token: context.token.clone(),
-        subscriptions: context.subscriptions.clone(),
-        session_id: context.session_id,
-    };
-    let response = translate_browse_paths(node_managers.clone(), req).await;
-    let ResponseMessage::TranslateBrowsePathsToNodeIds(translated) = response.message else {
-        return res;
-    };
-    if !translated.response_header.service_result.is_good() {
-        return res;
+    let work = DecodeScope::new(budget);
+    let mut paths = work.vector::<BrowsePath>(items.len())?;
+    for (_, node) in items {
+        let mut elements = work.vector::<RelativePathElement>(1)?;
+        elements.push(RelativePathElement {
+            reference_type_id: ReferenceTypeId::HasProperty.into(),
+            is_inverse: false,
+            include_subtypes: true,
+            target_name: QualifiedName {
+                namespace_index: 0,
+                name: UAString::copy_from("EURange", &work)?,
+            },
+        });
+        paths.push(BrowsePath {
+            starting_node: node.try_clone(&work)?,
+            relative_path: RelativePath {
+                elements: Some(elements),
+            },
+        });
     }
-    let mut to_read = Vec::new();
-    for (id, r) in items
-        .iter()
-        .zip(translated.results.into_iter().flat_map(|i| i.into_iter()))
-    {
-        // If this somehow results in multiple targets we just use the first.
-        if let Some(p) = r.targets.and_then(|p| p.into_iter().next()) {
-            if !p.target_id.namespace_uri.is_empty() || p.target_id.server_index != 0 {
-                continue;
-            }
-            to_read.push((*id, p.target_id.node_id));
+    let translated = translate_paths(managers.clone(), context.clone(), &paths).await?;
+    if translated.len() != items.len() {
+        return Err(Error::new(
+            StatusCode::BadInternalError,
+            "EURange translation changed original result slots",
+        ));
+    }
+    let mut targets = work.vector::<usize>(items.len())?;
+    let mut reads = work.vector::<ReadValueId>(items.len())?;
+    for ((index, _), result) in items.iter().zip(translated.iter()) {
+        if result.status_code.is_bad() {
+            continue;
         }
+        let Some(target) = result
+            .targets
+            .as_deref()
+            .and_then(|targets| targets.first())
+        else {
+            continue;
+        };
+        if !target.target_id.namespace_uri.is_empty() || target.target_id.server_index != 0 {
+            continue;
+        }
+        targets.push(*index);
+        reads.push(ReadValueId {
+            node_id: target.target_id.node_id.try_clone(&work)?,
+            attribute_id: AttributeId::Value as u32,
+            ..Default::default()
+        });
     }
-    if to_read.is_empty() {
-        return res;
+    if reads.is_empty() {
+        return Ok(result_scope.finish(ranges));
     }
-
-    // Next we call Read on each discovered EURange node.
-    let read_req = Request {
-        request: Box::new(ReadRequest {
-            request_header: RequestHeader::dummy(),
+    let read = read_values(
+        managers.clone(),
+        context.clone(),
+        &reads,
+        ReadSettings {
             max_age: 0.0,
             timestamps_to_return: TimestampsToReturn::Neither,
-            nodes_to_read: Some(
-                to_read
-                    .iter()
-                    .map(|r| opcua_types::ReadValueId {
-                        node_id: r.1.clone(),
-                        attribute_id: AttributeId::Value as u32,
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
-        }),
-        request_id: 0,
-        request_handle: 0,
-        info: context.info.clone(),
-        session: context.session.clone(),
-        token: context.token.clone(),
-        subscriptions: context.subscriptions.clone(),
-        session_id: context.session_id,
-    };
-    let read_res = read(node_managers.clone(), read_req).await;
-    let ResponseMessage::Read(read) = read_res.message else {
-        return res;
-    };
-    if !read.response_header.service_result.is_good() {
-        return res;
+            bits: DiagnosticBits::empty(),
+            handle: 0,
+        },
+    )
+    .await
+    .map_err(|status| Error::new(status, "Typed EURange read failed"))?;
+    let values = read.results.as_deref().unwrap_or_default();
+    if values.len() != targets.len() {
+        return Err(Error::new(
+            StatusCode::BadInternalError,
+            "EURange read changed original result slots",
+        ));
     }
-
-    for (id, dv) in to_read
-        .into_iter()
-        .map(|r| r.0)
-        .zip(read.results.into_iter().flat_map(|r| r.into_iter()))
-    {
-        if dv.status.is_some_and(|s| !s.is_good()) {
+    for (index, value) in targets.into_iter().zip(values) {
+        if value.status().is_bad() {
             continue;
         }
-        let Some(Variant::ExtensionObject(o)) = dv.value else {
+        let Some(Variant::ExtensionObject(object)) = value.value.as_ref() else {
             continue;
         };
-        let Some(range) = o.inner_as::<Range>() else {
+        let Some(range) = object.inner_as::<Range>() else {
             continue;
         };
-        res.insert(id.clone(), (range.low, range.high));
+        if range.low.is_finite()
+            && range.high.is_finite()
+            && range.low < range.high
+            && (range.high - range.low).is_finite()
+        {
+            if let Some(target) = ranges.get_mut(index) {
+                *target = Some((range.low, range.high));
+            }
+        }
     }
-
-    res
+    Ok(result_scope.finish(ranges))
 }
 
 pub(crate) async fn create_monitored_items(
     node_managers: NodeManagers,
     request: Request<CreateMonitoredItemsRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
     let items_to_create = take_service_items!(
         request,
         request.request.items_to_create,
         request.info.operational_limits.max_monitored_items_per_call
     );
-    let Some(len) = request
-        .subscriptions
-        .get_monitored_item_count(request.session_id, request.request.subscription_id)
-    else {
-        return service_fault!(request, StatusCode::BadSubscriptionIdInvalid);
+    let (len, publishing_interval) = {
+        let Some(cache) = request
+            .subscriptions
+            .get_session_subscriptions(request.session_id)
+        else {
+            return service_fault!(request, StatusCode::BadSubscriptionIdInvalid);
+        };
+        let guard = cache.lock();
+        let Some(subscription) = guard.get(request.request.subscription_id) else {
+            return service_fault!(request, StatusCode::BadSubscriptionIdInvalid);
+        };
+        (subscription.len(), subscription.publishing_interval())
     };
 
     let max_per_sub = request
@@ -174,8 +172,13 @@ pub(crate) async fn create_monitored_items(
     }
 
     // Try to get EURange for each item with a percent deadband filter.
-    let mut items_needing_deadband = Vec::new();
-    for item in &items_to_create {
+    let range_scope = DecodeScope::new(request.encoding.allocation_budget());
+    let mut items_needing_deadband =
+        match range_scope.vector::<(usize, &NodeId)>(items_to_create.len()) {
+            Ok(values) => values,
+            Err(error) => return service_fault!(request, error.status()),
+        };
+    for (index, item) in items_to_create.iter().enumerate() {
         let Some(filter) = item
             .requested_parameters
             .filter
@@ -185,29 +188,51 @@ pub(crate) async fn create_monitored_items(
         };
 
         if filter.deadband_type == DeadbandType::Percent as u32 {
-            items_needing_deadband.push(&item.item_to_monitor.node_id);
+            items_needing_deadband.push((index, &item.item_to_monitor.node_id));
         }
     }
-    let ranges = get_eu_range(&items_needing_deadband, &context, &node_managers).await;
-
-    let mut items: Vec<_> = {
-        let type_tree = context.get_type_tree_for_user();
-        items_to_create
-            .into_iter()
-            .map(|r| {
-                let range = ranges.get(&r.item_to_monitor.node_id).copied();
-                CreateMonitoredItem::new(
-                    r,
-                    request.info.monitored_item_id_handle.next(),
-                    request.request.subscription_id,
-                    &request.info,
-                    request.request.timestamps_to_return,
-                    type_tree.get(),
-                    range,
-                )
-            })
-            .collect()
+    let ranges = match get_eu_range(
+        &items_needing_deadband,
+        items_to_create.len(),
+        &context,
+        &node_managers,
+    )
+    .await
+    {
+        Ok(ranges) => ranges,
+        Err(error) => return service_fault!(request, error.status()),
     };
+
+    let item_scope = DecodeScope::new(request.encoding.allocation_budget());
+    let mut items = match item_scope.vector::<CreateMonitoredItem>(items_to_create.len()) {
+        Ok(items) => items,
+        Err(error) => return service_fault!(request, error.status()),
+    };
+    {
+        let type_tree = context.get_type_tree_for_user();
+        for (index, raw) in items_to_create.into_iter().enumerate() {
+            let range = ranges.get(index).copied().flatten();
+            let handle = crate::MonitoredItemHandle {
+                monitored_item_id: request.info.monitored_item_id_handle.next(),
+                subscription_id: request.request.subscription_id,
+            };
+            match CreateMonitoredItem::new(
+                raw,
+                handle,
+                &request.info,
+                crate::subscriptions::MonitoredItemTiming {
+                    timestamps_to_return: request.request.timestamps_to_return,
+                    publishing_interval,
+                },
+                type_tree.get(),
+                range,
+                request.encoding.clone(),
+            ) {
+                Ok(item) => items.push(item),
+                Err(error) => return service_fault!(request, error.status()),
+            }
+        }
+    }
 
     struct CreateMonitoredItemsServiceCb;
 
@@ -291,21 +316,18 @@ pub(crate) async fn create_monitored_items(
         }
     };
 
-    Response {
-        message: CreateMonitoredItemsResponse {
-            response_header: ResponseHeader::new_good(request.request_handle),
-            results: Some(res),
-            diagnostic_infos: None,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+    let response = res.map(|results| CreateMonitoredItemsResponse {
+        response_header: ResponseHeader::new_good(request.request_handle),
+        results: Some(results),
+        diagnostic_infos: None,
+    });
+    Response::encode(response.as_ref(), request.request_id, &request.encoding)
 }
 
 pub(crate) async fn modify_monitored_items(
     node_managers: NodeManagers,
     request: Request<ModifyMonitoredItemsRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
     let items_to_modify = take_service_items!(
         request,
@@ -357,21 +379,21 @@ pub(crate) async fn modify_monitored_items(
     )
     .await;
 
-    Response {
-        message: ModifyMonitoredItemsResponse {
+    Response::encode(
+        &(ModifyMonitoredItemsResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results: Some(results.into_iter().map(|r| r.into_result()).collect()),
             diagnostic_infos: None,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }
 
 pub(crate) async fn set_monitoring_mode(
     node_managers: NodeManagers,
     request: Request<SetMonitoringModeRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
     let items = take_service_items!(
         request,
@@ -422,21 +444,21 @@ pub(crate) async fn set_monitoring_mode(
     )
     .await;
 
-    Response {
-        message: SetMonitoringModeResponse {
+    Response::encode(
+        &(SetMonitoringModeResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results: Some(results.into_iter().map(|r| r.0).collect()),
             diagnostic_infos: None,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }
 
 pub(crate) async fn delete_monitored_items(
     node_managers: NodeManagers,
     request: Request<DeleteMonitoredItemsRequest>,
-) -> Response {
+) -> opcua_types::admission::Decoded<Response> {
     let context = request.context();
     let items = take_service_items!(
         request,
@@ -480,13 +502,13 @@ pub(crate) async fn delete_monitored_items(
     )
     .await;
 
-    Response {
-        message: DeleteMonitoredItemsResponse {
+    Response::encode(
+        &(DeleteMonitoredItemsResponse {
             response_header: ResponseHeader::new_good(request.request_handle),
             results: Some(results.into_iter().map(|r| r.0).collect()),
             diagnostic_infos: None,
-        }
-        .into(),
-        request_id: request.request_id,
-    }
+        }),
+        request.request_id,
+        &request.encoding,
+    )
 }

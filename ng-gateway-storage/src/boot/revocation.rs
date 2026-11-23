@@ -9,7 +9,7 @@ pub(super) async fn create(db: &DatabaseTransaction) -> Result<(), DbErr> {
         "CREATE TRIGGER security_crl_generation_monotonic BEFORE UPDATE ON security_crl_generation WHEN NEW.scope<>OLD.scope OR NEW.number<OLD.number OR NEW.this_update<OLD.this_update OR (NEW.number=OLD.number AND (NEW.fingerprint<>OLD.fingerprint OR NEW.this_update<>OLD.this_update OR NEW.next_update<>OLD.next_update)) BEGIN SELECT RAISE(ABORT,'CRL generation rollback or conflicting content'); END",
         "CREATE TRIGGER security_crl_generation_retained BEFORE DELETE ON security_crl_generation BEGIN SELECT RAISE(ABORT,'CRL knowledge cannot be forgotten by topology replacement'); END",
     ] {
-        db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql)).await?;
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql)).await?;
     }
     Ok(())
 }

@@ -5,7 +5,7 @@ use ng_gateway_sdk::{
     northward::{
         codec::{encode_uplink, NorthwardUplinkFormat},
         model::{PointMeta, TelemetryData},
-        payload::{build_context, UplinkEventKind},
+        payload::{build_context, PayloadBuffer, UplinkEventKind},
         runtime_api::{NorthwardRuntimeApi, ScopeChange},
         NorthwardData,
     },
@@ -70,15 +70,17 @@ fn kafka_and_pulsar_encodings_preserve_per_point_time_and_label_batch_clock(
         NorthwardUplinkFormat::Kv { include_meta: true },
         NorthwardUplinkFormat::TimeseriesRows { include_meta: true },
     ] {
-        let bytes = encode_uplink(
+        let mut bytes = PayloadBuffer::new(16384);
+        encode_uplink(
             format,
             &Arc::from("kafka"),
             1,
             &Arc::from("app"),
             &data,
             &Runtime,
+            &mut bytes,
         )?;
-        let json: Value = serde_json::from_slice(&bytes)?;
+        let json: Value = serde_json::from_slice(bytes.as_ref())?;
         let mut entries = Vec::new();
         samples(&json, &mut entries);
         assert_eq!(entries.len(), 3);
@@ -113,11 +115,12 @@ fn kafka_and_pulsar_encodings_preserve_per_point_time_and_label_batch_clock(
         UplinkEventKind::Telemetry,
         &data,
         &runtime,
+        ng_gateway_sdk::northward::mapping::control::MappingControl::default(),
     )
     .ok_or("missing context")?;
     assert_eq!(
         context
-            .to_properties_map()
+            .message_properties(16384)?
             .get("ts_origin")
             .map(String::as_str),
         Some("batch")

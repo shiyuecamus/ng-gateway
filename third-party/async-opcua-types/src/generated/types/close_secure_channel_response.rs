@@ -5,26 +5,24 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CloseSecureChannelResponse {
-    pub response_header: opcua::types::response_header::ResponseHeader,
+    pub response_header: crate::response_header::ResponseHeader,
 }
-impl opcua::types::MessageInfo for CloseSecureChannelResponse {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CloseSecureChannelResponse_Encoding_DefaultBinary
+impl crate::MessageInfo for CloseSecureChannelResponse {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CloseSecureChannelResponseEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CloseSecureChannelResponse_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CloseSecureChannelResponseEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::CloseSecureChannelResponse_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::CloseSecureChannelResponseEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::CloseSecureChannelResponse
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::CloseSecureChannelResponse
     }
 }

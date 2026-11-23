@@ -10,9 +10,10 @@ use dnp3::{
     },
     master::{HeaderInfo, ReadHandler, ReadType, TaskError},
 };
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::sample::time::SourceTimeStatus;
 use ng_gateway_sdk::{
-    ingress::{IngressGeneration, PendingIngressBudget, PendingIngressLease, SampleIngress},
+    ingress::{IngressGeneration, SampleIngress},
     northward::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
@@ -20,7 +21,7 @@ use ng_gateway_sdk::{
     sample::{PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality},
     southward::types::DataPointType,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{alloc::Layout, sync::Arc};
 
 /// Parsed source evidence for one DNP3 measurement, with absent flags explicit.
 struct Observation {
@@ -31,6 +32,41 @@ struct Observation {
 }
 
 impl Observation {
+    /// Stable protocol identity avoids allocating a temporary formatted name per alias.
+    fn flags_protocol(&self) -> &'static str {
+        match self.group {
+            Dnp3PointGroup::BinaryInput => "dnp3/BinaryInput/flags",
+            Dnp3PointGroup::DoubleBitBinaryInput => "dnp3/DoubleBitBinaryInput/flags",
+            Dnp3PointGroup::BinaryOutput => "dnp3/BinaryOutput/flags",
+            Dnp3PointGroup::Counter => "dnp3/Counter/flags",
+            Dnp3PointGroup::FrozenCounter => "dnp3/FrozenCounter/flags",
+            Dnp3PointGroup::AnalogInput => "dnp3/AnalogInput/flags",
+            Dnp3PointGroup::AnalogOutput => "dnp3/AnalogOutput/flags",
+            Dnp3PointGroup::OctetString => "dnp3/OctetString/flags",
+        }
+    }
+
+    /// Account for the owned Arc payload and reference counts of raw quality evidence.
+    fn maximum_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = 0_usize;
+        for (present, protocol, payload) in [
+            (self.flags.is_some(), self.flags_protocol(), 1),
+            (self.time.is_some(), "dnp3/time48le", 6),
+        ] {
+            if present {
+                for length in [protocol.len(), payload] {
+                    let layout = Layout::new::<[usize; 2]>()
+                        .extend(Layout::array::<u8>(length).ok()?)
+                        .ok()?
+                        .0
+                        .pad_to_align();
+                    bytes = bytes.checked_add(layout.size())?;
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     fn apply(&self, sample: &mut PointSample) {
         sample.source_time = self
             .time
@@ -91,7 +127,7 @@ impl Observation {
             test: None,
             validity,
             raw: Some(RawQuality {
-                protocol: Arc::from(format!("dnp3/{:?}/flags", self.group)),
+                protocol: Arc::from(self.flags_protocol()),
                 bytes: Arc::from([flags.value]),
                 bit_len: 8,
             }),
@@ -103,18 +139,117 @@ impl Observation {
 pub(crate) struct Dnp3SoeHandler {
     points: Arc<Points>,
     ingress: Arc<dyn SampleIngress>,
-    staging: Arc<PendingIngressBudget>,
+    staging: ByteBudget,
     generation: IngressGeneration,
     object_limit: usize,
     byte_limit: usize,
-    received: Option<DateTime<Utc>>,
+    fragment: Option<Fragment>,
+}
+
+/// One active fragment owns every temporary allocation until its complete disposition.
+struct Fragment {
+    received: DateTime<Utc>,
     objects: usize,
-    bytes: usize,
     failure: bool,
-    lease: Option<PendingIngressLease>,
-    positions: HashMap<i32, usize>,
-    telemetry_buffer: HashMap<i32, (Arc<str>, Vec<PointSample>)>,
-    attribute_buffer: HashMap<i32, (Arc<str>, Vec<PointSample>)>,
+    positions: Vec<Option<Position>>,
+    group_positions: Vec<Option<usize>>,
+    batch: Vec<NorthwardData>,
+    memory: FragmentMemory,
+    // Staged allocations must be destroyed before their shared byte credit.
+    _lease: ByteLease,
+}
+
+/// One point's current position and live variable backing, replaced atomically in its envelope.
+#[derive(Clone, Copy)]
+struct Position {
+    index: usize,
+    heap_bytes: usize,
+}
+
+/// Requested heap layouts admitted inside the already reserved complete-fragment credit.
+struct FragmentMemory {
+    bytes: usize,
+    limit: usize,
+}
+
+impl FragmentMemory {
+    /// Reject the next allocation before it can exceed this fragment's byte allowance.
+    fn charge(&mut self, bytes: usize) -> bool {
+        let Some(next) = self
+            .bytes
+            .checked_add(bytes)
+            .filter(|next| *next <= self.limit)
+        else {
+            return false;
+        };
+        self.bytes = next;
+        true
+    }
+
+    /// Grow only after admitting simultaneous old/new storage; never use implicit Vec growth.
+    fn reserve<T>(&mut self, values: &mut Vec<T>, required: usize, maximum: usize) -> bool {
+        if required <= values.capacity() {
+            return true;
+        }
+        if required > maximum {
+            return false;
+        }
+        let Some(capacity) = required
+            .checked_next_power_of_two()
+            .map(|next| next.min(maximum))
+        else {
+            return false;
+        };
+        let Ok(layout) = Layout::array::<T>(capacity) else {
+            return false;
+        };
+        if !self.charge(layout.size()) {
+            return false;
+        }
+        let old_bytes = values.capacity() * std::mem::size_of::<T>();
+        if values.try_reserve_exact(capacity - values.len()).is_err() {
+            self.bytes -= layout.size();
+            return false;
+        }
+        // The supported Rust Global allocator records exactly the requested RawVec capacity.
+        // Fail closed if that supported-toolchain contract changes; allocator RSS is separate.
+        if values.capacity() != capacity {
+            return false;
+        }
+        self.bytes -= old_bytes;
+        true
+    }
+}
+
+impl Fragment {
+    /// Allocate only dense topology indices before processing native observations.
+    fn new(received: DateTime<Utc>, lease: ByteLease, points: &Points) -> Option<Self> {
+        let limit = lease.bytes();
+        let mut fragment = Self {
+            received,
+            objects: 0,
+            failure: false,
+            positions: Vec::new(),
+            group_positions: Vec::new(),
+            batch: Vec::new(),
+            memory: FragmentMemory { bytes: 0, limit },
+            _lease: lease,
+        };
+        if !fragment.memory.reserve(
+            &mut fragment.positions,
+            points.projection_count(),
+            points.projection_count(),
+        ) || !fragment.memory.reserve(
+            &mut fragment.group_positions,
+            points.groups().len(),
+            points.groups().len(),
+        ) {
+            return None;
+        }
+        fragment.positions.resize(points.projection_count(), None);
+        fragment.group_positions.resize(points.groups().len(), None);
+        Some(fragment)
+    }
 }
 impl Dnp3SoeHandler {
     /// Bind the host staging owner, original generation and exact local fragment limits.
@@ -122,7 +257,7 @@ impl Dnp3SoeHandler {
         points: Arc<Points>,
         ingress: Arc<dyn SampleIngress>,
         generation: IngressGeneration,
-        staging: Arc<PendingIngressBudget>,
+        staging: ByteBudget,
         object_limit: usize,
         byte_limit: usize,
     ) -> Self {
@@ -133,66 +268,124 @@ impl Dnp3SoeHandler {
             staging,
             object_limit,
             byte_limit,
-            received: None,
-            objects: 0,
-            bytes: 0,
-            failure: false,
-            lease: None,
-            positions: HashMap::new(),
-            telemetry_buffer: HashMap::new(),
-            attribute_buffer: HashMap::new(),
+            fragment: None,
         }
     }
     fn buffer(&mut self, observation: Observation, value: Value<'_>) {
-        let Some(received) = self.received else {
-            self.failure = true;
+        let Some(fragment) = &mut self.fragment else {
             return;
         };
-        if self.failure {
+        if fragment.failure {
             return;
         }
-        self.objects += 1;
-        if self.objects > self.object_limit {
-            self.failure = true;
+        if fragment.objects >= self.object_limit {
+            fragment.failure = true;
             return;
         }
-        for meta in self
+        fragment.objects += 1;
+        let Some(heap_bytes) = observation
+            .maximum_heap_bytes()
+            .and_then(|quality| quality.checked_add(value.maximum_heap_bytes()))
+        else {
+            fragment.failure = true;
+            return;
+        };
+        for projection in self
             .points
             .projections(observation.group, observation.index)
         {
-            let reservation = value.maximum_output_bytes(meta);
-            let Some(bytes) = self
-                .bytes
-                .checked_add(reservation)
-                .filter(|bytes| *bytes <= self.byte_limit)
-            else {
-                self.failure = true;
-                break;
-            };
-            let value = match value.project(meta) {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::warn!(point_id=meta.point_id, %error, "DNP3 complete fragment projection failed");
-                    self.failure = true;
-                    break;
+            let group = &self.points.groups()[projection.group];
+            let group_position = match fragment.group_positions[projection.group] {
+                Some(position) => position,
+                None => {
+                    let required = fragment.batch.len() + 1;
+                    if !fragment.memory.reserve(
+                        &mut fragment.batch,
+                        required,
+                        self.points.groups().len(),
+                    ) || !fragment.memory.charge(group.name.len())
+                    {
+                        fragment.failure = true;
+                        return;
+                    }
+                    let device_name = group.name.to_string();
+                    let envelope = match group.kind {
+                        DataPointType::Telemetry => {
+                            NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                                group.device_id,
+                                device_name,
+                                fragment.received,
+                                Vec::new(),
+                            ))
+                        }
+                        DataPointType::Attribute => {
+                            NorthwardData::Attributes(AttributeData::new_client_attributes_with_ts(
+                                group.device_id,
+                                device_name,
+                                fragment.received,
+                                Vec::new(),
+                            ))
+                        }
+                    };
+                    let position = fragment.batch.len();
+                    fragment.batch.push(envelope);
+                    fragment.group_positions[projection.group] = Some(position);
+                    position
                 }
             };
-            self.bytes = bytes;
-            let mut sample =
-                PointSample::observed(meta.point_id, Arc::clone(&meta.key), value, received);
-            observation.apply(&mut sample);
-            let target = match meta.kind {
-                DataPointType::Telemetry => &mut self.telemetry_buffer,
-                DataPointType::Attribute => &mut self.attribute_buffer,
+            let values = match &mut fragment.batch[group_position] {
+                NorthwardData::Telemetry(data) => &mut data.values,
+                NorthwardData::Attributes(data) => &mut data.client_attributes,
+                _ => {
+                    fragment.failure = true;
+                    return;
+                }
             };
-            let entry = target
-                .entry(meta.device_id)
-                .or_insert_with(|| (Arc::clone(&meta.device_name), Vec::new()));
-            if let Some(&position) = self.positions.get(&meta.point_id) {
-                entry.1[position] = sample;
-            } else {
-                self.positions.insert(meta.point_id, entry.1.len());
-                entry.1.push(sample);
+            let additional = projection
+                .points
+                .iter()
+                .filter(|meta| fragment.positions[meta.slot].is_none())
+                .count();
+            let required = values.len() + additional;
+            if !fragment.memory.reserve(values, required, group.samples) {
+                fragment.failure = true;
+                return;
+            }
+            for meta in &projection.points {
+                if !fragment.memory.charge(heap_bytes) {
+                    fragment.failure = true;
+                    return;
+                }
+                let position = fragment.positions[meta.slot];
+                let value = match value.project(meta) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(point_id=meta.point_id, %error, "DNP3 complete fragment projection failed");
+                        fragment.failure = true;
+                        return;
+                    }
+                };
+                let mut sample = PointSample::observed(
+                    meta.point_id,
+                    Arc::clone(&meta.key),
+                    value,
+                    fragment.received,
+                );
+                observation.apply(&mut sample);
+                if let Some(position) = position {
+                    values[position.index] = sample;
+                    fragment.memory.bytes -= position.heap_bytes;
+                    fragment.positions[meta.slot] = Some(Position {
+                        index: position.index,
+                        heap_bytes,
+                    });
+                } else {
+                    fragment.positions[meta.slot] = Some(Position {
+                        index: values.len(),
+                        heap_bytes,
+                    });
+                    values.push(sample);
+                }
             }
         }
     }
@@ -200,14 +393,13 @@ impl Dnp3SoeHandler {
 
 impl ReadHandler for Dnp3SoeHandler {
     fn begin_fragment(&mut self, _: ReadType, _: ResponseHeader) -> MaybeAsync<()> {
-        self.received = Some(Utc::now());
-        self.objects = 0;
-        self.bytes = 0;
-        self.lease = self.staging.reserve(self.byte_limit);
-        self.failure = self.lease.is_none();
-        self.positions.clear();
-        self.telemetry_buffer.clear();
-        self.attribute_buffer.clear();
+        // Retire any abandoned candidate before attempting the next reservation.
+        self.fragment = None;
+        let received = Utc::now();
+        self.fragment = self
+            .staging
+            .reserve(self.byte_limit)
+            .and_then(|lease| Fragment::new(received, lease, &self.points));
         MaybeAsync::ready(())
     }
 
@@ -217,58 +409,29 @@ impl ReadHandler for Dnp3SoeHandler {
         _: ResponseHeader,
         context: Option<&dnp3::master::ReadContext>,
     ) -> MaybeAsync<Result<(), TaskError>> {
-        let fragment_lease = self.lease.take();
-        if let Some(error) = context.and_then(|context| context.check().err()) {
-            self.telemetry_buffer.clear();
-            self.attribute_buffer.clear();
-            self.received = None;
-            return MaybeAsync::ready(Err(error));
-        }
-        if self.failure {
-            self.telemetry_buffer.clear();
-            self.attribute_buffer.clear();
-            return MaybeAsync::ready(Err(TaskError::ReadAdmissionRejected));
-        }
-        let Some(now) = self.received.take() else {
+        let Some(fragment) = self.fragment.take() else {
             return MaybeAsync::ready(Err(TaskError::ReadAdmissionRejected));
         };
-        let mut batch = Vec::new();
-        for (device_id, (device_name, values)) in self.telemetry_buffer.drain() {
-            if !values.is_empty() {
-                batch.push(NorthwardData::Telemetry(TelemetryData::new_with_ts(
-                    device_id,
-                    device_name.as_ref(),
-                    now,
-                    values,
-                )));
-            }
+        if let Some(error) = context.and_then(|context| context.check().err()) {
+            return MaybeAsync::ready(Err(error));
         }
-        for (device_id, (device_name, values)) in self.attribute_buffer.drain() {
-            if !values.is_empty() {
-                batch.push(NorthwardData::Attributes(
-                    AttributeData::new_client_attributes_with_ts(
-                        device_id,
-                        device_name.as_ref(),
-                        now,
-                        values,
-                    ),
-                ));
-            }
+        if fragment.failure {
+            return MaybeAsync::ready(Err(TaskError::ReadAdmissionRejected));
         }
-        if !batch.is_empty() {
+        if !fragment.batch.is_empty() {
             let accepted = match context {
                 Some(context) => self
                     .ingress
-                    .accept_before(self.generation, &batch, context.deadline())
+                    .accept_before(self.generation, &fragment.batch, context.deadline())
                     .map(|timed| timed.receipt),
-                None => self.ingress.accept(self.generation, &batch),
+                None => self.ingress.accept(self.generation, &fragment.batch),
             };
             if let Err(error) = accepted {
-                tracing::warn!(envelopes = batch.len(), %error, "DNP3 latest-state fragment admission rejected");
+                tracing::warn!(envelopes = fragment.batch.len(), %error, "DNP3 latest-state fragment admission rejected");
                 return MaybeAsync::ready(Err(TaskError::ReadAdmissionRejected));
             }
         }
-        drop(fragment_lease);
+        drop(fragment);
         MaybeAsync::ready(Ok(()))
     }
 
@@ -421,15 +584,378 @@ impl ReadHandler for Dnp3SoeHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::Observation;
-    use crate::types::Dnp3PointGroup;
+    use super::{Observation, Value};
+    use crate::{report_tests::Fixture, types::Dnp3PointGroup};
+    use bytes::Bytes;
     use chrono::Utc;
-    use dnp3::app::measurement::{Flags, Time};
+    use dnp3::{
+        app::measurement::{Flags, Time},
+        master::{ReadHandler, ReadType},
+    };
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
+        ingress::{
+            IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+            TimedIngressReceipt,
+        },
+        northward::{model::TelemetryData, NorthwardData},
         sample::{PointSample, QualityValidity},
+        southward::types::DataType,
         value::NGValue,
     };
-    use std::sync::Arc;
+    use std::{
+        error::Error,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    struct ObservedBytes {
+        value: Box<[u8]>,
+        budget: ByteBudget,
+        observed_charge: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for ObservedBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.value
+        }
+    }
+
+    impl Drop for ObservedBytes {
+        fn drop(&mut self) {
+            self.observed_charge
+                .store(self.budget.used_bytes(), Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct DeduplicatingIngress;
+
+    impl SampleIngress for DeduplicatingIngress {
+        fn generation(&self) -> Result<IngressGeneration, IngressError> {
+            Ok(IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            })
+        }
+        fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+            Err(IngressError::RetirementUnconfirmed)
+        }
+        fn accept(
+            &self,
+            _: IngressGeneration,
+            data: &[NorthwardData],
+        ) -> Result<IngressReceipt, IngressError> {
+            let [NorthwardData::Telemetry(envelope)] = data else {
+                return Err(IngressError::UnsupportedEnvelope);
+            };
+            let [sample] = envelope.values.as_slice() else {
+                return Err(IngressError::UnsupportedEnvelope);
+            };
+            let Some(NGValue::Binary(value)) = &sample.value else {
+                return Err(IngressError::UnsupportedEnvelope);
+            };
+            // An existing identical latest-state value need not retain this incoming owner.
+            if value.as_ref() != [7_u8; 256] {
+                return Err(IngressError::TypeMismatch {
+                    point_id: sample.point_id,
+                });
+            }
+            Ok(IngressReceipt {
+                accepted_samples: 1,
+                changed_samples: 0,
+            })
+        }
+        fn accept_before(
+            &self,
+            generation: IngressGeneration,
+            data: &[NorthwardData],
+            deadline: std::time::Instant,
+        ) -> Result<TimedIngressReceipt, IngressError> {
+            let admitted_at = std::time::Instant::now();
+            if admitted_at >= deadline {
+                return Err(IngressError::AdmissionExpired);
+            }
+            Ok(TimedIngressReceipt {
+                receipt: self.accept(generation, data)?,
+                admitted_at,
+            })
+        }
+        fn accept_with_work(
+            &self,
+            generation: ng_gateway_sdk::ingress::IngressGeneration,
+            data: &[ng_gateway_sdk::northward::NorthwardData],
+            deadline: Option<std::time::Instant>,
+            _work: &mut ng_gateway_sdk::ingress::IngressWork,
+        ) -> Result<
+            ng_gateway_sdk::ingress::TimedIngressReceipt,
+            ng_gateway_sdk::ingress::IngressError,
+        > {
+            // This observation double has no authoritative Core preparation workspace.
+            match deadline {
+                Some(deadline) => self.accept_before(generation, data, deadline),
+                None => self.accept(generation, data).map(|receipt| {
+                    ng_gateway_sdk::ingress::TimedIngressReceipt {
+                        receipt,
+                        admitted_at: std::time::Instant::now(),
+                    }
+                }),
+            }
+        }
+
+        fn accept_patches(
+            &self,
+            _: IngressGeneration,
+            _: &[PointPatch],
+        ) -> Result<IngressReceipt, IngressError> {
+            Err(IngressError::UnsupportedEnvelope)
+        }
+    }
+
+    #[test]
+    fn alias_sample_capacity_stays_within_fragment_byte_admission() -> Result<(), Box<dyn Error>> {
+        let aliases = 9;
+        let sample_bytes = std::mem::size_of::<PointSample>();
+        let reserved = usize::try_from(aliases)? * (sample_bytes + 128);
+        let mut fixture = Fixture::new(
+            Dnp3PointGroup::BinaryInput,
+            DataType::Boolean,
+            aliases,
+            1,
+            reserved,
+            reserved,
+        )?;
+        let _ = fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, crate::report_tests::response_header());
+        fixture.handler.buffer(
+            Observation {
+                group: Dnp3PointGroup::BinaryInput,
+                index: 0,
+                flags: None,
+                time: None,
+            },
+            Value::Binary(true),
+        );
+        let fragment = fixture
+            .handler
+            .fragment
+            .as_ref()
+            .ok_or("fixture fragment admission denied")?;
+        let retained_sample_bytes = fragment
+            .batch
+            .iter()
+            .map(|envelope| match envelope {
+                NorthwardData::Telemetry(data) => data.values.capacity() * sample_bytes,
+                NorthwardData::Attributes(data) => data.client_attributes.capacity() * sample_bytes,
+                _ => 0,
+            })
+            .sum::<usize>();
+        assert!(
+            !fragment.failure,
+            "the complete known alias fan-out fits this byte allowance"
+        );
+        assert!(
+            retained_sample_bytes <= fixture.staging.used_bytes(),
+            "sample buffers alone retain {retained_sample_bytes} bytes with only {} admitted; PointSample={sample_bytes}, aliases={aliases}, rejected={}",
+            fixture.staging.used_bytes(),
+            fragment.failure
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alias_growth_is_atomic_at_byte_limit_and_accepts_with_sufficient_capacity(
+    ) -> Result<(), Box<dyn Error>> {
+        let aliases = 9;
+        let small = usize::try_from(aliases)? * std::mem::size_of::<PointSample>();
+        for reserved in [small, 8192] {
+            let mut fixture = Fixture::new(
+                Dnp3PointGroup::BinaryInput,
+                DataType::Boolean,
+                aliases,
+                1,
+                reserved,
+                8192,
+            )?;
+            let header = crate::report_tests::response_header();
+            fixture
+                .handler
+                .begin_fragment(ReadType::SinglePoll, header)
+                .get()
+                .await;
+            fixture.handler.buffer(
+                Observation {
+                    group: Dnp3PointGroup::BinaryInput,
+                    index: 0,
+                    flags: None,
+                    time: None,
+                },
+                Value::Binary(true),
+            );
+            let fragment = fixture.handler.fragment.as_ref().ok_or("fragment denied")?;
+            let samples = fragment
+                .batch
+                .iter()
+                .map(|envelope| match envelope {
+                    NorthwardData::Telemetry(data) => data.values.len(),
+                    _ => 0,
+                })
+                .sum::<usize>();
+            assert!(fragment.memory.bytes <= fixture.staging.used_bytes());
+            let rejected = fragment.failure;
+            let result = fixture
+                .handler
+                .end_fragment(ReadType::SinglePoll, header, None)
+                .get()
+                .await;
+            if reserved == small {
+                assert!(
+                    rejected,
+                    "old/new growth storage must both fit before allocation"
+                );
+                assert!(samples < usize::try_from(aliases)?);
+                assert!(matches!(
+                    result,
+                    Err(dnp3::master::TaskError::ReadAdmissionRejected)
+                ));
+                assert!(fixture.samples()?.is_empty());
+            } else {
+                assert!(!rejected);
+                assert_eq!(samples, usize::try_from(aliases)?);
+                result?;
+                assert_eq!(fixture.samples()?.len(), usize::try_from(aliases)?);
+            }
+            assert_eq!(
+                fixture.staging.used_bytes(),
+                ByteBudget::control_bytes().expect("root layout")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aborted_fragment_drops_payload_before_returning_shared_byte_credit(
+    ) -> Result<(), Box<dyn Error>> {
+        let reserved = 4096;
+        let mut fixture = Fixture::new(
+            Dnp3PointGroup::OctetString,
+            DataType::Binary,
+            1,
+            8,
+            reserved,
+            8192,
+        )?;
+        let budget = fixture.staging.clone();
+        let observed = Arc::new(AtomicUsize::new(usize::MAX));
+        let _ = fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, crate::report_tests::response_header());
+        assert_eq!(
+            budget.used_bytes(),
+            reserved + ByteBudget::control_bytes().expect("root layout")
+        );
+        let payload = Bytes::from_owner(ObservedBytes {
+            value: vec![7_u8; 256].into_boxed_slice(),
+            budget: budget.clone(),
+            observed_charge: Arc::clone(&observed),
+        });
+        let canonical = payload.as_ref().into();
+        drop(payload);
+        let fragment = fixture
+            .handler
+            .fragment
+            .as_mut()
+            .ok_or("fixture fragment admission denied")?;
+        fragment
+            .batch
+            .push(NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                1,
+                "native outstation",
+                Utc::now(),
+                vec![PointSample::observed(
+                    1,
+                    Arc::from("p1"),
+                    NGValue::Binary(canonical),
+                    Utc::now(),
+                )],
+            )));
+
+        // Cancellation can retire a native owner after begin_fragment, before end_fragment.
+        drop(fixture.handler);
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            reserved + ByteBudget::control_bytes().expect("root layout"),
+            "the actual payload owner must be destroyed while its byte admission is still held"
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accepted_fragment_drops_local_payload_before_returning_shared_byte_credit(
+    ) -> Result<(), Box<dyn Error>> {
+        let reserved = 4096;
+        let mut fixture = Fixture::new(
+            Dnp3PointGroup::OctetString,
+            DataType::Binary,
+            1,
+            8,
+            reserved,
+            8192,
+        )?;
+        fixture.handler.ingress = Arc::new(DeduplicatingIngress);
+        let observed = Arc::new(AtomicUsize::new(usize::MAX));
+        let budget = fixture.staging.clone();
+        let header = crate::report_tests::response_header();
+        fixture
+            .handler
+            .begin_fragment(ReadType::SinglePoll, header)
+            .get()
+            .await;
+        let payload = Bytes::from_owner(ObservedBytes {
+            value: vec![7_u8; 256].into_boxed_slice(),
+            budget: budget.clone(),
+            observed_charge: Arc::clone(&observed),
+        });
+        let canonical = payload.as_ref().into();
+        drop(payload);
+        let fragment = fixture
+            .handler
+            .fragment
+            .as_mut()
+            .ok_or("fixture fragment admission denied")?;
+        fragment
+            .batch
+            .push(NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                1,
+                "native outstation",
+                Utc::now(),
+                vec![PointSample::observed(
+                    1,
+                    Arc::from("p1"),
+                    NGValue::Binary(canonical),
+                    Utc::now(),
+                )],
+            )));
+        fixture
+            .handler
+            .end_fragment(ReadType::SinglePoll, header, None)
+            .get()
+            .await?;
+        assert_eq!(observed.load(Ordering::SeqCst),reserved + ByteBudget::control_bytes().expect("root layout"),
+            "host acceptance must not return byte credit before the caller's temporary payload is destroyed");
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
 
     #[test]
     fn parsed_flags_and_unsynchronized_time_survive_sample_mapping() {

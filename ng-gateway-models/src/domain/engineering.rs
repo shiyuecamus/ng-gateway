@@ -1,10 +1,14 @@
 //! Boot engineering assets and operator-facing ingestion evidence.
 
-use crate::authentication::AuthenticatedPrincipal;
+use crate::web::WebResponse;
+use crate::{authentication::AuthenticatedPrincipal, web::input::RequestInput};
+use actix_web::{body::BoxBody, HttpRequest, HttpResponse, Responder};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use ng_gateway_error::{engineering::EngineeringError, NGResult};
+use ng_gateway_error::web::{output_failure, WebError};
+use ng_gateway_error::{engineering::EngineeringError, NGError, NGResult};
+use ng_gateway_runtime::admission::output::{Buffer as OutputBuffer, Output};
 use ng_gateway_sdk::engineering::{AssetDigest, NsdIdentity, NsdRole};
 use serde::{
     de::{Error as DeserializeError, SeqAccess, Visitor},
@@ -999,7 +1003,7 @@ pub trait EngineeringBodyReservation: Send + Sync {
     /// Conservative body bound owned by this exact response.
     fn capacity(&self) -> usize;
     /// Validate the encoded length and retain its actual bytes through transport ownership.
-    fn into_body(self: Box<Self>, bytes: Vec<u8>) -> NGResult<Bytes>;
+    fn into_body(self: Box<Self>, bytes: OutputBuffer) -> NGResult<Bytes>;
 }
 
 /// A bounded page keeps its response admission even after the service worker finishes.
@@ -1031,25 +1035,63 @@ impl<T> EngineeringOutput<T> {
         }
     }
 
-    /// Count a complete transport envelope before allocating its exact encoded byte buffer.
-    pub fn encode_json<S: Serialize>(&self, value: &S) -> NGResult<Vec<u8>> {
+    /// Count the complete transport envelope before allocating original-domain output backing.
+    pub fn encode_json<S: Serialize>(&self, value: &S) -> NGResult<OutputBuffer> {
         let mut counter = EncodedLength {
             used: 0,
             remaining: self.reservation.capacity(),
         };
         serde_json::to_writer(&mut counter, value)
             .map_err(|_| EngineeringError::Capacity("encoded engineering response bytes"))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(counter.used)
+        let owner = Output::current()
+            .map_err(|error| EngineeringError::io("original engineering output owner", error))?;
+        let mut bytes = OutputBuffer::new(owner)
             .map_err(|_| EngineeringError::Capacity("encoded engineering response allocation"))?;
-        serde_json::to_writer(&mut bytes, value)?;
+        serde_json::to_writer(&mut bytes, value).map_err(|error| match error.io_error_kind() {
+            Some(io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock) => NGError::from(
+                EngineeringError::Capacity("encoded engineering response allocation"),
+            ),
+            Some(io::ErrorKind::TimedOut) => NGError::from(EngineeringError::Deadline),
+            _ => NGError::from(error),
+        })?;
         Ok(bytes)
     }
 
     /// Drop the intermediate DTO and transfer admission into the encoded response owner.
-    pub fn into_body(self, bytes: Vec<u8>) -> NGResult<Bytes> {
-        self.reservation.into_body(bytes)
+    pub fn into_body(self, bytes: OutputBuffer) -> NGResult<Bytes> {
+        let Self { page, reservation } = self;
+        drop(page);
+        reservation.into_body(bytes)
+    }
+}
+
+/// Serialize only inside the final request responder's original output scope.
+impl<T: Serialize> Responder for EngineeringOutput<T> {
+    type Body = BoxBody;
+    fn respond_to(self, _: &HttpRequest) -> HttpResponse<Self::Body> {
+        let encoded = self.encode_json(&WebResponse::ok(&self.page));
+        let bytes = match encoded {
+            Ok(bytes) => bytes,
+            Err(error) => return actix_web::ResponseError::error_response(&WebError::from(error)),
+        };
+        let owner = bytes.owner().clone();
+        match self.into_body(bytes) {
+            Ok(bytes) => {
+                let mut response = HttpResponse::Ok()
+                    .insert_header(("Cache-Control", "no-store"))
+                    .content_type("application/json")
+                    .body(bytes);
+                response.head_mut().output_owner = Some(owner);
+                response
+            }
+            Err(error) => {
+                if let Err(error) = owner.check_output() {
+                    output_failure(error)
+                } else {
+                    actix_web::ResponseError::error_response(&WebError::from(error))
+                }
+            }
+        }
     }
 }
 
@@ -1122,13 +1164,15 @@ fn capture_domains<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Str
 pub trait Engineering: Send + Sync + 'static {
     /// Report actual ingestion availability and its admission limits.
     fn status(&self) -> EngineeringStatus;
+    /// Observe one transport upload rejected by the installed per-file byte limit.
+    fn record_original_file_limit_refusal(&self);
     /// Capture actual registered observations and persist their complete immutable source.
     async fn capture_mms(
         &self,
-        request: CaptureRequest,
+        request: RequestInput<CaptureRequest>,
         principal: crate::authentication::AuthenticatedPrincipal,
         deadline: std::time::Instant,
-    ) -> NGResult<AssetInfo>;
+    ) -> RequestInput<NGResult<AssetInfo>>;
     /// Validate complete source bytes, persist them, then return committed metadata.
     async fn import_scl(
         &self,
@@ -1161,24 +1205,24 @@ pub trait Engineering: Send + Sync + 'static {
     async fn browse(
         &self,
         digest: AssetDigest,
-        request: BrowseRequest,
-    ) -> NGResult<EngineeringOutput<BrowsePage>>;
+        request: RequestInput<BrowseRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<BrowsePage>>>;
     /// Compare explicit declaration/observation roles without driver IO or activation.
     async fn compare(
         &self,
-        request: ComparisonRequest,
-    ) -> NGResult<EngineeringOutput<ComparisonPage>>;
+        request: RequestInput<ComparisonRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<ComparisonPage>>>;
     /// Preflight one exact GOOSE source from immutable SCL and captured MMS evidence.
     async fn plan_goose_source(
         &self,
-        request: super::engineering_goose::SourceRequest,
-    ) -> NGResult<EngineeringOutput<super::engineering_goose::SourcePlan>>;
+        request: RequestInput<super::engineering_goose::SourceRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<super::engineering_goose::SourcePlan>>>;
     /// Compile an entire digest-bound proposal, without publication or driver IO.
     async fn compile_mapping(
         &self,
         digest: AssetDigest,
-        request: MappingRequest,
-    ) -> NGResult<EngineeringOutput<MappingPreview>>;
+        request: RequestInput<MappingRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<MappingPreview>>>;
     /// Retrieve original bytes after a digest and durable-reference integrity check.
     async fn original(&self, digest: AssetDigest) -> NGResult<EngineeringOriginal>;
 }

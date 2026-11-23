@@ -108,8 +108,8 @@ impl SeedableTrait for Model {
     type ActiveModel = ActiveModel;
     type Entity = Entity;
 
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+        Ok(self.clone().into_active_model())
     }
 }
 

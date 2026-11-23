@@ -5,31 +5,29 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.3.1/#6.3.1.1.7
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UadpWriterGroupMessageDataType {
-    pub group_version: opcua::types::VersionTime,
+    pub group_version: crate::VersionTime,
     pub data_set_ordering: super::enums::DataSetOrderingType,
     pub network_message_content_mask: super::enums::UadpNetworkMessageContentMask,
-    pub sampling_offset: opcua::types::data_types::Duration,
-    pub publishing_offset: Option<Vec<opcua::types::data_types::Duration>>,
+    pub sampling_offset: crate::data_types::Duration,
+    pub publishing_offset: Option<Vec<crate::data_types::Duration>>,
 }
-impl opcua::types::MessageInfo for UadpWriterGroupMessageDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UadpWriterGroupMessageDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for UadpWriterGroupMessageDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UadpWriterGroupMessageDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UadpWriterGroupMessageDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UadpWriterGroupMessageDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UadpWriterGroupMessageDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UadpWriterGroupMessageDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::UadpWriterGroupMessageDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::UadpWriterGroupMessageDataType
     }
 }

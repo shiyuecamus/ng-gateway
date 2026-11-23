@@ -3,6 +3,9 @@
 //!
 //! See docs/advanced_server.md for help on how to implement custom node managers.
 
+/// Request authorization and access projections over the native resident graph.
+pub mod access;
+
 use std::{
     any::{Any, TypeId},
     ops::Index,
@@ -23,14 +26,19 @@ mod build;
 mod context;
 mod history;
 pub mod memory;
+/// Intrinsically admitted external-reference request and result owners.
+pub mod metadata;
 mod method;
 mod monitored_items;
 mod node_management;
 mod query;
-mod utils;
+pub(crate) mod reference_queue;
+/// Internal native operation and result ownership utilities.
+pub(crate) mod utils;
 mod view;
 
-use crate::{diagnostics::NamespaceMetadata, ServerStatusWrapper};
+use crate::{diagnostics::namespace::NamespaceMetadata, ServerStatusWrapper};
+use metadata::ExternalReferenceRequest;
 
 use super::{
     authenticator::AuthManager, info::ServerInfo, subscriptions::CreateMonitoredItem,
@@ -39,10 +47,7 @@ use super::{
 
 pub use attributes::{ParsedReadValueId, ParsedWriteValue, ReadNode, WriteNode};
 pub use build::NodeManagerBuilder;
-pub use context::{
-    RequestContext, RequestContextInner, TypeTreeForUser, TypeTreeForUserStatic,
-    TypeTreeReadContext,
-};
+pub use context::{RequestContext, TypeTreeForUser, TypeTreeForUserStatic, TypeTreeReadContext};
 pub use history::{HistoryNode, HistoryResult, HistoryUpdateDetails, HistoryUpdateNode};
 pub use method::MethodCall;
 pub use monitored_items::{MonitoredItemRef, MonitoredItemUpdateRef};
@@ -50,14 +55,14 @@ pub use node_management::{AddNodeItem, AddReferenceItem, DeleteNodeItem, DeleteR
 pub use query::{ParsedNodeTypeDescription, ParsedQueryDataDescription, QueryRequest};
 pub use utils::*;
 pub use view::{
-    impl_translate_browse_paths_using_browse, AddReferenceResult, BrowseNode, BrowsePathItem,
-    ExternalReference, ExternalReferenceRequest, NodeMetadata, RegisterNodeItem,
+    impl_translate_browse_paths_using_browse, BrowseNode, BrowsePathItem, ExternalReference,
+    RegisterNodeItem,
 };
 
 pub(crate) use context::{resolve_external_references, DefaultTypeTreeGetter};
 pub(crate) use history::HistoryReadDetails;
 pub(crate) use query::QueryContinuationPoint;
-pub(crate) use view::{BrowseContinuationPoint, ExternalReferencesContPoint};
+pub(crate) use view::BrowseContinuationPoint;
 
 /// Trait for a collection of node managers, to allow abstracting over
 /// weak or strong references to the node manager collection.
@@ -247,7 +252,7 @@ pub struct ServerContext {
     /// Wrapper to get a type tree for a specific user.
     pub type_tree_getter: Arc<dyn TypeTreeForUser>,
     /// Wrapper managing the `ServerStatus` server variable.
-    pub status: Arc<ServerStatusWrapper>,
+    pub status: opcua_types::admission::shared::SharedDecoded<ServerStatusWrapper>,
 }
 
 /// This trait is a workaround for the lack of
@@ -310,18 +315,48 @@ pub trait NodeManager: IntoAnyArc + Any {
 
     /// Namespaces for a given user, used to populate the namespace array.
     /// This being a method allows different users to see different namespaces.
-    fn namespaces_for_user(&self, context: &RequestContext) -> Vec<NamespaceMetadata>;
+    fn namespaces_for_user(
+        &self,
+        context: &RequestContext,
+    ) -> opcua_types::EncodingResult<
+        opcua_types::admission::buffer::StagedVec<
+            opcua_types::admission::Decoded<NamespaceMetadata>,
+        >,
+    >;
 
     /// Perform any necessary loading of nodes, should populate the type tree if
     /// needed.
-    async fn init(&self, type_tree: &mut DefaultTypeTree, context: ServerContext);
+    async fn init(
+        &self,
+        type_tree: &mut DefaultTypeTree,
+        context: ServerContext,
+    ) -> opcua_types::EncodingResult<()>;
+
+    /// Stop and join every task owned by this manager, including partial initialization.
+    /// The implementation must remain joinable when this shutdown waiter is cancelled.
+    async fn shutdown(&self) -> opcua_types::EncodingResult<()>;
 
     /// Resolve a list of references given by a different node manager.
-    async fn resolve_external_references(
-        &self,
-        context: &RequestContext,
-        items: &mut [&mut ExternalReferenceRequest],
-    ) {
+    fn resolve_external_references<'call, 'item>(
+        &'call self,
+        context: &'call RequestContext,
+        _items: &'call mut (dyn Iterator<Item = &'item mut ExternalReferenceRequest>
+                        + Send
+                        + 'call),
+    ) -> opcua_types::EncodingResult<
+        ng_gateway_runtime::admission::future::AdmittedFuture<
+            'call,
+            opcua_types::EncodingResult<()>,
+        >,
+    >
+    where
+        'item: 'call,
+    {
+        ng_gateway_runtime::admission::future::AdmittedFuture::new(
+            &context.info.allocation_budget,
+            || std::future::ready(Ok(())),
+        )
+        .ok_or_else(|| StatusCode::BadEncodingLimitsExceeded.into())
     }
 
     // ATTRIBUTES
@@ -549,7 +584,7 @@ pub trait NodeManager: IntoAnyArc + Any {
     async fn call(
         &self,
         context: &RequestContext,
-        methods_to_call: &mut [&mut MethodCall],
+        methods_to_call: &mut [&mut MethodCall<'_>],
     ) -> Result<(), StatusCode> {
         Err(StatusCode::BadServiceUnsupported)
     }

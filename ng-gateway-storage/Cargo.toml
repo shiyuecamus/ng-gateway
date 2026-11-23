@@ -12,6 +12,8 @@ workspace = true
 workspace = true
 [dependencies.ng-gateway-sdk]
 workspace = true
+[dependencies.ng-gateway-runtime]
+workspace = true
 [dependencies.rand]
 workspace = true
 
@@ -37,15 +39,8 @@ workspace = true
 workspace = true
 
 # Bytes
-[dependencies.bytes]
-workspace = true
-
-# Asynchronous Runtime
 [dependencies.tokio]
 workspace = true
-[dependencies.tokio-util]
-workspace = true
-
 [dependencies.sha2]
 workspace = true
 

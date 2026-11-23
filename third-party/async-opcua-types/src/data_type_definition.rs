@@ -1,51 +1,60 @@
-//! Implementation of the [`DataTypeDefinition`] enum, and some utilities related to this.
+//! Typed data-type definitions retain their original admitted dynamic body.
 
-use crate::match_extension_object_owned;
+use crate::{
+    extension_object::{body::ExtensionBody, ExtensionObject},
+    EnumDefinition, StatusCode, StructureDefinition, Variant,
+};
 
-use super::{EnumDefinition, ExtensionObject, StatusCode, StructureDefinition, Variant};
-
+/// An immutable definition view keeps its original allocation through resident and reply owners.
 #[derive(Debug, Clone)]
-/// Type for an OPC UA data type definition.
 pub enum DataTypeDefinition {
-    /// Structure definition.
-    Structure(StructureDefinition),
-    /// Enum definition.
-    Enum(EnumDefinition),
+    /// Structure definition and its original Box admission.
+    Structure(ExtensionBody<StructureDefinition>),
+    /// Enum definition and its original Box admission.
+    Enum(ExtensionBody<EnumDefinition>),
 }
 
-impl From<StructureDefinition> for DataTypeDefinition {
-    fn from(value: StructureDefinition) -> Self {
+impl From<ExtensionBody<StructureDefinition>> for DataTypeDefinition {
+    fn from(value: ExtensionBody<StructureDefinition>) -> Self {
         Self::Structure(value)
     }
 }
 
-impl From<EnumDefinition> for DataTypeDefinition {
-    fn from(value: EnumDefinition) -> Self {
+impl From<ExtensionBody<EnumDefinition>> for DataTypeDefinition {
+    fn from(value: ExtensionBody<EnumDefinition>) -> Self {
         Self::Enum(value)
     }
 }
 
-impl DataTypeDefinition {
-    /// Try to get a data type definition from the body of an extension object.
-    pub fn from_extension_object(obj: ExtensionObject) -> Result<Self, StatusCode> {
-        match_extension_object_owned!(obj,
-            v: StructureDefinition => Ok(Self::Structure(v)),
-            v: EnumDefinition => Ok(Self::Enum(v)),
-            _ => Err(StatusCode::BadDataTypeIdUnknown)
-        )
-    }
+impl TryFrom<ExtensionObject> for DataTypeDefinition {
+    type Error = StatusCode;
 
-    /// Create an extension object from this.
-    pub fn into_extension_object(self) -> ExtensionObject {
-        match self {
-            DataTypeDefinition::Structure(s) => ExtensionObject::from_message(s),
-            DataTypeDefinition::Enum(s) => ExtensionObject::from_message(s),
+    fn try_from(object: ExtensionObject) -> Result<Self, Self::Error> {
+        if object.inner_is::<StructureDefinition>() {
+            ExtensionBody::try_from(object)
+                .map(Self::Structure)
+                .map_err(|_| StatusCode::BadDataTypeIdUnknown)
+        } else if object.inner_is::<EnumDefinition>() {
+            ExtensionBody::try_from(object)
+                .map(Self::Enum)
+                .map_err(|_| StatusCode::BadDataTypeIdUnknown)
+        } else {
+            Err(StatusCode::BadDataTypeIdUnknown)
+        }
+    }
+}
+
+impl From<DataTypeDefinition> for ExtensionObject {
+    fn from(value: DataTypeDefinition) -> Self {
+        match value {
+            DataTypeDefinition::Structure(value) => value.into(),
+            DataTypeDefinition::Enum(value) => value.into(),
         }
     }
 }
 
 impl From<DataTypeDefinition> for Variant {
     fn from(value: DataTypeDefinition) -> Self {
-        value.into_extension_object().into()
+        ExtensionObject::from(value).into()
     }
 }

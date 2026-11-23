@@ -9,6 +9,7 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ng-gateway-runtime = { workspace = true }
 ng-gateway-sdk = "=0.0.0-boot"
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-util = { workspace = true, features = ["rt", "io"] }
@@ -16,24 +17,16 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-bytes = { workspace = true }
-thiserror = { workspace = true }
-chrono = { workspace = true }
-futures = { workspace = true }
 futures-util = { workspace = true }
-backoff = { workspace = true }
-arc-swap = { workspace = true }
-dashmap = { workspace = true }
-once_cell = { workspace = true }
-handlebars = "6.3.2"
 
 # Kafka client (librdkafka)
-rdkafka = { version = "0.38", default-features = false, features = [
+rdkafka = { version = "=0.39.0", default-features = false, features = [
   "tokio",
   # Best practice for CI packaging/cross-compiling:
   # - avoid relying on system OpenSSL on host/target by using vendored OpenSSL
   "ssl-vendored",
   "sasl",
+  # Keep the advertised gzip configuration available in the native build.
+  "libz-static",
   "zstd",
 ] }

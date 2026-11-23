@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.13.3/#5.13.3.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MonitoredItemModifyResult {
-    pub status_code: opcua::types::status_code::StatusCode,
-    pub revised_sampling_interval: opcua::types::data_types::Duration,
-    pub revised_queue_size: opcua::types::Counter,
-    pub filter_result: opcua::types::extension_object::ExtensionObject,
+    pub status_code: crate::status_code::StatusCode,
+    pub revised_sampling_interval: crate::data_types::Duration,
+    pub revised_queue_size: crate::Counter,
+    pub filter_result: crate::extension_object::ExtensionObject,
 }
-impl opcua::types::MessageInfo for MonitoredItemModifyResult {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoredItemModifyResult_Encoding_DefaultBinary
+impl crate::MessageInfo for MonitoredItemModifyResult {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoredItemModifyResultEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoredItemModifyResult_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoredItemModifyResultEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::MonitoredItemModifyResult_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::MonitoredItemModifyResultEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::MonitoredItemModifyResult
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::MonitoredItemModifyResult
     }
 }

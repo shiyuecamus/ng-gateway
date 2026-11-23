@@ -1,12 +1,11 @@
 //! An independent certificate-free OPC UA client for the real gateway fixture.
 //! The ignored test is run by the IEC/OPC UA browser journey with a live endpoint.
 
-use opcua::{
-    client::{ClientBuilder, IdentityToken},
-    types::{
-        EndpointDescription, MessageSecurityMode, NodeId, ReadValueId, StatusCode,
-        TimestampsToReturn, UserTokenPolicy, Variant, WriteValue,
-    },
+use opcua_client::{ClientBuilder, IdentityToken};
+
+use opcua_types::{
+    EndpointDescription, MessageSecurityMode, NodeId, ReadValueId, StatusCode, TimestampsToReturn,
+    UserTokenPolicy, Variant, WriteValue,
 };
 use std::{env, error::Error, io, time::Duration};
 use tempfile::TempDir;
@@ -20,17 +19,24 @@ async fn anonymous_none_client_writes_control_only_iec_point() -> Result<(), Box
     let node_path = env::var("NG_UA_TEST_NODE_PATH")?;
     let mode = env::var("NG_UA_TEST_MODE")?;
     let pki = TempDir::new()?;
-    let mut client = ClientBuilder::new()
-        .application_name("Independent anonymous control probe")
-        .application_uri("urn:ng:independent:anonymous-control-probe")
-        .product_uri("urn:ng:independent:probe")
-        .pki_dir(pki.path())
-        .create_sample_keypair(false)
-        .trust_server_certs(false)
-        .verify_server_certs(false)
-        .session_retry_limit(0)
-        .client()
-        .map_err(|errors| io::Error::other(format!("OPC UA client config: {errors:?}")))?;
+    let mut client = ClientBuilder::new(pki.path(), {
+        let root =
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+        ng_gateway_runtime::admission::ByteBudget::try_new(
+            root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                .expect("test quota total"),
+        )
+        .expect("test budget admission")
+    })
+    .application_name("Independent anonymous control probe")
+    .application_uri("urn:ng:independent:anonymous-control-probe")
+    .product_uri("urn:ng:independent:probe")
+    .create_sample_keypair(false)
+    .trust_server_certs(false)
+    .verify_server_certs(true)
+    .session_retry_limit(0)
+    .client()
+    .map_err(|errors| io::Error::other(format!("OPC UA client config: {errors:?}")))?;
     let description: EndpointDescription = (
         endpoint.as_str(),
         "None",
@@ -48,7 +54,11 @@ async fn anonymous_none_client_writes_control_only_iec_point() -> Result<(), Box
         if !timeout(Duration::from_secs(10), session.wait_for_connection()).await? {
             return Err(io::Error::other("anonymous OPC UA session did not activate").into());
         }
-        timeout(Duration::from_secs(10), session.read_namespace_array()).await??;
+        timeout(
+            Duration::from_secs(10),
+            session.read_namespace_array(std::time::Instant::now() + Duration::from_secs(10)),
+        )
+        .await??;
         let namespace_index = session
             .get_namespace_index_from_cache(&namespace_uri)
             .ok_or_else(|| io::Error::other("gateway point namespace is absent"))?;
@@ -61,7 +71,7 @@ async fn anonymous_none_client_writes_control_only_iec_point() -> Result<(), Box
                 )
                 .await?
                 .map_err(|status| io::Error::other(format!("OPC UA Write service: {status}")))?;
-                if results != [StatusCode::Good] {
+                if results.as_slice() != [StatusCode::Good] {
                     return Err(io::Error::other(format!(
                         "IEC enhanced control did not confirm protocol success: {results:?}"
                     ))

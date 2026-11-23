@@ -3,6 +3,8 @@
 //! An acceptance receipt confirms host storage only. It does not acknowledge a
 //! northward destination, broker, remote server, or persistent event journal.
 
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+
 use crate::{
     northward::NorthwardData,
     sample::{
@@ -12,94 +14,62 @@ use crate::{
     value::NGValue,
 };
 use chrono::{DateTime, Utc};
-use std::{
-    fmt::Debug,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use std::{fmt::Debug, sync::Arc, time::Instant};
 
-/// Shared byte admission for collection results and report patch staging.
-#[derive(Debug)]
-pub struct PendingIngressBudget {
-    limit: usize,
-    used: AtomicUsize,
+/// Source-owned admission for repeated host preparation under one captured
+/// generation. A live source retains its bounded working high-water reservation
+/// across retransmissions; temporary payloads must retire before returning a borrow.
+pub struct IngressWork {
+    /// Original source fence; this capability cannot follow a newer connection.
+    generation: IngressGeneration,
+    /// Last owned field, retained until the actual source has stopped.
+    lease: ByteLease,
 }
 
-impl PendingIngressBudget {
-    /// Create one gateway-wide pending-ingress budget.
-    pub fn new(limit: usize) -> Self {
+impl IngressWork {
+    /// Capture one source without allocating or reserving unused payload storage.
+    pub fn new(generation: IngressGeneration, budget: &ByteBudget) -> Self {
         Self {
-            limit,
-            used: AtomicUsize::new(0),
+            generation,
+            lease: ByteLease::new(budget.clone()),
         }
     }
 
-    /// Maximum bytes owned by pending ingress work at one time.
-    pub const fn limit(&self) -> usize {
-        self.limit
-    }
-
-    /// Bytes currently retained or staged across all owners.
-    pub fn used_bytes(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-
-    /// Reserve bytes before retaining a result or staging a partial batch.
-    pub fn reserve(self: &Arc<Self>, bytes: usize) -> Option<PendingIngressLease> {
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|next| *next <= self.limit)
-            })
-            .ok()?;
-        Some(PendingIngressLease {
-            owner: Arc::clone(self),
-            bytes,
-        })
-    }
-}
-
-/// RAII ownership of one exact pending-ingress byte charge.
-pub struct PendingIngressLease {
-    owner: Arc<PendingIngressBudget>,
-    bytes: usize,
-}
-
-impl PendingIngressLease {
-    /// Exact bytes held until this lease is dropped.
-    pub const fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    /// Extend this exact owner's charge before retaining more staged bytes.
-    pub fn grow(&mut self, additional: usize) -> bool {
-        if additional == 0 {
-            return true;
+    /// Admit a complete simultaneous working footprint before any allocation.
+    /// Repeated calls reuse credit; a changed source or byte domain is rejected.
+    pub fn ensure(
+        &mut self,
+        generation: IngressGeneration,
+        budget: &ByteBudget,
+        bytes: usize,
+    ) -> Result<(), IngressError> {
+        if self.generation != generation {
+            return Err(IngressError::ObsoleteGeneration);
         }
-        let Some(next) = self.bytes.checked_add(additional) else {
-            return false;
-        };
-        if self
-            .owner
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(additional)
-                    .filter(|total| *total <= self.owner.limit)
-            })
-            .is_err()
-        {
-            return false;
+        if !self.lease.is_admitted_by(budget) {
+            return Err(IngressError::Unavailable);
         }
-        self.bytes = next;
-        true
+        if !self.lease.grow(bytes.saturating_sub(self.lease.bytes())) {
+            return Err(IngressError::BudgetExceeded {
+                scope: "pending ingress bytes",
+                limit: budget.limit(),
+            });
+        }
+        Ok(())
     }
-}
 
-impl Drop for PendingIngressLease {
-    fn drop(&mut self) {
-        self.owner.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    /// Working credit retained by this exact source until destruction.
+    pub const fn reserved_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
+    /// Return failed-attempt growth only after all corresponding temporary
+    /// allocations have retired. Successful source capacity remains reusable.
+    pub fn rollback_to(&mut self, bytes: usize) -> Result<(), IngressError> {
+        if !self.lease.shrink_to(bytes) {
+            return Err(IngressError::Unavailable);
+        }
+        Ok(())
     }
 }
 
@@ -255,6 +225,17 @@ pub trait SampleIngress: Send + Sync + Debug {
         generation: IngressGeneration,
         data: &[NorthwardData],
         deadline: Instant,
+    ) -> Result<TimedIngressReceipt, IngressError>;
+
+    /// Admit using the original source's reusable host working reservation.
+    /// Implementations must honor its generation and byte domain, and must not
+    /// silently replace this capability with a fresh one-shot reservation.
+    fn accept_with_work(
+        &self,
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        work: &mut IngressWork,
     ) -> Result<TimedIngressReceipt, IngressError>;
 
     /// Atomically merge source fields into complete host-owned point states.

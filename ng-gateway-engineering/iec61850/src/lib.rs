@@ -10,7 +10,7 @@ use ng_proto_iec61850::{
     engineering::{mapping::Rules, PathComponent},
     nsd::profile::{Object, Substitution, Support},
 };
-use std::mem::size_of;
+use std::{error::Error, fmt, mem::size_of};
 
 pub mod standard;
 
@@ -32,6 +32,53 @@ pub struct ApplicabilityInput<'contract, 'checkpoint> {
     pub maximum_work: usize,
     /// Original caller cancellation and deadline checkpoint.
     pub checkpoint: &'checkpoint mut dyn FnMut() -> DriverResult<()>,
+}
+
+/// Failure categories preserve the exact caller limit and interruption.
+#[derive(Debug)]
+pub enum ApplicabilityError {
+    /// The semantic work allowance cannot validate the complete contract.
+    Work,
+    /// The byte allowance cannot hold complete validation scratch.
+    ScratchBytes,
+    /// The captured documentary contract failed validation.
+    InvalidContract(String),
+    /// The caller's existing authority, deadline or cancellation check failed.
+    Checkpoint(DriverError),
+}
+
+impl fmt::Display for ApplicabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Work => f.write_str("documentary applicability work"),
+            Self::ScratchBytes => f.write_str("documentary applicability scratch"),
+            Self::InvalidContract(message) => f.write_str(message),
+            Self::Checkpoint(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl Error for ApplicabilityError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Checkpoint(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<ApplicabilityError> for DriverError {
+    fn from(error: ApplicabilityError) -> Self {
+        match error {
+            ApplicabilityError::Work | ApplicabilityError::ScratchBytes => {
+                Self::ResourceExhausted {
+                    resource: error.to_string(),
+                }
+            }
+            ApplicabilityError::InvalidContract(message) => Self::ValidationError(message),
+            ApplicabilityError::Checkpoint(error) => error,
+        }
+    }
 }
 
 impl Applicability<'_> {
@@ -60,38 +107,34 @@ impl Applicability<'_> {
 }
 
 impl<'contract> TryFrom<ApplicabilityInput<'contract, '_>> for Applicability<'contract> {
-    type Error = DriverError;
+    type Error = ApplicabilityError;
 
     /// Validate the complete captured contract once, retaining its original domain owner.
-    fn try_from(input: ApplicabilityInput<'contract, '_>) -> DriverResult<Self> {
-        (input.checkpoint)()?;
+    fn try_from(input: ApplicabilityInput<'contract, '_>) -> Result<Self, Self::Error> {
+        (input.checkpoint)().map_err(ApplicabilityError::Checkpoint)?;
         let contract = input.contract;
         let retained = contract
             .retained_bytes()
-            .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+            .map_err(|error| ApplicabilityError::InvalidContract(error.to_string()))?;
         let work_used = retained
             .checked_add(1)
             .filter(|work| *work <= input.maximum_work)
-            .ok_or_else(|| DriverError::ResourceExhausted {
-                resource: "documentary applicability work".into(),
-            })?;
+            .ok_or(ApplicabilityError::Work)?;
         let reserved_bytes = retained
             .checked_mul(2)
             .and_then(|bytes| bytes.checked_add(MAX_CONTRACT_BYTES * 2 + size_of::<Self>()))
             .filter(|bytes| *bytes <= input.maximum_bytes)
-            .ok_or_else(|| DriverError::ResourceExhausted {
-                resource: "documentary applicability scratch".into(),
-            })?;
+            .ok_or(ApplicabilityError::ScratchBytes)?;
         contract
             .validate()
-            .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+            .map_err(|error| ApplicabilityError::InvalidContract(error.to_string()))?;
         let mapping = contract
             .parts
             .iter()
             .find(|part| part.part == StandardPart::Mapping81)
             .filter(|part| part.edition.major == 2 && part.edition.amendment == 0)
             .map(|_| Rules::Iec81Edition2);
-        (input.checkpoint)()?;
+        (input.checkpoint)().map_err(ApplicabilityError::Checkpoint)?;
         Ok(Self {
             contract,
             mapping,
@@ -374,18 +417,20 @@ mod tests {
             applicability.mapping("Foreign"),
             Err(DriverError::ValidationError(_))
         ));
-        for (bytes, work) in [
-            (applicability.reserved_bytes() - 1, 16384),
-            (1024 * 1024, applicability.work_used() - 1),
+        for (bytes, work, expected_bytes) in [
+            (applicability.reserved_bytes() - 1, 16384, true),
+            (1024 * 1024, applicability.work_used() - 1, false),
         ] {
+            let result = Applicability::try_from(ApplicabilityInput {
+                contract: &contract,
+                maximum_bytes: bytes,
+                maximum_work: work,
+                checkpoint: &mut || Ok(()),
+            });
             assert!(matches!(
-                Applicability::try_from(ApplicabilityInput {
-                    contract: &contract,
-                    maximum_bytes: bytes,
-                    maximum_work: work,
-                    checkpoint: &mut || Ok(()),
-                }),
-                Err(DriverError::ResourceExhausted { .. })
+                (result, expected_bytes),
+                (Err(ApplicabilityError::ScratchBytes), true)
+                    | (Err(ApplicabilityError::Work), false)
             ));
         }
         let mut checkpoint_count = 0;
@@ -403,7 +448,9 @@ mod tests {
                     }
                 },
             }),
-            Err(DriverError::ServiceUnavailable)
+            Err(ApplicabilityError::Checkpoint(
+                DriverError::ServiceUnavailable
+            ))
         ));
         assert_eq!(value.mapping(), None);
         assert_eq!(value.substitution().len(), 1);

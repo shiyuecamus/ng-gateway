@@ -15,9 +15,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
 use ng_gateway_error::{engineering::EngineeringError, NGError, NGResult};
+use ng_gateway_models::web::input::{InputRetention, RequestInput};
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
-    domain::capability::SouthwardCapabilities,
+    domain::capability::Capabilities,
 };
 use ng_gateway_models::{
     domain::engineering::{
@@ -28,12 +29,19 @@ use ng_gateway_models::{
     domain::engineering_goose::{SourcePlan, SourceRequest},
     domain::engineering_publication::{IedContractRecord, PublicationRequest},
     domain::ied_contract::CapturedDeclarations,
-    settings::EngineeringSettings,
+    settings::{EngineeringAssetQuotaLimits, EngineeringSettings},
 };
 use ng_gateway_repository::{
     auth_identity::AuthIdentityRepository, engineering_asset::EngineeringAssetRepository,
     engineering_publication::EngineeringPublicationRepository,
 };
+use ng_gateway_runtime::admission::{
+    blocking::{BlockingCompletion, BlockingJob, BlockingWork},
+    output::Buffer as OutputBuffer,
+    task::TaskSet,
+    ByteBudget,
+};
+use ng_gateway_runtime::allocation::BackingOwner;
 use ng_gateway_sdk::engineering::{
     declarations::{IedContract, MAX_CONTRACT_BYTES},
     AssetDigest, CapturedDeclarationProvenance, Compiled, DeclarationSource,
@@ -42,58 +50,211 @@ use ng_proto_iec61850::{engineering::Model, scl::Limits};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
+    io,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as StdMutex, Weak,
     },
     time::Duration,
 };
+
 use tokio::{
-    runtime::Handle,
-    sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore},
-    task::JoinSet,
+    runtime::{Handle, PreparedBlockingTask},
+    sync::{oneshot, Mutex, Semaphore},
     time::{timeout_at, Instant},
 };
 use tokio_util::{context::TokioContext, sync::CancellationToken};
 use tracing::debug;
 
-/// Response-body ownership retains admission through the last transport Bytes clone.
-struct RetainedContent {
-    /// Exact encoded body bytes, inseparable from their admission owner.
-    bytes: Box<[u8]>,
-    /// Slot stays charged after the service hands the body to HTTP.
-    permit: OwnedSemaphorePermit,
+use super::quota_meter::{EngineeringJobQuota, EngineeringPermit, EngineeringQuotaMeter, Lane};
+use ng_gateway_models::domain::resource_quota::{
+    engineering_admission::EngineeringAdmissionQuotaSnapshot,
+    engineering_validator::EngineeringValidatorQuotaSnapshot, QuotaAmount, QuotaUsage,
+};
+
+/// One logical job keeps its original HTTP input before releasing its count slot.
+struct JobAuthority {
+    _input: Option<InputRetention>,
+    _permit: EngineeringPermit,
 }
 
-impl AsRef<[u8]> for RetainedContent {
-    fn as_ref(&self) -> &[u8] {
-        // The output reservation is measured in bytes and remains inseparable
-        // from the exposed view through every Bytes clone in the HTTP transport.
-        &self.bytes[..self.permit.num_permits()]
+/// Sequential native stages transfer this authority instead of leaving it in a waiter.
+struct Job {
+    authority: Option<JobAuthority>,
+}
+
+/// Unaccepted work drops its captures before data reservations and logical authority.
+struct NativeJob<F, R> {
+    work: F,
+    retained: R,
+    authority: Option<JobAuthority>,
+}
+
+/// Parsed source data retires before the compiled model reservation which also covers it.
+struct SourceOwner {
+    source: Source,
+    _model: Option<Arc<dyn ng_gateway_sdk::engineering::Graph>>,
+    // NSD construction credit remains with its source until that source is destroyed.
+    _source_admission: Option<EngineeringPermit>,
+}
+
+impl AsRef<Source> for SourceOwner {
+    fn as_ref(&self) -> &Source {
+        &self.source
     }
 }
 
-/// Conservative page reservation is trimmed only after the encoded body is complete.
-struct PageReservation {
-    permit: OwnedSemaphorePermit,
+impl<F, R> NativeJob<F, R> {
+    /// Borrow retained resources during execution and return the entire result without flattening.
+    fn run<T>(self) -> (T, R, Option<JobAuthority>)
+    where
+        F: FnOnce(&mut R) -> T,
+    {
+        // Local declaration order also keeps authority last during unwinding.
+        let Self {
+            authority,
+            mut retained,
+            work,
+        } = self;
+        let value = work(&mut retained);
+        (value, retained, authority)
+    }
 }
 
+impl Job {
+    /// Acquire the existing service count; the supplied retention is never replaced by a new domain.
+    fn admit(
+        jobs: &EngineeringJobQuota,
+        input: Option<InputRetention>,
+    ) -> Result<Self, EngineeringError> {
+        let permit = jobs
+            .reserve()
+            .ok_or(EngineeringError::Capacity("owned engineering jobs"))?;
+        Ok(Self {
+            authority: Some(JobAuthority {
+                _input: input,
+                _permit: permit,
+            }),
+        })
+    }
+
+    /// Keep callback data, explicit reservations and job authority in the real native owner.
+    /// Cleanup deliberately inherits its caller's checks; no new deadline or cancellation fence is added here.
+    fn blocking<'a, F, R, T>(
+        &'a mut self,
+        runtime: &'a Handle,
+        original: &'a ByteBudget,
+        retained: R,
+        work: F,
+    ) -> impl Future<Output = Result<(T, R), EngineeringError>> + Send + 'a
+    where
+        F: FnOnce(&mut R) -> T + Send + 'static,
+        R: Send + 'static,
+        T: Send + 'static,
+    {
+        // A never-polled future must also destroy work captures before reservations.
+        let mut packet = NativeJob {
+            work,
+            retained,
+            authority: None,
+        };
+        async move {
+            packet.authority = Some(self.authority.take().ok_or(EngineeringError::Integrity(
+                "engineering job authority is absent",
+            ))?);
+            let (work, result) = BlockingWork::new(original, move || move || Ok(packet.run()))
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::OutOfMemory {
+                        EngineeringError::Capacity("engineering native data storage")
+                    } else {
+                        EngineeringError::io("prepare engineering native data", error)
+                    }
+                })?;
+            let (job, completed): (BlockingJob, BlockingCompletion) = work.into();
+            let native = PreparedBlockingTask::new(runtime, move || job.run_to_completion())
+                .try_spawn()
+                .map_err(|(error, refused)| {
+                    drop(refused);
+                    EngineeringError::io("submit engineering native work", error)
+                })?;
+            native
+                .await
+                .map_err(|error| EngineeringError::Task(error.to_string()))?;
+            completed.finish();
+            let (value, retained, authority) = result
+                .await
+                .map_err(|error| EngineeringError::io("receive engineering native data", error))?;
+            self.authority = authority;
+            Ok((value, retained))
+        }
+    }
+}
+
+/// Retained encoded payload capacity remains reserved until its final data alias.
+struct PageReservation {
+    permit: EngineeringPermit,
+    capacity: usize,
+}
+impl PageReservation {
+    fn pool_capacity(payload: usize, jobs: usize) -> Result<usize, EngineeringError> {
+        payload
+            .checked_mul(jobs)
+            .filter(|bytes| *bytes <= Semaphore::MAX_PERMITS)
+            .ok_or(EngineeringError::Capacity(
+                "retained output pool layout overflow",
+            ))
+    }
+    fn new(
+        outputs: &Arc<Semaphore>,
+        capacity: usize,
+        resource: &'static str,
+    ) -> Result<Self, EngineeringError> {
+        let total = u32::try_from(capacity)
+            .ok()
+            .ok_or(EngineeringError::Capacity(resource))?;
+        let permit = Arc::clone(outputs)
+            .try_acquire_many_owned(total)
+            .map_err(|_| EngineeringError::Capacity(resource))?;
+        Ok(Self {
+            permit: EngineeringPermit::unobserved(permit),
+            capacity,
+        })
+    }
+
+    /// Acquire the original permit and report its measured charge through final response ownership.
+    fn observed(
+        meter: &Arc<EngineeringQuotaMeter>,
+        pool: &Arc<Semaphore>,
+        lane: Lane,
+        capacity: usize,
+        resource: &'static str,
+    ) -> Result<Self, EngineeringError> {
+        let count = u32::try_from(capacity).map_err(|_| EngineeringError::Capacity(resource))?;
+        let permit = meter
+            .reserve(pool, lane, count)
+            .ok_or(EngineeringError::Capacity(resource))?;
+        Ok(Self { permit, capacity })
+    }
+}
 impl EngineeringBodyReservation for PageReservation {
     fn capacity(&self) -> usize {
-        self.permit.num_permits()
+        self.capacity
     }
-    fn into_body(mut self: Box<Self>, bytes: Vec<u8>) -> NGResult<Bytes> {
-        let excess = self.permit.num_permits().checked_sub(bytes.len()).ok_or(
-            EngineeringError::Capacity("encoded engineering response bytes"),
-        )?;
+    fn into_body(mut self: Box<Self>, bytes: OutputBuffer) -> NGResult<Bytes> {
+        let retained = bytes.as_ref().len();
+        let excess =
+            self.permit
+                .num_permits()
+                .checked_sub(retained)
+                .ok_or(EngineeringError::Capacity(
+                    "encoded engineering response bytes",
+                ))?;
         let released = self.permit.split(excess).ok_or_else(|| {
             NGError::InvalidStateError("engineering output reservation cannot be split".into())
         })?;
         drop(released);
-        Ok(Bytes::from_owner(RetainedContent {
-            bytes: bytes.into_boxed_slice(),
-            permit: self.permit,
-        }))
+        Ok(Bytes::from_owner(BackingOwner::new(bytes, self.permit)))
     }
 }
 
@@ -114,6 +275,25 @@ struct Cache {
     entries: BTreeMap<AssetDigest, CacheEntry>,
     /// Saturation falls back to deterministic digest ordering.
     tick: u64,
+    peak_entries: usize,
+    evictions: u64,
+}
+
+impl Cache {
+    fn evict_oldest(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.tick)
+            .map(|(digest, _)| *digest);
+        if let Some(oldest) = oldest {
+            self.entries.remove(&oldest);
+            self.evictions = self.evictions.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// One actual public operation, retained by its host worker after HTTP cancellation.
@@ -134,6 +314,11 @@ enum Work {
     Contract {
         channel_id: i32,
     },
+    /// Recovery checks immutable originals without reconstructing the compiled topology.
+    VerifyPublication {
+        channel_id: i32,
+        revision: u64,
+    },
     /// Upload validated source bytes and persist importer evidence.
     Import {
         bytes: Vec<u8>,
@@ -151,7 +336,7 @@ enum Work {
     Capture {
         request: CaptureRequest,
         principal: AuthenticatedPrincipal,
-        capabilities: Arc<dyn SouthwardCapabilities>,
+        capabilities: Arc<dyn Capabilities>,
     },
     /// Select servers from one digest-bound immutable graph.
     Preview {
@@ -206,6 +391,7 @@ enum Reply {
     /// Committed metadata is independent of a compiled model.
     Info(AssetInfo),
     Contract(Box<EngineeringOutput<Option<IedContractRecord>>>),
+    VerifiedPublication,
     Import(AssetInfo),
     Preview(EngineeringOutput<AssetPreview>),
     Original(EngineeringOriginal),
@@ -222,10 +408,12 @@ pub struct EngineeringService {
     owner: Weak<Self>,
     /// Explicit host runtime outlives the HTTP executor.
     runtime: Handle,
+    /// The same original process domain retained by its actual native consumers.
+    original: ByteBudget,
     /// Catalog connection is closed only after all jobs are joined.
     database: DatabaseConnection,
     /// Actual runtime-bound observation port is installed once after southward ownership exists.
-    capabilities: std::sync::OnceLock<Arc<dyn SouthwardCapabilities>>,
+    capabilities: std::sync::OnceLock<Arc<dyn Capabilities>>,
     /// Import authorization is available independently of the optional live discovery port.
     authentication: Arc<dyn AuthenticationAuthority>,
     /// Full startup resource policy.
@@ -237,7 +425,9 @@ pub struct EngineeringService {
     /// Bounded actual startup failure diagnostic.
     unavailable_reason: Option<String>,
     /// Owned request/output count admission.
-    jobs: Arc<Semaphore>,
+    jobs: EngineeringJobQuota,
+    /// Exact original job and model reservations through native work and graph ownership.
+    quota: Arc<EngineeringQuotaMeter>,
     /// Logical allocation admission for all parsed/cached graphs.
     models: Arc<Semaphore>,
     /// Download buffers have an independent byte budget through the last Bytes clone.
@@ -252,12 +442,14 @@ pub struct EngineeringService {
     source_outputs: Arc<Semaphore>,
     /// Prior topology materialization is independently admitted from compiled output.
     publication_snapshots: Arc<Semaphore>,
+    /// Downloads retain output capacity for every previously admitted original.
+    max_original_output_bytes: usize,
     /// Immutable model cache; synchronous guards never cross an await.
     cache: StdMutex<Cache>,
     /// Serializes file-before-catalog publication and quota observations.
-    publication: Mutex<()>,
+    publication: Arc<Mutex<()>>,
     /// Keeps worker owners joinable even after a caller stops waiting.
-    tasks: Mutex<JoinSet<()>>,
+    tasks: Mutex<TaskSet<()>>,
     /// Fences new work before shutdown cancellation.
     stopping: AtomicBool,
     /// All owned workers inherit cancellation from this root.
@@ -271,26 +463,62 @@ impl EngineeringService {
         database: DatabaseConnection,
         runtime: Handle,
         authentication: Arc<dyn AuthenticationAuthority>,
+        original: ByteBudget,
     ) -> NGResult<Arc<Self>> {
         settings.validate()?;
-        let catalog = EngineeringAssetRepository::list(&database, settings.max_assets)
-            .await
-            .map_err(|error| EngineeringError::Storage(error.to_string()))?;
+        // One bounded CPU/native tier and one postcompile publication-completion tier
+        // share these actual handles; their existing count/byte admissions remain unchanged.
+        let task_capacity = settings
+            .max_jobs
+            .checked_mul(2)
+            .ok_or(EngineeringError::Capacity(
+                "engineering task registry layout",
+            ))?;
+        let tasks = TaskSet::new(&original, task_capacity)
+            .map_err(|_| EngineeringError::Capacity("engineering task registry"))?;
+        let catalog =
+            EngineeringAssetRepository::list(&database, EngineeringAssetQuotaLimits::MAX_ASSETS)
+                .await
+                .map_err(|error| EngineeringError::Storage(error.to_string()))?;
+        let durable_usage = catalog
+            .iter()
+            .try_fold(0u64, |sum, asset| sum.checked_add(asset.size_bytes))
+            .map(|bytes| (catalog.len() as u64, bytes));
+        let largest_retained = catalog
+            .iter()
+            .map(|asset| asset.size_bytes)
+            .max()
+            .unwrap_or(0)
+            .min(EngineeringAssetQuotaLimits::MAX_INPUT_BYTES as u64);
+        let max_original_output_bytes = settings.max_input_bytes.max(largest_retained as usize);
         let store_settings = settings.clone();
         // Startup has exactly one filesystem initializer; no unbounded blocking pool.
-        let store = runtime
-            .spawn_blocking(move || Assets::open(store_settings, &catalog))
-            .await
-            .map_err(|error| EngineeringError::Task(error.to_string()))?;
+        let store =
+            PreparedBlockingTask::new(&runtime, move || Assets::open(store_settings, &catalog))
+                .try_spawn()
+                .map_err(|(error, refused)| {
+                    drop(refused);
+                    EngineeringError::io("submit engineering startup", error)
+                })?
+                .await
+                .map_err(|error| EngineeringError::Task(error.to_string()))?;
+        let quota = Arc::new(EngineeringQuotaMeter::new());
         let (assets, validator, unavailable_reason) = match store {
             Ok(store) => {
                 let assets = Arc::new(store);
                 let validator_settings = settings.clone();
                 let directory = assets.directory().to_path_buf();
-                let initialized = runtime
-                    .spawn_blocking(move || SchemaValidator::new(validator_settings, &directory))
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))?;
+                let validator_quota = Arc::clone(&quota);
+                let initialized = PreparedBlockingTask::new(&runtime, move || {
+                    SchemaValidator::new(validator_settings, &directory, validator_quota)
+                })
+                .try_spawn()
+                .map_err(|(error, refused)| {
+                    drop(refused);
+                    EngineeringError::io("submit validator startup", error)
+                })?
+                .await
+                .map_err(|error| EngineeringError::Task(error.to_string()))?;
                 match initialized {
                     Ok(validator) => match validator.probe(&CancellationToken::new()).await {
                         Ok(()) => (Some(assets), Some(Arc::new(validator)), None),
@@ -309,41 +537,45 @@ impl EngineeringService {
             }
             Err(error) => (None, None, Some(diagnostic(&error.to_string(), 4096))),
         };
-        let output_bytes = settings
-            .max_input_bytes
-            .checked_mul(settings.max_jobs)
-            .ok_or(EngineeringError::Capacity("download byte budget overflow"))?;
+        let output_bytes =
+            PageReservation::pool_capacity(max_original_output_bytes, settings.max_jobs)?;
+        let page_output_bytes =
+            PageReservation::pool_capacity(settings.max_browse_bytes, settings.max_jobs)?;
+        let mapping_output_bytes =
+            PageReservation::pool_capacity(settings.max_mapping_bytes, settings.max_jobs)?;
+        let source_output_bytes =
+            PageReservation::pool_capacity(settings.max_source_bytes, settings.max_jobs)?;
+        if let Some((count, bytes)) = durable_usage {
+            quota.observe_assets(count, bytes);
+        }
         Ok(Arc::new_cyclic(|owner| Self {
             owner: owner.clone(),
             runtime,
+            original,
             database,
             capabilities: std::sync::OnceLock::new(),
             authentication,
-            jobs: Arc::new(Semaphore::new(settings.max_jobs)),
+            jobs: EngineeringJobQuota::new(settings.max_jobs, &quota),
+            quota,
             models: Arc::new(Semaphore::new(settings.model_pool_bytes)),
             outputs: Arc::new(Semaphore::new(output_bytes)),
-            page_outputs: Arc::new(Semaphore::new(
-                settings.max_browse_bytes * settings.max_jobs,
-            )),
-            mapping_outputs: Arc::new(Semaphore::new(
-                settings.max_mapping_bytes * settings.max_jobs,
-            )),
+            page_outputs: Arc::new(Semaphore::new(page_output_bytes)),
+            mapping_outputs: Arc::new(Semaphore::new(mapping_output_bytes)),
             source_scratch: Arc::new(Semaphore::new(
                 settings.max_source_bytes * settings.max_jobs,
             )),
-            source_outputs: Arc::new(Semaphore::new(
-                settings.max_source_bytes * settings.max_jobs,
-            )),
+            source_outputs: Arc::new(Semaphore::new(source_output_bytes)),
             publication_snapshots: Arc::new(Semaphore::new(
                 settings.max_mapping_bytes * settings.max_jobs,
             )),
+            max_original_output_bytes,
             settings,
             assets,
             validator,
             unavailable_reason,
             cache: StdMutex::new(Cache::default()),
-            publication: Mutex::new(()),
-            tasks: Mutex::new(JoinSet::new()),
+            publication: Arc::new(Mutex::new(())),
+            tasks: Mutex::new(tasks),
             stopping: AtomicBool::new(false),
             stopped: CancellationToken::new(),
         }))
@@ -354,24 +586,133 @@ impl EngineeringService {
         self.stopping.store(true, Ordering::Release);
         self.stopped.cancel();
         let mut tasks = self.tasks.lock().await;
+        let mut failure = None;
         while let Some(result) = tasks.join_next().await {
-            result.map_err(|error| EngineeringError::Task(error.to_string()))?;
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
         }
+        tasks.close().map_err(|_| EngineeringError::Stopping)?;
+        // Pre-registration submitters need this mutex to observe stopping and return their slots.
+        drop(tasks);
+        let count = u32::try_from(self.settings.max_jobs)
+            .map_err(|_| EngineeringError::Integrity("validated engineering job count overflow"))?;
+        let drained = Arc::clone(&self.jobs.semaphore)
+            .acquire_many_owned(count)
+            .await
+            .map_err(|_| EngineeringError::Stopping)?;
         self.cache
             .lock()
             .map_err(|_| EngineeringError::Task("engineering cache is poisoned".into()))?
             .entries
             .clear();
-        Ok(())
+        drop(drained);
+        match failure {
+            Some(error) => Err(EngineeringError::Task(error.to_string()).into()),
+            None => Ok(()),
+        }
     }
 
-    pub(crate) fn bind_capabilities(
-        &self,
-        capabilities: Arc<dyn SouthwardCapabilities>,
-    ) -> NGResult<()> {
+    /// Observe real retained slots and model byte reservations without starting an engineering job.
+    pub(crate) fn quota_snapshot(&self) -> NGResult<EngineeringAdmissionQuotaSnapshot> {
+        let counts = self.quota.snapshot();
+        let cache = self.cache.lock().map_err(|_| NGError::ServiceUnavailable)?;
+        let mapping_pool = PageReservation::pool_capacity(
+            self.settings.max_mapping_bytes,
+            self.settings.max_jobs,
+        )?;
+        let asset_usage = counts
+            .stored_assets
+            .sample(self.settings.max_assets, self.settings.max_asset_bytes);
+        Ok(EngineeringAdmissionQuotaSnapshot {
+            owner_id: self.quota.owner_id,
+            policy_revision: QuotaAmount(1),
+            sampled_at: std::time::SystemTime::now().into(),
+            accepting: !self.stopping.load(Ordering::Acquire),
+            jobs: counts.jobs.usage(self.settings.max_jobs),
+            cached_models: QuotaUsage {
+                limit: self.settings.max_cached_models.into(),
+                used: cache.entries.len().into(),
+                peak: cache.peak_entries.into(),
+                available: self
+                    .settings
+                    .max_cached_models
+                    .saturating_sub(cache.entries.len())
+                    .into(),
+            },
+            model_bytes: counts.model_bytes.usage(self.settings.model_pool_bytes),
+            max_model_bytes: self.settings.max_model_bytes.into(),
+            max_source_work: self.settings.max_source_work.into(),
+            max_source_bytes: self.settings.max_source_bytes.into(),
+            cache_evictions: QuotaAmount(cache.evictions),
+            refused_jobs: QuotaAmount(counts.refused_jobs),
+            refused_model_pool: QuotaAmount(counts.refused_model_pool),
+            refused_model_envelope: QuotaAmount(counts.refused_model_envelope),
+            refused_nsd_source_work: QuotaAmount(counts.refused_nsd_source_work),
+            max_preview_page: self.settings.max_preview_page.into(),
+            max_browse_bytes: self.settings.max_browse_bytes.into(),
+            page_output_bytes: counts
+                .page_output_bytes
+                .usage(PageReservation::pool_capacity(
+                    self.settings.max_browse_bytes,
+                    self.settings.max_jobs,
+                )?),
+            refused_page_output_bytes: QuotaAmount(counts.refused_page_output_bytes),
+            refused_page_items: QuotaAmount(counts.refused_page_items),
+            max_mapping_points: self.settings.max_mapping_points.into(),
+            max_mapping_bytes: self.settings.max_mapping_bytes.into(),
+            mapping_output_bytes: counts.mapping_output_bytes.usage(mapping_pool),
+            publication_snapshot_bytes: counts.publication_snapshot_bytes.usage(mapping_pool),
+            refused_mapping_items: QuotaAmount(counts.refused_mapping_items),
+            refused_mapping_output: QuotaAmount(counts.refused_mapping_output),
+            refused_publication_snapshot: QuotaAmount(counts.refused_publication_snapshot),
+            max_input_bytes: self.settings.max_input_bytes.into(),
+            max_assets: self.settings.max_assets.into(),
+            max_asset_bytes: QuotaAmount(self.settings.max_asset_bytes),
+            asset_store_available: self.assets.is_some() && !self.stopping.load(Ordering::Acquire),
+            stored_assets: asset_usage.map(|(count, _)| count),
+            stored_asset_bytes: asset_usage.map(|(_, bytes)| bytes),
+            refused_asset_file_size: QuotaAmount(counts.refused_asset_file_size),
+            refused_asset_count: QuotaAmount(counts.refused_asset_count),
+            refused_asset_bytes: QuotaAmount(counts.refused_asset_bytes),
+            max_comparison_items: self.settings.max_comparison_items.into(),
+            max_comparison_bytes: self.settings.max_comparison_bytes.into(),
+            max_comparison_work: self.settings.max_comparison_work.into(),
+            refused_comparison_descriptors: QuotaAmount(counts.refused_comparison_descriptors),
+            refused_comparison_scratch: QuotaAmount(counts.refused_comparison_scratch),
+            refused_comparison_work: QuotaAmount(counts.refused_comparison_work),
+        })
+    }
+
+    pub(crate) fn bind_capabilities(&self, capabilities: Arc<dyn Capabilities>) -> NGResult<()> {
         self.capabilities.set(capabilities).map_err(|_| {
             NGError::InvalidStateError("engineering observation port is already installed".into())
         })
+    }
+
+    /// Keep the recovery witness available even when the native boot probe failed.
+    pub(crate) fn validator_quota_snapshot(&self) -> EngineeringValidatorQuotaSnapshot {
+        let counts = self.quota.snapshot();
+        let accepting = !self.stopping.load(Ordering::Acquire);
+        EngineeringValidatorQuotaSnapshot {
+            owner_id: self.quota.owner_id,
+            policy_revision: QuotaAmount(1),
+            sampled_at: std::time::SystemTime::now().into(),
+            accepting,
+            validator_ready: accepting && self.validator.is_some(),
+            request_timeout_ms: QuotaAmount(self.settings.request_timeout_ms),
+            validator_timeout_ms: QuotaAmount(self.settings.validator_timeout_ms),
+            max_diagnostic_bytes: self.settings.max_diagnostic_bytes.into(),
+            validator_heap_bytes: QuotaAmount(self.settings.validator_heap_bytes),
+            #[cfg(target_os = "linux")]
+            validator_address_space_bytes: QuotaAmount(self.settings.validator_address_space_bytes),
+            #[cfg(not(target_os = "linux"))]
+            validator_address_space_bytes: None,
+            refused_validator_heap: QuotaAmount(counts.refused_validator_heap),
+            refused_validator_native_memory: QuotaAmount(counts.refused_validator_native_memory),
+            refused_validator_diagnostics: QuotaAmount(counts.refused_validator_diagnostics),
+            refused_validator_deadlines: QuotaAmount(counts.refused_validator_deadlines),
+        }
     }
 
     async fn authorize_import(
@@ -401,25 +742,31 @@ impl EngineeringService {
     pub(crate) async fn prepare_publication(
         &self,
         digest: AssetDigest,
-        request: PublicationRequest,
+        request: RequestInput<PublicationRequest>,
         coordinator: Arc<ConfigurationCoordinator>,
-    ) -> NGResult<PreparedPublication> {
-        match self
-            .submit(
-                Work::Publication {
-                    digest,
-                    request: Box::new(request),
-                    coordinator,
-                },
-                None,
-            )
-            .await?
-        {
+    ) -> RequestInput<NGResult<PreparedPublication>> {
+        let request = match request.boxed().transpose() {
+            Ok(request) => request,
+            Err(error) => {
+                return error
+                    .map(|_| Err(EngineeringError::Capacity("publication request backing").into()))
+            }
+        };
+        self.submit_input(
+            request.map(|request| Work::Publication {
+                digest,
+                request,
+                coordinator,
+            }),
+            None,
+        )
+        .await
+        .map(|reply| match reply? {
             Reply::Publication(proposal) => Ok(*proposal),
             _ => Err(NGError::InvalidStateError(
                 "engineering publication reply kind mismatch".into(),
             )),
-        }
+        })
     }
 
     /// Current-contract reads retain page admission through their encoded HTTP body.
@@ -435,14 +782,59 @@ impl EngineeringService {
         }
     }
 
+    /// Recheck the committed source and references in the existing admitted worker.
+    pub(crate) async fn verify_publication_originals(
+        &self,
+        channel_id: i32,
+        revision: u64,
+        deadline: std::time::Instant,
+    ) -> NGResult<()> {
+        match self
+            .submit(
+                Work::VerifyPublication {
+                    channel_id,
+                    revision,
+                },
+                Some(Instant::from_std(deadline)),
+            )
+            .await?
+        {
+            Reply::VerifiedPublication => Ok(()),
+            _ => Err(NGError::InvalidStateError(
+                "engineering publication verification reply kind mismatch".into(),
+            )),
+        }
+    }
+
+    /// Reclaim actual completed handles before one task factory; never retry allocation.
+    /// A nested material read can coexist with its bounded postcompile completion task.
+    async fn prepare_task_slot(&self, tasks: &mut TaskSet<()>, deadline: Instant) -> NGResult<()> {
+        while let Some(result) = tasks.try_join_next() {
+            result.map_err(|error| EngineeringError::Task(error.to_string()))?;
+        }
+        let capacity = self
+            .settings
+            .max_jobs
+            .checked_mul(2)
+            .ok_or(EngineeringError::Capacity(
+                "engineering task registry layout",
+            ))?;
+        while tasks.len() >= capacity {
+            let result = timeout_at(deadline, tasks.join_next())
+                .await
+                .map_err(|_| EngineeringError::Deadline)?
+                .ok_or(EngineeringError::Stopping)?;
+            result.map_err(|error| EngineeringError::Task(error.to_string()))?;
+        }
+        self.check(&self.stopped, deadline).map_err(NGError::from)
+    }
+
     /// Submit into an owned task, then bound the caller's observation lifetime separately.
     async fn submit(&self, work: Work, requested_deadline: Option<Instant>) -> NGResult<Reply> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(EngineeringError::Stopping.into());
         }
-        let permit = Arc::clone(&self.jobs)
-            .try_acquire_owned()
-            .map_err(|_| EngineeringError::Capacity("owned engineering jobs"))?;
+        let job = Job::admit(&self.jobs, None)?;
         let configured_deadline =
             Instant::now() + Duration::from_millis(self.settings.request_timeout_ms);
         let deadline = requested_deadline.map_or(configured_deadline, |deadline| {
@@ -453,23 +845,20 @@ impl EngineeringService {
         let (send, receive) = oneshot::channel();
         {
             let mut tasks = self.tasks.lock().await;
-            while let Some(result) = tasks.try_join_next() {
-                result.map_err(|error| EngineeringError::Task(error.to_string()))?;
-            }
+            self.prepare_task_slot(&mut tasks, deadline).await?;
             if self.stopping.load(Ordering::Acquire) {
                 return Err(EngineeringError::Stopping.into());
             }
             let service = self.owner.upgrade().ok_or(EngineeringError::Stopping)?;
             let job_cancel = cancelled.clone();
-            tasks.spawn_on(
-                async move {
-                    let result = service.run(work, permit, &job_cancel, deadline).await;
+            tasks
+                .try_spawn_on(&self.runtime, move || async move {
+                    let result = service.run(work, job, &job_cancel, deadline).await;
                     if send.send(result).is_err() {
                         debug!("engineering worker completed after its caller disconnected");
                     }
-                },
-                &self.runtime,
-            );
+                })
+                .map_err(|_| EngineeringError::Capacity("engineering task metadata"))?;
         }
         let waiter = CallerWait { cancelled };
         let result = timeout_at(deadline, receive).await;
@@ -481,34 +870,116 @@ impl EngineeringService {
         }
     }
 
+    /// HTTP input and both outcomes stay inside the actual worker through every native join.
+    async fn submit_input(
+        &self,
+        input: RequestInput<Work>,
+        requested: Option<Instant>,
+    ) -> RequestInput<NGResult<Reply>> {
+        let failed = input.context();
+        let prepared = (|| {
+            if !input
+                .origin()
+                .allocation_budget()
+                .is_same_domain(&self.original)
+                || input.check().is_err()
+            {
+                return Err(EngineeringError::Stopping.into());
+            }
+            let configured = input
+                .origin()
+                .received_at()
+                .checked_add(Duration::from_millis(self.settings.request_timeout_ms))
+                .ok_or(EngineeringError::Deadline)?;
+            let deadline = Instant::from_std(
+                input
+                    .origin()
+                    .deadline()
+                    .map_or(configured, |resource| resource.min(configured)),
+            );
+            let deadline = requested.map_or(deadline, |requested| requested.min(deadline));
+            self.check(&self.stopped, deadline)?;
+            let retention = input.context().into_parts().retention;
+            let job = Job::admit(&self.jobs, Some(retention))?;
+            let channel = oneshot::channel();
+            Ok::<_, NGError>((deadline, job, channel))
+        })();
+        let (deadline, job, (send, receive)) = match prepared {
+            Ok(value) => value,
+            Err(error) => return input.map(|_| Err(error)),
+        };
+        let cancelled = self.stopped.child_token();
+        {
+            let mut tasks = self.tasks.lock().await;
+            if let Err(error) = self.prepare_task_slot(&mut tasks, deadline).await {
+                return input.map(|_| Err(error));
+            }
+            if self.stopping.load(Ordering::Acquire) || input.check().is_err() {
+                return input.map(|_| Err(EngineeringError::Stopping.into()));
+            }
+            let service = match self.owner.upgrade() {
+                Some(service) => service,
+                None => return input.map(|_| Err(EngineeringError::Stopping.into())),
+            };
+            let job_cancel = cancelled.clone();
+            if tasks
+                .try_spawn_on(&self.runtime, move || async move {
+                    let result =
+                        input
+                            .then(|work| async move {
+                                service.run(work, job, &job_cancel, deadline).await
+                            })
+                            .await;
+                    drop(send.send(result));
+                })
+                .is_err()
+            {
+                return failed
+                    .map(|()| Err(EngineeringError::Capacity("engineering task metadata").into()));
+            }
+        }
+        let waiter = CallerWait { cancelled };
+        let result = timeout_at(deadline, receive).await;
+        drop(waiter);
+        match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                failed.map(|()| Err(EngineeringError::Task(error.to_string()).into()))
+            }
+            Err(_) => failed.map(|()| Err(EngineeringError::Deadline.into())),
+        }
+    }
+
     /// Execute one accepted job; all blocking tasks are awaited before releasing its slot.
     async fn run(
         &self,
         work: Work,
-        permit: OwnedSemaphorePermit,
+        mut job: Job,
         cancelled: &CancellationToken,
         deadline: Instant,
     ) -> NGResult<Reply> {
         self.check(cancelled, deadline)?;
         match work {
-            Work::Compilation(job) => {
-                let bytes = job.max_bytes();
-                let work = job.max_work();
+            Work::Compilation(compiler) => {
+                let bytes = compiler.max_bytes();
+                let work = compiler.max_work();
                 let overhead =
                     std::mem::size_of::<ng_gateway_sdk::engineering::CompilationOutput>()
                         + 2 * std::mem::size_of::<usize>()
-                        + std::mem::size_of::<OwnedSemaphorePermit>();
+                        + std::mem::size_of::<EngineeringPermit>();
                 let envelope = bytes
                     .checked_add(overhead)
-                    .filter(|value| {
-                        bytes > 0
-                            && work > 0
-                            && work <= self.settings.max_source_work
-                            && *value <= self.settings.max_model_bytes
-                    })
-                    .ok_or(EngineeringError::Capacity(
+                    .filter(|value| bytes > 0 && *value <= self.settings.max_model_bytes)
+                    .ok_or_else(|| {
+                        self.quota.refuse_model_envelope();
+                        EngineeringError::Capacity("native source compilation envelope/work")
+                    })?;
+                if work == 0 || work > self.settings.max_source_work {
+                    return Err(EngineeringError::Capacity(
                         "native source compilation envelope/work",
-                    ))?;
+                    )
+                    .into());
+                }
                 let reservation = self.reserve_model(envelope)?;
                 let context = ng_gateway_sdk::engineering::CompileContext {
                     deadline: deadline.into_std(),
@@ -517,53 +988,70 @@ impl EngineeringService {
                     max_work: work,
                 };
                 // Input graphs and construction bytes belong to the actual CPU task.
-                // This surrounding engineering worker retains count through the join.
-                let result = self
-                    .runtime
-                    .spawn_blocking(move || {
-                        context.check()?;
-                        let value = job.execute(context)?;
-                        if value.retained_bytes == 0 || value.retained_bytes > bytes {
-                            return Err(ng_gateway_sdk::error::DriverError::ResourceExhausted {
-                                resource: "native source compiler returned an unadmitted value"
-                                    .into(),
-                            });
-                        }
-                        let retained_bytes = value.retained_bytes + overhead;
-                        let mut reservation = reservation;
-                        let retained = reservation.split(retained_bytes).ok_or_else(|| {
-                            ng_gateway_sdk::error::DriverError::ExecutionError(
-                                "native source result admission cannot be retained".into(),
-                            )
-                        })?;
-                        Ok(Arc::new(
-                            ng_gateway_sdk::engineering::CompilationOutput::new(
-                                value.value,
-                                retained_bytes,
-                                Box::new(retained),
-                            ),
-                        ))
-                    })
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))?;
+                // The actual native packet retains the logical count even after supervisor loss.
+                let result = job
+                    .blocking(
+                        &self.runtime,
+                        &self.original,
+                        Some(reservation),
+                        move |reservation| {
+                            context.check()?;
+                            let value = compiler.execute(context)?;
+                            if value.retained_bytes == 0 || value.retained_bytes > bytes {
+                                return Err(
+                                    ng_gateway_sdk::error::DriverError::ResourceExhausted {
+                                        resource:
+                                            "native source compiler returned an unadmitted value"
+                                                .into(),
+                                    },
+                                );
+                            }
+                            let retained_bytes = value.retained_bytes + overhead;
+                            let mut reservation = reservation.take().ok_or_else(|| {
+                                ng_gateway_sdk::error::DriverError::ExecutionError(
+                                    "native compilation reservation is absent".into(),
+                                )
+                            })?;
+                            let retained = reservation.split(retained_bytes).ok_or_else(|| {
+                                ng_gateway_sdk::error::DriverError::ExecutionError(
+                                    "native source result admission cannot be retained".into(),
+                                )
+                            })?;
+                            Ok(Arc::new(
+                                ng_gateway_sdk::engineering::CompilationOutput::new(
+                                    value.value,
+                                    retained_bytes,
+                                    Box::new(retained),
+                                ),
+                            ))
+                        },
+                    )
+                    .await?
+                    .0;
                 self.check(cancelled, deadline)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Compilation(result))
             }
             Work::Document { bytes, principal } => {
                 let limits = self.limits();
-                let source = self
-                    .runtime
-                    .spawn_blocking(move || Source::document(Bytes::from(bytes), limits))
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                let source = job
+                    .blocking(&self.runtime, &self.original, (), move |_| {
+                        Source::document(Bytes::from(bytes), limits)
+                    })
+                    .await?
+                    .0?;
                 self.check(cancelled, deadline)?;
                 let decision = timeout_at(deadline, self.authorize_import(&principal))
                     .await
                     .map_err(|_| EngineeringError::Deadline)??;
                 let info = self
                     .persist(
-                        source,
+                        &mut job,
+                        SourceOwner {
+                            source,
+                            _model: None,
+                            _source_admission: None,
+                        },
                         cancelled,
                         deadline,
                         SourceCommit {
@@ -573,13 +1061,13 @@ impl EngineeringService {
                         },
                     )
                     .await?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Import(info))
             }
             Work::Info { digest } => {
                 let info = self.info(digest).await?;
                 self.check(cancelled, deadline)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Info(info))
             }
             Work::Contract { channel_id } => {
@@ -597,11 +1085,44 @@ impl EngineeringService {
                 )
                 .await?;
                 self.check(cancelled, deadline)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Contract(Box::new(EngineeringOutput::new(
                     page,
                     Box::new(output),
                 ))))
+            }
+            Work::VerifyPublication {
+                channel_id,
+                revision,
+            } => {
+                let mut after = None;
+                loop {
+                    self.check(cancelled, deadline)?;
+                    let digests = EngineeringPublicationRepository::activation_originals_page(
+                        &self.database,
+                        channel_id,
+                        revision,
+                        after,
+                    )
+                    .await?;
+                    if digests.is_empty() {
+                        if after.is_none() {
+                            return Err(EngineeringError::Integrity(
+                                "published revision has no durable original",
+                            )
+                            .into());
+                        }
+                        break;
+                    }
+                    for digest in digests {
+                        self.check(cancelled, deadline)?;
+                        let info = self.info(digest).await?;
+                        self.verify_original(&mut job, &info, cancelled, deadline)
+                            .await?;
+                        after = Some(digest);
+                    }
+                }
+                Ok(Reply::VerifiedPublication)
             }
             Work::Publication {
                 digest,
@@ -610,25 +1131,25 @@ impl EngineeringService {
             } => {
                 match &request.acquisition {
                     ng_gateway_models::domain::engineering_publication::PublicationAcquisition::Mms {mapping,contract}=>{
-                        Mapper::validate(mapping,self.settings.max_mapping_points)?;
+                        self.validate_mapping(mapping)?;
                         contract.validate()?;
                     }
                     ng_gateway_models::domain::engineering_publication::PublicationAcquisition::Goose {mapping}=>{
-                        super::goose_mapping::validate(digest,mapping,&self.settings)?;
+                        super::goose_mapping::validate(digest,mapping,&self.settings)
+                            .inspect_err(|_| self.observe_mapping_item_refusal(mapping.points.len()))?;
                     }
                 }
-                let snapshot_admission = Arc::clone(&self.publication_snapshots)
-                    .try_acquire_many_owned(self.settings.max_mapping_bytes as u32)
-                    .map_err(|_| {
-                        EngineeringError::Capacity("engineering publication snapshot bytes")
-                    })?;
-                let output = PageReservation {
-                    permit: Arc::clone(&self.mapping_outputs)
-                        .try_acquire_many_owned(self.settings.max_mapping_bytes as u32)
-                        .map_err(|_| {
-                            EngineeringError::Capacity("retained engineering mapping bytes")
-                        })?,
-                };
+                let snapshot_admission = self
+                    .quota
+                    .reserve(
+                        &self.publication_snapshots,
+                        Lane::PublicationSnapshot,
+                        self.settings.max_mapping_bytes as u32,
+                    )
+                    .ok_or(EngineeringError::Capacity(
+                        "engineering publication snapshot bytes",
+                    ))?;
+                let output = self.reserve_mapping_output()?;
                 let info = self.info(digest).await?;
                 for document in request
                     .acquisition
@@ -637,9 +1158,12 @@ impl EngineeringService {
                     .flat_map(|contract| &contract.documents)
                 {
                     let info = self.info(document.digest).await?;
-                    self.verify_original(&info, cancelled, deadline).await?;
+                    self.verify_original(&mut job, &info, cancelled, deadline)
+                        .await?;
                 }
-                let model = self.load_model(&info, cancelled, deadline).await?;
+                let model = self
+                    .load_model(&mut job, &info, cancelled, deadline)
+                    .await?;
                 let mut goose_inputs = Vec::new();
                 if let ng_gateway_models::domain::engineering_publication::PublicationAcquisition::Goose {mapping}=&request.acquisition {
                     if !matches!(info.source,AssetSource::Scl {..}) {return Err(EngineeringError::InvalidInput("GOOSE publication primary original must be SCL".into()).into());}
@@ -648,8 +1172,8 @@ impl EngineeringService {
                         self.check(cancelled,deadline)?;
                         let observation=self.info(source.selection.observation.digest).await?;
                         GoosePlanner::validate_sources(&info,&observation)?;
-                        let graph=self.load_model(&observation,cancelled,deadline).await?;
-                        let declarations=self.native_declarations(&observation,cancelled,deadline).await?;
+                        let graph=self.load_model(&mut job, &observation,cancelled,deadline).await?;
+                        let declarations=self.native_declarations(&mut job, &observation,cancelled,deadline).await?;
                         goose_inputs.push(super::goose_mapping::SourceInput {observation:graph,declarations});
                     }
                 }
@@ -671,9 +1195,7 @@ impl EngineeringService {
                 let settings = self.settings.clone();
                 let material_coordinator = Arc::clone(&coordinator);
                 let compile_cancelled = cancelled.clone();
-                let mut proposal = self
-                    .runtime
-                    .spawn_blocking(move || {
+                let (proposal, (snapshot_admission, _)) = job.blocking(&self.runtime, &self.original, (snapshot_admission, Some(output)), move |retained| {
                         let mapping=match &request.acquisition {
                             ng_gateway_models::domain::engineering_publication::PublicationAcquisition::Mms {mapping,..}=>
                                 ng_gateway_models::domain::engineering_publication::PublicationMapping::from(Mapper::new(model.model(),settings.max_mapping_points,settings.max_mapping_bytes).compile(digest,mapping)?),
@@ -683,6 +1205,7 @@ impl EngineeringService {
                                     else if Instant::now()>=deadline {Err(EngineeringError::Deadline)}else{Ok(())}
                                 })?),
                         };
+                        let output = retained.1.take().ok_or(EngineeringError::Integrity("publication output reservation is absent"))?;
                         coordinator.prepare_publication(
                             *request,
                             EngineeringOutput::new(mapping, Box::new(output)),
@@ -690,14 +1213,16 @@ impl EngineeringService {
                             settings,
                         )
                     })
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                    .await?;
+                let mut proposal = proposal?;
+                self.check(cancelled, deadline)?;
+                proposal.check_device_names(&self.database).await?;
                 self.check(cancelled, deadline)?;
                 // The complete publication CPU job has joined. Native material preparation
                 // may now call this same Originals owner; retaining this slot would reject
                 // its own nested work when max_jobs is one. Snapshot/output reservations
                 // and the admitted outer completion task remain owned throughout.
-                drop(permit);
+                drop(job);
                 material_coordinator
                     .prepare_publication_materials(
                         &mut proposal,
@@ -725,7 +1250,7 @@ impl EngineeringService {
                 )
                 .await?;
                 transaction.commit().await?;
-                self.verify_capture_documents(&declarations, cancelled, deadline)
+                self.verify_capture_documents(&mut job, &declarations, cancelled, deadline)
                     .await?;
                 let capture = capture::capture(
                     capabilities.as_ref(),
@@ -742,17 +1267,18 @@ impl EngineeringService {
                 )
                 .await?;
                 self.check(cancelled, deadline)?;
-                self.verify_capture_documents(&capture.declarations, cancelled, deadline)
+                self.verify_capture_documents(&mut job, &capture.declarations, cancelled, deadline)
                     .await?;
                 let limits = self.limits();
                 let metadata = capture.metadata;
                 let original = capture.original;
-                let source = self
-                    .runtime
-                    .spawn_blocking(move || Source::parse_mms(original, metadata, limits))
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
-                let (source, model) = self.compile(source, reservation).await?;
+                let (source, reservation) = job
+                    .blocking(&self.runtime, &self.original, reservation, move |_| {
+                        Source::parse_mms(original, metadata, limits)
+                    })
+                    .await?;
+                let source = source?;
+                let (source, model) = self.compile(&mut job, source, reservation).await?;
                 let policy_revision = loop {
                     let read = capture.binding.verify().await?;
                     let write =
@@ -769,20 +1295,23 @@ impl EngineeringService {
                     principal: &principal,
                     policy_revision,
                 };
-                let info = self.persist(source, cancelled, deadline, evidence).await?;
+                let info = self
+                    .persist(&mut job, source, cancelled, deadline, evidence)
+                    .await?;
                 drop(declarations_admission);
                 self.cache_graph(&info, model)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Import(info))
             }
             Work::Import { bytes, principal } => {
                 let reservation = self.reserve_model(self.settings.max_model_bytes)?;
                 let limits = self.limits();
-                let source = self
-                    .runtime
-                    .spawn_blocking(move || Source::parse_scl(Bytes::from(bytes), limits))
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                let (source, reservation) = job
+                    .blocking(&self.runtime, &self.original, reservation, move |_| {
+                        Source::parse_scl(Bytes::from(bytes), limits)
+                    })
+                    .await?;
+                let source = source?;
                 self.check(cancelled, deadline)?;
                 let validator = self.validator.as_ref().ok_or_else(|| self.unavailable())?;
                 validator
@@ -800,13 +1329,14 @@ impl EngineeringService {
                         deadline,
                     )
                     .await?;
-                let (source, model) = self.compile(source, reservation).await?;
+                let (source, model) = self.compile(&mut job, source, reservation).await?;
                 self.check(cancelled, deadline)?;
                 let decision = timeout_at(deadline, self.authorize_import(&principal))
                     .await
                     .map_err(|_| EngineeringError::Deadline)??;
                 let info = self
                     .persist(
+                        &mut job,
                         source,
                         cancelled,
                         deadline,
@@ -818,7 +1348,7 @@ impl EngineeringService {
                     )
                     .await?;
                 self.cache_graph(&info, model)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Import(info))
             }
             Work::Nsd {
@@ -826,8 +1356,16 @@ impl EngineeringService {
                 bytes,
                 principal,
             } => {
+                let reservation = self.reserve_model(self.settings.max_model_bytes)?;
                 let (source, model) = self
-                    .namespace_source(Bytes::from(bytes), role, cancelled, deadline)
+                    .namespace_source(
+                        &mut job,
+                        (Bytes::from(bytes), reservation),
+                        role,
+                        self.settings.max_input_bytes,
+                        cancelled,
+                        deadline,
+                    )
                     .await?;
                 self.check(cancelled, deadline)?;
                 let decision = timeout_at(deadline, self.authorize_import(&principal))
@@ -835,6 +1373,7 @@ impl EngineeringService {
                     .map_err(|_| EngineeringError::Deadline)??;
                 let info = self
                     .persist(
+                        &mut job,
                         source,
                         cancelled,
                         deadline,
@@ -846,7 +1385,7 @@ impl EngineeringService {
                     )
                     .await?;
                 self.cache_graph(&info, model)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Import(info))
             }
             Work::Preview {
@@ -855,6 +1394,7 @@ impl EngineeringService {
                 limit,
             } => {
                 if limit == 0 || limit > self.settings.max_preview_page {
+                    self.observe_page_item_refusal(limit);
                     return Err(EngineeringError::InvalidInput(
                         "preview page exceeds its item budget".into(),
                     )
@@ -862,7 +1402,9 @@ impl EngineeringService {
                 }
                 let output = self.reserve_page()?;
                 let info = self.info(digest).await?;
-                let model = self.load_model(&info, cancelled, deadline).await?;
+                let model = self
+                    .load_model(&mut job, &info, cancelled, deadline)
+                    .await?;
                 self.check(cancelled, deadline)?;
                 let page = Browser::new(
                     model.model(),
@@ -871,7 +1413,7 @@ impl EngineeringService {
                     self.settings.max_browse_bytes,
                 )
                 .preview(info, offset, limit)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Preview(EngineeringOutput::new(
                     page,
                     Box::new(output),
@@ -895,13 +1437,17 @@ impl EngineeringService {
                     info.source,
                     ng_gateway_models::domain::engineering::AssetSource::Nsd { .. }
                 ) {
-                    self.load_namespace(&info, cancelled, deadline).await?
+                    self.load_namespace(&mut job, &info, cancelled, deadline)
+                        .await?
                 } else {
-                    self.load_model(&info, cancelled, deadline).await?
+                    self.load_model(&mut job, &info, cancelled, deadline)
+                        .await?
                 };
-                let declarations = self.native_declarations(&info, cancelled, deadline).await?;
+                let declarations = self
+                    .native_declarations(&mut job, &info, cancelled, deadline)
+                    .await?;
                 let provenance = source_provenance(info.source)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::ModelSource(
                     ng_gateway_sdk::engineering::ModelSource {
                         digest,
@@ -921,68 +1467,63 @@ impl EngineeringService {
                 let output = Arc::clone(&self.outputs)
                     .try_acquire_many_owned(
                         u32::try_from(info.size_bytes)
-                            .map_err(|_| EngineeringError::Integrity("download length overflow"))?,
+                            .ok()
+                            .ok_or(EngineeringError::Integrity("download length overflow"))?,
                     )
                     .map_err(|_| EngineeringError::Capacity("retained original download bytes"))?;
                 let store = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
                 let source = info.source.clone();
-                let bytes = self
-                    .runtime
-                    .spawn_blocking(move || store.read(&info))
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                let bytes = job
+                    .blocking(&self.runtime, &self.original, Some(output), move |output| {
+                        let bytes = store.read(&info)?;
+                        let output = output.take().ok_or(EngineeringError::Integrity(
+                            "original output reservation is absent",
+                        ))?;
+                        Ok::<_, EngineeringError>(Bytes::from_owner(BackingOwner::new(
+                            bytes.into_boxed_slice(),
+                            output,
+                        )))
+                    })
+                    .await?
+                    .0?;
                 self.check(cancelled, deadline)?;
-                drop(permit);
-                Ok(Reply::Original(EngineeringOriginal {
-                    source,
-                    bytes: Bytes::from_owner(RetainedContent {
-                        bytes: bytes.into_boxed_slice(),
-                        permit: output,
-                    }),
-                }))
+                drop(job);
+                Ok(Reply::Original(EngineeringOriginal { source, bytes }))
             }
             Work::Mapping { digest, request } => {
-                Mapper::validate(&request, self.settings.max_mapping_points)?;
-                let bytes = u32::try_from(self.settings.max_mapping_bytes)
-                    .map_err(|_| EngineeringError::Capacity("mapping byte budget overflow"))?;
-                let output = PageReservation {
-                    permit: Arc::clone(&self.mapping_outputs)
-                        .try_acquire_many_owned(bytes)
-                        .map_err(|_| {
-                            EngineeringError::Capacity("retained engineering mapping bytes")
-                        })?,
-                };
+                self.validate_mapping(&request)?;
+                let output = self.reserve_mapping_output()?;
                 let info = self.info(digest).await?;
-                let model = self.load_model(&info, cancelled, deadline).await?;
+                let model = self
+                    .load_model(&mut job, &info, cancelled, deadline)
+                    .await?;
                 self.check(cancelled, deadline)?;
                 let maximum_points = self.settings.max_mapping_points;
                 let maximum_bytes = self.settings.max_mapping_bytes;
-                let page = self
-                    .runtime
-                    .spawn_blocking(move || {
-                        Mapper::new(model.model(), maximum_points, maximum_bytes)
-                            .compile(digest, &request)
+                let page = job
+                    .blocking(&self.runtime, &self.original, Some(output), move |output| {
+                        let page = Mapper::new(model.model(), maximum_points, maximum_bytes)
+                            .compile(digest, &request)?;
+                        let output = output.take().ok_or(EngineeringError::Integrity(
+                            "mapping output reservation is absent",
+                        ))?;
+                        Ok::<_, EngineeringError>(EngineeringOutput::new(page, Box::new(output)))
                     })
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                    .await?
+                    .0?;
                 self.check(cancelled, deadline)?;
-                drop(permit);
-                Ok(Reply::Mapping(EngineeringOutput::new(
-                    page,
-                    Box::new(output),
-                )))
+                drop(job);
+                Ok(Reply::Mapping(page))
             }
             Work::GooseSource(request) => {
                 GoosePlanner::validate(&request)?;
                 let bytes = u32::try_from(self.settings.max_source_bytes)
                     .map_err(|_| EngineeringError::Capacity("GOOSE source byte budget overflow"))?;
-                let output = PageReservation {
-                    permit: Arc::clone(&self.source_outputs)
-                        .try_acquire_many_owned(bytes)
-                        .map_err(|_| {
-                            EngineeringError::Capacity("retained GOOSE source-plan bytes")
-                        })?,
-                };
+                let output = PageReservation::new(
+                    &self.source_outputs,
+                    bytes as usize,
+                    "retained GOOSE source-plan bytes",
+                )?;
                 let scratch = Arc::clone(&self.source_scratch)
                     .try_acquire_many_owned(bytes)
                     .map_err(|_| EngineeringError::Capacity("GOOSE source construction bytes"))?;
@@ -990,10 +1531,10 @@ impl EngineeringService {
                 let observation_info = self.info(request.observation.digest).await?;
                 GoosePlanner::validate_sources(&declaration_info, &observation_info)?;
                 let declaration = self
-                    .load_model(&declaration_info, cancelled, deadline)
+                    .load_model(&mut job, &declaration_info, cancelled, deadline)
                     .await?;
                 let observation = self
-                    .load_model(&observation_info, cancelled, deadline)
+                    .load_model(&mut job, &observation_info, cancelled, deadline)
                     .await?;
                 let capture_assets =
                     Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
@@ -1007,9 +1548,8 @@ impl EngineeringService {
                         EngineeringError::Capacity("GOOSE captured declaration scratch").into(),
                     );
                 }
-                let captured_declarations = self
-                    .runtime
-                    .spawn_blocking(move || {
+                let (captured_declarations, scratch) = job
+                    .blocking(&self.runtime, &self.original, scratch, move |_| {
                         let original = capture_assets.read(&capture_info)?;
                         super::observed::captured_declarations(
                             &original,
@@ -1019,10 +1559,15 @@ impl EngineeringService {
                             )?,
                         )
                     })
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
-                self.verify_capture_documents(&captured_declarations, cancelled, deadline)
                     .await?;
+                let captured_declarations = captured_declarations?;
+                self.verify_capture_documents(
+                    &mut job,
+                    &captured_declarations,
+                    cancelled,
+                    deadline,
+                )
+                .await?;
                 if let ng_gateway_models::domain::ied_contract::CapturedDeclarations::Published {
                     snapshot,
                 } = &captured_declarations
@@ -1038,7 +1583,8 @@ impl EngineeringService {
                             )
                             .into());
                         }
-                        self.verify_original(&original, cancelled, deadline).await?;
+                        self.verify_original(&mut job, &original, cancelled, deadline)
+                            .await?;
                     }
                 }
                 let mut namespace_owners = Vec::new();
@@ -1082,7 +1628,9 @@ impl EngineeringService {
                         )
                         .into());
                     }
-                    let owner = self.load_namespace(&info, cancelled, deadline).await?;
+                    let owner = self
+                        .load_namespace(&mut job, &info, cancelled, deadline)
+                        .await?;
                     namespace_owners.try_reserve(1).map_err(|_| {
                         EngineeringError::Capacity("retained namespace source references")
                     })?;
@@ -1091,22 +1639,27 @@ impl EngineeringService {
                 self.check(cancelled, deadline)?;
                 let settings = self.settings.clone();
                 let source_cancelled = cancelled.clone();
-                let page = self
-                    .runtime
-                    .spawn_blocking(move || {
-                        let mut namespaces = Vec::new();
-                        namespaces
-                            .try_reserve_exact(namespace_owners.len())
-                            .map_err(|_| {
-                                EngineeringError::Capacity("namespace borrowed source references")
-                            })?;
-                        for (info, owner) in &namespace_owners {
-                            namespaces.push(NamespaceOriginal {
-                                model: owner.model(),
-                                info,
-                            });
-                        }
-                        let result = GoosePlanner::new(&settings).compile(
+                let page = job
+                    .blocking(
+                        &self.runtime,
+                        &self.original,
+                        (scratch, Some(output)),
+                        move |retained| {
+                            let mut namespaces = Vec::new();
+                            namespaces
+                                .try_reserve_exact(namespace_owners.len())
+                                .map_err(|_| {
+                                    EngineeringError::Capacity(
+                                        "namespace borrowed source references",
+                                    )
+                                })?;
+                            for (info, owner) in &namespace_owners {
+                                namespaces.push(NamespaceOriginal {
+                                    model: owner.model(),
+                                    info,
+                                });
+                            }
+                            let result = GoosePlanner::new(&settings).compile(
                             GooseInput {
                                 captured_declarations,
                                 namespaces,
@@ -1126,42 +1679,46 @@ impl EngineeringService {
                                 }
                             },
                         );
-                        drop(scratch);
-                        result
-                    })
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                            let page = result?;
+                            let output = retained.1.take().ok_or(EngineeringError::Integrity(
+                                "GOOSE output reservation is absent",
+                            ))?;
+                            Ok::<_, EngineeringError>(EngineeringOutput::new(
+                                page,
+                                Box::new(output),
+                            ))
+                        },
+                    )
+                    .await?
+                    .0?;
                 self.check(cancelled, deadline)?;
-                drop(permit);
-                Ok(Reply::GooseSource(Box::new(EngineeringOutput::new(
-                    page,
-                    Box::new(output),
-                ))))
+                drop(job);
+                Ok(Reply::GooseSource(Box::new(page)))
             }
             Work::Comparison(request) => {
-                Comparer::validate(&request, self.settings.max_preview_page)?;
+                Comparer::validate(&request, self.settings.max_preview_page)
+                    .inspect_err(|_| self.observe_page_item_refusal(request.limit))?;
                 let output = self.reserve_page()?;
                 let declaration_info = self.info(request.declaration.digest).await?;
                 let observation_info = self.info(request.observation.digest).await?;
                 Comparer::validate_sources(&declaration_info, &observation_info)?;
                 let declaration = self
-                    .load_model(&declaration_info, cancelled, deadline)
+                    .load_model(&mut job, &declaration_info, cancelled, deadline)
                     .await?;
                 let observation = self
-                    .load_model(&observation_info, cancelled, deadline)
+                    .load_model(&mut job, &observation_info, cancelled, deadline)
                     .await?;
                 let declarations = self
-                    .native_declarations(&observation_info, cancelled, deadline)
+                    .native_declarations(&mut job, &observation_info, cancelled, deadline)
                     .await?;
                 self.check(cancelled, deadline)?;
                 let settings = self.settings.clone();
                 // The retained host job owns both model reservations, its configured
                 // comparison scratch bound and this bounded CPU worker until join.
                 let comparison_cancelled = cancelled.clone();
-                let page = self
-                    .runtime
-                    .spawn_blocking(move || {
-                        Comparer::new(&settings).page(
+                let quota = Arc::clone(&self.quota);
+                let page = job.blocking(&self.runtime, &self.original, Some(output), move |output| {
+                        let page = Comparer::new(&settings, &quota).page(
                             ComparisonSources {
                                 declaration: declaration.model(),
                                 declaration_info,
@@ -1177,22 +1734,23 @@ impl EngineeringService {
                                     Err(ng_proto_iec61850::engineering::comparison::Error::Deadline)
                                 } else { Ok(()) }
                             },
-                        )
+                        )?;
+                        let output = output.take().ok_or(EngineeringError::Integrity("comparison output reservation is absent"))?;
+                        Ok::<_, EngineeringError>(EngineeringOutput::new(page, Box::new(output)))
                     })
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                    .await?.0?;
                 self.check(cancelled, deadline)?;
-                drop(permit);
-                Ok(Reply::Comparison(Box::new(EngineeringOutput::new(
-                    page,
-                    Box::new(output),
-                ))))
+                drop(job);
+                Ok(Reply::Comparison(Box::new(page)))
             }
             Work::Browse { digest, request } => {
-                Browser::validate_request(&request, self.settings.max_preview_page)?;
+                Browser::validate_request(&request, self.settings.max_preview_page)
+                    .inspect_err(|_| self.observe_page_item_refusal(request.limit))?;
                 let output = self.reserve_page()?;
                 let info = self.info(digest).await?;
-                let model = self.load_model(&info, cancelled, deadline).await?;
+                let model = self
+                    .load_model(&mut job, &info, cancelled, deadline)
+                    .await?;
                 self.check(cancelled, deadline)?;
                 let page = Browser::new(
                     model.model(),
@@ -1201,7 +1759,7 @@ impl EngineeringService {
                     self.settings.max_browse_bytes,
                 )
                 .page(request)?;
-                drop(permit);
+                drop(job);
                 Ok(Reply::Browse(EngineeringOutput::new(
                     page,
                     Box::new(output),
@@ -1214,6 +1772,7 @@ impl EngineeringService {
     /// Original+archive scratch and retained contract have independent shared host admissions.
     async fn native_declarations(
         &self,
+        job: &mut Job,
         info: &AssetInfo,
         cancelled: &CancellationToken,
         deadline: Instant,
@@ -1247,7 +1806,7 @@ impl EngineeringService {
                     EngineeringError::Capacity("native declaration scratch overflow")
                 })?)
                 .map_err(|_| EngineeringError::Capacity("native declaration scratch admission"))?;
-        let mut retention = Arc::clone(&self.source_outputs)
+        let retention = Arc::clone(&self.source_outputs)
             .try_acquire_many_owned(
                 u32::try_from(MAX_CONTRACT_BYTES.checked_mul(2).ok_or(
                     EngineeringError::Capacity("native declaration retention overflow"),
@@ -1258,9 +1817,12 @@ impl EngineeringService {
         let assets = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
         let metadata = info.clone();
         let parse_cancelled = cancelled.clone();
-        let claims =
-            self.runtime
-                .spawn_blocking(move || {
+        let (claims, (scratch, mut retention)) = job
+            .blocking(
+                &self.runtime,
+                &self.original,
+                (scratch, retention),
+                move |_| {
                     if parse_cancelled.is_cancelled() {
                         return Err(EngineeringError::Stopping.into());
                     }
@@ -1283,11 +1845,12 @@ impl EngineeringService {
                         return Err(EngineeringError::Deadline.into());
                     }
                     Ok::<_, NGError>(value)
-                })
-                .await
-                .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                },
+            )
+            .await?;
+        let claims = claims?;
         self.check(cancelled, deadline)?;
-        self.verify_capture_documents(&claims, cancelled, deadline)
+        self.verify_capture_documents(job, &claims, cancelled, deadline)
             .await?;
         let CapturedDeclarations::Published { snapshot } = claims else {
             return Err(EngineeringError::Integrity(
@@ -1300,7 +1863,7 @@ impl EngineeringService {
             .retained_bytes()?
             .checked_add(
                 std::mem::size_of::<Compiled<IedContract>>()
-                    + std::mem::size_of::<OwnedSemaphorePermit>()
+                    + std::mem::size_of::<EngineeringPermit>()
                     + 2 * std::mem::size_of::<usize>(),
             )
             .ok_or(EngineeringError::Capacity(
@@ -1325,14 +1888,47 @@ impl EngineeringService {
         })
     }
 
+    /// Record only refusals that reach the original installed page-item ceiling.
+    fn observe_page_item_refusal(&self, requested: usize) {
+        if requested > self.settings.max_preview_page {
+            self.quota.refuse_page_items();
+        }
+    }
+
     /// Admission stays attached to every returned page until its last encoded body owner.
     fn reserve_page(&self) -> Result<PageReservation, EngineeringError> {
-        let bytes = u32::try_from(self.settings.max_browse_bytes)
-            .map_err(|_| EngineeringError::Capacity("page byte budget overflow"))?;
-        let permit = Arc::clone(&self.page_outputs)
-            .try_acquire_many_owned(bytes)
-            .map_err(|_| EngineeringError::Capacity("retained engineering page bytes"))?;
-        Ok(PageReservation { permit })
+        PageReservation::observed(
+            &self.quota,
+            &self.page_outputs,
+            Lane::Page,
+            self.settings.max_browse_bytes,
+            "retained engineering page bytes",
+        )
+    }
+
+    /// An output remains charged through both standalone mapping and publication consumers.
+    fn reserve_mapping_output(&self) -> Result<PageReservation, EngineeringError> {
+        PageReservation::observed(
+            &self.quota,
+            &self.mapping_outputs,
+            Lane::MappingOutput,
+            self.settings.max_mapping_bytes,
+            "retained engineering mapping bytes",
+        )
+    }
+
+    /// Preserve the original validator's exact error and record its installed count refusal.
+    fn validate_mapping(&self, request: &MappingRequest) -> Result<(), EngineeringError> {
+        Mapper::validate(request, self.settings.max_mapping_points).inspect_err(|_| {
+            self.observe_mapping_item_refusal(request.points.len().max(request.reports.len()));
+        })
+    }
+
+    /// Count only requests that exceed the installed mapping item limit.
+    fn observe_mapping_item_refusal(&self, requested: usize) {
+        if requested > self.settings.max_mapping_points {
+            self.quota.refuse_mapping_items();
+        }
     }
 
     /// Derive explicit pure-kernel limits from startup settings.
@@ -1378,62 +1974,71 @@ impl EngineeringService {
 
     /// Reserve the exact model or native construction envelope after evicting cache references.
     /// References held by active readers and CPU jobs keep their original admission charged.
-    fn reserve_model(&self, bytes: usize) -> Result<OwnedSemaphorePermit, EngineeringError> {
+    fn reserve_model(&self, bytes: usize) -> Result<EngineeringPermit, EngineeringError> {
         let permits = u32::try_from(bytes)
             .ok()
             .filter(|_| bytes > 0 && bytes <= self.settings.max_model_bytes)
-            .ok_or(EngineeringError::Capacity(
-                "engineering model reservation envelope",
-            ))?;
+            .ok_or_else(|| {
+                self.quota.refuse_model_envelope();
+                EngineeringError::Capacity("engineering model reservation envelope")
+            })?;
         loop {
-            if let Ok(permit) = Arc::clone(&self.models).try_acquire_many_owned(permits) {
+            if let Some(permit) = self.quota.reserve(&self.models, Lane::Model, permits) {
                 return Ok(permit);
             }
             let mut cache = self
                 .cache
                 .lock()
                 .map_err(|_| EngineeringError::Task("engineering cache is poisoned".into()))?;
-            let oldest = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(id, _)| *id);
-            let Some(oldest) = oldest else {
+            if !cache.evict_oldest() {
+                self.quota.refuse_model_pool();
                 return Err(EngineeringError::Capacity(
                     "retained engineering model bytes",
                 ));
-            };
-            cache.entries.remove(&oldest);
+            }
         }
     }
 
     /// Compile only in a count/memory-admitted blocking lane and retain its join.
     async fn compile(
         &self,
+        job: &mut Job,
         source: Source,
-        permit: OwnedSemaphorePermit,
-    ) -> NGResult<(Source, Arc<ng_gateway_sdk::engineering::Compiled<Model>>)> {
-        let limits = self.limits();
-        self.runtime
-            .spawn_blocking(move || {
-                let model = source.compile(limits)?;
-                Ok((
-                    source,
-                    Arc::new(ng_gateway_sdk::engineering::Compiled::new(
-                        model,
-                        permit.num_permits(),
-                        Box::new(permit),
-                    )),
-                ))
-            })
-            .await
-            .map_err(|error| EngineeringError::Task(error.to_string()))?
+        permit: EngineeringPermit,
+    ) -> NGResult<(
+        SourceOwner,
+        Arc<ng_gateway_sdk::engineering::Compiled<Model>>,
+    )> {
+        let mut limits = self.limits();
+        if let Some((_, admitted)) = source.scl_input() {
+            limits.max_input_bytes = admitted.len();
+        }
+        job.blocking(&self.runtime, &self.original, Some(permit), move |permit| {
+            let model = source.compile(limits)?;
+            let permit = permit
+                .take()
+                .ok_or(EngineeringError::Integrity("model reservation is absent"))?;
+            let model = Arc::new(ng_gateway_sdk::engineering::Compiled::new(
+                model,
+                permit.num_permits(),
+                Box::new(permit),
+            ));
+            let source = SourceOwner {
+                source,
+                _model: Some(Arc::clone(&model) as Arc<dyn ng_gateway_sdk::engineering::Graph>),
+                _source_admission: None,
+            };
+            Ok((source, model))
+        })
+        .await?
+        .0
     }
 
     /// The admitted engineering worker retains this streaming CPU/IO task through actual completion.
     /// Each chunk checks the original deadline/retirement outside cache or database locks.
     async fn verify_original(
         &self,
+        job: &mut Job,
         info: &AssetInfo,
         cancelled: &CancellationToken,
         deadline: Instant,
@@ -1443,10 +2048,11 @@ impl EngineeringService {
         let assets = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
         let checked = info.clone();
         let cancel = cancelled.clone();
-        self.runtime
-            .spawn_blocking(move || assets.verify(&checked, &mut || owner.check(&cancel, deadline)))
-            .await
-            .map_err(|error| EngineeringError::Task(error.to_string()))??;
+        job.blocking(&self.runtime, &self.original, (), move |_| {
+            assets.verify(&checked, &mut || owner.check(&cancel, deadline))
+        })
+        .await?
+        .0?;
         self.check(cancelled, deadline)?;
         Ok(())
     }
@@ -1454,6 +2060,7 @@ impl EngineeringService {
     /// Verify bounded immutable referenced bytes before/after network capture, outside SQL locks.
     async fn verify_capture_documents(
         &self,
+        job: &mut Job,
         declarations: &CapturedDeclarations,
         cancelled: &CancellationToken,
         deadline: Instant,
@@ -1472,7 +2079,8 @@ impl EngineeringService {
         for digest in digests {
             self.check(cancelled, deadline)?;
             let info = self.info(digest).await?;
-            self.verify_original(&info, cancelled, deadline).await?;
+            self.verify_original(job, &info, cancelled, deadline)
+                .await?;
         }
         Ok(())
     }
@@ -1512,12 +2120,14 @@ impl EngineeringService {
 
     async fn persist(
         &self,
-        source: Source,
+        job: &mut Job,
+        input: SourceOwner,
         cancelled: &CancellationToken,
         deadline: Instant,
         evidence: SourceCommit<'_>,
     ) -> NGResult<AssetInfo> {
-        let publication = self.publication.lock().await;
+        let publication = Arc::clone(&self.publication).lock_owned().await;
+        let source = input.as_ref();
         let metadata = source.metadata();
         self.check(cancelled, deadline)?;
         if let Some(binding) = &evidence.binding {
@@ -1533,10 +2143,12 @@ impl EngineeringService {
                 )
                 .into());
             }
-            self.verify_original(&info, cancelled, deadline).await?;
+            drop(input);
+            self.verify_original(job, &info, cancelled, deadline)
+                .await?;
             let transaction = self.database.begin().await?;
             transaction
-                .execute(Statement::from_string(
+                .execute_raw(Statement::from_string(
                     DatabaseBackend::Sqlite,
                     "UPDATE auth_policy_state SET revision=revision WHERE id=1",
                 ))
@@ -1556,20 +2168,29 @@ impl EngineeringService {
             }
             self.check(cancelled, deadline)?;
             transaction.commit().await?;
+            if !self.quota.asset_observation_available() {
+                if let Err(error) = self.refresh_asset_usage().await {
+                    debug!(%error, "engineering asset quota observation remains unavailable");
+                }
+            }
             return Ok(info);
         }
-        let (count, bytes) = EngineeringAssetRepository::usage(&self.database)
-            .await
-            .map_err(|error| EngineeringError::Storage(error.to_string()))?;
-        if count >= self.settings.max_assets as u64
-            || bytes
-                .checked_add(source.original.len() as u64)
-                .is_none_or(|bytes| bytes > self.settings.max_asset_bytes)
-        {
+        let (count, bytes) = self.refresh_asset_usage().await?;
+        if count >= self.settings.max_assets as u64 {
+            self.quota.refuse_asset_count();
             return Err(
                 EngineeringError::Capacity("durable engineering source count/bytes").into(),
             );
         }
+        let Some(after_bytes) = bytes
+            .checked_add(source.original.len() as u64)
+            .filter(|total| *total <= self.settings.max_asset_bytes)
+        else {
+            self.quota.refuse_asset_bytes();
+            return Err(
+                EngineeringError::Capacity("durable engineering source count/bytes").into(),
+            );
+        };
         let info = AssetInfo {
             digest: source.digest,
             size_bytes: source.original.len() as u64,
@@ -1578,10 +2199,12 @@ impl EngineeringService {
             created_at: Utc::now(),
         };
         let assets = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
-        self.runtime
-            .spawn_blocking(move || assets.publish(&source))
-            .await
-            .map_err(|error| EngineeringError::Task(error.to_string()))??;
+        let (published, publication) = job
+            .blocking(&self.runtime, &self.original, publication, move |_| {
+                assets.publish(input.as_ref())
+            })
+            .await?;
+        published?;
         let transaction = self
             .database
             .begin()
@@ -1590,7 +2213,7 @@ impl EngineeringService {
         let result = async {
             self.check(cancelled, deadline)?;
             transaction
-                .execute(Statement::from_string(
+                .execute_raw(Statement::from_string(
                     DatabaseBackend::Sqlite,
                     "UPDATE auth_policy_state SET revision=revision WHERE id=1",
                 ))
@@ -1624,7 +2247,9 @@ impl EngineeringService {
                 transaction
                     .commit()
                     .await
+                    .inspect_err(|_| self.quota.invalidate_asset_observation())
                     .map_err(|error| EngineeringError::Storage(error.to_string()))?;
+                self.quota.observe_assets(count + 1, after_bytes);
                 drop(publication);
                 Ok(info)
             }
@@ -1632,16 +2257,30 @@ impl EngineeringService {
                 transaction
                     .rollback()
                     .await
+                    .inspect_err(|_| self.quota.invalidate_asset_observation())
                     .map_err(|error| EngineeringError::Storage(error.to_string()))?;
                 let assets = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
                 let digest = info.digest;
-                self.runtime
-                    .spawn_blocking(move || assets.remove_orphan(digest))
-                    .await
-                    .map_err(|error| EngineeringError::Task(error.to_string()))??;
+                let (cleaned, publication) = job
+                    .blocking(&self.runtime, &self.original, publication, move |_| {
+                        assets.remove_orphan(digest)
+                    })
+                    .await?;
+                cleaned?;
+                drop(publication);
                 Err(error)
             }
         }
+    }
+
+    /// Observe durable use under the same publication owner that admits new catalog rows.
+    async fn refresh_asset_usage(&self) -> Result<(u64, u64), EngineeringError> {
+        let (count, bytes) = EngineeringAssetRepository::usage(&self.database)
+            .await
+            .inspect_err(|_| self.quota.invalidate_asset_observation())
+            .map_err(|error| EngineeringError::Storage(error.to_string()))?;
+        self.quota.observe_assets(count, bytes);
+        Ok((count, bytes))
     }
 
     /// Cache complete validated graphs; count eviction does not release active readers.
@@ -1670,22 +2309,21 @@ impl EngineeringService {
                 tick,
             },
         );
-        while cache.entries.len() > self.settings.max_cached_models {
-            let oldest = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(digest, _)| *digest);
-            if let Some(oldest) = oldest {
-                cache.entries.remove(&oldest);
-            }
+        let excess = cache
+            .entries
+            .len()
+            .saturating_sub(self.settings.max_cached_models);
+        for _ in 0..excess {
+            cache.evict_oldest();
         }
+        cache.peak_entries = cache.peak_entries.max(cache.entries.len());
         Ok(())
     }
 
     /// Reload only digest-verified bytes; online connections never participate in this path.
     async fn load_model(
         &self,
+        job: &mut Job,
         info: &AssetInfo,
         cancelled: &CancellationToken,
         deadline: Instant,
@@ -1724,7 +2362,7 @@ impl EngineeringService {
                 .transpose()?
         };
         if let Some(graph) = cached {
-            self.verify_original(info, cancelled, deadline).await?;
+            self.verify_original(job, info, cancelled, deadline).await?;
             return graph
                 .downcast_arc::<ng_gateway_sdk::engineering::Compiled<Model>>()
                 .map_err(|_| {
@@ -1734,18 +2372,20 @@ impl EngineeringService {
         let permit = self.reserve_model(self.settings.max_model_bytes)?;
         let assets = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
         let info_copy = info.clone();
-        let limits = self.limits();
-        let source = self
-            .runtime
-            .spawn_blocking(move || {
+        let limits = Limits {
+            max_input_bytes: EngineeringAssetQuotaLimits::MAX_INPUT_BYTES,
+            ..self.limits()
+        };
+        let (source, permit) = job
+            .blocking(&self.runtime, &self.original, permit, move |_| {
                 Source::reload(
                     Bytes::from(assets.read(&info_copy)?),
                     &info_copy.source,
                     limits,
                 )
             })
-            .await
-            .map_err(|error| EngineeringError::Task(error.to_string()))??;
+            .await?;
+        let source = source?;
         self.check(cancelled, deadline)?;
         if let Some((profile, _)) = source.scl_input() {
             self.validator
@@ -1759,7 +2399,7 @@ impl EngineeringService {
                 )
                 .await?;
         }
-        let (_, model) = self.compile(source, permit).await?;
+        let (_, model) = self.compile(job, source, permit).await?;
         self.check(cancelled, deadline)?;
         self.cache_graph(info, Arc::clone(&model))?;
         Ok(model)
@@ -1768,26 +2408,27 @@ impl EngineeringService {
     /// One retained host path validates NSD schema and complete semantics under shared admission.
     async fn namespace_source(
         &self,
-        original: Bytes,
+        job: &mut Job,
+        input: (Bytes, EngineeringPermit),
         role: ng_gateway_sdk::engineering::NsdRole,
+        input_limit: usize,
         cancelled: &CancellationToken,
         deadline: Instant,
     ) -> NGResult<(
-        Source,
+        SourceOwner,
         Arc<ng_gateway_sdk::engineering::Compiled<ng_proto_iec61850::nsd::Document>>,
     )> {
         self.check(cancelled, deadline)?;
-        let mut reservation = self.reserve_model(self.settings.max_model_bytes)?;
+        let (original, reservation) = input;
         let limits = ng_proto_iec61850::nsd::Limits {
-            max_input_bytes: self.settings.max_input_bytes,
+            max_input_bytes: input_limit,
             max_bytes: self.settings.max_model_bytes,
             max_work: self.settings.max_source_work,
             ..ng_proto_iec61850::nsd::Limits::default()
         };
         let parse_cancelled = cancelled.clone();
-        let result = self
-            .runtime
-            .spawn_blocking(move || {
+        let (result, mut reservation) = job
+            .blocking(&self.runtime, &self.original, reservation, move |_| {
                 Source::parse_nsd(original, role, limits, &mut || {
                     if parse_cancelled.is_cancelled() || Instant::now() >= deadline {
                         Err(ng_proto_iec61850::nsd::Error::Cancelled)
@@ -1796,10 +2437,20 @@ impl EngineeringService {
                     }
                 })
             })
-            .await
-            .map_err(|error| EngineeringError::Task(error.to_string()))?;
+            .await?;
+        let (source, namespace) = result.map_err(|error| {
+            if matches!(
+                error,
+                ng_proto_iec61850::nsd::Error::Capacity {
+                    resource: "semantic work",
+                    ..
+                }
+            ) {
+                self.quota.refuse_nsd_source_work();
+            }
+            EngineeringError::InvalidInput(diagnostic(&error.to_string(), 4096))
+        })?;
         self.check(cancelled, deadline)?;
-        let (source, namespace) = result?;
         self.validator
             .as_ref()
             .ok_or_else(|| self.unavailable())?
@@ -1817,33 +2468,37 @@ impl EngineeringService {
                 std::mem::size_of::<
                     ng_gateway_sdk::engineering::Compiled<ng_proto_iec61850::nsd::Document>,
                 >() + 2 * std::mem::size_of::<usize>()
-                    + std::mem::size_of::<OwnedSemaphorePermit>(),
+                    + std::mem::size_of::<EngineeringPermit>(),
             )
             .ok_or(EngineeringError::Capacity("complete NSD graph owner"))?;
         if reserved_bytes > reservation.num_permits() {
             return Err(EngineeringError::Capacity("complete retained NSD graph").into());
         }
         let excess = reservation.num_permits() - reserved_bytes;
-        drop(
-            reservation
-                .split(excess)
-                .ok_or(EngineeringError::Integrity(
-                    "NSD graph admission cannot be trimmed",
-                ))?,
-        );
+        let source_admission = reservation
+            .split(excess)
+            .ok_or(EngineeringError::Integrity(
+                "NSD graph admission cannot be trimmed",
+            ))?;
+        let model = Arc::new(ng_gateway_sdk::engineering::Compiled::new(
+            namespace,
+            reserved_bytes,
+            Box::new(reservation),
+        ));
         Ok((
-            source,
-            Arc::new(ng_gateway_sdk::engineering::Compiled::new(
-                namespace,
-                reserved_bytes,
-                Box::new(reservation),
-            )),
+            SourceOwner {
+                source,
+                _model: Some(Arc::clone(&model) as Arc<dyn ng_gateway_sdk::engineering::Graph>),
+                _source_admission: Some(source_admission),
+            },
+            model,
         ))
     }
 
     /// Restart/native reads reverify originals and source metadata before exposing a typed graph.
     async fn load_namespace(
         &self,
+        job: &mut Job,
         info: &AssetInfo,
         cancelled: &CancellationToken,
         deadline: Instant,
@@ -1886,21 +2541,31 @@ impl EngineeringService {
         };
         let was_cached = cached.is_some();
         let model = if let Some(graph) = cached {
-            self.verify_original(info, cancelled, deadline).await?;
+            self.verify_original(job, info, cancelled, deadline).await?;
             graph.downcast_arc::<ng_gateway_sdk::engineering::Compiled<ng_proto_iec61850::nsd::Document>>()
                 .map_err(|_| EngineeringError::Integrity("cached source is not an NSD namespace"))?
         } else {
+            let reservation = self.reserve_model(self.settings.max_model_bytes)?;
             let store = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
             let checked = info.clone();
-            let bytes = self
-                .runtime
-                .spawn_blocking(move || store.read(&checked))
-                .await
-                .map_err(|error| EngineeringError::Task(error.to_string()))??;
+            let (bytes, reservation) = job
+                .blocking(&self.runtime, &self.original, reservation, move |_| {
+                    store.read(&checked)
+                })
+                .await?;
+            let bytes = bytes?;
+            let input_limit = bytes.len();
             self.check(cancelled, deadline)?;
-            self.namespace_source(Bytes::from(bytes), role, cancelled, deadline)
-                .await?
-                .1
+            self.namespace_source(
+                job,
+                (Bytes::from(bytes), reservation),
+                role,
+                input_limit,
+                cancelled,
+                deadline,
+            )
+            .await?
+            .1
         };
         let matches = match &info.source {
             ng_gateway_models::domain::engineering::AssetSource::Nsd {
@@ -1965,32 +2630,46 @@ impl Engineering for EngineeringService {
             max_source_work: self.settings.max_source_work,
         }
     }
+    fn record_original_file_limit_refusal(&self) {
+        self.quota.refuse_asset_file_size();
+    }
     async fn capture_mms(
         &self,
-        request: CaptureRequest,
+        request: RequestInput<CaptureRequest>,
         principal: AuthenticatedPrincipal,
         deadline: std::time::Instant,
-    ) -> NGResult<AssetInfo> {
-        let capabilities = Arc::clone(self.capabilities.get().ok_or(NGError::ServiceUnavailable)?);
-        tokio::time::timeout_at(deadline.into(), self.authorize_import(&principal))
-            .await
-            .map_err(|_| EngineeringError::Deadline)??;
-        match self
-            .submit(
-                Work::Capture {
-                    request,
-                    principal,
-                    capabilities,
-                },
-                Some(deadline.into()),
-            )
-            .await?
-        {
+    ) -> RequestInput<NGResult<AssetInfo>> {
+        let deadline = request
+            .origin()
+            .deadline()
+            .map_or(deadline, |original| original.min(deadline));
+        let capabilities = match self.capabilities.get() {
+            Some(capabilities) => Arc::clone(capabilities),
+            None => return request.map(|_| Err(NGError::ServiceUnavailable)),
+        };
+        let authorized =
+            tokio::time::timeout_at(deadline.into(), self.authorize_import(&principal))
+                .await
+                .map_err(|_| NGError::from(EngineeringError::Deadline))
+                .and_then(|value| value);
+        if let Err(error) = authorized {
+            return request.map(|_| Err(error));
+        }
+        self.submit_input(
+            request.map(|request| Work::Capture {
+                request,
+                principal,
+                capabilities,
+            }),
+            Some(deadline.into()),
+        )
+        .await
+        .map(|reply| match reply? {
             Reply::Import(info) => Ok(info),
             _ => Err(NGError::InvalidStateError(
                 "captured engineering reply kind mismatch".into(),
             )),
-        }
+        })
     }
     async fn import_scl(
         &self,
@@ -2100,21 +2779,26 @@ impl Engineering for EngineeringService {
     async fn compile_mapping(
         &self,
         digest: AssetDigest,
-        request: MappingRequest,
-    ) -> NGResult<EngineeringOutput<MappingPreview>> {
-        match self.submit(Work::Mapping { digest, request }, None).await? {
+        request: RequestInput<MappingRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<MappingPreview>>> {
+        self.submit_input(
+            request.map(|request| Work::Mapping { digest, request }),
+            None,
+        )
+        .await
+        .map(|reply| match reply? {
             Reply::Mapping(page) => Ok(page),
             _ => Err(NGError::InvalidStateError(
                 "engineering reply kind mismatch".into(),
             )),
-        }
+        })
     }
     async fn original(&self, digest: AssetDigest) -> NGResult<EngineeringOriginal> {
         match self
             .submit(
                 Work::Original {
                     digest,
-                    max_bytes: self.settings.max_input_bytes,
+                    max_bytes: self.max_original_output_bytes,
                 },
                 None,
             )
@@ -2129,36 +2813,45 @@ impl Engineering for EngineeringService {
     async fn browse(
         &self,
         digest: AssetDigest,
-        request: BrowseRequest,
-    ) -> NGResult<EngineeringOutput<BrowsePage>> {
-        match self.submit(Work::Browse { digest, request }, None).await? {
+        request: RequestInput<BrowseRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<BrowsePage>>> {
+        self.submit_input(
+            request.map(|request| Work::Browse { digest, request }),
+            None,
+        )
+        .await
+        .map(|reply| match reply? {
             Reply::Browse(page) => Ok(page),
             _ => Err(NGError::InvalidStateError(
                 "engineering reply kind mismatch".into(),
             )),
-        }
+        })
     }
     async fn compare(
         &self,
-        request: ComparisonRequest,
-    ) -> NGResult<EngineeringOutput<ComparisonPage>> {
-        match self.submit(Work::Comparison(request), None).await? {
-            Reply::Comparison(page) => Ok(*page),
-            _ => Err(NGError::InvalidStateError(
-                "engineering comparison reply kind mismatch".into(),
-            )),
-        }
+        request: RequestInput<ComparisonRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<ComparisonPage>>> {
+        self.submit_input(request.map(Work::Comparison), None)
+            .await
+            .map(|reply| match reply? {
+                Reply::Comparison(page) => Ok(*page),
+                _ => Err(NGError::InvalidStateError(
+                    "engineering comparison reply kind mismatch".into(),
+                )),
+            })
     }
     async fn plan_goose_source(
         &self,
-        request: SourceRequest,
-    ) -> NGResult<EngineeringOutput<SourcePlan>> {
-        match self.submit(Work::GooseSource(request), None).await? {
-            Reply::GooseSource(page) => Ok(*page),
-            _ => Err(NGError::InvalidStateError(
-                "GOOSE source-plan reply kind mismatch".into(),
-            )),
-        }
+        request: RequestInput<SourceRequest>,
+    ) -> RequestInput<NGResult<EngineeringOutput<SourcePlan>>> {
+        self.submit_input(request.map(Work::GooseSource), None)
+            .await
+            .map(|reply| match reply? {
+                Reply::GooseSource(page) => Ok(*page),
+                _ => Err(NGError::InvalidStateError(
+                    "GOOSE source-plan reply kind mismatch".into(),
+                )),
+            })
     }
 }
 
@@ -2302,7 +2995,7 @@ mod nsd_service_tests;
 
 #[cfg(test)]
 mod commit_tests {
-    use super::{EngineeringService, Source, SourceCommit};
+    use super::{EngineeringService, Job, Source, SourceCommit, SourceOwner};
     use async_trait::async_trait;
     use bytes::Bytes;
     use ng_gateway_error::{NGError, NGResult};
@@ -2363,6 +3056,7 @@ mod commit_tests {
                 auth.db.clone(),
                 Handle::current(),
                 std::sync::Arc::clone(&auth.service) as std::sync::Arc<dyn AuthenticationAuthority>,
+                auth.original_runtime.clone(),
             )
             .await?;
             let decision = auth
@@ -2389,7 +3083,12 @@ mod commit_tests {
             let digest = source.digest;
             let result = service
                 .persist(
-                    source,
+                    &mut Job::admit(&service.jobs, None)?,
+                    SourceOwner {
+                        source,
+                        _model: None,
+                        _source_admission: None,
+                    },
                     &CancellationToken::new(),
                     Instant::now() + Duration::from_secs(2),
                     SourceCommit {
@@ -2436,6 +3135,7 @@ mod commit_tests {
                         Handle::current(),
                         std::sync::Arc::clone(&auth.service)
                             as std::sync::Arc<dyn AuthenticationAuthority>,
+                        auth.original_runtime.clone(),
                     )
                     .await?;
                     let source = if document {
@@ -2449,13 +3149,13 @@ mod commit_tests {
                     let digest = source.digest;
                     let decision = service.authorize_import(&principal).await?;
                     if duplicate {
-                        service.persist(if document { Source::document(Bytes::from_static(b"opaque laboratory material"), Limits::default())? } else { Source::parse_scl(Bytes::from_static(include_bytes!("../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/engineering.scd")), Limits::default())? }, &CancellationToken::new(), Instant::now()+Duration::from_secs(3), SourceCommit { binding: None, principal: &principal, policy_revision: decision.policy_revision }).await?;
+                        service.persist(&mut Job::admit(&service.jobs, None)?, SourceOwner { source: if document { Source::document(Bytes::from_static(b"opaque laboratory material"), Limits::default())? } else { Source::parse_scl(Bytes::from_static(include_bytes!("../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/engineering.scd")), Limits::default())? }, _model: None, _source_admission: None }, &CancellationToken::new(), Instant::now()+Duration::from_secs(3), SourceCommit { binding: None, principal: &principal, policy_revision: decision.policy_revision }).await?;
                     }
                     if logout {
                         auth.service.logout(&principal).await?;
                     } else {
                         auth.db
-                            .execute(sea_orm::Statement::from_string(
+                            .execute_raw(sea_orm::Statement::from_string(
                                 sea_orm::DatabaseBackend::Sqlite,
                                 "UPDATE auth_policy_state SET revision=revision+1 WHERE id=1",
                             ))
@@ -2463,7 +3163,12 @@ mod commit_tests {
                     }
                     let result = service
                         .persist(
-                            source,
+                            &mut Job::admit(&service.jobs, None)?,
+                            SourceOwner {
+                                source,
+                                _model: None,
+                                _source_admission: None,
+                            },
                             &CancellationToken::new(),
                             Instant::now() + Duration::from_secs(3),
                             SourceCommit {
@@ -2495,5 +3200,265 @@ mod commit_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod output_retirement_tests {
+    use super::*;
+
+    /// Actual response serialization retires DTOs before shrinking its logical page credit.
+    #[test]
+    fn actual_page_responder_preserves_wire_and_both_credits_through_final_native_alias(
+    ) -> NGResult<()> {
+        use actix_web::{body::MessageBody, test::TestRequest, Responder};
+        struct ObservedPage {
+            /// Logical page credit must remain held through DTO destruction.
+            pool: Arc<Semaphore>,
+            /// Observe physical DTO retirement independently of native byte aliases.
+            drops: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl serde::Serialize for ObservedPage {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str("semantic page")
+            }
+        }
+        impl Drop for ObservedPage {
+            fn drop(&mut self) {
+                assert_eq!(self.pool.available_permits(), 0);
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let output = crate::request_input_fixture::output(&original)?;
+        let baseline = original.used_bytes();
+        let total = PageReservation::pool_capacity(4096, 1)?;
+        let pool = Arc::new(Semaphore::new(total));
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let page = EngineeringOutput::new(
+            ObservedPage {
+                pool: Arc::clone(&pool),
+                drops: Arc::clone(&drops),
+            },
+            Box::new(PageReservation::new(&pool, 4096, "fixture page")?),
+        );
+        let response = output
+            .clone()
+            .sync_scope(|| page.respond_to(&TestRequest::default().to_http_request()));
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("Cache-Control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("Content-Type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = response
+            .into_body()
+            .try_into_bytes()
+            .map_err(|_| NGError::ServiceUnavailable)?;
+        assert_eq!(
+            bytes.as_ref(),
+            br#"{"code":0,"message":"success","data":"semantic page"}"#
+        );
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        let retained = original.used_bytes();
+        assert!(retained > baseline);
+        let alias = bytes.clone();
+        drop(bytes);
+        assert_eq!(original.used_bytes(), retained);
+        assert!(PageReservation::new(&pool, 4096, "blocked page").is_err());
+        drop(alias);
+        assert_eq!(pool.available_permits(), total);
+        assert_eq!(original.used_bytes(), baseline);
+        drop(output);
+        assert_eq!(original.used_bytes(), ByteBudget::control_bytes()?);
+        Ok(())
+    }
+
+    #[test]
+    fn full_size_single_job_output_keeps_payload_credit_until_last_alias_and_recovers(
+    ) -> NGResult<()> {
+        let payload = 1024;
+        let total = PageReservation::pool_capacity(payload, 1)?;
+        let pool = Arc::new(Semaphore::new(total));
+        let reservation = PageReservation::new(&pool, payload, "fixture output")?;
+        assert_eq!(reservation.capacity(), payload);
+        assert_eq!(pool.available_permits(), 0);
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let output = crate::request_input_fixture::output(&original)?;
+        let mut bytes = OutputBuffer::new(output)?;
+        std::io::Write::write_all(&mut bytes, &vec![7; payload])?;
+        let body = Box::new(reservation).into_body(bytes)?;
+        assert_eq!(body.len(), payload);
+        let alias = body.clone();
+        drop(body);
+        assert_eq!(pool.available_permits(), 0);
+        assert!(PageReservation::new(&pool, payload, "fixture output").is_err());
+        drop(alias);
+        assert_eq!(pool.available_permits(), total);
+        drop(PageReservation::new(&pool, payload, "fixture output")?);
+        assert_eq!(pool.available_permits(), total);
+        Ok(())
+    }
+
+    /// Keep the observed page reservation through encoding and the last response alias.
+    #[tokio::test]
+    async fn original_page_pool_measures_live_encoded_aliases_and_exact_refusals(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let auth = crate::auth::tests::Fixture::new().await?;
+        let workspace = tempfile::tempdir()?;
+        let settings = EngineeringSettings {
+            validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+            asset_dir: workspace.path().join("assets"),
+            max_jobs: 1,
+            max_preview_page: 2,
+            max_browse_bytes: 4096,
+            ..EngineeringSettings::default()
+        };
+        let service = EngineeringService::new(
+            settings,
+            auth.db.clone(),
+            Handle::current(),
+            Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+            auth.original_runtime.clone(),
+        )
+        .await?;
+        let first = service.quota_snapshot()?;
+        assert_eq!(first.max_preview_page, QuotaAmount(2));
+        assert_eq!(first.max_browse_bytes, QuotaAmount(4096));
+        assert_eq!(first.page_output_bytes.used, QuotaAmount(0));
+
+        let reservation = service.reserve_page()?;
+        let held = service.quota_snapshot()?;
+        assert_eq!(held.page_output_bytes.used, QuotaAmount(4096));
+        assert_eq!(held.page_output_bytes.peak, QuotaAmount(4096));
+        assert_eq!(held.page_output_bytes.available, QuotaAmount(0));
+        assert!(matches!(
+            service.reserve_page(),
+            Err(EngineeringError::Capacity(
+                "retained engineering page bytes"
+            ))
+        ));
+
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let output = crate::request_input_fixture::output(&original)?;
+        let mut encoded = OutputBuffer::new(output)?;
+        std::io::Write::write_all(&mut encoded, b"page")?;
+        let body = Box::new(reservation).into_body(encoded)?;
+        let alias = body.clone();
+        drop(body);
+        let retained = service.quota_snapshot()?;
+        assert_eq!(retained.page_output_bytes.used, QuotaAmount(4));
+        assert_eq!(retained.page_output_bytes.available, QuotaAmount(4092));
+        assert_eq!(retained.page_output_bytes.peak, QuotaAmount(4096));
+        assert!(matches!(
+            service.reserve_page(),
+            Err(EngineeringError::Capacity(
+                "retained engineering page bytes"
+            ))
+        ));
+        drop(alias);
+        let recovered = service.quota_snapshot()?;
+        assert_eq!(recovered.page_output_bytes.used, QuotaAmount(0));
+        assert_eq!(recovered.page_output_bytes.available, QuotaAmount(4096));
+        assert_eq!(recovered.page_output_bytes.peak, QuotaAmount(4096));
+        assert_eq!(recovered.refused_page_output_bytes, QuotaAmount(2));
+        assert_eq!(recovered.refused_page_items, QuotaAmount(0));
+        drop(service.reserve_page()?);
+        service.shutdown().await?;
+        auth.service.stop().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn output_pool_preserves_all_declared_full_payload_jobs_and_rejects_layout_overflow(
+    ) -> NGResult<()> {
+        let payload = 512;
+        let jobs = 3;
+        let total = PageReservation::pool_capacity(payload, jobs)?;
+        let pool = Arc::new(Semaphore::new(total));
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let output = crate::request_input_fixture::output(&original)?;
+        let mut bodies = Vec::new();
+        for _ in 0..jobs {
+            let mut bytes = OutputBuffer::new(output.clone())?;
+            std::io::Write::write_all(&mut bytes, &vec![5; payload])?;
+            bodies.push(
+                Box::new(PageReservation::new(&pool, payload, "fixture outputs")?)
+                    .into_body(bytes)?,
+            );
+        }
+        assert_eq!(pool.available_permits(), 0);
+        assert!(PageReservation::new(&pool, payload, "fixture outputs").is_err());
+        drop(bodies);
+        assert_eq!(pool.available_permits(), total);
+        assert!(PageReservation::pool_capacity(usize::MAX, 1).is_err());
+        assert!(PageReservation::pool_capacity(payload, usize::MAX).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl EngineeringService {
+    /// Bind the actual typed receiver to the fixture's existing original process domain.
+    pub(crate) async fn compile_mapping_fixture(
+        &self,
+        digest: AssetDigest,
+        request: MappingRequest,
+    ) -> NGResult<EngineeringOutput<MappingPreview>> {
+        let input = crate::request_input_fixture::input(&self.original, || request)
+            .map_err(|_| EngineeringError::Capacity("fixture input"))?;
+        Engineering::compile_mapping(self, digest, input)
+            .await
+            .into_parts()
+            .value
+    }
+    /// Bind the actual typed receiver to the fixture's existing original process domain.
+    pub(crate) async fn browse_fixture(
+        &self,
+        digest: AssetDigest,
+        request: BrowseRequest,
+    ) -> NGResult<EngineeringOutput<BrowsePage>> {
+        let input = crate::request_input_fixture::input(&self.original, || request)
+            .map_err(|_| EngineeringError::Capacity("fixture input"))?;
+        Engineering::browse(self, digest, input)
+            .await
+            .into_parts()
+            .value
+    }
+
+    /// Bind the actual typed receiver to the fixture's existing original process domain.
+    pub(crate) async fn plan_goose_source_fixture(
+        &self,
+        request: SourceRequest,
+    ) -> NGResult<EngineeringOutput<SourcePlan>> {
+        let input = crate::request_input_fixture::input(&self.original, || request)
+            .map_err(|_| EngineeringError::Capacity("fixture input"))?;
+        Engineering::plan_goose_source(self, input)
+            .await
+            .into_parts()
+            .value
+    }
+    /// Exercise real preparation ownership without constructing a synthetic HTTP transport.
+    pub(crate) async fn prepare_publication_fixture(
+        &self,
+        digest: AssetDigest,
+        request: PublicationRequest,
+        coordinator: Arc<ConfigurationCoordinator>,
+    ) -> NGResult<PreparedPublication> {
+        let input = crate::request_input_fixture::input(&self.original, || request)
+            .map_err(|_| EngineeringError::Capacity("fixture input"))?;
+        self.prepare_publication(digest, input, coordinator)
+            .await
+            .into_parts()
+            .value
     }
 }

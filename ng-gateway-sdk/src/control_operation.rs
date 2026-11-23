@@ -1,54 +1,66 @@
 //! One control-operation state owner shared by durable host logic and SDK responses.
 
 use crate::control::ControlSendPhase;
-use sea_orm::{sea_query::StringLen, DeriveActiveEnum, EnumIter};
 use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
 
 /// Host-owned state; connectivity and observed process values are separate evidence.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, Serialize, Deserialize,
-)]
-#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(32))")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ControlOperationState {
-    #[sea_orm(string_value = "registered")]
     Registered,
-    #[sea_orm(string_value = "dispatching")]
     Dispatching,
-    #[sea_orm(string_value = "selected")]
     Selected,
     /// Operate has a durable result, but the remote operate-many selection remains held.
-    #[sea_orm(string_value = "releasePending")]
     ReleasePending,
     /// Verified after the send deadline; the retained selection cannot authorize Cancel.
-    #[sea_orm(string_value = "releasePendingLate")]
     ReleasePendingLate,
-    #[sea_orm(string_value = "awaitingTermination")]
     AwaitingTermination,
-    #[sea_orm(string_value = "serviceAccepted")]
     ServiceAccepted,
     /// Every item has a definite result: at least one accepted and one known nonaccepted.
     /// Proven NotAttempted items are recorded separately from remote rejection.
     /// This does not assert atomic application or a field observation.
-    #[sea_orm(string_value = "partialServiceAccepted")]
     PartialServiceAccepted,
     /// Positive completions and rejected/unsent items; every effect is known.
-    #[sea_orm(string_value = "partialProtocolCompleted")]
     PartialProtocolCompleted,
-    #[sea_orm(string_value = "protocolSucceeded")]
     ProtocolSucceeded,
-    #[sea_orm(string_value = "protocolRejected")]
     ProtocolRejected,
-    #[sea_orm(string_value = "failedBeforeDispatch")]
     FailedBeforeDispatch,
-    #[sea_orm(string_value = "cancelled")]
     Cancelled,
-    #[sea_orm(string_value = "expired")]
     Expired,
-    #[sea_orm(string_value = "indeterminate")]
     Indeterminate,
-    #[sea_orm(string_value = "resolvedByOperator")]
     ResolvedByOperator,
+}
+
+impl fmt::Display for ControlOperationState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Registered => "registered",
+            Self::Dispatching => "dispatching",
+            Self::Selected => "selected",
+            Self::ReleasePending => "releasePending",
+            Self::ReleasePendingLate => "releasePendingLate",
+            Self::AwaitingTermination => "awaitingTermination",
+            Self::ServiceAccepted => "serviceAccepted",
+            Self::PartialServiceAccepted => "partialServiceAccepted",
+            Self::PartialProtocolCompleted => "partialProtocolCompleted",
+            Self::ProtocolSucceeded => "protocolSucceeded",
+            Self::ProtocolRejected => "protocolRejected",
+            Self::FailedBeforeDispatch => "failedBeforeDispatch",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+            Self::Indeterminate => "indeterminate",
+            Self::ResolvedByOperator => "resolvedByOperator",
+        })
+    }
+}
+
+impl FromStr for ControlOperationState {
+    type Err = serde::de::value::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(serde::de::value::StrDeserializer::<Self::Err>::new(value))
+    }
 }
 
 impl ControlOperationState {
@@ -141,7 +153,10 @@ impl ControlOperationState {
                 Self::Dispatching | Self::AwaitingTermination | Self::Indeterminate
             ) && requires_termination
                 && !requires_release
-                && matches!(phase, Some(ControlSendPhase::Action));
+                && matches!(
+                    phase,
+                    Some(ControlSendPhase::Action | ControlSendPhase::Operate)
+                );
         }
         if next == Self::PartialServiceAccepted {
             return self == Self::Dispatching
@@ -256,6 +271,42 @@ impl ControlOperationState {
 mod tests {
     use super::*;
 
+    /// Late evidence is not a graph edge and cannot reopen any sending phase.
+    #[test]
+    fn late_selection_facts_preserve_unknown_without_rearming_dispatch() {
+        for phase in [ControlSendPhase::Select, ControlSendPhase::SelectWithValue] {
+            assert!(!ControlOperationState::Indeterminate.permits_transition(
+                Some(phase),
+                phase.bit(),
+                ControlOperationState::Indeterminate,
+                true,
+                false
+            ));
+            assert!(!ControlOperationState::Indeterminate.permits_transition(
+                Some(phase),
+                phase.bit(),
+                ControlOperationState::Selected,
+                true,
+                false
+            ));
+            for next in [ControlSendPhase::Operate, ControlSendPhase::Cancel] {
+                assert!(!ControlOperationState::Indeterminate.permits_dispatch(
+                    Some(phase),
+                    phase.bit(),
+                    next,
+                    false
+                ));
+            }
+        }
+        assert!(!ControlOperationState::Indeterminate.permits_transition(
+            Some(ControlSendPhase::Operate),
+            ControlSendPhase::Operate.bit(),
+            ControlOperationState::Indeterminate,
+            true,
+            false
+        ));
+    }
+
     #[test]
     fn partial_service_acceptance_is_terminal_only_for_normal_batch_write_phases() {
         let next = ControlOperationState::PartialServiceAccepted;
@@ -290,6 +341,37 @@ mod tests {
             false,
             false
         ));
+    }
+    /// An Operate batch can close only with definite termination and no retained selection.
+    #[test]
+    fn partial_protocol_completion_admits_action_and_operate_but_not_selection_or_release() {
+        for phase in [
+            ControlSendPhase::Action,
+            ControlSendPhase::Operate,
+            ControlSendPhase::Select,
+            ControlSendPhase::Cancel,
+            ControlSendPhase::ParameterWrite,
+        ] {
+            for termination in [false, true] {
+                for release in [false, true] {
+                    assert_eq!(
+                        ControlOperationState::Dispatching.permits_transition(
+                            Some(phase),
+                            phase.bit(),
+                            ControlOperationState::PartialProtocolCompleted,
+                            termination,
+                            release
+                        ),
+                        termination
+                            && !release
+                            && matches!(
+                                phase,
+                                ControlSendPhase::Action | ControlSendPhase::Operate
+                            )
+                    );
+                }
+            }
+        }
     }
 }
 

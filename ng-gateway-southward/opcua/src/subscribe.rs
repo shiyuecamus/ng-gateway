@@ -1,9 +1,10 @@
 //! Attempt-scoped subscription admission over one immutable namespace snapshot.
 
 use super::capacity::SubscriptionCapacity;
-use crate::types::{MonitoredItemFailureKind, PointSnapshot};
-use crate::value_codec::{NativeValue, OpcUaCodec};
-use chrono::Utc;
+use crate::types::{MonitoredItemFailureKind, PointMeta, PointSnapshot};
+use crate::value_codec::{arc_bytes, NativeValue, OpcUaCodec, ScalarProjection};
+use chrono::{DateTime, Utc};
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
@@ -11,23 +12,24 @@ use ng_gateway_sdk::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
     },
+    sample::PointSample,
     southward::{
         types::{DataPointType, Status},
         RuntimePoint,
     },
     supervision::protocol::ReconnectHandle,
+    value::NGValue,
 };
-use opcua::{
-    client::{
-        services::{CreateMonitoredItems, CreateSubscription},
-        MonitoredItem, Session, SubscriptionCallbacks,
-    },
-    types::{
-        enums::MonitoringMode, DataValue, MonitoredItemCreateRequest, MonitoringParameters, NodeId,
-        ReadValueId, TimestampsToReturn,
-    },
+use opcua_client::{
+    callback::SubscriptionCallback,
+    services::{CreateMonitoredItems, CreateSubscription},
+    MonitoredItem, Session, SubscriptionCallbacks,
 };
-use std::{sync::Arc, time::Instant};
+use opcua_types::{
+    admission::DecodeScope, enums::MonitoringMode, DataValue, MonitoredItemCreateRequest,
+    MonitoringParameters, NodeId, ReadValueId, TimestampsToReturn,
+};
+use std::{alloc::Layout, sync::Arc, time::Instant};
 
 /// A complete set of unique physical nodes; limits never truncate engineering intent.
 pub(super) struct SubscriptionPlan<'a> {
@@ -41,15 +43,171 @@ pub(super) struct SubscriptionPlan<'a> {
 
 /// One immutable native publication source, shared by every subscription in an
 /// attempt. Failure fences the captured generation before requesting a rebuild.
-struct CallbackSource {
+pub(super) struct CallbackSource {
     /// Host admission owner; callbacks cannot substitute a newer generation.
-    ingress: Arc<dyn SampleIngress>,
+    pub(super) ingress: Arc<dyn SampleIngress>,
     /// Generation captured before the first native item request.
-    generation: IngressGeneration,
+    pub(super) generation: IngressGeneration,
     /// Exact association-local identities and all logical projections.
-    snapshot: Arc<PointSnapshot>,
+    pub(super) snapshot: Arc<PointSnapshot>,
     /// Bounded, nonblocking signal to the attempt's SDK supervisor.
-    reconnect: ReconnectHandle,
+    pub(super) reconnect: ReconnectHandle,
+    /// Gateway-wide credit for actual temporary host observations.
+    pub(super) staging: ByteBudget,
+}
+
+/// Complete aliases of one native observation. Declaration order retires every
+/// envelope and shared backing before returning the associated byte credit.
+struct CallbackBatch {
+    /// All logical aliases are submitted in one atomic host admission.
+    data: Vec<NorthwardData>,
+    /// One shared physical backing, constructed only after byte admission.
+    wire: Option<NGValue>,
+    /// Last field: retained through host admission and destruction of all data.
+    _lease: ByteLease,
+}
+
+impl CallbackBatch {
+    /// Measure borrowed topology first, then construct the complete admitted batch.
+    fn new(
+        snapshot: &PointSnapshot,
+        metas: &[PointMeta],
+        budget: &ByteBudget,
+        data: &DataValue,
+        received: DateTime<Utc>,
+    ) -> DriverResult<Self> {
+        let exhausted = || DriverError::ResourceExhausted {
+            resource: "OPC UA subscription projection bytes".into(),
+        };
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for meta in metas {
+            let device = snapshot.devices.get(&meta.device_id).ok_or_else(|| {
+                DriverError::ConfigurationError("OPC UA callback device is absent".into())
+            })?;
+            if device.status != Status::Enabled {
+                continue;
+            }
+            count = count.checked_add(1).ok_or_else(exhausted)?;
+            bytes = bytes
+                .checked_add(device.name.len())
+                .and_then(|bytes| bytes.checked_add(std::mem::size_of::<PointSample>()))
+                .and_then(|bytes| bytes.checked_add(arc_bytes(meta.point.key.len()).ok()?))
+                .and_then(|bytes| bytes.checked_add(OpcUaCodec::sample_heap_bytes().ok()?))
+                .ok_or_else(exhausted)?;
+        }
+        let native = if count == 0 || data.status.is_some_and(|status| status.is_bad()) {
+            Ok(None)
+        } else {
+            data.value
+                .as_ref()
+                .map(NativeValue::try_from)
+                .transpose()
+                .and_then(|value| {
+                    value
+                        .map(|value| {
+                            value.prepare(
+                                metas
+                                    .iter()
+                                    .filter(|meta| {
+                                        snapshot
+                                            .devices
+                                            .get(&meta.device_id)
+                                            .is_some_and(|device| device.status == Status::Enabled)
+                                    })
+                                    .map(|meta| meta.point.wire_data_type()),
+                            )
+                        })
+                        .transpose()
+                })
+        };
+        let invalid = native.is_err();
+        bytes = bytes
+            .checked_add(
+                Layout::array::<NorthwardData>(count)
+                    .map_err(|_| exhausted())?
+                    .size(),
+            )
+            .and_then(|bytes| {
+                bytes.checked_add(match &native {
+                    Ok(Some(value)) => value.heap_bytes().ok()?,
+                    _ => 0,
+                })
+            })
+            .ok_or_else(exhausted)?;
+        let mut batch = Self {
+            data: Vec::new(),
+            wire: None,
+            _lease: budget.reserve(bytes).ok_or_else(exhausted)?,
+        };
+        batch
+            .data
+            .try_reserve_exact(count)
+            .map_err(|_| exhausted())?;
+        if batch.data.capacity() != count {
+            return Err(DriverError::ExecutionError(
+                "OPC UA callback allocator changed its capacity contract".into(),
+            ));
+        }
+        batch.wire = native.ok().flatten().map(NGValue::from);
+        for meta in metas {
+            let device = snapshot.devices.get(&meta.device_id).ok_or_else(|| {
+                DriverError::ConfigurationError("OPC UA callback device is absent".into())
+            })?;
+            if device.status != Status::Enabled {
+                continue;
+            }
+            let value = if invalid {
+                Err(DriverError::ValidationError(
+                    "OPC UA native value cannot be represented".into(),
+                ))
+            } else {
+                batch
+                    .wire
+                    .as_ref()
+                    .map(|value| {
+                        NGValue::try_from(ScalarProjection {
+                            value,
+                            wire: meta.point.wire_data_type(),
+                            logical: meta.point.logical_data_type(),
+                            transform: meta.point.transform(),
+                        })
+                    })
+                    .transpose()
+            };
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(1).map_err(|_| exhausted())?;
+            if samples.capacity() != 1 {
+                return Err(DriverError::ExecutionError(
+                    "OPC UA sample allocator changed its capacity contract".into(),
+                ));
+            }
+            samples.push(OpcUaCodec::point_sample(
+                meta.point.id,
+                Arc::from(meta.point.key.as_str()),
+                value,
+                data,
+                received,
+            ));
+            batch.data.push(match meta.point.r#type {
+                DataPointType::Telemetry => NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                    meta.device_id,
+                    device.name.clone(),
+                    received,
+                    samples,
+                )),
+                DataPointType::Attribute => {
+                    NorthwardData::Attributes(AttributeData::new_client_attributes_with_ts(
+                        meta.device_id,
+                        device.name.clone(),
+                        received,
+                        samples,
+                    ))
+                }
+            });
+        }
+        Ok(batch)
+    }
 }
 
 impl CallbackSource {
@@ -122,24 +280,27 @@ impl<'a> SubscriptionPlan<'a> {
     pub(super) async fn install(
         self,
         session: &Session,
-        ingress: Arc<dyn SampleIngress>,
-        generation: IngressGeneration,
-        snapshot: Arc<PointSnapshot>,
+        source: Arc<CallbackSource>,
         deadline: Instant,
-        reconnect: ReconnectHandle,
     ) -> DriverResult<()> {
-        let source = Arc::new(CallbackSource {
-            ingress,
-            generation,
-            snapshot,
-            reconnect,
-        });
         for nodes in self.nodes.chunks(self.per_subscription) {
-            let callbacks = make_callbacks(Arc::clone(&source));
+            let callback_budget = session
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            let callback_source = Arc::clone(&source);
+            let callbacks =
+                SubscriptionCallback::build(DecodeScope::new(&callback_budget), move |scope| {
+                    make_callbacks(scope, callback_source)
+                })
+                .map_err(|error| DriverError::ResourceExhausted {
+                    resource: format!("OPC UA callback admission: {error}"),
+                })?;
             let sid = session
                 .create_subscription(
                     CreateSubscription::new(session).deadline(deadline),
-                    Box::new(callbacks),
+                    callbacks,
                 )
                 .await
                 .map_err(|status| {
@@ -148,22 +309,34 @@ impl<'a> SubscriptionPlan<'a> {
                     )
                 })?;
             for chunk in nodes.chunks(self.per_call) {
-                let requests = chunk
-                    .iter()
-                    .map(|node| MonitoredItemCreateRequest {
-                        item_to_monitor: ReadValueId::new_value((*node).clone()),
+                let budget = session
+                    .encoding_context()
+                    .read()
+                    .allocation_budget()
+                    .clone();
+                let scope = DecodeScope::new(&budget);
+                let admission_error = |error: opcua_types::Error| DriverError::ResourceExhausted {
+                    resource: format!("OPC UA monitored-item request admission: {error}"),
+                };
+                let mut requests = scope
+                    .vector::<MonitoredItemCreateRequest>(chunk.len())
+                    .map_err(admission_error)?;
+                for node in chunk {
+                    requests.push(MonitoredItemCreateRequest {
+                        item_to_monitor: ReadValueId::new_value(
+                            (*node).try_clone(&scope).map_err(admission_error)?,
+                        ),
                         monitoring_mode: MonitoringMode::Reporting,
                         requested_parameters: MonitoringParameters {
-                            // The native session assigns unique nonzero handles and
-                            // pre-registers them before polling the request writer.
                             client_handle: 0,
                             sampling_interval: 500.0,
                             queue_size: 1,
                             discard_oldest: true,
                             ..Default::default()
                         },
-                    })
-                    .collect();
+                    });
+                }
+                let requests = scope.finish(requests);
                 let results = session
                     .create_monitored_items(
                         CreateMonitoredItems::new(sid, session)
@@ -182,7 +355,7 @@ impl<'a> SubscriptionPlan<'a> {
                         "OPC UA CreateMonitoredItems returned an incomplete result set".into(),
                     ));
                 }
-                for (node, created) in chunk.iter().zip(results) {
+                for (node, created) in chunk.iter().zip(results.iter()) {
                     let status = created.result.status_code;
                     if !status.is_good() {
                         let kind = MonitoredItemFailureKind::from(status);
@@ -199,9 +372,13 @@ impl<'a> SubscriptionPlan<'a> {
     }
 }
 
-fn make_callbacks(source: Arc<CallbackSource>) -> SubscriptionCallbacks {
+fn make_callbacks(
+    scope: &DecodeScope,
+    source: Arc<CallbackSource>,
+) -> opcua_types::EncodingResult<SubscriptionCallbacks> {
     let status_source = Arc::clone(&source);
     SubscriptionCallbacks::new(
+        scope,
         move |notification| {
             if !notification.status.is_good() {
                 tracing::warn!(
@@ -211,66 +388,32 @@ fn make_callbacks(source: Arc<CallbackSource>) -> SubscriptionCallbacks {
                 status_source.recover("opcua subscription status failure");
             }
         },
-        move |dv: DataValue, item: &MonitoredItem| {
-            let ts = Utc::now();
-            let snap = &source.snapshot;
-            let node_id_ref = &item.item_to_monitor().node_id;
-            let Some(metas) = snap.node_to_meta.get(node_id_ref) else {
+        move |dv: &DataValue, item: &MonitoredItem| {
+            if source.ingress.generation().ok() != Some(source.generation) {
+                return;
+            }
+            let node = &item.item_to_monitor().node_id;
+            let Some(metas) = source.snapshot.node_to_meta.get(node) else {
                 return;
             };
-            let native = dv.value.as_ref().map(NativeValue::try_from).transpose();
-            for meta in metas {
-                let Some(dev_meta) = snap.devices.get(&meta.device_id) else {
-                    continue;
-                };
-                if dev_meta.status != Status::Enabled {
-                    continue;
-                }
-                let value = match &native {
-                    Ok(Some(native)) => native
-                        .project(
-                            meta.point.wire_data_type(),
-                            meta.point.logical_data_type(),
-                            meta.point.transform(),
-                        )
-                        .map(Some),
-                    Ok(None) => Ok(None),
-                    Err(_) => Err(DriverError::ValidationError(
-                        "OPC UA native value cannot be represented".into(),
-                    )),
-                };
-                let sample = OpcUaCodec::point_sample(
-                    meta.point.id,
-                    Arc::<str>::from(meta.point.key.as_str()),
-                    value,
-                    &dv,
-                    ts,
-                );
-                let data = match meta.point.r#type {
-                    DataPointType::Telemetry => {
-                        NorthwardData::Telemetry(TelemetryData::new_with_ts(
-                            meta.device_id,
-                            dev_meta.name.clone(),
-                            ts,
-                            vec![sample],
-                        ))
-                    }
-                    DataPointType::Attribute => {
-                        NorthwardData::Attributes(AttributeData::new_client_attributes_with_ts(
-                            meta.device_id,
-                            dev_meta.name.clone(),
-                            ts,
-                            vec![sample],
-                        ))
-                    }
-                };
-                if let Err(error) = source
-                    .ingress
-                    .accept(source.generation, std::slice::from_ref(&data))
-                {
-                    tracing::warn!(device_id = meta.device_id, error = %error, "OPC UA sample publication rejected");
-                    source.recover("opcua latest-state admission rejected");
+            let batch = match CallbackBatch::new(
+                &source.snapshot,
+                metas,
+                &source.staging,
+                dv,
+                Utc::now(),
+            ) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    tracing::warn!(%error, "OPC UA callback staging rejected");
+                    source.recover("opcua callback staging rejected");
                     return;
+                }
+            };
+            if !batch.data.is_empty() {
+                if let Err(error) = source.ingress.accept(source.generation, &batch.data) {
+                    tracing::warn!(%error, "OPC UA sample publication rejected");
+                    source.recover("opcua latest-state admission rejected");
                 }
             }
         },
@@ -347,3 +490,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/subscribe.rs"]
+mod owner_tests;

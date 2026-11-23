@@ -5,16 +5,16 @@
 #   - rustup honors this file automatically: local dev, CI, and the official
 #     `rust:<version>-bookworm` Docker image will all converge on the SAME
 #     compiler version, eliminating "works on my machine" / MSRV drift.
-#   - Some workspace dependencies (e.g. sysinfo >= 0.39) require rustc >= 1.95.
-#     Pinning here guarantees those deps build everywhere consistently.
+#   - Dependency and native ownership qualification uses this exact compiler,
+#     including the reviewed shared-allocation layouts in its standard library.
 #
 # Bumping policy:
 #   - Bump together with `[workspace.package].rust-version` in Cargo.toml and
 #     `ARG RUST_VERSION` in `deploy/docker/gateway.Dockerfile`.
-#   - Prefer specific patch-major (e.g. "1.95") over "stable" for reproducibility.
+#   - Pin the complete stable version, including its patch release.
 # ─────────────────────────────────────────────────────────────────────────────
 
 [toolchain]
-channel = "1.95"
+channel = "1.99.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

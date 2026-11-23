@@ -1,256 +1,323 @@
-use hashbrown::HashMap;
-use opcua_nodes::Event;
-use opcua_types::{node_id::IntoNodeIdRef, AttributeId, DataValue, DateTime, ObjectId, Variant};
+//! Explicit, admitted notification preparation and synchronous commit.
+
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_nodes::events::event::Event;
+use opcua_types::{
+    admission::{buffer::StagedVec, shared::SharedDecoded, DecodeScope, Decoded},
+    node_id::id_ref::IntoNodeIdRef,
+    AttributeId, DataEncoding, DataValue, EncodingResult, Error, ObjectId, StatusCode,
+};
 use parking_lot::RwLockReadGuard;
 
-use crate::{
-    subscriptions::{MonitoredItemEntry, MonitoredItemKeyRef, SubscriptionCacheInner},
-    MonitoredItemHandle,
-};
+use super::{MonitoredItemHandle, MonitoredItemKeyRef, SubscriptionCacheInner};
 
-/// Handle for notifying the subscription cache of a batch of changes,
-/// without allocating NodeIds unnecessarily.
-/// Notifications are actually submitted once the notifier is dropped.
-pub struct SubscriptionDataNotifier<'a> {
-    lock: RwLockReadGuard<'a, SubscriptionCacheInner>,
-    by_subscription: HashMap<u32, Vec<(MonitoredItemHandle, DataValue)>>,
+pub(super) enum Payload<'event> {
+    Data(SharedDecoded<DataValue>),
+    Event(&'event dyn Event),
 }
 
-/// Notifier for a specific node.
-pub struct SubscriptionDataNotifierBatch<'a> {
-    items: &'a HashMap<MonitoredItemHandle, MonitoredItemEntry>,
-    by_subscription: &'a mut HashMap<u32, Vec<(MonitoredItemHandle, DataValue)>>,
+pub(super) struct Delivery<'event> {
+    ordinal: usize,
+    pub handle: MonitoredItemHandle,
+    pub payload: Payload<'event>,
 }
 
-impl<'a> SubscriptionDataNotifierBatch<'a> {
-    /// Notify the referenced node of a change in value by providing a DataValue.
-    pub fn data_value(&mut self, value: impl Into<DataValue>) {
-        let dv = value.into();
-        for (handle, entry) in self.items {
-            if !entry.enabled {
-                continue;
-            }
-            self.by_subscription
-                .entry(handle.subscription_id)
-                .or_default()
-                .push((*handle, dv.clone()));
+/// Processing facts describe queue/filter acceptance, never wire delivery or client acknowledgement.
+#[derive(Debug, Default, Clone, Copy)]
+#[must_use]
+pub struct NotificationOutcome {
+    /// Present recipients whose filter or queue was evaluated.
+    pub processed: usize,
+    /// Recipients retaining a queued notification or deferred sample.
+    pub queued_or_deferred: usize,
+    /// Routing entries whose subscription or monitored item no longer exists.
+    pub missing: usize,
+    /// Present recipients that refused processing with a typed error.
+    pub failed: usize,
+    /// First processing failure, if any, in deterministic routing order.
+    pub first_error: Option<StatusCode>,
+}
+
+impl NotificationOutcome {
+    /// Require every present recipient to process its notification without a resource failure.
+    pub fn ensure_success(self) -> EncodingResult<()> {
+        match self.first_error {
+            Some(status) => Err(Error::new(
+                status,
+                "One or more notification recipients failed",
+            )),
+            None => Ok(()),
         }
     }
-
-    /// Submit a data value to a specific monitored item.
-    pub fn data_value_to_item(
-        &mut self,
-        value: impl Into<DataValue>,
-        handle: &MonitoredItemHandle,
-    ) {
-        self.by_subscription
-            .entry(handle.subscription_id)
-            .or_default()
-            .push((*handle, value.into()));
-    }
-
-    /// Notify the referenced node of a change in value by providing a Variant and source timestamp.
-    pub fn value(&mut self, value: impl Into<Variant>, source_timestamp: DateTime) {
-        let dv = DataValue::new_at(value, source_timestamp);
-        self.data_value(dv);
-    }
-
-    /// Get an iterator over the matched monitored item entries. This can be used to
-    /// conditionally sample using parameters for each monitored item.
-    ///
-    /// This only returns monitored item entries that are enabled.
-    pub fn entries<'b>(
-        &'b self,
-    ) -> impl Iterator<Item = (&'a MonitoredItemHandle, &'a MonitoredItemEntry)> + 'a {
-        self.items.iter().filter(|e| e.1.enabled)
+    pub(super) fn merge(&mut self, other: Self) {
+        self.processed += other.processed;
+        self.queued_or_deferred += other.queued_or_deferred;
+        self.missing += other.missing;
+        self.failed += other.failed;
+        if self.first_error.is_none() {
+            self.first_error = other.first_error;
+        }
     }
 }
 
-impl<'a> SubscriptionDataNotifier<'a> {
-    pub(super) fn new(lock: RwLockReadGuard<'a, SubscriptionCacheInner>) -> Self {
-        Self {
-            lock,
-            by_subscription: Default::default(),
-        }
-    }
+/// Preparation retains the actual routing slots and sample owners; dropping cancels the batch.
+/// The cache read guard is synchronous and must not cross an await or a reentrant cache mutation.
+#[must_use = "Call commit and inspect its outcome to apply prepared notifications"]
+pub struct NotificationBatch<'cache, 'event> {
+    lock: RwLockReadGuard<'cache, SubscriptionCacheInner>,
+    entries: StagedVec<Delivery<'event>>,
+    source_limit: usize,
+    sources: usize,
+}
 
-    /// Maybe sample for the given node ID and attribute ID.
-    ///
-    /// This allows you to only sample when a user is listening.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// if let Some(mut notif) = notifier.notify_for((1, 123), AttributeId::Value) {
-    ///     notif.value(Variant::Int32(42), DateTime::now());
-    ///     notif.value(Variant::Int32(45), DateTime::now());
-    /// }
-    /// ```
-    pub fn notify_for<'b, 'c>(
-        &'b mut self,
-        node_id: impl IntoNodeIdRef<'c>,
-        attribute_id: AttributeId,
-    ) -> Option<SubscriptionDataNotifierBatch<'b>> {
-        if attribute_id == AttributeId::EventNotifier {
-            return None;
-        }
-
-        let items = self.lock.monitored_items.get(&MonitoredItemKeyRef {
-            id: node_id.into_node_id_ref(),
-            attribute_id,
+impl<'cache, 'event> NotificationBatch<'cache, 'event> {
+    pub(super) fn new(
+        lock: RwLockReadGuard<'cache, SubscriptionCacheInner>,
+        budget: &ByteBudget,
+        source_limit: usize,
+    ) -> EncodingResult<Self> {
+        let recipients = lock
+            .monitored_items
+            .values()
+            .try_fold(0usize, |count, entries| {
+                count.checked_add(entries.len()).ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadEncodingLimitsExceeded,
+                        "Notification recipient count overflow",
+                    )
+                })
+            })?;
+        let limit = recipients.checked_mul(source_limit).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "Notification batch count overflow",
+            )
         })?;
-        Some(SubscriptionDataNotifierBatch {
-            items,
-            by_subscription: &mut self.by_subscription,
+        let entries = StagedVec::new(&DecodeScope::new(budget), limit)?;
+        Ok(Self {
+            lock,
+            entries,
+            source_limit,
+            sources: 0,
         })
     }
 
-    /// Notify the subscription cache of a change in value for the given node ID and attribute ID.
-    ///
-    /// # Arguments
-    ///
-    /// * `node_id` - The node ID or reference to node ID for the changed node.
-    /// * `attribute_id` - The attribute ID of the changed value. Note that this may not be EventNotifier.
-    /// * `value` - The new value as a DataValue or something convertible to a DataValue.
-    pub fn notify(
+    fn begin_source(&mut self) -> EncodingResult<()> {
+        if self.sources == self.source_limit {
+            return Err(Error::new(
+                StatusCode::BadEncodingLimitsExceeded,
+                "Notification source count exceeds its declared bound",
+            ));
+        }
+        self.sources += 1;
+        Ok(())
+    }
+
+    /// Prepare one complete admitted sample without cloning its payload for each recipient.
+    pub fn data<'id>(
         &mut self,
-        node_id: impl IntoNodeIdRef<'a>,
-        attribute_id: AttributeId,
-        value: impl Into<DataValue>,
-    ) {
-        if let Some(mut batch) = self.notify_for(node_id, attribute_id) {
-            batch.data_value(value);
+        id: impl IntoNodeIdRef<'id>,
+        attribute: AttributeId,
+        value: Decoded<DataValue>,
+    ) -> EncodingResult<()> {
+        self.begin_source()?;
+        if attribute == AttributeId::EventNotifier {
+            return Ok(());
         }
-    }
-}
-
-impl<'a> Drop for SubscriptionDataNotifier<'a> {
-    fn drop(&mut self) {
-        for (sub_id, items) in std::mem::take(&mut self.by_subscription) {
-            let Some(session_id) = self.lock.subscription_to_session.get(&sub_id) else {
-                continue;
-            };
-            let Some(cache) = self.lock.session_subscriptions.get(session_id) else {
-                continue;
-            };
-            let mut cache_lck = cache.lock();
-            cache_lck.notify_data_changes(items);
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            value.allocation_budget(),
+            self.entries.allocation_budget(),
+        ) {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "Notification source belongs to another byte domain",
+            ));
         }
+        let Some(items) = self.lock.monitored_items.get(&MonitoredItemKeyRef {
+            id: id.into_node_id_ref(),
+            attribute_id: attribute,
+        }) else {
+            return Ok(());
+        };
+        let count = items.values().filter(|entry| entry.enabled).count();
+        if count == 0 {
+            return Ok(());
+        }
+        let required = self
+            .entries
+            .as_slice()
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "Notification routing count overflow",
+                )
+            })?;
+        self.entries
+            .reserve(required)
+            .map_err(|status| Error::new(status, "Notification routing admission refused"))?;
+        let value = SharedDecoded::from(value);
+        for (handle, entry) in items {
+            if entry.enabled {
+                let ordinal = self.entries.as_slice().len();
+                self.entries.push_with(|| {
+                    Ok(Delivery {
+                        ordinal,
+                        handle: *handle,
+                        payload: Payload::Data(value.clone()),
+                    })
+                })?;
+            }
+        }
+        Ok(())
     }
-}
 
-/// Handle for notifying the subscription cache of a batch of events,
-/// without allocating NodeIds unnecessarily.
-/// Notifications are actually submitted once the notifier is dropped.
-pub struct SubscriptionEventNotifier<'a, 'b> {
-    lock: RwLockReadGuard<'a, SubscriptionCacheInner>,
-    by_subscription: HashMap<u32, Vec<(MonitoredItemHandle, &'b dyn Event)>>,
-}
-
-/// Notifier for a specific node emitting events.
-pub struct SubscriptionEventNotifierBatch<'a, 'b> {
-    // An event may notify on both the server, and an emitting node.
-    // So we may in some cases need two maps of monitored item entries.
-    items: &'a HashMap<MonitoredItemHandle, MonitoredItemEntry>,
-    items_2: Option<&'a HashMap<MonitoredItemHandle, MonitoredItemEntry>>,
-    by_subscription: &'a mut HashMap<u32, Vec<(MonitoredItemHandle, &'b dyn Event)>>,
-}
-
-impl<'a, 'b> SubscriptionEventNotifierBatch<'a, 'b> {
-    /// Notify the referenced node of a new event.
-    pub fn event(&mut self, event: &'b dyn Event) {
-        for (handle, entry) in self
-            .items
-            .iter()
-            .chain(self.items_2.iter().flat_map(|v| v.iter()))
-        {
+    /// Admit each routing slot before invoking a full-source sampler for its encoding.
+    pub fn sample<'id>(
+        &mut self,
+        id: impl IntoNodeIdRef<'id>,
+        attribute: AttributeId,
+        sample: impl Fn(&DataEncoding) -> EncodingResult<Option<Decoded<DataValue>>>,
+    ) -> EncodingResult<()> {
+        self.begin_source()?;
+        if attribute == AttributeId::EventNotifier {
+            return Ok(());
+        }
+        let Some(items) = self.lock.monitored_items.get(&MonitoredItemKeyRef {
+            id: id.into_node_id_ref(),
+            attribute_id: attribute,
+        }) else {
+            return Ok(());
+        };
+        for (handle, entry) in items {
             if !entry.enabled {
                 continue;
             }
-            self.by_subscription
-                .entry(handle.subscription_id)
-                .or_default()
-                .push((*handle, event));
+            let required = self
+                .entries
+                .as_slice()
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::new(
+                        StatusCode::BadEncodingLimitsExceeded,
+                        "Notification routing count overflow",
+                    )
+                })?;
+            self.entries
+                .reserve(required)
+                .map_err(|status| Error::new(status, "Notification routing admission refused"))?;
+            if let Some(value) = sample(&entry.data_encoding)? {
+                if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    value.allocation_budget(),
+                    self.entries.allocation_budget(),
+                ) {
+                    return Err(Error::new(
+                        StatusCode::BadInvalidArgument,
+                        "Sampled notification belongs to another byte domain",
+                    ));
+                }
+                let value = SharedDecoded::from(value);
+                let ordinal = self.entries.as_slice().len();
+                self.entries.push_with(|| {
+                    Ok(Delivery {
+                        ordinal,
+                        handle: *handle,
+                        payload: Payload::Data(value),
+                    })
+                })?;
+            }
         }
-    }
-}
-
-impl<'a, 'b> SubscriptionEventNotifier<'a, 'b> {
-    pub(super) fn new(lock: RwLockReadGuard<'a, SubscriptionCacheInner>) -> Self {
-        Self {
-            lock,
-            by_subscription: Default::default(),
-        }
+        Ok(())
     }
 
-    /// Maybe get a notifier for the given node ID and attribute ID.
-    ///
-    /// This allows you to only sample when a user is listening.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// if let Some(mut notif) = notifier.notify_for((1, 123)) {
-    ///     notif.event(&my_event);
-    ///     notif.event(&my_other_event);
-    /// }
-    /// ```
-    pub fn notify_for<'c>(
-        &'c mut self,
-        node_id: impl IntoNodeIdRef<'a>,
-    ) -> Option<SubscriptionEventNotifierBatch<'c, 'b>> {
-        let id_ref = node_id.into_node_id_ref();
-        let is_server = id_ref == ObjectId::Server;
-        let items = self.lock.monitored_items.get(&MonitoredItemKeyRef {
-            id: id_ref,
+    /// Prepare an event for its source and the Server Object without copying its borrowed fields.
+    pub fn event<'id>(
+        &mut self,
+        id: impl IntoNodeIdRef<'id>,
+        event: &'event dyn Event,
+    ) -> EncodingResult<()> {
+        self.begin_source()?;
+        let id = id.into_node_id_ref();
+        let is_server = id == ObjectId::Server;
+        let local = self.lock.monitored_items.get(&MonitoredItemKeyRef {
+            id,
             attribute_id: AttributeId::EventNotifier,
         });
-        let server_items = if !is_server {
+        let server = if is_server {
+            None
+        } else {
             self.lock.monitored_items.get(&MonitoredItemKeyRef {
                 id: ObjectId::Server.into_node_id_ref(),
                 attribute_id: AttributeId::EventNotifier,
             })
-        } else {
-            None
         };
-
-        let (items, items_2) = match (items, server_items) {
-            (None, Some(v)) | (Some(v), None) => (v, None),
-            (Some(v), Some(v2)) => (v, Some(v2)),
-            (None, None) => return None,
-        };
-
-        Some(SubscriptionEventNotifierBatch {
-            items,
-            items_2,
-            by_subscription: &mut self.by_subscription,
-        })
+        let count = local
+            .into_iter()
+            .chain(server)
+            .flat_map(|items| items.values())
+            .filter(|entry| entry.enabled)
+            .count();
+        let required = self
+            .entries
+            .as_slice()
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "Event routing count overflow",
+                )
+            })?;
+        self.entries
+            .reserve(required)
+            .map_err(|status| Error::new(status, "Event routing admission refused"))?;
+        for items in local.into_iter().chain(server) {
+            for (handle, entry) in items {
+                if entry.enabled {
+                    let ordinal = self.entries.as_slice().len();
+                    self.entries.push_with(|| {
+                        Ok(Delivery {
+                            ordinal,
+                            handle: *handle,
+                            payload: Payload::Event(event),
+                        })
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Notify the subscription cache of a new event for the given node ID and attribute ID.
-    ///
-    /// # Arguments
-    ///
-    /// * `node_id` - The node ID or reference to node ID for the node emitting the event.
-    /// * `event` - The event to notify the server of.
-    pub fn notify(&mut self, node_id: impl IntoNodeIdRef<'a>, event: &'b dyn Event) {
-        if let Some(mut batch) = self.notify_for(node_id) {
-            batch.event(event);
-        }
-    }
-}
-
-impl<'a, 'b> Drop for SubscriptionEventNotifier<'a, 'b> {
-    fn drop(&mut self) {
-        for (sub_id, items) in std::mem::take(&mut self.by_subscription) {
-            let Some(session_id) = self.lock.subscription_to_session.get(&sub_id) else {
-                continue;
-            };
-            let Some(cache) = self.lock.session_subscriptions.get(session_id) else {
-                continue;
-            };
-            let mut cache_lck = cache.lock();
-            cache_lck.notify_events(items);
-        }
+    /// Commit every prepared recipient and return complete fixed-size processing facts.
+    pub fn commit(mut self) -> EncodingResult<NotificationOutcome> {
+        self.entries
+            .as_mut()
+            .sort_unstable_by_key(|entry| (entry.handle.subscription_id, entry.ordinal));
+        let entries = self.entries.finish()?;
+        let lock = self.lock;
+        let outcome = entries.map(|entries| {
+            let mut outcome = NotificationOutcome::default();
+            let mut start = 0;
+            while start < entries.len() {
+                let subscription = entries[start].handle.subscription_id;
+                let mut end = start + 1;
+                while end < entries.len() && entries[end].handle.subscription_id == subscription {
+                    end += 1;
+                }
+                let cache = lock
+                    .subscription_to_session
+                    .get(&subscription)
+                    .and_then(|session| lock.session_subscriptions.get(session));
+                match cache {
+                    Some(cache) => outcome.merge(cache.lock().notify_batch(&entries[start..end])),
+                    None => outcome.missing += end - start,
+                }
+                start = end;
+            }
+            outcome
+        });
+        Ok(*outcome)
     }
 }

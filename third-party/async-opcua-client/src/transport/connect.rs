@@ -1,8 +1,12 @@
 use std::{future::Future, sync::Arc};
 
-use opcua_types::{EndpointDescription, Error, StatusCode};
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    EndpointDescription, Error,
+};
 
-use crate::transport::{state::SecureChannelState, RequestRecv};
+use crate::transport::{admission::RequestRecv, state::SecureChannelState};
 
 use super::{tcp::TransportConfiguration, TcpConnector, TransportPollResult};
 
@@ -28,10 +32,10 @@ pub trait Connector: Send + Sync {
         channel: Arc<SecureChannelState>,
         outgoing_recv: RequestRecv,
         config: TransportConfiguration,
-    ) -> impl Future<Output = Result<Self::Transport, StatusCode>> + Send + Sync;
+    ) -> impl Future<Output = Result<Self::Transport, Error>> + Send + Sync;
 
     /// Get the default endpoint for this connector.
-    fn default_endpoint(&self) -> EndpointDescription;
+    fn default_endpoint(&self, budget: &ByteBudget) -> Result<Decoded<EndpointDescription>, Error>;
 }
 
 /// Trait for types that can be used to create a connector.
@@ -41,30 +45,30 @@ pub trait ConnectorBuilder: Send + Sync {
     type ConnectorType: Connector + Send + Sync + 'static;
 
     /// Create a new connector for the specific endpoint URL.
-    fn build(self) -> Result<Self::ConnectorType, Error>;
+    fn build(self, budget: &ByteBudget) -> Result<Self::ConnectorType, Error>;
 }
 
 impl ConnectorBuilder for String {
     type ConnectorType = TcpConnector;
 
-    fn build(self) -> Result<Self::ConnectorType, Error> {
-        ConnectorBuilder::build(self.as_str())
+    fn build(self, budget: &ByteBudget) -> Result<Self::ConnectorType, Error> {
+        TcpConnector::new(self.as_str(), DecodeScope::new(budget))
     }
 }
 
 impl ConnectorBuilder for &str {
     type ConnectorType = TcpConnector;
 
-    fn build(self) -> Result<Self::ConnectorType, Error> {
-        TcpConnector::new(self)
+    fn build(self, budget: &ByteBudget) -> Result<Self::ConnectorType, Error> {
+        TcpConnector::new(self, DecodeScope::new(budget))
     }
 }
 
 impl ConnectorBuilder for &String {
     type ConnectorType = TcpConnector;
 
-    fn build(self) -> Result<Self::ConnectorType, Error> {
-        ConnectorBuilder::build(self.as_str())
+    fn build(self, budget: &ByteBudget) -> Result<Self::ConnectorType, Error> {
+        TcpConnector::new(self.as_str(), DecodeScope::new(budget))
     }
 }
 
@@ -73,7 +77,7 @@ where
     T: Connector + Send + Sync + 'static,
 {
     type ConnectorType = T;
-    fn build(self) -> Result<Self, Error> {
+    fn build(self, _budget: &ByteBudget) -> Result<Self, Error> {
         Ok(self)
     }
 }

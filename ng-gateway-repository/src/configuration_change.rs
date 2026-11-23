@@ -1,11 +1,16 @@
 //! Transactional topology mutations. Runtime activation is deliberately outside this module.
 
-use crate::{ActionRepository, ChannelRepository, DeviceRepository, PointRepository};
+use crate::{
+    action::ActionRepository, channel::ChannelRepository, device::DeviceRepository,
+    point::PointRepository,
+};
 use ng_gateway_error::{storage::StorageError, StorageResult};
 use ng_gateway_models::{
-    domain::prelude::{
-        ChangeChannelStatus, ChangeDeviceStatus, NewAction, NewChannel, NewDevice, NewPoint,
-        UpdateAction, UpdateChannel, UpdateDevice, UpdatePoint,
+    domain::{
+        action::{NewAction, UpdateAction},
+        channel::{ChangeChannelStatus, NewChannel, UpdateChannel},
+        device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
+        point::{NewPoint, UpdatePoint},
     },
     entities::{action, channel, device, point},
 };
@@ -163,12 +168,14 @@ impl ConfigurationChange {
     }
 
     /// Apply all rows; the caller must validate the resulting topology before committing.
-    pub async fn apply<C: ConnectionTrait>(self, db: &C) -> StorageResult<ConfigurationMutation> {
+    pub async fn apply(
+        self,
+        db: &sea_orm::DatabaseTransaction,
+    ) -> StorageResult<ConfigurationMutation> {
         let mut mutation = ConfigurationMutation::default();
         match self {
             Self::CreateChannel(value) => {
-                let channel =
-                    ChannelRepository::create((*value).into_active_model(), Some(db)).await?;
+                let channel = ChannelRepository::create((*value).try_into()?, Some(db)).await?;
                 mutation.created_channels.insert(channel.id);
             }
             Self::DeleteChannel(id) => {
@@ -189,7 +196,7 @@ impl ConfigurationChange {
                 ChannelRepository::update(value.into_active_model(), Some(db)).await?;
             }
             Self::UpdateChannel(value) => {
-                ChannelRepository::update((*value).into(), Some(db)).await?;
+                ChannelRepository::update((*value).try_into()?, Some(db)).await?;
             }
             Self::CreateDevices(values) => {
                 DeviceRepository::create_many(
@@ -197,7 +204,7 @@ impl ConfigurationChange {
                         .into_iter()
                         .map(|value| value.into_active_model())
                         .collect(),
-                    Some(db),
+                    db,
                 )
                 .await?;
             }
@@ -224,7 +231,7 @@ impl ConfigurationChange {
                         .into_iter()
                         .map(|value| value.into_active_model())
                         .collect(),
-                    Some(db),
+                    db,
                 )
                 .await?;
             }
@@ -242,7 +249,7 @@ impl ConfigurationChange {
                         .into_iter()
                         .map(|value| value.into_active_model())
                         .collect(),
-                    Some(db),
+                    db,
                 )
                 .await?;
             }

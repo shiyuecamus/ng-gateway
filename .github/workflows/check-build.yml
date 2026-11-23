@@ -73,10 +73,60 @@ jobs:
         run: cargo xtask check-protocol-boundaries
 
       - name: SDK public paths
-        run: cargo xtask check-sdk-public-paths
+        run: cargo xtask check-public-paths
 
-      - name: Lint with clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # The compiled-image unit contract requires its explicit 1 MiB fixture.
+      # Actual Vite UI and host/business qualification use their own real input tree.
+      - name: Prepare immutable embedded UI unit fixture
+        run: |
+          fixture="$RUNNER_TEMP/ng-ui-unit-fixture"
+          store="$RUNNER_TEMP/ng-ui-unit-store"
+          mkdir -p "$fixture"
+          python3 - "$fixture" <<'PYUI'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          (root / 'index.html').write_text('<!doctype html><title>Embedded image unit fixture</title>')
+          (root / 'asset.bin').write_bytes(b'x' * (1024 * 1024))
+          PYUI
+          cargo run --locked -p ng-gateway-xtask -- stage-ui --dist-dir "$fixture" --out-dir "$store"
+          cargo run --locked -p ng-gateway-xtask -- verify-ui --dir "$store"
+          echo "NG_UI_ARTIFACT_STORE=$store" >> "$GITHUB_ENV"
+          echo "NG_UI_ARTIFACT_TREE=$(cat "$store/CURRENT")" >> "$GITHUB_ENV"
 
-      - name: Run tests
-        run: cargo test --workspace --release -j 2
+      - name: Lint workspace with clippy
+        run: cargo clippy --locked --workspace --exclude ng-gateway-bench --all-targets --all-features -- -D warnings
+
+      # The benchmark package statically links exactly one driver's plugin ABI.
+      # Both legal configurations are required alongside the workspace matrix.
+      - name: Lint both benchmark driver configurations
+        run: |
+          for driver in modbus opcua; do
+            cargo clippy --locked -p ng-gateway-bench --all-targets --no-default-features --features "$driver" -- -D warnings
+          done
+
+      - name: Reject invalid benchmark feature configurations
+        run: |
+          for driver in none modbus,opcua; do
+            args=(--no-default-features)
+            if [[ "$driver" != none ]]; then
+              args+=(--features "$driver")
+            fi
+            if cargo check --locked -p ng-gateway-bench --all-targets "${args[@]}" > benchmark-feature-rejection.log 2>&1; then
+              cat benchmark-feature-rejection.log
+              exit 1
+            fi
+            if ! grep -F 'select exactly one driver feature: modbus or opcua' benchmark-feature-rejection.log; then
+              cat benchmark-feature-rejection.log
+              exit 1
+            fi
+          done
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace --exclude ng-gateway-bench --all-features --release -j 2
+
+      - name: Run both benchmark driver configurations
+        run: |
+          for driver in modbus opcua; do
+            cargo test --locked -p ng-gateway-bench --all-targets --no-default-features --features "$driver" --release -j 2
+          done

@@ -18,10 +18,10 @@ use crate::{
     config::OpcuaServerPluginConfig,
     pki::CertSummary,
     protocol::validate_advertised_endpoints,
-    sample_metadata::{apply_sample, ensure_metadata_node, metadata_node_id},
-    write_dispatch::WriteDispatcher,
+    sample_metadata::{apply_sample, metadata_node, metadata_node_id, node_properties},
+    write_dispatch::{WriteDispatcher, WriteTiming},
 };
-use base64::Engine;
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
@@ -29,29 +29,30 @@ use ng_gateway_sdk::{
     sample::PointSample,
     southward::types::{AccessMode, DataType},
 };
-use opcua::{
-    crypto::SecurityPolicy,
-    nodes::NodeType,
-    server::{
-        address_space::{AccessLevel, AddressSpace, ObjectBuilder, VariableBuilder},
-        diagnostics::NamespaceMetadata,
-        node_manager::{
-            memory::{InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl},
-            RequestContext, ServerContext, WriteNode,
-        },
-        ServerBuilder, ANONYMOUS_USER_TOKEN_ID,
+use opcua_core::sync::RwLock;
+use opcua_crypto::SecurityPolicy;
+use opcua_nodes::address_space::AddressSpace;
+use opcua_nodes::NodeType;
+use opcua_nodes::{
+    import::ImportedItem, AccessLevel, NodeInsertTarget, ObjectBuilder, VariableBuilder,
+};
+use opcua_server::{
+    diagnostics::namespace::NamespaceMetadata,
+    node_manager::{
+        memory::{InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl},
+        RequestContext, ServerContext, WriteNode,
     },
-    sync::RwLock,
-    types::{
-        AttributeId, DataTypeId, DataValue, MessageSecurityMode, NodeId, ObjectId, StatusCode,
-        Variant,
-    },
+    ServerBuilder, ANONYMOUS_USER_TOKEN_ID,
+};
+use opcua_types::{
+    admission::{buffer::StagedVec, DecodeScope, Decoded},
+    AttributeId, DataTypeId, DataValue, EncodingResult, LocalizedText, MessageSecurityMode,
+    NodeClass, NodeId, ObjectId, StatusCode, Variant,
 };
 use std::{
-    collections::BTreeMap,
     fs,
     net::SocketAddr,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -103,21 +104,55 @@ fn configure_security_endpoints(
 struct NgGatewayNodeManagerImpl {
     name: String,
     namespaces: Vec<NamespaceMetadata>,
+    root_id: Decoded<NodeId>,
     write_dispatch: Arc<WriteDispatcher>,
     cancellation: CancellationToken,
+    incarnation: uuid::Uuid,
     allow_no_security_endpoint: bool,
 }
 
 #[async_trait::async_trait]
 impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
-    async fn init(&self, _address_space: &mut AddressSpace, _context: ServerContext) {}
+    async fn shutdown(&self) -> opcua_types::EncodingResult<()> {
+        // The native manager owns write admission; the host dispatcher retains its own task lifecycle.
+        self.cancellation.cancel();
+        Ok(())
+    }
+
+    async fn init(
+        &self,
+        _address_space: &mut AddressSpace,
+        _context: ServerContext,
+    ) -> opcua_types::EncodingResult<()> {
+        Ok(())
+    }
 
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn namespaces(&self) -> Vec<NamespaceMetadata> {
-        self.namespaces.clone()
+    /// Admit complete row backing and every variable field before copying provider facts.
+    fn namespaces(
+        &self,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
+    ) -> opcua_types::EncodingResult<
+        opcua_types::admission::buffer::StagedVec<
+            opcua_types::admission::Decoded<NamespaceMetadata>,
+        >,
+    > {
+        let scope = opcua_types::admission::DecodeScope::new(budget);
+        let mut values =
+            opcua_types::admission::buffer::StagedVec::new(&scope, self.namespaces.len())?;
+        values.reserve(self.namespaces.len())?;
+        for value in &self.namespaces {
+            values.push_with(|| {
+                opcua_types::admission::Decoded::cloned(
+                    value,
+                    opcua_types::admission::DecodeScope::new(budget),
+                )
+            })?;
+        }
+        Ok(values)
     }
 
     async fn write(
@@ -134,7 +169,19 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
             }
             return Ok(());
         }
-        let received_at = Instant::now();
+        let (Some(received_at), Some(deadline)) = (
+            context.operation_received_at(),
+            context.operation_deadline(),
+        ) else {
+            for write in nodes_to_write.iter_mut() {
+                write.set_status(StatusCode::BadInvalidState);
+            }
+            return Ok(());
+        };
+        let timing = WriteTiming {
+            received_at,
+            deadline,
+        };
         for write in nodes_to_write.iter_mut() {
             let w = write.value();
             // Only allow writing Value attribute
@@ -152,13 +199,21 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
                 write.set_status(StatusCode::BadWriteNotSupported);
                 continue;
             }
-            let node_id = w.node_id.clone();
-            let writable = {
+            let node_id = &w.node_id;
+            let rejection = {
                 let space = address_space.read();
-                matches!(space.find(&node_id), Some(NodeType::Variable(variable)) if variable.access_level().contains(AccessLevel::CURRENT_WRITE))
+                match space.find_node(node_id) {
+                    Some(NodeType::Variable(variable))
+                        if variable.access_level().contains(AccessLevel::CURRENT_WRITE) =>
+                    {
+                        None
+                    }
+                    Some(_) => Some(StatusCode::BadNotWritable),
+                    None => Some(StatusCode::BadNodeIdUnknown),
+                }
             };
-            if !writable {
-                write.set_status(StatusCode::BadNotWritable);
+            if let Some(status) = rejection {
+                write.set_status(status);
                 continue;
             }
 
@@ -172,13 +227,19 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
             // NodeId's native `Hash + Eq`.
             let status = match self
                 .write_dispatch
-                .dispatch_write(&node_id, variant, received_at, &self.cancellation)
+                .dispatch_write(
+                    self.incarnation,
+                    node_id,
+                    variant,
+                    timing,
+                    &self.cancellation,
+                )
                 .await
             {
                 Ok(status) => status,
                 Err(e) => {
                     warn!(node_id = %node_id, error = ?e, "Gateway write failed");
-                    map_write_error(&e)
+                    e.status_code()
                 }
             };
             write.set_status(status);
@@ -188,52 +249,6 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
         }
 
         Ok(())
-    }
-}
-
-fn map_write_error(err: &NorthwardError) -> StatusCode {
-    match err {
-        NorthwardError::NotFound { entity } => {
-            // Entity-aware mapping for better client UX.
-            if entity.starts_with("action:") {
-                // Point exists but no corresponding southward action -> treat as not writable.
-                StatusCode::BadNotWritable
-            } else if entity.starts_with("device:") {
-                StatusCode::BadNotConnected
-            } else {
-                // node_id / point / other
-                StatusCode::BadNodeIdUnknown
-            }
-        }
-        NorthwardError::NotConnected => StatusCode::BadNotConnected,
-        NorthwardError::Timeout { .. } => StatusCode::BadTimeout,
-        NorthwardError::ResourceExhausted { .. } => StatusCode::BadResourceUnavailable,
-        NorthwardError::ValidationFailed { reason } => {
-            // We currently surface a few stable reason strings from WriteDispatcher.
-            // These validation failures occur before any host admission.
-            let r = reason.as_str();
-            if r.contains("not writeable") {
-                StatusCode::BadUserAccessDenied
-            } else if r.starts_with("type mismatch") {
-                StatusCode::BadTypeMismatch
-            } else if r.starts_with("out of range") {
-                StatusCode::BadOutOfRange
-            } else {
-                StatusCode::BadInvalidArgument
-            }
-        }
-        NorthwardError::GatewayError { reason } => {
-            // Best-effort classification; core may return "channel X not connected"
-            let r = reason.to_lowercase();
-            if r.contains("not connected") || r.contains("disconnected") {
-                StatusCode::BadNotConnected
-            } else if r.contains("timeout") {
-                StatusCode::BadTimeout
-            } else {
-                StatusCode::BadInternalError
-            }
-        }
-        _ => StatusCode::BadInternalError,
     }
 }
 
@@ -253,10 +268,10 @@ pub struct ServerRuntimeMetadata {
 
 #[derive(Clone)]
 pub struct OpcuaServerRuntime {
-    handle: opcua::server::ServerHandle,
+    handle: opcua_server::ServerHandle,
     node_manager: Arc<NgGatewayNodeManager>,
     namespace_index: u16,
-    root_id: NodeId,
+    incarnation: uuid::Uuid,
     metadata: ServerRuntimeMetadata,
     shutdown: CancellationToken,
     completion: Arc<tokio::sync::Mutex<ServerCompletion>>,
@@ -274,6 +289,10 @@ enum ServerCompletion {
 pub(crate) struct OpcuaServerRuntimeStartParams {
     /// Gateway-owned application identifier for diagnostics and tracing.
     pub(crate) app_id: i32,
+    /// Identity of this actual native listener and model, passed by value.
+    pub(crate) incarnation: uuid::Uuid,
+    /// Original connector allocation domain, shared with PKI and all listener attempts.
+    pub(crate) allocation_budget: ByteBudget,
     /// Canonical plugin configuration snapshot (immutable for the lifetime of the runtime).
     pub(crate) config: Arc<OpcuaServerPluginConfig>,
     /// Dispatcher that bridges OPC UA writes into gateway southward actions.
@@ -310,6 +329,8 @@ impl OpcuaServerRuntime {
     pub async fn start(params: OpcuaServerRuntimeStartParams) -> NorthwardResult<Self> {
         let OpcuaServerRuntimeStartParams {
             app_id,
+            incarnation,
+            allocation_budget,
             config,
             write_dispatch,
             cert_summary,
@@ -373,7 +394,7 @@ impl OpcuaServerRuntime {
         let write_cancellation = shutdown.child_token();
         let t_build = Instant::now();
         let (server, handle) = {
-            let builder = ServerBuilder::new()
+            let builder = ServerBuilder::new(allocation_budget.clone())
                 .application_name("NG-Gateway OPC UA Server")
                 .application_uri(config.application_uri.clone())
                 .product_uri(config.product_uri.clone())
@@ -382,6 +403,7 @@ impl OpcuaServerRuntime {
                 .create_sample_keypair(false)
                 .certificate_path("own/cert.der")
                 .private_key_path("private/private.pem")
+                .expected_certificate_sha256(cert_summary.sha256)
                 .pki_dir(pki_dir.clone())
                 .trust_client_certs(false)
                 // `host()` and `port()` here only feed the advertised endpoint
@@ -398,32 +420,51 @@ impl OpcuaServerRuntime {
             )
             .with_node_manager(InMemoryNodeManagerBuilder::new(
                 move |context: ServerContext, address_space: &mut AddressSpace| {
-                    // Ensure our namespace is registered in both type tree and address space
-                    let namespace_index = {
-                        let mut type_tree = context.type_tree.write();
-                        type_tree
-                            .namespaces_mut()
-                            .add_namespace(config_for_nm.namespace_uri.as_str())
-                    };
-                    address_space.add_namespace(&config_for_nm.namespace_uri, namespace_index);
+                    let indexes = address_space.register_namespaces(
+                        &[config_for_nm.namespace_uri.as_str()],
+                        context.type_tree.write().namespaces_mut(),
+                    )?;
+                    let namespace_index = *indexes.first().ok_or_else(|| {
+                        opcua_types::Error::new(
+                            StatusCode::BadInternalError,
+                            "Native namespace registration returned no index",
+                        )
+                    })?;
+                    let budget = address_space.allocation_budget().clone();
+                    let root_id = Decoded::<NodeId>::try_from((
+                        namespace_index,
+                        format_args!("NG-Gateway"),
+                        DecodeScope::new(&budget),
+                    ))?;
+                    let root = node_properties(
+                        &budget,
+                        root_id.as_ref(),
+                        NodeClass::Object,
+                        "NG-Gateway",
+                        "NG-Gateway",
+                    )
+                    .and_then(|properties| ObjectBuilder::new(properties, 1))?
+                    .organized_by(&ObjectId::ObjectsFolder.into())?;
+                    if !address_space.insert(root.try_into()?)? {
+                        return Err(opcua_types::Error::new(
+                            StatusCode::BadNodeIdExists,
+                            "Native root object already exists",
+                        ));
+                    }
 
-                    // Create the root object: Objects/NG-Gateway
-                    let root_id = NodeId::new(namespace_index, "NG-Gateway");
-                    let _ = ObjectBuilder::new(&root_id, "NG-Gateway", "NG-Gateway")
-                        .organized_by(ObjectId::ObjectsFolder)
-                        .insert(address_space);
-
-                    NgGatewayNodeManagerImpl {
+                    Ok(NgGatewayNodeManagerImpl {
                         name: "ng-gateway".to_string(),
                         namespaces: vec![NamespaceMetadata {
                             namespace_uri: config_for_nm.namespace_uri.clone(),
                             namespace_index,
                             ..Default::default()
                         }],
+                        root_id,
                         write_dispatch: Arc::clone(&write_dispatch_for_nm),
                         cancellation: write_cancellation.clone(),
+                        incarnation,
                         allow_no_security_endpoint: config_for_nm.allow_no_security_endpoint,
-                    }
+                    })
                 },
             ))
             .token(shutdown.clone());
@@ -453,10 +494,7 @@ impl OpcuaServerRuntime {
                 reason: "failed to locate NG-Gateway node manager".to_string(),
             })?;
 
-        let namespace_index = handle
-            .get_namespace_index(&config.namespace_uri)
-            .unwrap_or(1);
-        let root_id = NodeId::new(namespace_index, "NG-Gateway");
+        let namespace_index = node_manager.inner().root_id.namespace;
         drop(build_span_guard);
 
         // ---- Bind dedicated listener (decoupled from advertised hostname) -
@@ -509,11 +547,16 @@ impl OpcuaServerRuntime {
             handle,
             node_manager,
             namespace_index,
-            root_id,
+            incarnation,
             metadata,
             shutdown,
             completion: Arc::new(tokio::sync::Mutex::new(ServerCompletion::Running(task))),
         })
+    }
+
+    /// Identity of the actual listener/model whose callbacks this runtime owns.
+    pub fn incarnation(&self) -> uuid::Uuid {
+        self.incarnation
     }
 
     /// Confirm listener and native connection tasks have terminated before reuse.
@@ -542,74 +585,98 @@ impl OpcuaServerRuntime {
     ///
     /// Accepts a typed `&NodeId` to avoid the `from_str` round-trip that the
     /// previous string-centric implementation paid on every materialisation.
-    pub fn upsert_point_node(&self, meta: &PointMeta, node_id: &NodeId) -> Result<(), StatusCode> {
-        let channel_obj = NodeId::new(
+    pub fn upsert_point_node(
+        &self,
+        meta: &PointMeta,
+        node_id: &NodeId,
+        old: Option<&NodeId>,
+    ) -> EncodingResult<()> {
+        let mut space = self.node_manager.address_space().write();
+        let budget = space.allocation_budget().clone();
+        let channel = Decoded::<NodeId>::try_from((
             self.namespace_index,
-            format!("ch.{}", meta.channel_name.as_ref()),
-        );
-        let device_obj = NodeId::new(
+            format_args!("ch.{}", meta.channel_name.as_ref()),
+            DecodeScope::new(&budget),
+        ))?;
+        let device = Decoded::<NodeId>::try_from((
             self.namespace_index,
-            format!(
+            format_args!(
                 "ch.{}.dev.{}",
                 meta.channel_name.as_ref(),
                 meta.device_name.as_ref()
             ),
-        );
-
-        let mut as_write = self.node_manager.address_space().write();
-
-        // Ensure hierarchy objects exist
-        if !as_write.node_exists(&self.root_id) {
-            let _ = ObjectBuilder::new(&self.root_id, "NG-Gateway", "NG-Gateway")
-                .organized_by(ObjectId::ObjectsFolder)
-                .insert(&mut *as_write);
-        }
-        if !as_write.node_exists(&channel_obj) {
-            let browse = meta.channel_name.as_ref();
-            let _ = ObjectBuilder::new(&channel_obj, browse, browse)
-                .organized_by(self.root_id.clone())
-                .insert(&mut *as_write);
-        }
-        if !as_write.node_exists(&device_obj) {
-            let browse = meta.device_name.as_ref();
-            let _ = ObjectBuilder::new(&device_obj, browse, browse)
-                .organized_by(channel_obj.clone())
-                .insert(&mut *as_write);
-        }
-
-        // Create variable if missing
-        if !as_write.node_exists(node_id) {
-            let dt = map_data_type(meta.data_type);
-            let access = map_access_level(meta.access_mode);
-            let mut vb =
-                VariableBuilder::new(node_id, meta.point_key.as_ref(), meta.point_name.as_ref())
-                    .data_type(dt)
-                    .value(Variant::Empty)
-                    .access_level(access)
-                    .user_access_level(access)
-                    .organized_by(device_obj.clone());
-            if let Some(desc) = meta.description.as_ref() {
-                vb = vb.description(desc.as_ref());
+            DecodeScope::new(&budget),
+        ))?;
+        let metadata_id = metadata_node_id(node_id, &budget)?;
+        let mut ready = StagedVec::<ImportedItem>::new(&DecodeScope::new(&budget), 5)?;
+        let objects = NodeId::from(ObjectId::ObjectsFolder);
+        for (id, name, parent) in [
+            (
+                self.node_manager.inner().root_id.as_ref(),
+                "NG-Gateway",
+                &objects,
+            ),
+            (
+                channel.as_ref(),
+                meta.channel_name.as_ref(),
+                self.node_manager.inner().root_id.as_ref(),
+            ),
+            (device.as_ref(), meta.device_name.as_ref(), channel.as_ref()),
+        ] {
+            if !space.node_exists(id) {
+                ready.push_with(|| {
+                    node_properties(&budget, id, NodeClass::Object, name, name)
+                        .and_then(|properties| ObjectBuilder::new(properties, 1))?
+                        .organized_by(parent)?
+                        .try_into()
+                })?;
             }
-            if !vb.insert(&mut *as_write) {
-                return Err(StatusCode::BadInternalError);
-            }
-            let Some(NodeType::Variable(variable)) = as_write.find_mut(node_id) else {
-                return Err(StatusCode::BadNodeIdUnknown);
-            };
-            variable.set_data_value(DataValue {
-                value: Some(Variant::Empty),
-                status: Some(StatusCode::BadWaitingForInitialData),
-                ..Default::default()
-            });
         }
-        ensure_metadata_node(&mut as_write, node_id)
+        {
+            ready.push_with(|| {
+                let mut builder = node_properties(
+                    &budget,
+                    node_id,
+                    NodeClass::Variable,
+                    meta.point_key.as_ref(),
+                    meta.point_name.as_ref(),
+                )
+                .and_then(|properties| VariableBuilder::new(properties, 1))?
+                .data_type(
+                    DecodeScope::new(&budget)
+                        .finish(map_data_type(meta.logical_data_type()).into()),
+                )?
+                .data_value(DecodeScope::new(&budget).finish(DataValue {
+                    value: Some(Variant::Empty),
+                    status: Some(StatusCode::BadWaitingForInitialData),
+                    ..Default::default()
+                }))?
+                .access_level(map_access_level(meta.access_mode))
+                .user_access_level(map_access_level(meta.access_mode))
+                .organized_by(device.as_ref())?;
+                if let Some(description) = meta.description.as_ref() {
+                    builder = builder.description(Decoded::<LocalizedText>::try_from((
+                        "",
+                        description.as_ref(),
+                        DecodeScope::new(&budget),
+                    ))?)?;
+                }
+                builder.try_into()
+            })?;
+        }
+        ready.push_with(|| metadata_node(node_id, metadata_id.as_ref(), &budget))?;
+        space.upsert_batch(ready)?;
+        if let Some(old) = old.filter(|old| *old != node_id) {
+            let _ = space.delete_property(old, old.namespace, "SampleMetadata");
+            let _ = space.delete(old, true);
+        }
+        Ok(())
     }
 
     /// Delete a previously-materialised variable node.
     pub fn remove_node(&self, node_id: &NodeId) {
         let mut as_write = self.node_manager.address_space().write();
-        let _ = as_write.delete(&metadata_node_id(node_id), true);
+        let _ = as_write.delete_property(node_id, node_id.namespace, "SampleMetadata");
         let _ = as_write.delete(node_id, true);
     }
 
@@ -617,94 +684,39 @@ impl OpcuaServerRuntime {
     pub fn set_sample(&self, node_id: &NodeId, sample: &PointSample) -> Result<(), StatusCode> {
         let applied = {
             let mut space = self.node_manager.address_space().write();
-            apply_sample(&mut space, node_id, sample)?
+            apply_sample(&mut space, node_id, sample).map_err(StatusCode::from)?
         };
-        self.handle.subscriptions().notify_data_change(
-            [
-                (applied.value, node_id, AttributeId::Value),
-                (applied.metadata, &applied.metadata_id, AttributeId::Value),
-            ]
-            .into_iter(),
-        );
+        self.handle
+            .subscriptions()
+            .notify_data_change(
+                [
+                    (applied.value, node_id, AttributeId::Value),
+                    (
+                        applied.metadata,
+                        applied.metadata_id.as_ref(),
+                        AttributeId::Value,
+                    ),
+                ]
+                .into_iter(),
+            )
+            .and_then(|outcome| outcome.ensure_success())
+            .map_err(StatusCode::from)?;
         Ok(())
     }
 }
 
 /// Parse and bound the full trust list before a desired app revision is committed.
-pub(crate) fn validate_trusted_client_certs(certs: &[String]) -> NorthwardResult<()> {
-    parse_trusted_client_certs(certs)?;
-    Ok(())
-}
-
-fn parse_trusted_client_certs(certs: &[String]) -> NorthwardResult<BTreeMap<String, Vec<u8>>> {
-    const MAX_CERTS: usize = 64;
-    const MAX_INPUT_BYTES: usize = 128 * 1024;
-    const MAX_DER_BYTES: usize = 64 * 1024;
-    const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-
-    let invalid = |message: String| NorthwardError::ConfigurationError { message };
-    if certs.len() > MAX_CERTS {
-        return Err(invalid("too many trusted client certificates".into()));
-    }
-    let mut pins = BTreeMap::new();
-    let mut total = 0usize;
-    for (index, input) in certs.iter().enumerate() {
-        if input.is_empty() || input.len() > MAX_INPUT_BYTES {
-            return Err(invalid(format!(
-                "trusted_client_certs[{index}] size is invalid"
-            )));
-        }
-        let cert = if input.contains("-----BEGIN CERTIFICATE-----") {
-            opcua::crypto::X509::from_pem(input.as_bytes())
-                .map_err(|_| invalid(format!("trusted_client_certs[{index}] is invalid PEM")))?
-        } else {
-            let compact: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
-            let der = base64::engine::general_purpose::STANDARD
-                .decode(compact)
-                .map_err(|_| invalid(format!("trusted_client_certs[{index}] is invalid base64")))?;
-            opcua::crypto::X509::from_der(&der)
-                .map_err(|_| invalid(format!("trusted_client_certs[{index}] is invalid DER")))?
-        };
-        let der = cert
-            .to_der()
-            .map_err(|_| invalid(format!("trusted_client_certs[{index}] cannot encode DER")))?;
-        if der.len() > MAX_DER_BYTES {
-            return Err(invalid(format!(
-                "trusted_client_certs[{index}] DER is too large"
-            )));
-        }
-        total = total
-            .checked_add(der.len())
-            .ok_or_else(|| invalid("trusted client certificate total size overflow".into()))?;
-        if total > MAX_TOTAL_BYTES {
-            return Err(invalid(
-                "trusted client certificate total size is too large".into(),
-            ));
-        }
-        let filename = opcua::crypto::CertificateStore::cert_file_name(&cert);
-        if filename.contains('\\')
-            || !matches!(
-                Path::new(&filename)
-                    .components()
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                [Component::Normal(_)]
-            )
-        {
-            return Err(invalid(format!(
-                "trusted_client_certs[{index}] filename is unsafe"
-            )));
-        }
-        if let Some(previous) = pins.insert(filename, der.clone()) {
-            if previous != der {
-                return Err(invalid(
-                    "trusted client certificate thumbprint collision".into(),
-                ));
-            }
-        }
-    }
-
-    Ok(pins)
+pub(crate) fn validate_trusted_client_certs(certs: &mut [String]) -> NorthwardResult<()> {
+    opcua_crypto::CertificatePins::normalize(
+        certs,
+        opcua_crypto::CertificatePinLimits {
+            certificates: 64,
+            total_bytes: 4 * 1024 * 1024,
+        },
+    )
+    .map_err(|error| NorthwardError::ConfigurationError {
+        message: format!("trusted client certificates: {error}"),
+    })
 }
 
 /// Replace the complete client trust list before the listener is created.
@@ -712,16 +724,27 @@ fn parse_trusted_client_certs(certs: &[String]) -> NorthwardResult<BTreeMap<Stri
 pub(crate) fn materialize_trusted_client_certs(
     pki_dir: &Path,
     certs: &[String],
+    budget: &ByteBudget,
 ) -> NorthwardResult<()> {
-    let pins = parse_trusted_client_certs(certs)?;
+    let pins = opcua_crypto::CertificatePins::parse(
+        certs,
+        opcua_crypto::CertificatePinLimits {
+            certificates: 64,
+            total_bytes: 4 * 1024 * 1024,
+        },
+        DecodeScope::new(budget),
+    )
+    .map_err(|error| NorthwardError::ConfigurationError {
+        message: format!("trusted client certificates: {error}"),
+    })?;
     let invalid = |message: String| NorthwardError::ConfigurationError { message };
     let rejected = pki_dir.join("rejected");
     fs::create_dir_all(&rejected)
         .map_err(|error| invalid(format!("cannot create client rejection store: {error}")))?;
     let stage = tempfile::tempdir_in(pki_dir)
         .map_err(|error| invalid(format!("cannot stage client trust list: {error}")))?;
-    for (filename, der) in &pins {
-        fs::write(stage.path().join(filename), der)
+    for (filename, certificate) in pins.iter() {
+        fs::write(stage.path().join(filename), certificate.as_der())
             .map_err(|error| invalid(format!("cannot stage client certificate pin: {error}")))?;
     }
 
@@ -733,7 +756,7 @@ pub(crate) fn materialize_trusted_client_certs(
             ));
         }
     }
-    for filename in pins.keys() {
+    for (filename, _) in pins.iter() {
         let old_rejection = rejected.join(filename);
         if old_rejection.exists() {
             fs::remove_file(&old_rejection)
@@ -803,16 +826,29 @@ fn map_data_type(dt: DataType) -> DataTypeId {
 mod trust_tests {
     use super::{configure_security_endpoints, materialize_trusted_client_certs};
     use base64::Engine as _;
-    use opcua::{
-        crypto::{CertificateStore, SecurityPolicy, X509Data, X509},
-        server::ServerBuilder,
-        types::{ApplicationDescription, ApplicationType},
-    };
+    use ng_gateway_runtime::admission::ByteBudget;
+    use opcua_crypto::{CertificateStore, SecurityPolicy, X509Data, X509};
+    use opcua_server::ServerBuilder;
+    use opcua_types::{ApplicationDescription, ApplicationType};
+    use sha2::{Digest, Sha256};
     use std::{fs, path::Path};
 
     #[test]
     fn no_security_endpoint_requires_explicit_configuration() {
-        let secure = configure_security_endpoints(ServerBuilder::new(), "/", false, 1);
+        let secure = configure_security_endpoints(
+            ServerBuilder::new(
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                        .expect("test root layout")
+                        .checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                        .expect("test quota total"),
+                )
+                .expect("server fixture root admission"),
+            ),
+            "/",
+            false,
+            1,
+        );
         assert_eq!(secure.config().endpoints.len(), 1);
         assert!(!secure.config().endpoints.contains_key("no_security"));
         assert_eq!(
@@ -820,7 +856,20 @@ mod trust_tests {
             Some("basic256sha256_sign_encrypt")
         );
 
-        let both = configure_security_endpoints(ServerBuilder::new(), "/", true, 1);
+        let both = configure_security_endpoints(
+            ServerBuilder::new(
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                        .expect("test root layout")
+                        .checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                        .expect("test quota total"),
+                )
+                .expect("server fixture root admission"),
+            ),
+            "/",
+            true,
+            1,
+        );
         assert_eq!(both.config().endpoints.len(), 2);
         assert!(both.config().endpoints.contains_key("no_security"));
         assert_eq!(
@@ -829,7 +878,11 @@ mod trust_tests {
         );
     }
 
-    fn certificate(path: &Path, uri: &str) -> Result<X509, Box<dyn std::error::Error>> {
+    fn certificate(
+        path: &Path,
+        uri: &str,
+        budget: &ByteBudget,
+    ) -> Result<X509, Box<dyn std::error::Error>> {
         let description = ApplicationDescription {
             application_uri: uri.into(),
             product_uri: uri.into(),
@@ -838,8 +891,14 @@ mod trust_tests {
             ..Default::default()
         };
         let data: X509Data = (description, Some(vec!["127.0.0.1".into()])).into();
-        let (_, cert, key) =
-            CertificateStore::new_with_x509_data(path, false, None, None, Some(data));
+        let (_, cert, key) = CertificateStore::new_with_x509_data(
+            path,
+            false,
+            None,
+            None,
+            Some(data),
+            budget.clone(),
+        );
         if key.is_none() {
             return Err("certificate fixture did not create a key".into());
         }
@@ -847,21 +906,87 @@ mod trust_tests {
     }
 
     #[test]
+    fn replaced_matching_pair_is_refused_against_prepared_identity_before_runtime(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = tempfile::tempdir()?;
+        let replacement = tempfile::tempdir()?;
+        let budget = ByteBudget::try_new(
+            ByteBudget::control_bytes()? + opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES,
+        )?;
+        let uri = "urn:ng:test:prepared-server-identity";
+        let first = certificate(original.path(), uri, &budget)?;
+        let second = certificate(replacement.path(), uri, &budget)?;
+        let expected: [u8; 32] = Sha256::digest(first.as_der()).into();
+        assert!(first.matches_sha256(expected));
+        assert!(!second.matches_sha256(expected));
+        for name in ["own/cert.der", "private/private.pem"] {
+            std::fs::copy(replacement.path().join(name), original.path().join(name))?;
+        }
+        let public_before = std::fs::read(original.path().join("own/cert.der"))?;
+        let key_time =
+            std::fs::metadata(original.path().join("private/private.pem"))?.modified()?;
+        let baseline = budget.used_bytes();
+        let builder = configure_security_endpoints(
+            ServerBuilder::new(budget.clone())
+                .application_name("Prepared server identity")
+                .application_uri(uri)
+                .product_uri(uri)
+                .discovery_urls(vec!["/".to_owned()])
+                .pki_dir(original.path())
+                .create_sample_keypair(false)
+                .expected_certificate_sha256(expected),
+            "/",
+            false,
+            1,
+        );
+        let error = builder
+            .build()
+            .err()
+            .ok_or("replacement identity unexpectedly reached runtime construction")?;
+        assert_eq!(
+            error,
+            "Application certificate changed after identity preparation"
+        );
+        assert_eq!(budget.used_bytes(), baseline);
+        assert_eq!(
+            std::fs::read(original.path().join("own/cert.der"))?,
+            public_before
+        );
+        assert_eq!(
+            std::fs::metadata(original.path().join("private/private.pem"))?.modified()?,
+            key_time
+        );
+        Ok(())
+    }
+
+    #[test]
     fn replacing_client_pins_revokes_old_and_empty_configuration_clears_trust(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
         let pki = dir.path().join("server");
         fs::create_dir_all(pki.join("rejected"))?;
-        let first = certificate(&dir.path().join("first"), "urn:client:first")?;
-        let second = certificate(&dir.path().join("second"), "urn:client:second")?;
-        let first_name = CertificateStore::cert_file_name(&first);
-        fs::write(pki.join("rejected").join(&first_name), first.to_der()?)?;
+        let first = certificate(&dir.path().join("first"), "urn:client:first", &budget)?;
+        let second = certificate(&dir.path().join("second"), "urn:client:second", &budget)?;
+        let first_name = CertificateStore::cert_file_name(&first)?;
+        fs::write(
+            pki.join("rejected").join(first_name.as_str()),
+            first.as_der(),
+        )?;
         materialize_trusted_client_certs(
             &pki,
-            &[base64::engine::general_purpose::STANDARD.encode(first.to_der()?)],
+            &[base64::engine::general_purpose::STANDARD.encode(first.as_der())],
+            &budget,
         )?;
-        assert!(!pki.join("rejected").join(&first_name).exists());
-        let store = CertificateStore::new(&pki);
+        assert!(!pki.join("rejected").join(first_name.as_str()).exists());
+        let store = CertificateStore::new(&pki, budget.clone());
         store.validate_application_instance_cert(
             &first,
             SecurityPolicy::Basic256Sha256,
@@ -879,10 +1004,11 @@ mod trust_tests {
 
         materialize_trusted_client_certs(
             &pki,
-            &[base64::engine::general_purpose::STANDARD.encode(second.to_der()?)],
+            &[base64::engine::general_purpose::STANDARD.encode(second.as_der())],
+            &budget,
         )?;
-        let store = CertificateStore::new(&pki);
-        assert!(!pki.join("trusted").join(first_name).exists());
+        let store = CertificateStore::new(&pki, budget.clone());
+        assert!(!pki.join("trusted").join(first_name.as_str()).exists());
         assert!(store
             .validate_application_instance_cert(
                 &first,
@@ -898,9 +1024,9 @@ mod trust_tests {
             Some("urn:client:second"),
         )?;
 
-        materialize_trusted_client_certs(&pki, &[])?;
+        materialize_trusted_client_certs(&pki, &[], &budget)?;
         assert_eq!(fs::read_dir(pki.join("trusted"))?.count(), 0);
-        assert!(CertificateStore::new(&pki)
+        assert!(CertificateStore::new(&pki, budget.clone())
             .validate_application_instance_cert(
                 &second,
                 SecurityPolicy::Basic256Sha256,

@@ -9,13 +9,16 @@ use actix_web::{
     http::{header, Method},
     web, HttpRequest, HttpResponse,
 };
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::NGError;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::configuration::ConfigurationRevision,
+    domain::{
+        capability::{CapabilityTarget, Observation},
+        configuration::ConfigurationRevision,
+    },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
     PermChecker,
@@ -73,18 +76,31 @@ async fn inventory(
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let result = state
         .gateway
-        .southward_capabilities()
-        .inventory(path.id, principal)
+        .capabilities()
+        .inventory(
+            CapabilityTarget::Channel(path.id),
+            Observation {
+                principal,
+                received_at: context.received_at,
+            },
+        )
         .await
         .map_err(capability_error)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::CONTENT_TYPE, "application/json"))
-        .insert_header((
-            "X-Gateway-Configuration-Revision",
-            result.configuration_revision.to_string(),
-        ))
-        .body(result.payload))
+    result
+        .publication()
+        .verify()
+        .await
+        .map_err(capability_error)?;
+    let configuration_revision = result.configuration_revision;
+    crate::capability::ObservationBody::from(result).into_response(
+        HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .insert_header((
+                "X-Gateway-Configuration-Revision",
+                configuration_revision.to_string(),
+            )),
+    )
 }
 async fn invoke(
     path: web::Path<CapabilityPath>,
@@ -113,8 +129,16 @@ async fn invoke(
         .map_err(capability_error)?;
     let invocation = state
         .gateway
-        .southward_capabilities()
-        .admit(path.id, path.capability_id.clone(), expected, principal)
+        .capabilities()
+        .admit(
+            CapabilityTarget::Channel(path.id),
+            path.capability_id.clone(),
+            expected,
+            Observation {
+                principal,
+                received_at: context.received_at,
+            },
+        )
         .await
         .map_err(WebError::from)?;
     let deadline = invocation.deadline();
@@ -141,14 +165,21 @@ async fn invoke(
         .execute(bytes::Bytes::from(bytes.into_boxed_slice()))
         .await
         .map_err(capability_error)?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::CONTENT_TYPE, "application/json"))
-        .insert_header((
-            "X-Gateway-Configuration-Revision",
-            result.configuration_revision.to_string(),
-        ))
-        .body(result.payload))
+    result
+        .publication()
+        .verify()
+        .await
+        .map_err(capability_error)?;
+    let configuration_revision = result.configuration_revision;
+    crate::capability::ObservationBody::from(result).into_response(
+        HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .insert_header((
+                "X-Gateway-Configuration-Revision",
+                configuration_revision.to_string(),
+            )),
+    )
 }
 
 fn capability_error(error: NGError) -> WebError {

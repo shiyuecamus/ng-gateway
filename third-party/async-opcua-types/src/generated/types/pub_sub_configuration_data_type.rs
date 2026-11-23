@@ -5,11 +5,9 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.12/#6.2.12.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PubSubConfigurationDataType {
@@ -18,17 +16,17 @@ pub struct PubSubConfigurationDataType {
     pub connections: Option<Vec<super::pub_sub_connection_data_type::PubSubConnectionDataType>>,
     pub enabled: bool,
 }
-impl opcua::types::MessageInfo for PubSubConfigurationDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PubSubConfigurationDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for PubSubConfigurationDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PubSubConfigurationDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PubSubConfigurationDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PubSubConfigurationDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::PubSubConfigurationDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::PubSubConfigurationDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::PubSubConfigurationDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::PubSubConfigurationDataType
     }
 }

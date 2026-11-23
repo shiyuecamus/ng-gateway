@@ -4,6 +4,7 @@ mod fallback;
 #[cfg(feature = "json")]
 mod json;
 mod node_id;
+mod reserved_variant;
 mod variant;
 #[cfg(feature = "xml")]
 mod xml;
@@ -27,7 +28,10 @@ fn serialize_as_stream<T>(value: T) -> Cursor<Vec<u8>>
 where
     T: BinaryEncodable + Debug,
 {
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     // Ask the struct for its byte length
     let byte_len = value.byte_len(&ctx);
@@ -53,7 +57,10 @@ where
 {
     let mut stream = serialize_as_stream(value);
 
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     let new_value: T = T::decode(&mut stream, &ctx).unwrap();
     println!("new value = {new_value:?}");
@@ -79,7 +86,10 @@ fn serialize_and_compare<T>(value: T, expected: &[u8])
 where
     T: BinaryEncodable + Debug + PartialEq,
 {
-    let ctx_f = ContextOwned::default();
+    let ctx_f = ContextOwned::new_default(
+        crate::namespaces::NamespaceMap::try_default().expect("test namespace root admission"),
+        crate::DecodingOptions::default(),
+    );
     let ctx = ctx_f.context();
     // Ask the struct for its byte length
     let byte_len = value.byte_len(&ctx);
@@ -96,3 +106,5 @@ where
         assert_eq!(actual[i], expected[i])
     }
 }
+
+mod generated_owner_contract;

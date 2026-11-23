@@ -3,9 +3,10 @@
 use super::receiver;
 use crate::config::config_error;
 use chrono::{DateTime, Utc};
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    ingress::{IngressGeneration, PendingIngressBudget, SampleIngress},
+    ingress::{IngressGeneration, SampleIngress},
     southward::transport::ethernet::{EthernetCaptureRegistry, EthernetRuntimeLease},
 };
 use ng_proto_iec61850::{
@@ -42,7 +43,7 @@ pub struct Context {
     /// Genuine complete admission boundary.
     pub ingress: Arc<dyn SampleIngress>,
     /// Host-global pending sample capacity, shared with every other producer.
-    pub pending_samples: Arc<PendingIngressBudget>,
+    pub pending_samples: ByteBudget,
     /// Host-global native/model/runtime memory admission and physical-interface registry.
     pub ethernet: Arc<EthernetCaptureRegistry>,
 }
@@ -356,7 +357,7 @@ impl Sources {
                     clock_origin: context.clock_origin,
                     ingress: Arc::clone(&context.ingress),
                     retained_frames: Arc::clone(&pool),
-                    pending_samples: Arc::clone(&context.pending_samples),
+                    pending_samples: context.pending_samples.clone(),
                     ethernet: Arc::clone(&context.ethernet),
                 },
             )?;

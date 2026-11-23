@@ -1,4 +1,4 @@
-"""Two bounded PTYs connect the real serial adapter to independent native libmodbus."""
+"""Connect the real serial adapter to independent native libmodbus over owned PTYs."""
 import errno
 import json
 import os
@@ -8,6 +8,35 @@ import signal
 import subprocess
 import sys
 import tty
+
+
+def darwin_peer(executable):
+    # Darwin /dev/fd duplicates the existing master, so libmodbus can open it directly.
+    master, slave = pty.openpty()
+    tty.setraw(slave)
+    with subprocess.Popen(
+        [executable, "rtu", f"/dev/fd/{master}"],
+        pass_fds=(master,),
+        stdout=subprocess.PIPE,
+    ) as child:
+        os.close(master)
+        try:
+            ready = json.loads(child.stdout.readline())
+            ready["serial"] = os.ttyname(slave)
+            print(json.dumps(ready), flush=True)
+            # Hold the slave only until the driver opens it, then let driver close retire the peer.
+            if sys.stdin.buffer.read(1) != b"\n":
+                return 1
+        finally:
+            os.close(slave)
+        for line in child.stdout:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+        return child.wait()
+
+
+if sys.platform == "darwin":
+    sys.exit(darwin_peer(sys.argv[1]))
 
 master_peer, slave_peer = pty.openpty()
 master_driver, slave_driver = pty.openpty()

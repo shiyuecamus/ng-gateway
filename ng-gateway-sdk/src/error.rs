@@ -2,12 +2,17 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::southward::codec::WriteValueError;
+
 pub type DriverResult<T> = Result<T, DriverError>;
 pub type NorthwardResult<T> = Result<T, NorthwardError>;
 
 /// Driver specific errors
 #[derive(Error, Debug, Default)]
 pub enum DriverError {
+    /// Original control data admission refused before a progress operation could continue.
+    #[error("control data admission refused")]
+    DataAdmission,
     #[error("Driver capability {capability_id} is not supported")]
     CapabilityNotSupported { capability_id: String },
     /// A bounded runtime resource could not admit this operation or its result.
@@ -21,8 +26,22 @@ pub enum DriverError {
     ServiceUnavailable,
     #[error("Validation error: {0}")]
     ValidationError(String),
+    /// A control value could not be encoded for the device.
+    #[error(transparent)]
+    WriteValue(#[from] WriteValueError),
+    /// The originating application has lost authority for the device.
+    #[error("Application is no longer authorized for this device")]
+    ControlAuthorityRevoked,
     #[error("Execution error: {0}")]
     ExecutionError(String),
+    /// A host progress diagnostic retains its original-domain text through every native consumer.
+    #[error("Execution error: {0}")]
+    ReceivedExecutionError(
+        ng_gateway_runtime::allocation::BackingOwner<
+            String,
+            ng_gateway_runtime::admission::ByteLease,
+        >,
+    ),
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
     #[error("Initialization error: {0}")]
@@ -67,6 +86,9 @@ impl DriverError {
 /// Northward communication specific errors
 #[derive(Error, Debug)]
 pub enum NorthwardError {
+    /// Preserve typed original-domain admission refusal without allocating an error string.
+    #[error("Memory admission refused: {kind}")]
+    MemoryAdmission { kind: std::io::ErrorKind },
     /// Native work may still be active; replacement must remain blocked.
     #[error("Shutdown incomplete: {reason}")]
     ShutdownIncomplete { reason: String },
@@ -174,6 +196,15 @@ pub enum NorthwardError {
     #[error("Gateway error: {reason}")]
     GatewayError { reason: String },
 
+    /// A native reply diagnostic keeps its original receipt through real delivery consumers.
+    #[error("Gateway error: {0}")]
+    ReceivedGatewayError(
+        ng_gateway_runtime::allocation::BackingOwner<
+            String,
+            ng_gateway_runtime::allocation::Shared<ng_gateway_runtime::admission::DataLease>,
+        >,
+    ),
+
     /// Parameter/value validation failed (non-hot-path), used by write-back protocols.
     #[error("Validation failed: {reason}")]
     ValidationFailed { reason: String },
@@ -202,6 +233,41 @@ impl<T> From<mpsc::error::SendError<T>> for NorthwardError {
     fn from(err: mpsc::error::SendError<T>) -> Self {
         NorthwardError::DataSendError {
             message: format!("Channel send failed: {err}"),
+        }
+    }
+}
+
+impl From<crate::capability::Error> for DriverError {
+    fn from(error: crate::capability::Error) -> Self {
+        match error {
+            crate::capability::Error::ConfigurationError(reason) => {
+                Self::ConfigurationError(reason)
+            }
+            crate::capability::Error::ExecutionError(reason) => Self::ExecutionError(reason),
+            crate::capability::Error::ServiceUnavailable => Self::ServiceUnavailable,
+            crate::capability::Error::Timeout(duration) => Self::Timeout(duration),
+            crate::capability::Error::ResourceExhausted { resource } => Self::ResourceExhausted {
+                resource: resource.into(),
+            },
+        }
+    }
+}
+
+impl From<crate::capability::Error> for NorthwardError {
+    fn from(error: crate::capability::Error) -> Self {
+        match error {
+            crate::capability::Error::ConfigurationError(message) => {
+                Self::ConfigurationError { message }
+            }
+            crate::capability::Error::ExecutionError(reason) => Self::RuntimeError { reason },
+            crate::capability::Error::ServiceUnavailable => Self::NotConnected,
+            crate::capability::Error::Timeout(duration) => Self::Timeout {
+                timeout_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+                operation: "capability observation".into(),
+            },
+            crate::capability::Error::ResourceExhausted { resource } => Self::ResourceExhausted {
+                resource: resource.into(),
+            },
         }
     }
 }

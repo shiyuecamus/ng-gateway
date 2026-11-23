@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use ng_gateway_sdk::{
     northward::model::QueuePolicy, retry::RetryPolicy, supervision::state::ConnectionState,
 };
-use sea_orm::{ActiveValue, DeriveIntoActiveModel, FromQueryResult, IntoActiveModel};
+use sea_orm::{ActiveValue, DbErr};
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::*;
 use validator::{Validate, ValidationError};
@@ -36,7 +36,7 @@ pub struct AppPageParams {
 }
 
 /// Northward app information used for read-only responses
-#[derive(Debug, Serialize, Clone, Deserialize, FromQueryResult)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     /// App id
@@ -68,19 +68,76 @@ pub struct AppInfo {
     pub activation_error: Option<String>,
     pub configuration_updated_at: DateTime<Utc>,
     /// Connection state from runtime manager (optional, not from database)
-    #[sea_orm(skip)]
     #[serde(skip_deserializing, default)]
     pub connection_state: Option<ConnectionState>,
 }
 
+/// Typed runtime policies decoded from one persisted app revision.
+#[derive(Debug, Clone, Copy)]
+pub struct AppPolicies {
+    /// Checked connection retry parameters from the same stored app revision.
+    pub retry: RetryPolicy,
+    /// Checked delivery limits from that stored app revision.
+    pub queue: QueuePolicy,
+}
+
+impl TryFrom<&crate::entities::app::Model> for AppPolicies {
+    type Error = DbErr;
+
+    fn try_from(model: &crate::entities::app::Model) -> Result<Self, Self::Error> {
+        let retry = RetryPolicy::deserialize(&model.retry_policy)
+            .map_err(|error| DbErr::Json(error.to_string()))?;
+        let queue = QueuePolicy::deserialize(&model.queue_policy)
+            .map_err(|error| DbErr::Json(error.to_string()))?;
+        retry
+            .validate()
+            .map_err(|error| DbErr::Type(error.to_string()))?;
+        queue
+            .validate()
+            .map_err(|error| DbErr::Type(error.to_string()))?;
+        Ok(Self { retry, queue })
+    }
+}
+
+impl TryFrom<NewApp> for ActiveModel {
+    type Error = DbErr;
+
+    fn try_from(value: NewApp) -> Result<Self, Self::Error> {
+        value
+            .retry_policy
+            .validate()
+            .map_err(|error| DbErr::Type(error.to_string()))?;
+        value
+            .queue_policy
+            .validate()
+            .map_err(|error| DbErr::Type(error.to_string()))?;
+        Ok(Self {
+            plugin_id: ActiveValue::Set(value.plugin_id),
+            name: ActiveValue::Set(value.name),
+            description: ActiveValue::Set(value.description),
+            config: ActiveValue::Set(value.config),
+            retry_policy: ActiveValue::Set(
+                serde_json::to_value(value.retry_policy)
+                    .map_err(|error| DbErr::Json(error.to_string()))?,
+            ),
+            queue_policy: ActiveValue::Set(
+                serde_json::to_value(value.queue_policy)
+                    .map_err(|error| DbErr::Json(error.to_string()))?,
+            ),
+            ..Self::default()
+        })
+    }
+}
+
 /// New northward app for insertion
-#[derive(Clone, Debug, PartialEq, DeriveIntoActiveModel, Validate, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Validate, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewApp {
     pub plugin_id: i32,
     pub name: String,
     pub description: Option<String>,
     pub config: serde_json::Value,
+    #[validate(custom(function = "validate_retry_policy"))]
     pub retry_policy: RetryPolicy,
     #[validate(custom(function = "validate_queue_policy"))]
     pub queue_policy: QueuePolicy,
@@ -90,8 +147,8 @@ impl SeedableTrait for NewApp {
     type ActiveModel = ActiveModel;
     type Entity = NorthwardAppEntity;
 
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
+        self.clone().try_into()
     }
 }
 
@@ -108,28 +165,42 @@ pub struct UpdateApp {
     /// App config
     pub config: serde_json::Value,
     /// App retry policy
+    #[validate(custom(function = "validate_retry_policy"))]
     pub retry_policy: RetryPolicy,
-    /// App queue policy
+    /// Legacy echo of the stored queue policy. Omitting this field keeps it unchanged.
     #[validate(custom(function = "validate_queue_policy"))]
-    pub queue_policy: QueuePolicy,
+    pub queue_policy: Option<QueuePolicy>,
     /// The exact desired revision seen by the operator before editing.
     #[validate(length(min = 1, max = 19))]
     pub expected_revision: String,
 }
 
-impl UpdateApp {
-    pub fn into_active_model(self) -> ActiveModel {
-        ActiveModel {
-            id: ActiveValue::Set(self.id),
-            name: ActiveValue::Set(self.name),
-            description: self
+impl TryFrom<UpdateApp> for ActiveModel {
+    type Error = DbErr;
+
+    fn try_from(value: UpdateApp) -> Result<Self, Self::Error> {
+        value
+            .retry_policy
+            .validate()
+            .map_err(|error| DbErr::Type(error.to_string()))?;
+        if let Some(policy) = value.queue_policy {
+            policy
+                .validate()
+                .map_err(|error| DbErr::Type(error.to_string()))?;
+        }
+        Ok(ActiveModel {
+            id: ActiveValue::Set(value.id),
+            name: ActiveValue::Set(value.name),
+            description: value
                 .description
                 .map_or(ActiveValue::NotSet, ActiveValue::Set),
-            config: ActiveValue::Set(self.config),
-            retry_policy: ActiveValue::Set(self.retry_policy),
-            queue_policy: ActiveValue::Set(self.queue_policy),
+            config: ActiveValue::Set(value.config),
+            retry_policy: ActiveValue::Set(
+                serde_json::to_value(value.retry_policy)
+                    .map_err(|error| DbErr::Json(error.to_string()))?,
+            ),
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -167,6 +238,14 @@ pub struct DeleteAppRequest {
 fn validate_queue_policy(policy: &QueuePolicy) -> Result<(), ValidationError> {
     policy.validate().map_err(|error| {
         let mut validation = ValidationError::new("invalid_delivery_budget");
+        validation.message = Some(error.to_string().into());
+        validation
+    })
+}
+
+fn validate_retry_policy(policy: &RetryPolicy) -> Result<(), ValidationError> {
+    policy.validate().map_err(|error| {
+        let mut validation = ValidationError::new("invalid_retry_policy");
         validation.message = Some(error.to_string().into());
         validation
     })

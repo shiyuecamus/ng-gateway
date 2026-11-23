@@ -3,6 +3,7 @@
 use ng_proto_iec104::{
     asdu::TypeId,
     command::{Message, Request},
+    confirmation::Operation,
 };
 
 use ng_gateway_sdk::{
@@ -24,6 +25,7 @@ pub(crate) fn binding_for_commands(
         ));
     }
     let mut footprints = Vec::with_capacity(commands.len());
+    let mut selects = false;
     for command in commands {
         if !matches!(
             command.identifier.type_id,
@@ -48,6 +50,14 @@ pub(crate) fn binding_for_commands(
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
         let request = Request::try_from(facts)
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+        let operation = Operation::try_from(request)
+            .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+        selects |= operation == Operation::Select;
+        if operation == Operation::Cancel {
+            return Err(DriverError::ValidationError(
+                "IEC104 control intent must begin with Select or Execute, never Cancel".into(),
+            ));
+        }
         ng_proto_iec104::confirmation::Transaction::try_from(request)
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
         let ca = command.identifier.common_address;
@@ -66,6 +76,11 @@ pub(crate) fn binding_for_commands(
     }
     footprints.sort_unstable();
     footprints.dedup();
+    if selects && footprints.len() != commands.len() {
+        return Err(DriverError::ValidationError(
+            "IEC104 SBO batch contains an aliased physical target".into(),
+        ));
+    }
     Ok(ControlBinding {
         authority_id,
         footprints,
@@ -227,6 +242,17 @@ mod tests {
             binding_for_commands(authority, &[diagnostic]),
             Err(DriverError::ValidationError(_))
         ));
+        for cause in [Cause::Activation, Cause::Deactivation] {
+            let mut selection = single.clone();
+            selection.raw = bytes::Bytes::from(vec![255, 255, 0, 0x81]);
+            selection.identifier.transmission.cause = cause;
+            let result = binding_for_commands(authority, &[selection]);
+            if cause == Cause::Activation {
+                assert_eq!(result?, first);
+            } else {
+                assert!(matches!(result, Err(DriverError::ValidationError(_))));
+            }
+        }
         let mut missing = single.clone();
         missing.raw = bytes::Bytes::from_static(&[0, 0]);
         assert!(matches!(

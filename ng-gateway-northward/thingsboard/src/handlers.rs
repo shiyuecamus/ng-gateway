@@ -3,6 +3,7 @@
 //! This module contains handlers for processing incoming MQTT messages
 //! from ThingsBoard platform, including RPC requests, attribute updates, etc.
 
+use crate::incoming::MessageInput;
 use crate::types::{
     TbAttributeChanged, TbControlIntent, TbGatewayRpcRequest, TbPointControlIntent,
     TbSubDeviceRpcRequest,
@@ -14,7 +15,7 @@ use ng_gateway_sdk::{
     northward::{
         model::{Command, POINT_WRITE_RPC_METHOD},
         types::TargetType,
-        NorthwardEvent,
+        NorthwardEvent, NorthwardIngress,
     },
 };
 use serde_json::json;
@@ -27,11 +28,12 @@ use tracing::{debug, info, warn};
 ///
 /// Payload shape (ThingsBoard docs):
 /// `{ "device": "<TB device name>", "data": { "k1": "v1", ... } }`
-#[inline]
-pub async fn handle_sub_device_attributes(payload: &[u8]) -> HandlerResult {
+pub async fn handle_sub_device_attributes(input: MessageInput) -> HandlerResult {
     let attributes: TbAttributeChanged =
-        serde_json::from_slice(payload).map_err(|error| NorthwardError::InvalidMessageFormat {
-            reason: format!("Failed to parse sub-device attributes changed: {error}"),
+        serde_json::from_slice(&input.payload).map_err(|error| {
+            NorthwardError::InvalidMessageFormat {
+                reason: format!("Failed to parse sub-device attributes changed: {error}"),
+            }
         })?;
     warn!(attribute_count=attributes.data.len(), device_name_length=attributes.device.len(),
         "Shared attributes are observational configuration updates, not field control; no write was emitted. Use action RPC params={{idempotencyKey,parameters}} or ng.point.write params={{idempotencyKey,pointKey,value}} with a caller-owned business key");
@@ -47,11 +49,12 @@ pub async fn handle_sub_device_attributes(payload: &[u8]) -> HandlerResult {
 /// - Payload is typically a plain JSON object (key-value map), NOT the `{device,data}` wrapper.
 /// - Current best practice for ng-gateway: keep it read-only (observability only) unless
 ///   a dedicated gateway-level control surface is defined.
-#[inline]
-pub async fn handle_gateway_device_attributes(payload: &[u8]) -> HandlerResult {
-    let attributes: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(payload)
-        .map_err(|error| NorthwardError::InvalidMessageFormat {
-            reason: format!("Failed to parse gateway shared attributes: {error}"),
+pub async fn handle_gateway_device_attributes(input: MessageInput) -> HandlerResult {
+    let attributes: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&input.payload).map_err(|error| {
+            NorthwardError::InvalidMessageFormat {
+                reason: format!("Failed to parse gateway shared attributes: {error}"),
+            }
         })?;
     info!(
         attribute_count = attributes.len(),
@@ -63,12 +66,11 @@ pub async fn handle_gateway_device_attributes(payload: &[u8]) -> HandlerResult {
 /// Handle device RPC request
 ///
 /// Topic: `v1/devices/me/rpc/request/+`
-#[inline]
 pub async fn handle_device_rpc_request(
-    topic: &str,
-    payload: &[u8],
-    events_tx: &mpsc::Sender<NorthwardEvent>,
+    input: MessageInput,
+    events_tx: &mpsc::Sender<NorthwardIngress>,
 ) -> HandlerResult {
+    let topic = &input.topic;
     debug!("Handling device RPC request on topic: {topic}");
 
     // Extract request ID from topic
@@ -81,25 +83,30 @@ pub async fn handle_device_rpc_request(
         .to_string();
 
     // Parse RPC request
-    let rpc_request: TbGatewayRpcRequest =
-        serde_json::from_slice(payload).map_err(|e| NorthwardError::InvalidMessageFormat {
+    let rpc_request: TbGatewayRpcRequest = serde_json::from_slice(&input.payload).map_err(|e| {
+        NorthwardError::InvalidMessageFormat {
             reason: format!("Failed to parse device RPC request: {e}"),
-        })?;
+        }
+    })?;
 
     // Send internal event
     events_tx
-        .send(NorthwardEvent::CommandReceived(Command {
-            received_at: std::time::Instant::now(),
-            correlation_id: request_id,
-            idempotency_key: None,
-            key: rpc_request.method,
-            target_type: TargetType::Gateway,
-            device_id: None,
-            device_name: Some("gateway".to_string()),
-            params: rpc_request.params,
-            timeout_ms: None,
-            timestamp: Utc::now(),
-        }))
+        .send(
+            NorthwardEvent::CommandReceived(Command {
+                received_at: input.received_at,
+                correlation_id: request_id,
+                idempotency_key: None,
+                key: rpc_request.method,
+                target_type: TargetType::Gateway,
+                device_id: None,
+                device_name: Some("gateway".to_string()),
+                params: rpc_request.params,
+                timeout_ms: None,
+                timestamp: Utc::now(),
+                receiving: Some(input.receiving.clone()),
+            })
+            .into(),
+        )
         .await
         .map_err(|_| NorthwardError::NotConnected)?;
 
@@ -109,17 +116,18 @@ pub async fn handle_device_rpc_request(
 /// Handle gateway RPC (subdevice RPC)
 ///
 /// Topic: `v1/gateway/rpc`
-#[inline]
 pub async fn handle_gateway_rpc(
-    payload: &[u8],
-    events_tx: &mpsc::Sender<NorthwardEvent>,
+    input: MessageInput,
+    events_tx: &mpsc::Sender<NorthwardIngress>,
 ) -> HandlerResult {
     debug!("Handling gateway RPC (subdevice RPC)");
 
-    let received_at = std::time::Instant::now();
+    let received_at = input.received_at;
     let rpc_request: TbSubDeviceRpcRequest =
-        serde_json::from_slice(payload).map_err(|e| NorthwardError::InvalidMessageFormat {
-            reason: format!("Failed to parse gateway RPC request: {e}"),
+        serde_json::from_slice(&input.payload).map_err(|e| {
+            NorthwardError::InvalidMessageFormat {
+                reason: format!("Failed to parse gateway RPC request: {e}"),
+            }
         })?;
 
     let intent = if rpc_request.data.method == POINT_WRITE_RPC_METHOD {
@@ -143,18 +151,22 @@ pub async fn handle_gateway_rpc(
         }
     };
     events_tx
-        .send(NorthwardEvent::CommandReceived(Command {
-            received_at,
-            correlation_id: rpc_request.data.id.to_string(),
-            idempotency_key,
-            key: rpc_request.data.method,
-            target_type: TargetType::SubDevice,
-            device_id: None,
-            device_name: Some(rpc_request.device),
-            params: parameters,
-            timeout_ms: None,
-            timestamp: chrono::Utc::now(),
-        }))
+        .send(
+            NorthwardEvent::CommandReceived(Command {
+                received_at,
+                correlation_id: rpc_request.data.id.to_string(),
+                idempotency_key,
+                key: rpc_request.data.method,
+                target_type: TargetType::SubDevice,
+                device_id: None,
+                device_name: Some(rpc_request.device),
+                params: parameters,
+                timeout_ms: None,
+                timestamp: chrono::Utc::now(),
+                receiving: Some(input.receiving.clone()),
+            })
+            .into(),
+        )
         .await
         .map_err(|_| NorthwardError::NotConnected)?;
 
@@ -172,7 +184,6 @@ mod tests {
         delivery::DeliveryRequest,
         northward::{model::ClientRpcResponse, supervised::NorthwardHandle, NorthwardData},
     };
-    use rumqttc::{AsyncClient, MqttOptions};
     use serde_json::{json, Value};
     use std::{
         sync::Arc,
@@ -182,6 +193,16 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// One explicit isolated fixture domain; production always receives the host's original domain.
+    fn input(topic: &str, bytes: &[u8]) -> Result<MessageInput, Box<dyn std::error::Error>> {
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(16 * 1024 * 1024)?;
+        Ok(MessageInput::new(
+            MessageInput::reserve(&original, topic, bytes, 1024 * 1024)?,
+            topic,
+            bytes,
+        )?)
+    }
+
     async fn decode_control(
         device: &str,
         id: i32,
@@ -189,13 +210,16 @@ mod tests {
     ) -> Result<Command, Box<dyn std::error::Error>> {
         let (tx, mut rx) = mpsc::channel(1);
         handle_gateway_rpc(
-            &serde_json::to_vec(&json!({
-                "device": device, "data": {"id": id, "method": "setOutput", "params": params}
-            }))?,
+            input(
+                "v1/gateway/rpc",
+                &serde_json::to_vec(&json!({
+                    "device": device, "data": {"id": id, "method": "setOutput", "params": params}
+                }))?,
+            )?,
             &tx,
         )
         .await?;
-        match rx.recv().await {
+        match rx.recv().await.map(|ingress| ingress.into_parts().0) {
             Some(NorthwardEvent::CommandReceived(command)) => Ok(command),
             event => Err(format!("expected one correlated command, received {event:?}").into()),
         }
@@ -207,14 +231,11 @@ mod tests {
         params: Value,
     ) -> Result<Command, Box<dyn std::error::Error>> {
         let (tx, mut rx) = mpsc::channel(1);
-        handle_gateway_rpc(
-            &serde_json::to_vec(&json!({
+        handle_gateway_rpc(input("v1/gateway/rpc", &serde_json::to_vec(&json!({
                 "device": device, "data": {"id": id, "method": "ng.point.write", "params": params}
-            }))?,
-            &tx,
-        )
+            }))?)?, &tx)
         .await?;
-        match rx.recv().await {
+        match rx.recv().await.map(|ingress| ingress.into_parts().0) {
             Some(NorthwardEvent::CommandReceived(command)) => Ok(command),
             event => {
                 Err(format!("expected one correlated point command, received {event:?}").into())
@@ -322,14 +343,22 @@ mod tests {
     async fn shared_attributes_only_validate_notifications_and_never_produce_control() -> TestResult
     {
         // The notification handlers deliberately have neither an event sender nor a runtime writer.
-        handle_sub_device_attributes(br#"{"device":"device-a","data":{"output":true}}"#).await?;
-        handle_gateway_device_attributes(br#"{"output":true}"#).await?;
-        assert!(handle_sub_device_attributes(br#"{"output":true}"#)
-            .await
-            .is_err());
-        assert!(handle_gateway_device_attributes(b"invalid-json")
-            .await
-            .is_err());
+        handle_sub_device_attributes(input(
+            "attributes",
+            br#"{"device":"device-a","data":{"output":true}}"#,
+        )?)
+        .await?;
+        handle_gateway_device_attributes(input("attributes", br#"{"output":true}"#)?).await?;
+        assert!(
+            handle_sub_device_attributes(input("attributes", br#"{"output":true}"#)?)
+                .await
+                .is_err()
+        );
+        assert!(
+            handle_gateway_device_attributes(input("attributes", b"invalid-json")?)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -337,12 +366,16 @@ mod tests {
     async fn gateway_management_allows_no_business_key_and_closed_host_is_reported() -> TestResult {
         let (tx, mut rx) = mpsc::channel(1);
         handle_device_rpc_request(
-            "v1/devices/me/rpc/request/23",
-            br#"{"method":"getStatus","params":{}}"#,
+            input(
+                "v1/devices/me/rpc/request/23",
+                br#"{"method":"getStatus","params":{}}"#,
+            )?,
             &tx,
         )
         .await?;
-        let Some(NorthwardEvent::CommandReceived(command)) = rx.recv().await else {
+        let Some(NorthwardEvent::CommandReceived(command)) =
+            rx.recv().await.map(|ingress| ingress.into_parts().0)
+        else {
             return Err("missing management command".into());
         };
         assert_eq!(command.correlation_id, "23");
@@ -351,7 +384,10 @@ mod tests {
         drop(rx);
         assert!(matches!(
             handle_gateway_rpc(
-                br#"{"device":"a","data":{"id":1,"method":"setOutput"}}"#,
+                input(
+                    "v1/gateway/rpc",
+                    br#"{"device":"a","data":{"id":1,"method":"setOutput"}}"#
+                )?,
                 &tx
             )
             .await,
@@ -375,11 +411,15 @@ mod tests {
                 ..CommunicationConfig::default()
             },
         });
-        // No event-loop polling or socket connection: inspect the real encoder's native queue.
-        let (client, event_loop) =
-            AsyncClient::new(MqttOptions::new("identity-test", "127.0.0.1", 1883), 1);
-        let (outbound, mut queued) = mpsc::channel(1);
-        let handle = ThingsBoardHandle::new(config, client, outbound);
+        // Inspect bounded host admission without constructing any native client or socket.
+        let (outbound, mut queued) = mpsc::channel(
+            crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
+        );
+        let handle = ThingsBoardHandle::new(
+            config,
+            ng_gateway_runtime::admission::ByteBudget::try_new(1024 * 1024)?,
+            outbound,
+        )?;
         let response = ClientRpcResponse::error(
             command.correlation_id,
             command.target_type,
@@ -409,7 +449,145 @@ mod tests {
         assert_eq!(wire["data"]["accepted"], false);
         assert!(wire.get("idempotencyKey").is_none());
         assert!(delivery.messages.is_empty());
-        drop(event_loop);
+        Ok(())
+    }
+
+    /// The queued command retains its original decoded capacity after raw handler input is gone.
+    #[tokio::test]
+    async fn received_command_and_reply_retain_original_capacity_across_queue_and_wire_round_trip(
+    ) -> TestResult {
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let baseline = original.used_bytes();
+        let payload=br#"{"device":"meter","data":{"id":17,"method":"setOutput","params":{"idempotencyKey":"operator-a","parameters":{"value":true}}}}"#;
+        let context = MessageInput::reserve(&original, "v1/gateway/rpc", payload, 16384)?;
+        let ingress = context.received_at;
+        let input = MessageInput::new(context, "v1/gateway/rpc", payload)?;
+        let (sender, mut receiver) = mpsc::channel(1);
+        handle_gateway_rpc(input, &sender).await?;
+        let held = original.used_bytes();
+        assert!(held > baseline);
+        let Some(NorthwardEvent::CommandReceived(command)) =
+            receiver.recv().await.map(|ingress| ingress.into_parts().0)
+        else {
+            return Err("missing admitted command".into());
+        };
+        assert_eq!(command.received_at, ingress);
+        let receiving = command
+            .receiving
+            .clone()
+            .ok_or("missing original receiving receipt")?;
+        assert!(receiving.is_admitted_by(&original));
+        assert!(
+            !receiving.is_admitted_by(&ng_gateway_runtime::admission::ByteBudget::try_new(
+                original.limit()
+            )?)
+        );
+        let wire = serde_json::to_vec(&command)?;
+        let decoded: Command = serde_json::from_slice(&wire)?;
+        assert!(
+            decoded.receiving.is_none(),
+            "wire data cannot mint original local budget authority"
+        );
+        assert_eq!(decoded.idempotency_key, command.idempotency_key);
+        assert_eq!(original.used_bytes(), held);
+        let reply = {
+            let command = command;
+            let result = ClientRpcResponse::error(
+                command.correlation_id,
+                command.target_type,
+                0,
+                command.device_name,
+                "synthetic rejection".into(),
+            );
+            result.with_receiving(Some(receiving), None)
+        };
+        assert_eq!(
+            original.used_bytes(),
+            held,
+            "original input survives in queued reply data"
+        );
+        let wire = serde_json::to_vec(&reply)?;
+        let decoded: ClientRpcResponse = serde_json::from_slice(&wire)?;
+        assert_eq!(decoded.request_id, reply.request_id);
+        drop(decoded);
+        let queued = Arc::new(NorthwardData::RpcResponse(reply));
+        let alias = Arc::clone(&queued);
+        drop(queued);
+        assert_eq!(original.used_bytes(), held);
+        drop(alias);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Cancelling a blocked send retires only its own parsed input, not an earlier queued command.
+    #[tokio::test]
+    async fn cancelled_handler_send_releases_only_its_original_input_capacity() -> TestResult {
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let baseline = original.used_bytes();
+        let payload = br#"{"method":"getStatus","params":{}}"#;
+        let topic = "v1/devices/me/rpc/request/17";
+        let (sender, receiver) = mpsc::channel(1);
+        let first = MessageInput::new(
+            MessageInput::reserve(&original, topic, payload, 16384)?,
+            topic,
+            payload,
+        )?;
+        handle_device_rpc_request(first, &sender).await?;
+        let first_held = original.used_bytes();
+        let second = MessageInput::new(
+            MessageInput::reserve(&original, topic, payload, 16384)?,
+            topic,
+            payload,
+        )?;
+        let mut pending = Box::pin(handle_device_rpc_request(second, &sender));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut pending)
+                .await
+                .is_err()
+        );
+        assert!(original.used_bytes() > first_held);
+        drop(pending);
+        assert_eq!(original.used_bytes(), first_held);
+        drop(receiver);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Admission is before serde; when admitted, the original typed parser keeps first-error order.
+    #[tokio::test]
+    async fn received_quota_refusal_precedes_parse_and_original_parse_error_is_preserved(
+    ) -> TestResult {
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let baseline = original.used_bytes();
+        let malformed = br#"{"device":null,"data":{"id":17,"method":"setOutput","params":broken}"#;
+        let pressure = original
+            .reserve(original.limit() - baseline)
+            .ok_or("input pressure")?;
+        assert!(matches!(
+            MessageInput::reserve(&original, "v1/gateway/rpc", malformed, 16384),
+            Err(NorthwardError::MemoryAdmission {
+                kind: std::io::ErrorKind::OutOfMemory
+            })
+        ));
+        drop(pressure);
+        let expected = serde_json::from_slice::<TbSubDeviceRpcRequest>(malformed)
+            .err()
+            .ok_or("expected native parse failure")?
+            .to_string();
+        let message = MessageInput::new(
+            MessageInput::reserve(&original, "v1/gateway/rpc", malformed, 16384)?,
+            "v1/gateway/rpc",
+            malformed,
+        )?;
+        let (sender, mut receiver) = mpsc::channel(1);
+        assert!(
+            matches!(handle_gateway_rpc(message,&sender).await,Err(NorthwardError::InvalidMessageFormat {reason}) if reason==format!("Failed to parse gateway RPC request: {expected}"))
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(original.used_bytes(), baseline);
         Ok(())
     }
 }

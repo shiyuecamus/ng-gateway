@@ -1,3 +1,5 @@
+require "shellwords"
+
 class NgGateway < Formula
   desc "High-throughput IoT gateway (NG Gateway)"
   homepage "https://github.com/shiyuecamus/ng-gateway"
@@ -28,31 +30,48 @@ class NgGateway < Formula
     # - Homebrew MUST stage into that directory so buildpath contains:
     #   - gateway.toml
     #   - bin/ng-gateway-bin
-    odie "Invalid tarball layout: missing gateway.toml, gateway binary or pinned XSD backend" unless
-      (buildpath/"gateway.toml").exist? && (buildpath/"bin/ng-gateway-bin").exist? &&
-      (buildpath/"libexec/xmllint").exist? && (buildpath/"libexec/xsd-validator-manifest.json").exist?
-
-    libexec.install Dir["*"]
+    verifier = buildpath/"libexec/verify-builtin.sh"
+    odie "Invalid tarball layout: missing gateway.toml, builtin verifier or pinned XSD backend" unless
+      (buildpath/"gateway.toml").file? && verifier.file? &&
+      (buildpath/"libexec/xmllint").file? && (buildpath/"libexec/xsd-validator-manifest.json").file?
 
     runtime_dir = var/"lib/ng-gateway"
+    system "/bin/bash", verifier.to_s, "--package-only", buildpath.to_s, runtime_dir.to_s
+
+    # Preserve legacy runtime directories and keep Homebrew's opt switch as the release selector.
+    links = %w[drivers plugins].map do |kind|
+      builtin = runtime_dir/kind/"builtin"
+      packaged = opt_libexec/kind/"builtin"
+      previous = runtime_dir/kind/"builtin.pre-package"
+      if builtin.symlink?
+        odie "Unexpected builtin link: #{builtin}" unless builtin.readlink == packaged
+      elsif builtin.exist? && (!builtin.directory? || previous.exist? || previous.symlink?)
+        odie "Cannot preserve previous builtin directory: #{builtin}"
+      end
+      [builtin, packaged, previous]
+    end
+
+    libexec.install Dir["*"]
     runtime_dir.mkpath
 
     # Copy default config + bundled resources into runtime dir on first install.
     # Users can edit files under var/ without being overwritten by upgrades.
-    default_config = (libexec/"gateway.toml").read.gsub("{{XSD_VALIDATOR_PATH}}", "#{libexec}/libexec/xmllint")
-    (runtime_dir/"gateway.toml").write default_config unless (runtime_dir/"gateway.toml").exist?
+    default_config = (libexec/"gateway.toml").read.gsub("{{XSD_VALIDATOR_PATH}}", "#{opt_libexec}/libexec/xmllint")
+    config = runtime_dir/"gateway.toml"
+    config.write default_config unless config.exist? || config.symlink?
 
     # SQLite database is created automatically from the boot baseline on first start.
     # We only ensure the default data directory exists for the default config:
     # - data dir is `./data` (relative to runtime_dir)
     (runtime_dir/"data").mkpath
 
-    # Always ensure builtin drivers/plugins exist under runtime dir (overwrite-safe by using rsync-like behavior).
-    # We do a simple copy here; users' custom drivers/plugins live in ./drivers/custom and ./plugins/custom.
-    (runtime_dir/"drivers/builtin").mkpath
-    (runtime_dir/"plugins/builtin").mkpath
-    cp_r (libexec/"drivers/builtin").children, (runtime_dir/"drivers/builtin"), remove_destination: true
-    cp_r (libexec/"plugins/builtin").children, (runtime_dir/"plugins/builtin"), remove_destination: true
+    links.each do |builtin, packaged, previous|
+      next if builtin.symlink?
+
+      builtin.parent.mkpath
+      builtin.rename(previous) if builtin.directory?
+      builtin.make_symlink(packaged)
+    end
 
     # Ensure writable dirs exist
     (runtime_dir/"certs").mkpath
@@ -63,9 +82,12 @@ class NgGateway < Formula
     (bin/"ng-gateway").write <<~EOS
       #!/bin/bash
       set -euo pipefail
-      cd "#{runtime_dir}"
+      package_dir=#{Shellwords.escape(libexec.to_s)}
+      runtime_dir=#{Shellwords.escape(runtime_dir.to_s)}
+      /bin/bash "$package_dir/libexec/verify-builtin.sh" --runtime "$package_dir" "$runtime_dir"
+      cd "$runtime_dir"
       # Forward user-provided args (e.g. --help/--version) to the real binary.
-      exec "#{libexec}/bin/ng-gateway-bin" --config "#{runtime_dir}/gateway.toml" "$@"
+      exec "$package_dir/bin/ng-gateway-bin" --config "$runtime_dir/gateway.toml" "$@"
     EOS
     chmod 0755, bin/"ng-gateway"
   end
@@ -114,9 +136,9 @@ class NgGateway < Formula
         - UI:  http://127.0.0.1:8978/
         - API: http://127.0.0.1:8978/api
 
-      Default UI credentials (initial):
-        - username: system_admin
-        - password: system_admin
+      First administrator sign-in:
+        Startup logs report the protected bootstrap-admin.json path when
+        Gateway initializes the one-time administrator credentials.
 
       After editing gateway.toml, restart the service:
         brew services restart ng-gateway

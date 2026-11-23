@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "package": "h2",
+  "actual_version": "0.3.27",
+  "upstream_base_commit": "f6237accb3e37668a8d7fb2331f22eb7b808c1e8",
+  "security_reference_version": "0.4.20",
+  "security_reference_commit": "b0e890842ac16d3c76836fd4fcc06421acb15fa7",
+  "advisory": "RUSTSEC-2026-0258",
+  "source_policy": "Local0.3 security implementation for actual Actix HTTP0.2 dependency; not an upstream released fix. Version remains truthful; no global audit ignore.",
+  "patch_reference": "roadmap/evidence/2026-10-17-third-party-upgrade/t2-h2-selected-patch-review.json",
+  "initial_selected_patch_sha256": "1e6da38d6c85a63e4864b1b4bc69579b8d58d3d6e41c5aa9964f1a6c6a630992",
+  "semantics": [
+    "Independent empty-nonfinal connection lifetime limit",
+    "Small nonfinal framing allowance and one-time actual consume/discard return",
+    "EOS charged metadata and padding flow control",
+    "Spent-based dynamic target-window allowance without forgiving outstanding data",
+    "Bounded buffered-only capacity release under drop/release order and overflow"
+  ],
+  "maintenance_scope": "New maintained fork, separate from original11. Gateway Runtime allocator ByteBudget remains canonical; protocol framing allowance is not global allocation/RSS certification.",
+  "source_changes": [
+    {
+      "path": "src/client.rs",
+      "before": "c17acbd79677ba1bd3f05f28559e9eb98ef90bb0aa3373a79e9d85b034a99deb",
+      "after": "b55939008a1d3b14d4953c8d04ff48ff12d330ebb65d5735d284bb786b431a58",
+      "added_lines": 31,
+      "removed_lines": 2
+    },
+    {
+      "path": "src/frame/stream_id.rs",
+      "before": "0aa72cc3d735aa31e4d0cca0a8b94bae75c97d041c3712fe8e49f687881a73fe",
+      "after": "bdf6e385c335c7bc6103ae3bdbd7b5018e650d327254de16001cda3f3899b5d9",
+      "added_lines": 0,
+      "removed_lines": 1
+    },
+    {
+      "path": "src/hpack/table.rs",
+      "before": "6efc933d47355050ed4119e8438513d31f966ccd20ac70a5c51721052184de81",
+      "after": "cac4ed7dec7b9a5d92ab7d139a4500698206ca8eff1fbd569f0e6c29d4747a59",
+      "added_lines": 1,
+      "removed_lines": 1
+    },
+    {
+      "path": "src/proto/connection.rs",
+      "before": "9a74b4f07a439aca433291e3d7146c41db1cafa272780030ba4d6fc56e9af8b6",
+      "after": "1b500ebcb3448e4200afe5ce249224451fe4b2b8835c3610949d9419fd910b34",
+      "added_lines": 64,
+      "removed_lines": 0
+    },
+    {
+      "path": "src/proto/mod.rs",
+      "before": "7586a3aaadf8d75c4cb362506d36f5aba3a0c14d70202e23d55b314e91c87eec",
+      "after": "1e98efdf1f8a8c738b013b7f3bcd8ad5b59c1e26ecbcf3eabb53c2c97bdf47ad",
+      "added_lines": 6,
+      "removed_lines": 1
+    },
+    {
+      "path": "src/proto/streams/counts.rs",
+      "before": "e42e0cbaed529c719a0d799667c6df342af5e5366024491adf3de535213fdcf4",
+      "after": "78156cd71fdc8e100bdee190f57b928409c9c398d8b92ed032985c5db5212988",
+      "added_lines": 223,
+      "removed_lines": 1
+    },
+    {
+      "path": "src/proto/streams/mod.rs",
+      "before": "885748f264c7d3882ff1ced0e6db5ef8051fc38fec6e0198ee8404cfdfd5bb76",
+      "after": "2b353346e9e0e1edf3af391c70af96b259d6bb533420c70d85015938dc9b0db7",
+      "added_lines": 3,
+      "removed_lines": 0
+    },
+    {
+      "path": "src/proto/streams/recv.rs",
+      "before": "0bfc2966cd50bc7734bc7f17873d4a43c579cc25404ddf0af66e97d082cbf39d",
+      "after": "c551c44f969d8f69f06a73d53d1b43174fe6459b4614a8361738646f90c8f886",
+      "added_lines": 120,
+      "removed_lines": 22
+    },
+    {
+      "path": "src/proto/streams/stream.rs",
+      "before": "721af69c69d42410932dc72c8db33ab5e60733c1b2b747a817f1933b7dc8a095",
+      "after": "f2e984875bf61d16641a77ff414e5f9cc04620ffa332d54affa004911adc1d89",
+      "added_lines": 0,
+      "removed_lines": 1
+    },
+    {
+      "path": "src/proto/streams/streams.rs",
+      "before": "6ad668d472d864a6576e29ac6b74567fe53f149e369e7680ab7642711090d9c5",
+      "after": "8d556e55d0fb2400365b7049faa25b6526b406379577b3eada3f3fdb487509dc",
+      "added_lines": 28,
+      "removed_lines": 5
+    },
+    {
+      "path": "src/server.rs",
+      "before": "4e3f7984f782fe16c2e4251983d71e814a1698fbe1550a64140297f5919190c5",
+      "after": "e7eb87eab962affb7d4f6e382f545ea48963edf7f1c9a955b073dfb0ab47e391",
+      "added_lines": 31,
+      "removed_lines": 1
+    },
+    {
+      "path": "tests/h2-tests/tests/stream_states.rs",
+      "before": "356d83338f4e48562f23161ec00662864a64d13c387d2db2e7682551525b07ee",
+      "after": "504e7373281f6329b411d60c6f7440ec5aa1f62f337e5d7d3f525cd99ed4ee58",
+      "added_lines": 307,
+      "removed_lines": 0
+    }
+  ],
+  "qualification": "Product graph/features/peer/pressure/security evidence must be bound to actual source; private review tests alone are insufficient."
+}

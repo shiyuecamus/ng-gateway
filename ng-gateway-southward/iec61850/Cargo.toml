@@ -9,24 +9,25 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ng-gateway-runtime = { workspace = true }
 ng-gateway-sdk = "=0.0.0-boot"
 ng-proto-iec61850 = { path = "../../ng-gateway-protocols/iec61850" }
 ng-engineering-iec61850 = { path = "../../ng-gateway-engineering/iec61850" }
-async-trait = "0.1"
-arc-swap = "1.7"
+async-trait = "0.1.92"
+arc-swap = "1.9.2"
 bytes.workspace = true
-futures-util = "0.3"
-chrono = "0.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+futures-util = "0.3.34"
+chrono = "0.4.45"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
+ng-gateway-pki.workspace = true
 tokio-rustls.workspace = true
 x509-parser = { workspace = true, features = ["verify"] }
-der-parser = "=10.0.0"
+der-parser = "10.0.0"
 sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
@@ -34,17 +35,18 @@ zeroize.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Safe Unix capture; each platform verifies its own native backend and interface.
-pcap = "=2.5.0"
-nix = { version = "0.29", default-features = false, features = ["fs", "net", "user"] }
+pcap = "2.5.0"
+nix = { version = "0.31.3", default-features = false, features = ["fs", "net", "user"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Darwin ACLs can override POSIX mode bits; use the upstream safe API.
-exacl = { version = "=0.13.0", default-features = false }
+exacl = { version = "0.13.0", default-features = false }
 
 [dev-dependencies]
-anyhow = "1"
-socket2 = "0.6"
-uuid = "1"
+rust_xlsxwriter = "=0.100.0"
+anyhow = "1.0.104"
+socket2 = "0.6.5"
+uuid = "1.28.0"
 tempfile.workspace = true
 rcgen.workspace = true
-time = "0.3"
+time = "0.3.55"

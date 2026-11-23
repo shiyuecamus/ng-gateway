@@ -53,6 +53,11 @@ pub struct ControlTransition {
 /// Unresolved evidence cannot be erased by a generic transition or automatic retry.
 #[derive(Debug, Clone)]
 pub enum ControlReconciliation {
+    /// A late positive selection is retained as fact without reopening sending authority.
+    VerifiedSelectionResponse {
+        reason: String,
+        evidence: Value,
+    },
     VerifiedCompletion {
         state: ControlOperationState,
         reason: String,
@@ -126,8 +131,17 @@ pub struct ControlCancellation {
     pub requested_at: DateTime<Utc>,
 }
 
+/// Borrowed decimal wire text avoids a temporary String while preserving option framing.
+struct DecimalRevision<'a>(&'a u64);
+
+impl Serialize for DecimalRevision<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self.0)
+    }
+}
+
 fn decimal_revision<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&value.to_string())
+    DecimalRevision(value).serialize(serializer)
 }
 
 fn optional_decimal_revision<S: serde::Serializer>(
@@ -135,7 +149,7 @@ fn optional_decimal_revision<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match value {
-        Some(value) => serializer.serialize_some(&value.to_string()),
+        Some(value) => serializer.serialize_some(&DecimalRevision(value)),
         None => serializer.serialize_none(),
     }
 }
@@ -239,7 +253,7 @@ pub struct ControlAuthorityEvent {
 }
 
 /// Calculate the audit reservation from every legal finite phase/state path.
-/// One completion-evidence event and one operator-cancellation event are reserved independently.
+/// Completion, operator cancellation and one late-selection evidence note have independent slots.
 /// A future accidental cycle is rejected rather than reserving an unbounded journal.
 pub fn maximum_control_events(requires_termination: bool, requires_release: bool) -> Option<usize> {
     fn visit(
@@ -314,7 +328,7 @@ pub fn maximum_control_events(requires_termination: bool, requires_release: bool
         requires_termination,
         requires_release,
     )?
-    .checked_add(2)
+    .checked_add(3)
 }
 
 #[cfg(test)]
@@ -323,8 +337,8 @@ mod tests {
 
     #[test]
     fn phase_graph_is_finite_and_reserves_the_complete_sbo_unknown_resolution_path() {
-        assert_eq!(maximum_control_events(true, false), Some(9));
-        assert_eq!(maximum_control_events(false, false), Some(9));
+        assert_eq!(maximum_control_events(true, false), Some(10));
+        assert_eq!(maximum_control_events(false, false), Some(10));
         let enhanced = maximum_control_events(true, true);
         let normal = maximum_control_events(false, true);
         assert!(enhanced.is_some_and(|events| events > 8), "{enhanced:?}");
@@ -346,3 +360,7 @@ mod tests {
         assert!(!ControlOperationState::Indeterminate.is_terminal());
     }
 }
+
+#[cfg(test)]
+#[path = "control/decimal_tests.rs"]
+mod decimal_tests;

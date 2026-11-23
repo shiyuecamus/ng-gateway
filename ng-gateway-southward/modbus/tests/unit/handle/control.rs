@@ -1,8 +1,14 @@
 use super::ModbusHandle;
+#[cfg(unix)]
+use super::NorthwardReadResult;
 use crate::types::{ModbusChannel, ModbusDevice};
 use crate::{
     connection::Connection,
     write::{Data, Write},
+};
+#[cfg(unix)]
+use ng_gateway_sdk::southward::transport::{
+    noop::NoopSouthwardTransportMeter, stream::MeteredStream,
 };
 use ng_gateway_sdk::{
     collection::{CollectionContext, CollectionIdentity},
@@ -26,8 +32,12 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_modbus::slave::Slave;
+#[cfg(unix)]
+use tokio_serial::{ClearBuffer, SerialPort, SerialPortBuilderExt, SerialStream};
 
 #[path = "../../../../../ng-gateway-sdk/tests/support/control_context.rs"]
 mod control_context;
@@ -133,17 +143,252 @@ fn binding() -> Result<ControlBinding, Box<dyn Error>> {
     })
 }
 
+#[cfg(unix)]
+async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<dyn Error>> {
+    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+    let context = CollectionContext::new(
+        CollectionIdentity {
+            generation: IngressGeneration {
+                config_epoch: 1,
+                session_epoch: 1,
+            },
+            attempt,
+        },
+        ng_gateway_sdk::collection::plan::CollectionPlan::new(std::iter::empty(), budget)?,
+        std::time::Instant::now() + Duration::from_secs(2),
+        tokio_util::sync::CancellationToken::new(),
+    )?;
+    let owner = handle.connection()?;
+    let mut lease = owner
+        .acquire(context.deadline(), context.cancellation(), 260)
+        .await?;
+    let reply = handle
+        .read(
+            &mut lease,
+            &owner,
+            crate::planner::Input {
+                function: crate::planner::Function::HoldingRegisters,
+                address: 0,
+                quantity: 1,
+            },
+            Slave(1),
+            &context,
+        )
+        .await?;
+    let NorthwardReadResult::Registers(words) = reply else {
+        return Err("RTU register response absent".into());
+    };
+    let [word] = words.as_slice() else {
+        return Err("wrong RTU register count".into());
+    };
+    lease.complete();
+    Ok(*word)
+}
+
+/// The production RTU owner exchanges real CRC-bearing frames on an already-open PTY.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the digest-qualified libmodbus peer and an owned PTY pair"]
+async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result<(), Box<dyn Error>>
+{
+    let executable = std::env::var("NG_MODBUS_REFERENCE_PEER")?;
+    let mut peer = tokio::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/rtu_bridge.py"
+        ))
+        .arg(executable)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(peer.stdout.take().ok_or("missing native peer output")?).lines();
+    let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await??
+        .ok_or("native RTU peer did not open the PTY")?;
+    let ready: serde_json::Value = serde_json::from_str(&ready)?;
+    assert_eq!(ready["mode"], "rtu");
+    assert_eq!(ready["library"], "3.2.0");
+    let path = ready["serial"]
+        .as_str()
+        .ok_or("owned slave PTY has no path")?;
+    // Darwin PTYs have no baud-rate ioctl. The production connector still requires a real rate.
+    let baud = if cfg!(target_os = "macos") { 0 } else { 9600 };
+    let transport = tokio_serial::new(path, baud)
+        .stop_bits(tokio_serial::StopBits::Two)
+        .open_native_async()?;
+    transport.clear(ClearBuffer::All)?;
+    if cfg!(target_os = "macos") {
+        peer.stdin
+            .take()
+            .ok_or("missing native peer startup signal")?
+            .write_all(b"\n")
+            .await?;
+    }
+
+    let (handle, device, _) = fixture()?;
+    let gap = Duration::from_micros(4011);
+    let owner = Arc::new(Connection::rtu(
+        MeteredStream::new(transport, Arc::new(NoopSouthwardTransportMeter)),
+        tokio_util::sync::CancellationToken::new(),
+        32,
+        32 * 1024 * 1024,
+        None,
+        gap,
+    ));
+    handle.attach(Arc::clone(&owner));
+    assert_eq!(read_rtu_word(&handle, 1).await?, 0);
+    let grant =
+        control_context::Input::new()?.context(&device, binding()?, Duration::from_secs(2), None);
+    let (written, readback) = tokio::join!(
+        biased;
+        handle.dispatch_writes(Slave(1), vec![write_plan()], grant, ControlSendPhase::Action),
+        read_rtu_word(&handle, 2),
+    );
+    let written = written?;
+    assert!(matches!(written,
+        ControlOutcome::ServiceAccepted { response: Some(evidence) }
+            if evidence["acceptedRequests"] == 1 && evidence["notAttemptedRequests"] == 0
+    ));
+    assert_eq!(readback?, 123);
+    assert!(handle.detach().is_some());
+    owner.close().await;
+    assert!(!owner.available().await);
+
+    let (requests, retired) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut requests = Vec::new();
+        while let Some(line) = lines.next_line().await? {
+            let value: serde_json::Value = serde_json::from_str(&line)?;
+            if value["active"] == 0 {
+                return Ok::<_, Box<dyn Error>>((requests, value));
+            }
+            if value.get("function").is_some() {
+                requests.push(value);
+            }
+        }
+        Err("native peer closed without a retirement report".into())
+    })
+    .await??;
+    let [before, write, after] = requests.as_slice() else {
+        return Err("wrong RTU wire count".into());
+    };
+    assert_eq!(
+        (
+            before["function"].as_u64(),
+            write["function"].as_u64(),
+            after["function"].as_u64()
+        ),
+        (Some(3), Some(6), Some(3))
+    );
+    assert!(requests.iter().all(|request| request["address"] == 0));
+    assert_eq!(write["quantityOrValue"], 123);
+    assert_eq!(retired["reads"], 2);
+    assert_eq!(retired["writes"], 1);
+    for pair in requests.windows(2) {
+        let first = pair[0]["atNs"]
+            .as_u64()
+            .ok_or("missing first native timestamp")?;
+        let next = pair[1]["atNs"]
+            .as_u64()
+            .ok_or("missing next native timestamp")?;
+        assert!(next
+            .checked_sub(first)
+            .is_some_and(|observed| Duration::from_nanos(observed) >= gap));
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(5), peer.wait())
+        .await??
+        .success());
+    eprintln!(
+        "native libmodbus owned PTY: {}",
+        serde_json::json!({"requests": requests, "retired": retired})
+    );
+    Ok(())
+}
+
+/// An RTU deadline retires the written request without a confirmed write or a replay.
+#[cfg(unix)]
+#[tokio::test]
+async fn timed_out_rtu_write_is_indeterminate_after_exactly_one_wire_request(
+) -> Result<(), Box<dyn Error>> {
+    let (mut peer, transport) = SerialStream::pair()?;
+    let (handle, device, _) = fixture()?;
+    let owner = Arc::new(Connection::rtu(
+        MeteredStream::new(transport, Arc::new(NoopSouthwardTransportMeter)),
+        tokio_util::sync::CancellationToken::new(),
+        32,
+        32 * 1024 * 1024,
+        None,
+        Duration::from_micros(4011),
+    ));
+    handle.attach(Arc::clone(&owner));
+    let grant = control_context::Input::new()?.context(
+        &device,
+        binding()?,
+        Duration::from_millis(250),
+        None,
+    );
+    let read_request = async {
+        let mut frame = [0u8; 8];
+        peer.read_exact(&mut frame).await?;
+        Ok::<_, io::Error>(frame)
+    };
+    let (outcome, frame) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            handle.dispatch_writes(
+                Slave(1),
+                vec![write_plan()],
+                grant,
+                ControlSendPhase::Action
+            ),
+            read_request,
+        )
+    })
+    .await?;
+    assert_eq!(frame?, [1, 6, 0, 0, 0, 123, 0xc9, 0xe9]);
+    assert!(matches!(
+        outcome?,
+        ControlOutcome::Indeterminate { evidence: Some(evidence), .. }
+            if evidence["acceptedRequests"] == 0 && evidence["indeterminateRequests"] == 1
+    ));
+    assert!(owner.cancellation().is_cancelled() && !owner.available().await);
+    let later = control_context::Input::new()?.context(
+        &device,
+        binding()?,
+        Duration::from_millis(250),
+        None,
+    );
+    assert!(matches!(
+        handle
+            .dispatch_writes(
+                Slave(1),
+                vec![write_plan()],
+                later,
+                ControlSendPhase::Action
+            )
+            .await,
+        Err(DriverError::ServiceUnavailable)
+    ));
+    assert!(!matches!(
+        tokio::time::timeout(Duration::from_millis(100), peer.read(&mut [0; 1])).await,
+        Ok(Ok(count)) if count > 0
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn expired_partial_write_drops_the_native_buffer_before_releasing_lease(
 ) -> Result<(), Box<dyn Error>> {
     let (handle, device, probe) = fixture()?;
     let journal = Arc::new(control_context::JournalProbe::default());
-    let context = control_context::context(
-        &device,
-        binding()?,
-        Duration::from_millis(100),
-        Some(Arc::clone(&journal)),
-    );
+    let context = control_context::Input::new()
+        .expect("standalone original control input")
+        .context(
+            &device,
+            binding()?,
+            Duration::from_millis(100),
+            Some(Arc::clone(&journal)),
+        );
     assert!(matches!(
         handle
             .dispatch_writes(
@@ -164,7 +409,9 @@ async fn expired_partial_write_drops_the_native_buffer_before_releasing_lease(
     assert!(!handle.connection()?.available().await);
     probe.resume.store(true, Ordering::Release);
     probe.waker.wake();
-    let context = control_context::context(&device, binding()?, Duration::from_secs(1), None);
+    let context = control_context::Input::new()
+        .expect("standalone original control input")
+        .context(&device, binding()?, Duration::from_secs(1), None);
     assert!(matches!(
         handle
             .dispatch_writes(
@@ -189,12 +436,14 @@ async fn invalid_later_parameter_prevents_the_entire_batch_from_being_dispatched
 ) -> Result<(), Box<dyn Error>> {
     let (handle, device, probe) = fixture()?;
     let journal = Arc::new(control_context::JournalProbe::default());
-    let context = control_context::context(
-        &device,
-        binding()?,
-        Duration::from_secs(1),
-        Some(Arc::clone(&journal)),
-    );
+    let context = control_context::Input::new()
+        .expect("standalone original control input")
+        .context(
+            &device,
+            binding()?,
+            Duration::from_secs(1),
+            Some(Arc::clone(&journal)),
+        );
     let invalid = Write {
         address: 0,
         data: Data::Registers(Vec::new()),
@@ -228,8 +477,9 @@ async fn accepted_prefix_survives_rejection_or_transport_loss_without_sending_th
             32 * 1024 * 1024,
             None,
         )));
-        let context =
-            control_context::context(&device, binding()?, Duration::from_millis(150), None);
+        let context = control_context::Input::new()
+            .expect("standalone original control input")
+            .context(&device, binding()?, Duration::from_millis(150), None);
         let server = async {
             let mut request = [0u8; 12];
             peer.read_exact(&mut request).await?;
@@ -289,12 +539,17 @@ async fn interrupted_poll_destroys_the_partial_transport_before_any_reuse(
             },
             attempt: 1,
         },
-        Arc::from([]),
+        ng_gateway_sdk::collection::plan::CollectionPlan::new(std::iter::empty(), {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        })?,
         std::time::Instant::now() + Duration::from_millis(20),
         tokio_util::sync::CancellationToken::new(),
-        Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            16 * 1024 * 1024,
-        )),
     )?;
     let connection = handle.connection()?;
     let mut lease = connection
@@ -353,7 +608,9 @@ async fn wrong_native_echo_never_becomes_service_acceptance_in_release_builds(
             requires_termination: false,
             requires_release: false,
         };
-        let context = control_context::context(&device, binding, Duration::from_secs(1), None);
+        let context = control_context::Input::new()
+            .expect("standalone original control input")
+            .context(&device, binding, Duration::from_secs(1), None);
         let server = async {
             let mut header = [0u8; 7];
             peer.read_exact(&mut header).await?;

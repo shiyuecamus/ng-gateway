@@ -5,9 +5,9 @@ use crate::{
     test_support::wire::handshake,
     types::{EthernetIpChannel, EthernetIpDevice, EthernetIpPoint},
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    ingress::PendingIngressBudget,
     southward::{
         model::ConnectionPolicy,
         preparation::{Prepared, Resources},
@@ -43,29 +43,43 @@ pub(crate) fn pool(
     EipSessionPool::new(clients, cancellation, permit)
 }
 pub(crate) async fn connected(
-    mode: rust_ethernet_ip::request::MessagingMode,
+    mode: rust_ethernet_ip::client::MessagingMode,
+) -> anyhow::Result<(EipClient, TcpStream)> {
+    connected_with_codec(
+        mode,
+        rust_ethernet_ip_protocol::values::ValueCodec::new(
+            rust_ethernet_ip_protocol::values::TextEncoding::Latin1,
+            255,
+        )?,
+    )
+    .await
+}
+pub(crate) async fn connected_with_codec(
+    mode: rust_ethernet_ip::client::MessagingMode,
+    codec: rust_ethernet_ip_protocol::values::ValueCodec,
 ) -> anyhow::Result<(EipClient, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let address = address.to_string();
     let connect = async {
-        EipClient::connect(&address)
-            .await?
-            .qualify_controller(
-                crate::test_support::native::controller_contract(
-                    rust_ethernet_ip::controller::ControllerProfile::Logix5000,
-                )?,
-                rust_ethernet_ip::request::RequestOptions::new(
-                    std::time::Instant::now() + std::time::Duration::from_secs(3),
-                    tokio_util::sync::CancellationToken::new(),
-                    tokio_util::sync::CancellationToken::new(),
-                    mode,
-                    65535,
-                    rust_ethernet_ip::scalar::text::ScalarProfile::default(),
-                    rust_ethernet_ip::logix::MetadataLimits::default(),
-                )?,
-            )
-            .await
+        let stream = TcpStream::connect(&address).await?;
+        let mut client = EipClient::connect_with_stream_policy(
+            stream,
+            rust_ethernet_ip::client::ConnectionPolicy {
+                route: None,
+                messaging_mode: mode,
+                value_codec: codec,
+                schema_limits: rust_ethernet_ip::client::schema::SchemaLimits::default(),
+            },
+            crate::test_support::native::setup_operation()?,
+        )
+        .await?;
+        client
+            .admit_controller(crate::test_support::native::controller_policy(
+                rust_ethernet_ip::client::controller::SymbolicModel::Logix,
+            ))
+            .await?;
+        Ok::<_, anyhow::Error>(client)
     };
     let accept = async {
         let (mut stream, _) = listener.accept().await?;
@@ -73,9 +87,7 @@ pub(crate) async fn connected(
         Ok::<_, io::Error>(stream)
     };
     let (client, stream) =
-        tokio::try_join!(async { Ok::<_, anyhow::Error>(connect.await?) }, async {
-            Ok::<_, anyhow::Error>(accept.await?)
-        })?;
+        tokio::try_join!(connect, async { Ok::<_, anyhow::Error>(accept.await?) })?;
     Ok((client, stream))
 }
 
@@ -103,7 +115,11 @@ impl ManagedFixture {
                     serde_json::json!({"host":"127.0.0.1","controllerProfile":"logix5000","controllerIdentity":{"vendorId":1,"deviceType":14,"productCode":4660,"revisionMajor":32,"revisionMinor":2,"serialNumber":1985229328}}),
                 )?,
             }),
-            Arc::new(PendingIngressBudget::new(8 * 1024 * 1024)),
+            {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(8 * 1024 * 1024).expect("test quota total"))
+                    .expect("test budget admission")
+            },
         );
         let pool = Arc::new(pool(
             vec![client],
@@ -133,7 +149,7 @@ impl ManagedFixture {
                 min_value: None,
                 max_value: None,
                 transform: Transform::default(),
-                target: crate::types::ScalarTarget::try_from((
+                target: crate::types::TagTarget::try_from((
                     serde_json::json!({"tagName":"Counter","addressKind":crate::types::TagAddressKind::Scalar}),
                     DataType::Int32,
                 ))?,

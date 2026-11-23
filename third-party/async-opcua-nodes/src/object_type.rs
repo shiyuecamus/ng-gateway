@@ -6,12 +6,10 @@
 
 use opcua_types::numeric_range::NumericRange;
 use opcua_types::{
-    AttributeId, AttributesMask, DataEncoding, DataValue, ObjectTypeAttributes, StatusCode,
-    TimestampsToReturn, Variant,
+    admission::{DecodeScope, Decoded},
+    EncodingResult, Error,
 };
-use tracing::error;
-
-use crate::FromAttributesError;
+use opcua_types::{AttributeId, DataEncoding, DataValue, StatusCode, TimestampsToReturn, Variant};
 
 use super::{base::Base, node::Node, node::NodeBase};
 
@@ -37,23 +35,49 @@ impl ObjectTypeBuilder {
     }
 }
 
-/// An `ObjectType` is a type of node within the `AddressSpace`.
+/// A concrete ObjectType retains guarded common properties and fixed-size class state.
 #[derive(Debug)]
 pub struct ObjectType {
     pub(super) base: Base,
     pub(super) is_abstract: bool,
 }
 
-impl Default for ObjectType {
-    fn default() -> Self {
-        Self {
-            base: Base::new(NodeClass::ObjectType, &NodeId::null(), "", ""),
-            is_abstract: false,
+node_base_impl!(ObjectType);
+
+impl ObjectType {
+    /// Validate the concrete class before it can become an admitted node.
+    pub fn new(base: Base, is_abstract: bool) -> EncodingResult<Self> {
+        if base.node_class() != NodeClass::ObjectType {
+            return Err(Error::new(
+                StatusCode::BadNodeClassInvalid,
+                "Common properties have a different concrete node class",
+            ));
         }
+        Ok(Self { base, is_abstract })
+    }
+
+    /// Check the complete node before publication.
+    pub fn is_valid(&self) -> bool {
+        self.base.is_valid() && self.base.node_class() == NodeClass::ObjectType
+    }
+
+    /// Read the fixed-size is abstract property.
+    pub fn is_abstract(&self) -> bool {
+        self.is_abstract
+    }
+
+    /// Update the fixed-size is abstract property.
+    pub fn set_is_abstract(&mut self, value: bool) {
+        self.is_abstract = value;
     }
 }
 
-node_base_impl!(ObjectType);
+impl TryFrom<Base> for ObjectType {
+    type Error = Error;
+    fn try_from(base: Base) -> EncodingResult<Self> {
+        Self::new(base, false)
+    }
+}
 
 impl Node for ObjectType {
     fn get_attribute_max_age(
@@ -63,9 +87,14 @@ impl Node for ObjectType {
         index_range: &NumericRange,
         data_encoding: &DataEncoding,
         max_age: f64,
-    ) -> Option<DataValue> {
+    ) -> EncodingResult<Option<Decoded<DataValue>>> {
         match attribute_id {
-            AttributeId::IsAbstract => Some(self.is_abstract().into()),
+            AttributeId::IsAbstract => {
+                let value: Decoded<Variant> = DecodeScope::new(self.allocation_budget())
+                    .finish(self.is_abstract)
+                    .into();
+                Ok(Some(value.into()))
+            }
             _ => self.base.get_attribute_max_age(
                 timestamps_to_return,
                 attribute_id,
@@ -79,86 +108,15 @@ impl Node for ObjectType {
     fn set_attribute(
         &mut self,
         attribute_id: AttributeId,
-        value: Variant,
+        value: &Variant,
     ) -> Result<(), StatusCode> {
-        match attribute_id {
-            AttributeId::IsAbstract => {
-                if let Variant::Boolean(v) = value {
-                    self.set_is_abstract(v);
-                    Ok(())
-                } else {
-                    Err(StatusCode::BadTypeMismatch)
-                }
+        match (attribute_id, value) {
+            (AttributeId::IsAbstract, Variant::Boolean(value)) => {
+                self.is_abstract = *value;
+                Ok(())
             }
+            (AttributeId::IsAbstract, _) => Err(StatusCode::BadTypeMismatch),
             _ => self.base.set_attribute(attribute_id, value),
         }
-    }
-}
-
-impl ObjectType {
-    /// Create a new object type.
-    pub fn new(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        display_name: impl Into<LocalizedText>,
-        is_abstract: bool,
-    ) -> ObjectType {
-        ObjectType {
-            base: Base::new(NodeClass::ObjectType, node_id, browse_name, display_name),
-            is_abstract,
-        }
-    }
-
-    /// Create a new object type with all attributes, may change if
-    /// new attributes are added to the OPC-UA standard.
-    pub fn new_full(base: Base, is_abstract: bool) -> Self {
-        Self { base, is_abstract }
-    }
-
-    /// Create a new object type from [ObjectTypeAttributes].
-    pub fn from_attributes(
-        node_id: &NodeId,
-        browse_name: impl Into<QualifiedName>,
-        attributes: ObjectTypeAttributes,
-    ) -> Result<Self, FromAttributesError> {
-        let mandatory_attributes = AttributesMask::DISPLAY_NAME | AttributesMask::IS_ABSTRACT;
-        let mask = AttributesMask::from_bits(attributes.specified_attributes)
-            .ok_or(FromAttributesError::InvalidMask)?;
-        if mask.contains(mandatory_attributes) {
-            let mut node = Self::new(
-                node_id,
-                browse_name,
-                attributes.display_name,
-                attributes.is_abstract,
-            );
-            if mask.contains(AttributesMask::DESCRIPTION) {
-                node.set_description(attributes.description);
-            }
-            if mask.contains(AttributesMask::WRITE_MASK) {
-                node.set_write_mask(WriteMask::from_bits_truncate(attributes.write_mask));
-            }
-            if mask.contains(AttributesMask::USER_WRITE_MASK) {
-                node.set_user_write_mask(WriteMask::from_bits_truncate(attributes.user_write_mask));
-            }
-            Ok(node)
-        } else {
-            error!("ObjectType cannot be created from attributes - missing mandatory values");
-            Err(FromAttributesError::MissingMandatoryValues)
-        }
-    }
-
-    /// Get whether this object type is valid.
-    pub fn is_valid(&self) -> bool {
-        self.base.is_valid()
-    }
-
-    /// Get the `IsAbstract` attribute for this object type.
-    pub fn is_abstract(&self) -> bool {
-        self.is_abstract
-    }
-
-    /// Set the `IsAbstract` attribute for this object type.
-    pub fn set_is_abstract(&mut self, is_abstract: bool) {
-        self.is_abstract = is_abstract;
     }
 }

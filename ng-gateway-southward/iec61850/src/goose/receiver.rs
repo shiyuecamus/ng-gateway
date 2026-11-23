@@ -6,9 +6,10 @@
 use super::projection::{Projection, Samples};
 use crate::config::{config_error, PathStep};
 use chrono::{DateTime, Utc};
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    ingress::{IngressGeneration, PendingIngressBudget, SampleIngress},
+    ingress::{IngressGeneration, SampleIngress},
     sample::{Freshness, SampleOrigin},
     southward::{
         transport::ethernet::{EthernetCaptureRegistry, EthernetRuntimeLease},
@@ -193,7 +194,7 @@ pub struct Context {
     /// Shared logical frame storage; the actual owner retains its byte leases.
     pub retained_frames: Arc<Pool>,
     /// Host-shared sample construction and retention admission, never per-task duplicated.
-    pub pending_samples: Arc<PendingIngressBudget>,
+    pub pending_samples: ByteBudget,
     /// The actual host-wide retained-model admission, shared with native capture.
     pub ethernet: Arc<EthernetCaptureRegistry>,
 }
@@ -232,6 +233,8 @@ pub struct Source {
     _model_memory: EthernetRuntimeLease,
     /// Complete originals and type graphs remain admitted through source retirement/destruction.
     _originals: Option<super::catalog::SourceOwner>,
+    /// Reusable Core preparation credit retires after every live sample owner.
+    work: ng_gateway_sdk::ingress::IngressWork,
 }
 
 impl Source {
@@ -264,6 +267,8 @@ impl Source {
             Arc::clone(&context.retained_frames),
         )
         .map_err(protocol_error)?;
+        let work =
+            ng_gateway_sdk::ingress::IngressWork::new(context.generation, &context.pending_samples);
         Ok(Self {
             guard,
             projection,
@@ -272,6 +277,7 @@ impl Source {
             freshness_pending: false,
             _model_memory: memory,
             _originals: originals,
+            work,
         })
     }
 
@@ -391,10 +397,11 @@ impl Source {
                             config_error("GOOSE delivery lacks its complete projection")
                         })?
                         .data;
-                    let receipt = match self.context.ingress.accept_before(
+                    let receipt = match self.context.ingress.accept_with_work(
                         self.context.generation,
                         data,
-                        deadline,
+                        Some(deadline),
+                        &mut self.work,
                     ) {
                         Ok(receipt) => receipt,
                         Err(cause) => {
@@ -474,8 +481,9 @@ impl Source {
             let receipt = self
                 .context
                 .ingress
-                .accept(self.context.generation, &samples.data)
-                .map_err(protocol_error)?;
+                .accept_with_work(self.context.generation, &samples.data, None, &mut self.work)
+                .map_err(protocol_error)?
+                .receipt;
             if receipt.accepted_samples != self.projection.count {
                 return Err(DriverError::InvalidStateError(
                     "GOOSE freshness receipt does not cover every projected point".into(),

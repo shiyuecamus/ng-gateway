@@ -46,6 +46,8 @@ pub(crate) struct NorthwardAppObserverFactory {
     buffer_queue: BufferQueue,
     buffer_observer: QueueObserver,
     data_tx: InstrumentedSender<Arc<NorthwardData>>,
+    /// Dedicated reply mailbox remains independent during reconnect buffer flush.
+    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
     conn_state: ConnectionStateCell,
 }
 
@@ -59,6 +61,7 @@ impl NorthwardAppObserverFactory {
             buffer_queue: Arc::clone(&io.buffer_queue),
             buffer_observer: io.buffer_observer.clone(),
             data_tx: io.data_tx.clone(),
+            reply_tx: io.reply_tx.clone(),
             conn_state: Arc::clone(&io.conn_state),
         }
     }
@@ -82,6 +85,7 @@ impl ObserverFactory for NorthwardAppObserverFactory {
             buffer_queue: Arc::clone(&self.buffer_queue),
             buffer_observer: self.buffer_observer.clone(),
             data_tx: self.data_tx.clone(),
+            reply_tx: self.reply_tx.clone(),
             conn_state: Arc::clone(&self.conn_state),
             last_phase: AtomicU8::new(u8::from(Phase::Disconnected)),
         });
@@ -98,6 +102,8 @@ struct NorthwardAppObserver {
     buffer_queue: BufferQueue,
     buffer_observer: QueueObserver,
     data_tx: InstrumentedSender<Arc<NorthwardData>>,
+    /// Dedicated reply mailbox remains independent during reconnect buffer flush.
+    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
     conn_state: ConnectionStateCell,
     last_phase: AtomicU8,
 }
@@ -131,6 +137,7 @@ impl Observer for NorthwardAppObserver {
             if let Err(e) = AppActor::flush_buffer(
                 &self.buffer_queue,
                 &self.data_tx,
+                &self.reply_tx,
                 self.queue_policy,
                 self.app_id,
                 &self.prom,

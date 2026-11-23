@@ -45,6 +45,8 @@ async fn run_single_action<F>(label: &str, make_action: F, params: serde_json::V
 where
     F: FnOnce(i32) -> Dl645Action,
 {
+    let control_input =
+        control_context::Input::new().expect("original input/context receiving fixture");
     init_tracing();
 
     let host = "127.0.0.1";
@@ -80,7 +82,7 @@ where
     let limits = ActionInputLimits::new(64, 64 * 1024)
         .expect("fixture capacities must admit the declared parameters");
     let typed = ActionInputs::new(inputs, Some(&params), limits)
-        .and_then(ActionInputs::resolve)
+        .and_then(|inputs| inputs.resolve(control_input.receiving()))
         .expect("fixture action inputs must resolve");
     let unsupported_scope = action.input_parameters.iter().any(|parameter| {
         parameter
@@ -123,8 +125,10 @@ where
         .execute_action(
             Arc::clone(&device_arc),
             Arc::new(action),
-            typed,
-            control_context::context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
+            typed
+                .transfer(control_input.receiving())
+                .expect("actual driver input receiving domain"),
+            control_input.context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
         )
         .await;
 

@@ -5,17 +5,30 @@
 //! - STA + AP concurrency (valid interface combinations)
 //! - Supported frequency bands (2.4 GHz / 5 GHz / 6 GHz)
 //!
-//! The `parse_*` functions are pure and cross-platform (useful for testing).
-//! The `detect_phy_capabilities`, `resolve_phy_name`, and `probe_virtual_ap`
-//! functions invoke `iw` and are Linux-only.
-//!
-//! On non-Linux hosts, the parse helpers are only exercised by `#[cfg(test)]`.
+//! Borrowed `PhyInfo` parsing is shared by Linux and cross-platform behavioral tests.
+//! Linux reads complete admitted `iw`/sysfs data and retains one accepted native owner
+//! for any required temporary-AP creation, activation, cleanup and durable uncertainty.
+//! Native absence is distinct from quota, cancellation and uncertain physical effects.
 
-use ng_gateway_models::domain::prelude::{
+mod data;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod probe;
+
+use self::data::PhyInfo;
+use crate::network::platform::{command_batch, input_failure, settings_data};
+use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_models::domain::network::{
     ApMode, StaApCapability, WifiBand, WirelessInterfaceCapability,
 };
-#[cfg(target_os = "linux")]
-use tokio::process::Command;
+use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_runtime::{admission::ByteLease, allocation::Buffer};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    fs::OpenOptions,
+    io::{self, Read},
+    path::Path,
+};
 use tracing::{debug, warn};
 
 /// Fixed tokens in `iw phy <phy> info` output used for parsing.
@@ -32,8 +45,6 @@ mod iw_tokens {
     pub const MODE_MANAGED: &str = "managed";
     pub const BULLET_PREFIX: &str = "* ";
 
-    /// sysfs path template for resolving the phy name of a wireless interface.
-    pub const PHY80211_NAME_FMT: &str = "/sys/class/net/{iface}/phy80211/name";
     pub const BAND_PREFIX: &str = "Band ";
 }
 
@@ -44,34 +55,45 @@ mod iw_tokens {
 /// capability by creating a temporary virtual AP interface. This is the only
 /// reliable way to detect STA+AP concurrency for these drivers.
 ///
-/// Returns `None` if the command fails or `iw` is not installed.
-#[cfg(target_os = "linux")]
+/// Returns `None` for a failed read-only query or missing `iw`. Admission/stop refusals and
+/// uncertain temporary-interface effects remain typed errors and never become negative capability.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub async fn detect_phy_capabilities(
+    receiving: &RequestInput<()>,
     iface_name: &str,
     phy_name: &str,
-) -> Option<WirelessInterfaceCapability> {
-    let output = Command::new("iw")
-        .args(["phy", phy_name, "info"])
-        .output()
-        .await
-        .ok()?;
+    probe_settings: &ng_gateway_models::settings::NetworkProbeSettings,
+) -> NGResult<Option<WirelessInterfaceCapability>> {
+    let owner = receiving.origin().output_owner().map_err(input_failure)?;
+    let output =
+        match command_batch::read_child(receiving, &owner, "iw", &["phy", phy_name, "info"], &[])
+            .await
+        {
+            Ok(output) => output,
+            Err(
+                error @ (NGError::WebError(_)
+                | NGError::DataAdmission
+                | NGError::ServiceUnavailable),
+            ) => return Err(error),
+            Err(error) => {
+                warn!(%error, phy = phy_name, "iw phy info failed");
+                return Ok(None);
+            }
+        };
+    let stdout = command_batch::lossy_text(receiving, output.as_ref())?;
+    let mut cap = PhyInfo::from(stdout.as_str()).receive(receiving, iface_name, phy_name)?;
 
-    if !output.status.success() {
-        warn!(phy = phy_name, "iw phy info failed");
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut cap = parse_phy_info(iface_name, phy_name, &stdout);
-
-    if !cap.supports_sta_ap_concurrent && has_ap_mode(&cap) && has_no_combinations_section(&stdout)
+    if !cap.supports_sta_ap_concurrent && cap.supports_ap() && has_no_combinations_section(&stdout)
     {
         debug!(
             phy = phy_name,
             iface = iface_name,
             "No interface combinations advertised — probing virtual AP support"
         );
-        cap.supports_sta_ap_concurrent = probe_virtual_ap(iface_name).await;
+        cap.supports_sta_ap_concurrent =
+            probe::Probe::prepare(receiving, probe_settings, iface_name, phy_name)?
+                .run()
+                .await?;
         if cap.supports_sta_ap_concurrent {
             debug!(
                 phy = phy_name,
@@ -85,7 +107,8 @@ pub async fn detect_phy_capabilities(
         }
     }
 
-    Some(cap)
+    receiving.check().map_err(input_failure)?;
+    Ok(Some(cap))
 }
 
 /// Check if the iw output explicitly lacks a `valid interface combinations` section.
@@ -102,256 +125,89 @@ fn has_no_combinations_section(iw_output: &str) -> bool {
     true
 }
 
-/// Check if the capability includes AP mode in supported modes.
-fn has_ap_mode(cap: &WirelessInterfaceCapability) -> bool {
-    cap.supported_modes
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(iw_tokens::MODE_AP))
-}
-
-/// Probe concurrent STA+AP by creating a virtual AP interface, verifying it
-/// can actually be brought up, then tearing it down.
-///
-/// Some drivers (notably Realtek RTL8852BE / rtw89) allow *creating* a virtual
-/// AP interface (`iw dev ... interface add ... type __ap`) but refuse to bring
-/// it up (`ip link set ... up` → `EBUSY`).  Only testing both operations gives
-/// a reliable answer.
-#[cfg(target_os = "linux")]
-async fn probe_virtual_ap(sta_iface: &str) -> bool {
-    let probe_name = format!("{sta_iface}_probe");
-
-    let create = Command::new("iw")
-        .args([
-            "dev",
-            sta_iface,
-            "interface",
-            "add",
-            &probe_name,
-            "type",
-            "__ap",
-        ])
-        .output()
-        .await;
-
-    let created = matches!(&create, Ok(out) if out.status.success());
-    if !created {
-        return false;
+/// Resolve a complete sysfs phy name inside the existing native caller, before owned copying.
+#[cfg(any(test, target_os = "linux"))]
+pub fn resolve_phy_name(
+    receiving: &RequestInput<()>,
+    iface_name: &str,
+) -> NGResult<Option<String>> {
+    if iface_name.is_empty()
+        || (iface_name.contains('/') || iface_name.contains('\0'))
+        || matches!(iface_name, "." | "..")
+    {
+        return Ok(None);
     }
+    let path = receiving
+        .derive(|| {
+            let mut credit = ByteLease::new(receiving.origin().allocation_budget().clone());
+            let value = settings_data::formatted(
+                &mut credit,
+                format_args!("/sys/class/net/{iface_name}/phy80211/name"),
+            )?;
+            Ok((value, credit))
+        })
+        .map_err(input_failure)?
+        .into_parts()
+        .value;
+    read_phy_name(receiving, Path::new(&path))
+}
 
-    // The interface was created — now verify it can actually be activated.
-    // Drivers that fake concurrency support will fail here with EBUSY.
-    let up = Command::new("ip")
-        .args(["link", "set", &probe_name, "up"])
-        .output()
-        .await;
-    let can_activate = matches!(&up, Ok(out) if out.status.success());
-
-    if !can_activate {
-        debug!(
-            iface = probe_name,
-            "Virtual AP created but cannot be brought up — driver does not truly support concurrency"
-        );
+/// Sysfs metadata length is not an EOF contract; read complete data through bounded owned growth.
+#[cfg(any(test, target_os = "linux"))]
+fn read_phy_name(receiving: &RequestInput<()>, path: &Path) -> NGResult<Option<String>> {
+    receiving.check().map_err(input_failure)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(nix::libc::O_NONBLOCK);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    match file.metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return Ok(None),
     }
-
-    // Always clean up: down + delete.
-    let _ = Command::new("ip")
-        .args(["link", "set", &probe_name, "down"])
-        .output()
-        .await;
-    let _ = Command::new("iw")
-        .args(["dev", &probe_name, "del"])
-        .output()
-        .await;
-
-    can_activate
-}
-
-/// Resolve the phy name for a wireless interface via `/sys/class/net/<iface>/phy80211/name`.
-#[inline]
-#[cfg(target_os = "linux")]
-pub async fn resolve_phy_name(iface_name: &str) -> Option<String> {
-    let path = iw_tokens::PHY80211_NAME_FMT.replace("{iface}", iface_name);
-    tokio::fs::read_to_string(&path)
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Parse the full output of `iw phy <phy> info`.
-#[inline]
-fn parse_phy_info(iface_name: &str, phy_name: &str, output: &str) -> WirelessInterfaceCapability {
-    let supported_modes = parse_supported_modes(output);
-    let supports_sta_ap = parse_sta_ap_concurrent(output);
-    let supported_bands = parse_supported_bands(output);
-
-    debug!(
-        phy = phy_name,
-        iface = iface_name,
-        modes = ?supported_modes,
-        sta_ap = supports_sta_ap,
-        bands = ?supported_bands,
-        "Parsed wireless capabilities"
-    );
-
-    WirelessInterfaceCapability {
-        name: iface_name.to_string(),
-        phy: phy_name.to_string(),
-        supported_modes,
-        supports_sta_ap_concurrent: supports_sta_ap,
-        supported_bands,
-        current_mode: None,
-    }
-}
-
-/// Extract supported interface modes from `iw phy info`.
-///
-/// Looks for the section:
-/// ```text
-///     Supported interface modes:
-///          * IBSS
-///          * managed
-///          * AP
-///          * monitor
-/// ```
-#[inline]
-fn parse_supported_modes(output: &str) -> Vec<String> {
-    let mut modes = Vec::new();
-    let mut in_section = false;
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-
-        if trimmed.starts_with(iw_tokens::SUPPORTED_MODES_HEADER) {
-            in_section = true;
-            continue;
+    let original = receiving.origin().allocation_budget();
+    let _staging = original
+        .reserve(8192)
+        .ok_or_else(|| input_failure(io::ErrorKind::OutOfMemory.into()))?;
+    let mut stage = [0u8; 8192];
+    let mut bytes = Buffer::default();
+    loop {
+        receiving.check().map_err(input_failure)?;
+        let count = match file.read(&mut stage) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        };
+        let needed = bytes
+            .len()
+            .checked_add(count)
+            .ok_or(NGError::DataAdmission)?;
+        if needed > bytes.capacity() {
+            let next = bytes
+                .capacity()
+                .checked_mul(2)
+                .ok_or(NGError::DataAdmission)?
+                .max(needed);
+            bytes
+                .try_grow_capacity(original, next)
+                .map_err(input_failure)?;
         }
-
-        if in_section {
-            if let Some(mode) = trimmed.strip_prefix(iw_tokens::BULLET_PREFIX) {
-                modes.push(mode.trim().to_string());
-            } else {
-                break;
-            }
+        for value in &stage[..count] {
+            bytes.try_push_with(|| *value).map_err(input_failure)?;
         }
     }
-
-    modes
-}
-
-/// Check whether the phy supports simultaneous STA + AP.
-///
-/// Two detection methods, tried in order:
-///
-/// 1. **`valid interface combinations` section** — if present and contains both
-///    `managed` and `AP` in the same combination block, returns `true`.
-///
-/// 2. **`interface combinations are not supported`** — some drivers (notably
-///    Realtek RTL8852BE on Orange Pi 5 Plus) omit this section entirely but
-///    *do* support creating virtual AP interfaces via `iw dev add`. For these
-///    drivers, we flag the result as `Unknown` (neither confirmed nor denied).
-///    The runtime probe (creating a temporary virtual interface) happens at a
-///    higher level (`detect_phy_capabilities` or the shell `init-network.sh`).
-///
-/// Expected pattern for method 1:
-/// ```text
-///     valid interface combinations:
-///          * #{ managed } <= 1, #{ AP } <= 1,
-///            total <= 2, #channels <= 1
-/// ```
-#[inline]
-fn parse_sta_ap_concurrent(output: &str) -> bool {
-    let mut in_section = false;
-    let mut combo_block = String::new();
-    let mut has_combinations_section = false;
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-
-        if trimmed == iw_tokens::COMBOS_NOT_SUPPORTED {
-            return false;
-        }
-
-        if trimmed.starts_with(iw_tokens::VALID_COMBOS_HEADER) {
-            in_section = true;
-            has_combinations_section = true;
-            continue;
-        }
-
-        if in_section {
-            if trimmed.starts_with('*') || trimmed.starts_with('#') || trimmed.starts_with("total")
-            {
-                combo_block.push(' ');
-                combo_block.push_str(trimmed);
-            } else if !trimmed.is_empty() && !trimmed.starts_with(',') {
-                if check_combo_block(&combo_block) {
-                    return true;
-                }
-                if !trimmed.contains("<=") && !trimmed.contains('{') {
-                    break;
-                }
-                combo_block.clear();
-                combo_block.push_str(trimmed);
-            } else {
-                combo_block.push(' ');
-                combo_block.push_str(trimmed);
-            }
-        }
+    let value = match std::str::from_utf8(&bytes) {
+        Ok(value) => value.trim(),
+        Err(_) => return Ok(None),
+    };
+    if value.is_empty() {
+        return Ok(None);
     }
-
-    if has_combinations_section {
-        return check_combo_block(&combo_block);
-    }
-
-    // No combinations section at all — cannot confirm concurrent support
-    // from iw output alone; higher layers should probe.
-    false
-}
-
-/// Check whether a single combination block contains both `managed` and `AP`.
-#[inline]
-fn check_combo_block(block: &str) -> bool {
-    let lower = block.to_lowercase();
-    lower.contains(iw_tokens::MODE_MANAGED) && lower.contains(&iw_tokens::MODE_AP.to_lowercase())
-}
-
-/// Parse supported frequency bands from `iw phy info`.
-///
-/// Looks for `Band N:` sections and checks frequency ranges.
-#[inline]
-fn parse_supported_bands(output: &str) -> Vec<WifiBand> {
-    let mut bands = Vec::new();
-    let mut has_2g = false;
-    let mut has_5g = false;
-    let mut has_6g = false;
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-
-        // Look for frequency lines like: "* 2412.0 MHz [1]" or "* 5180 MHz [36]"
-        if trimmed.starts_with(iw_tokens::BULLET_PREFIX) && trimmed.contains("MHz") {
-            if let Some(freq) = extract_frequency(trimmed) {
-                match freq {
-                    2400..=2500 => has_2g = true,
-                    5150..=5900 => has_5g = true,
-                    5925..=7125 => has_6g = true,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    if has_2g {
-        bands.push(WifiBand::Band2_4Ghz);
-    }
-    if has_5g {
-        bands.push(WifiBand::Band5Ghz);
-    }
-    if has_6g {
-        bands.push(WifiBand::Band6Ghz);
-    }
-
-    bands
+    Ok(Some(data::text(receiving, value)?))
 }
 
 /// Extract frequency in MHz from a line like `* 2412.0 MHz [1] (20.0 dBm)`.
@@ -372,61 +228,6 @@ pub struct ApUsableChannel {
     pub band: WifiBand,
 }
 
-/// Parse channels from `iw phy <phy> info` that are usable for AP mode.
-///
-/// A channel is considered usable when its flags do NOT contain:
-/// - `no IR` (no initiate radiation — passive scan only)
-/// - `radar` / `radar detection` (DFS — requires CAC, most drivers reject)
-/// - `disabled`
-///
-/// Example frequency line from `iw phy info`:
-/// ```text
-///     * 5180.0 MHz [36] (20.0 dBm) (no IR, radar detection)
-///     * 2412.0 MHz [1] (20.0 dBm)
-///     * 5745.0 MHz [149] (30.0 dBm)
-/// ```
-pub fn parse_ap_usable_channels(iw_output: &str) -> Vec<ApUsableChannel> {
-    let mut channels = Vec::new();
-
-    for line in iw_output.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with(iw_tokens::BULLET_PREFIX) || !trimmed.contains("MHz") {
-            continue;
-        }
-
-        let lower = trimmed.to_lowercase();
-        if lower.contains("disabled")
-            || lower.contains("no ir")
-            || lower.contains("radar")
-            || lower.contains("passive")
-        {
-            continue;
-        }
-
-        let Some(freq) = extract_frequency(trimmed) else {
-            continue;
-        };
-        let Some(channel) = extract_channel_number(trimmed) else {
-            continue;
-        };
-
-        let band = match freq {
-            2400..=2500 => WifiBand::Band2_4Ghz,
-            5150..=5900 => WifiBand::Band5Ghz,
-            5925..=7125 => WifiBand::Band6Ghz,
-            _ => continue,
-        };
-
-        channels.push(ApUsableChannel {
-            channel,
-            frequency: freq,
-            band,
-        });
-    }
-
-    channels
-}
-
 /// Extract the channel number from a frequency line like `* 5180.0 MHz [36] (20.0 dBm)`.
 #[inline]
 fn extract_channel_number(line: &str) -> Option<u32> {
@@ -441,24 +242,29 @@ fn extract_channel_number(line: &str) -> Option<u32> {
 /// Query the kernel for AP-usable channels by running `iw phy <phy> info`.
 ///
 /// Returns an empty Vec if `iw` is not available or the command fails.
-#[cfg(target_os = "linux")]
-pub async fn detect_ap_usable_channels(phy_name: &str) -> Vec<ApUsableChannel> {
-    let output = Command::new("iw")
-        .args(["phy", phy_name, "info"])
-        .output()
-        .await
-        .ok();
-
-    match output {
-        Some(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            parse_ap_usable_channels(&stdout)
-        }
-        _ => {
-            warn!(phy = phy_name, "Failed to query phy info for AP channels");
-            Vec::new()
-        }
-    }
+#[cfg(any(test, target_os = "linux"))]
+pub async fn detect_ap_usable_channels(
+    receiving: &RequestInput<()>,
+    phy_name: &str,
+) -> NGResult<Vec<ApUsableChannel>> {
+    let owner = receiving.origin().output_owner().map_err(input_failure)?;
+    let output =
+        match command_batch::read_child(receiving, &owner, "iw", &["phy", phy_name, "info"], &[])
+            .await
+        {
+            Ok(output) => output,
+            Err(
+                error @ (NGError::WebError(_)
+                | NGError::DataAdmission
+                | NGError::ServiceUnavailable),
+            ) => return Err(error),
+            Err(error) => {
+                warn!(%error, phy = phy_name, "Failed to query phy info for AP channels");
+                return Ok(Vec::new());
+            }
+        };
+    let stdout = command_batch::lossy_text(receiving, output.as_ref())?;
+    PhyInfo::from(stdout.as_str()).channels(receiving)
 }
 
 /// Aggregate per-interface capabilities into a single `StaApCapability` for the platform.
@@ -474,18 +280,31 @@ pub fn aggregate_sta_ap_capability(interfaces: &[WirelessInterfaceCapability]) -
     }
 
     // If any single card supports concurrent STA + AP, that's the best case.
-    if interfaces.iter().any(|i| i.supports_sta_ap_concurrent) {
+    if interfaces.iter().any(|value| {
+        value.supports_sta_ap_concurrent
+            && value.supports_ap()
+            && value.supports_sta()
+            && !value.phy.is_empty()
+    }) {
         return StaApCapability::SingleCardConcurrent;
     }
 
-    // If there are 2+ wireless interfaces, dual-card is possible.
-    if interfaces.len() >= 2 {
+    // Independent physical radios and actual STA/AP roles are required for dual-card operation.
+    if interfaces.iter().any(|sta| {
+        sta.supports_sta()
+            && !sta.phy.is_empty()
+            && interfaces
+                .iter()
+                .any(|ap| ap.supports_ap() && !ap.phy.is_empty() && ap.phy != sta.phy)
+    }) {
         return StaApCapability::DualCard;
     }
 
     // Single card with AP in supported modes but no `valid interface combinations`
     // reported — the driver likely supports AP but doesn't advertise concurrency.
-    let supports_ap_mode = interfaces.iter().any(iface_supports_ap);
+    let supports_ap_mode = interfaces
+        .iter()
+        .any(WirelessInterfaceCapability::supports_ap);
     if supports_ap_mode {
         return StaApCapability::Unknown;
     }
@@ -506,7 +325,10 @@ pub fn determine_ap_mode(
         StaApCapability::SingleCardConcurrent => ApMode::Concurrent,
         StaApCapability::DualCard => ApMode::DedicatedCard,
         StaApCapability::Unknown => {
-            if interfaces.iter().any(iface_supports_ap) {
+            if interfaces
+                .iter()
+                .any(WirelessInterfaceCapability::supports_ap)
+            {
                 ApMode::Exclusive
             } else {
                 ApMode::Unavailable
@@ -516,18 +338,143 @@ pub fn determine_ap_mode(
     }
 }
 
-/// Check whether a wireless interface has AP in its supported modes list.
-#[inline]
-fn iface_supports_ap(iface: &WirelessInterfaceCapability) -> bool {
-    iface
-        .supported_modes
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(iw_tokens::MODE_AP))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_runtime::admission::ByteBudget;
+
+    /// An actual typed receiver keeps the original fixture data domain alive through the result.
+    fn input() -> io::Result<RequestInput<()>> {
+        let original = ByteBudget::try_new(256 * 1024)?;
+        crate::request_input_fixture::input(&original, || ())
+    }
+
+    /// Independent alternatives, shared-group capacity, total and exact interface types all matter.
+    #[test]
+    fn combination_constraints_admit_both_roles_only_within_one_feasible_alternative() {
+        for (body, expected) in [
+            ("* #{ managed } <= 1, #{ AP } <= 1, total <= 2, #channels <= 1", true),
+            ("* #{ managed } <= 1, total <= 1, #channels <= 1\n * #{ AP } <= 1, total <= 1, #channels <= 1", false),
+            ("* #{ managed, AP } <= 1, total <= 2, #channels <= 1", false),
+            ("* #{ managed, AP } <= 2, total <= 2, #channels <= 1", true),
+            ("* #{ managed } <= 1, #{ AP/VLAN } <= 1, total <= 2, #channels <= 1", false),
+            ("* #{ managed } <= 1, #{ AP } <= 1, total <= 1, #channels <= 1", false),
+            ("* #{ managed } <= 1, #{ AP } <= 1, total <= 2, #channels <= 0", false),
+            ("* #{ managed } <= 1, #{ AP } <= 1, total <= 2", false),
+            ("* #{ managed } <= 1, #{ AP } <= 65536, total <= 2, #channels <= 1", false),
+            ("* #{ AP } <= 1, total <= 1, #channels <= 1\n * #{ managed } <= 1, #{ AP, P2P-GO } <= 1, total <= 2, #channels <= 1", true),
+        ] {
+            let document = format!("valid interface combinations:\n {body}\n Band 1:\n");
+            assert_eq!(PhyInfo::from(document.as_str()).sta_ap_concurrent(), expected, "{body}");
+        }
+    }
+
+    /// A large mode section preserves every ordered field and all advertised bands without a cutoff.
+    #[test]
+    fn full_phy_projection_receives_all_modes_bands_names_and_releases_with_actual_context(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(512 * 1024)?;
+        let baseline = original.used_bytes();
+        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let mut document = String::from("Supported interface modes:\n * managed\n * AP\n");
+        for index in 0..256 {
+            document.push_str(&format!(" * vendor-mode-{index}\n"));
+        }
+        document.push_str(
+            "Band 1:\n * 2412.0 MHz [1]\nBand 2:\n * 5180 MHz [36]\nBand 3:\n * 5955 MHz [1]\n",
+        );
+        let value = PhyInfo::from(document.as_str()).receive(&receiving, "无线 wlan0", "phy20")?;
+        assert_eq!(value.name, "无线 wlan0");
+        assert_eq!(value.phy, "phy20");
+        assert_eq!(value.supported_modes.len(), 258);
+        assert_eq!(value.supported_modes[257], "vendor-mode-255");
+        assert_eq!(
+            value.supported_bands,
+            vec![WifiBand::Band2_4Ghz, WifiBand::Band5Ghz, WifiBand::Band6Ghz]
+        );
+        assert!(!value.supports_sta_ap_concurrent);
+        assert!(original.used_bytes() > baseline);
+        drop(document);
+        assert_eq!(value.supported_modes[0], "managed");
+        drop(value);
+        drop(receiving);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Quota refusal does not turn into empty modes or missing hardware; original-domain retry works.
+    #[test]
+    fn phy_projection_refuses_zero_and_partial_quota_without_truncating_then_recovers(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(256 * 1024)?;
+        let baseline = original.used_bytes();
+        for spare in [0, 8] {
+            let receiving = crate::request_input_fixture::input(&original, || ())?;
+            let pressure = original
+                .reserve(original.limit() - original.used_bytes() - spare)
+                .ok_or("phy pressure")?;
+            assert!(matches!(
+                PhyInfo::from(SAMPLE_IW_OUTPUT).receive(&receiving, "wlan0", "phy0"),
+                Err(NGError::WebError(
+                    ng_gateway_error::web::WebError::TooManyRequests
+                ))
+            ));
+            drop(pressure);
+            drop(receiving);
+            assert_eq!(original.used_bytes(), baseline);
+        }
+        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let value = PhyInfo::from(SAMPLE_IW_OUTPUT).receive(&receiving, "wlan0", "phy0")?;
+        assert_eq!(value.supported_modes.len(), 5);
+        assert!(value.supports_sta_ap_concurrent);
+        drop(value);
+        drop(receiving);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    /// Sysfs-like data is read to real EOF, keeps complete text, and distinguishes native absence.
+    #[test]
+    fn phy_file_complete_data_invalid_utf8_and_same_domain_pressure_recovery(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(256 * 1024)?;
+        let baseline = original.used_bytes();
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("name");
+        let expected = "phy".repeat(6000);
+        std::fs::write(&path, format!(" \n{expected}\n "))?;
+        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let pressure = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or("file pressure")?;
+        assert!(matches!(
+            read_phy_name(&receiving, &path),
+            Err(NGError::WebError(
+                ng_gateway_error::web::WebError::TooManyRequests
+            ))
+        ));
+        drop(pressure);
+        let value = read_phy_name(&receiving, &path)?.ok_or("phy file unexpectedly absent")?;
+        assert_eq!(value, expected);
+        drop(value);
+        drop(receiving);
+        assert_eq!(original.used_bytes(), baseline);
+        for (bytes, present) in [
+            (b"phy9\n".as_slice(), true),
+            (b"\xff".as_slice(), false),
+            (b" \n".as_slice(), false),
+        ] {
+            std::fs::write(&path, bytes)?;
+            let receiving = crate::request_input_fixture::input(&original, || ())?;
+            assert_eq!(read_phy_name(&receiving, &path)?.is_some(), present);
+        }
+        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        assert!(read_phy_name(&receiving, &directory.path().join("missing"))?.is_none());
+        assert!(read_phy_name(&receiving, directory.path())?.is_none());
+        drop(receiving);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
 
     const SAMPLE_IW_OUTPUT: &str = r#"
 Wiphy phy0
@@ -551,24 +498,28 @@ Wiphy phy0
 "#;
 
     #[test]
-    fn test_parse_supported_modes() {
-        let modes = parse_supported_modes(SAMPLE_IW_OUTPUT);
+    fn test_parse_supported_modes() -> Result<(), Box<dyn std::error::Error>> {
+        let receiving = input()?;
+        let modes = PhyInfo::from(SAMPLE_IW_OUTPUT).modes(&receiving)?;
         assert!(modes.contains(&"managed".to_string()));
         assert!(modes.contains(&"AP".to_string()));
         assert!(modes.contains(&"monitor".to_string()));
+        Ok(())
     }
 
     #[test]
     fn test_parse_sta_ap_concurrent() {
-        assert!(parse_sta_ap_concurrent(SAMPLE_IW_OUTPUT));
+        assert!(PhyInfo::from(SAMPLE_IW_OUTPUT).sta_ap_concurrent());
     }
 
     #[test]
-    fn test_parse_supported_bands() {
-        let bands = parse_supported_bands(SAMPLE_IW_OUTPUT);
+    fn test_parse_supported_bands() -> Result<(), Box<dyn std::error::Error>> {
+        let receiving = input()?;
+        let bands = PhyInfo::from(SAMPLE_IW_OUTPUT).bands(&receiving)?;
         assert!(bands.contains(&WifiBand::Band2_4Ghz));
         assert!(bands.contains(&WifiBand::Band5Ghz));
         assert!(!bands.contains(&WifiBand::Band6Ghz));
+        Ok(())
     }
 
     #[test]
@@ -578,11 +529,12 @@ Wiphy phy0
          * #{ managed } <= 1,
            total <= 1, #channels <= 1
 "#;
-        assert!(!parse_sta_ap_concurrent(output));
+        assert!(!PhyInfo::from(output).sta_ap_concurrent());
     }
 
     #[test]
-    fn test_interface_combinations_not_supported() {
+    fn test_interface_combinations_not_supported() -> Result<(), Box<dyn std::error::Error>> {
+        let receiving = input()?;
         let output = r#"
 	Supported interface modes:
 		 * managed
@@ -593,10 +545,11 @@ Wiphy phy0
 		 * P2P-GO
 	interface combinations are not supported
 "#;
-        assert!(!parse_sta_ap_concurrent(output));
-        let modes = parse_supported_modes(output);
+        assert!(!PhyInfo::from(output).sta_ap_concurrent());
+        let modes = PhyInfo::from(output).modes(&receiving)?;
         assert!(modes.contains(&"AP".to_string()));
         assert!(modes.contains(&"managed".to_string()));
+        Ok(())
     }
 
     #[test]
@@ -608,7 +561,7 @@ Wiphy phy0
 	Supported commands:
 		 * start_ap
 "#;
-        assert!(!parse_sta_ap_concurrent(output));
+        assert!(!PhyInfo::from(output).sta_ap_concurrent());
     }
 
     #[test]
@@ -658,6 +611,55 @@ Wiphy phy0
         assert_eq!(
             aggregate_sta_ap_capability(&[iface]),
             StaApCapability::NotSupported,
+        );
+    }
+
+    /// Independent radios and native roles, rather than two interface names, authorize dual-card.
+    #[test]
+    fn dual_card_requires_distinct_phy_with_sta_and_exact_ap_roles() {
+        let card = |name: &str, phy: &str, modes: &[&str]| WirelessInterfaceCapability {
+            name: name.into(),
+            phy: phy.into(),
+            supported_modes: modes.iter().map(|value| (*value).to_string()).collect(),
+            supports_sta_ap_concurrent: false,
+            supported_bands: vec![WifiBand::Band2_4Ghz],
+            current_mode: None,
+        };
+        let aliased = [
+            card("wlan0", "phy0", &["managed", "AP"]),
+            card("wlan0_ap", "phy0", &["AP"]),
+        ];
+        assert_eq!(
+            aggregate_sta_ap_capability(&aliased),
+            StaApCapability::Unknown
+        );
+        let sta_only = [
+            card("wlan0", "phy0", &["managed"]),
+            card("wlan1", "phy1", &["managed"]),
+        ];
+        assert_eq!(
+            aggregate_sta_ap_capability(&sta_only),
+            StaApCapability::NotSupported
+        );
+        let ap_vlan = [
+            card("wlan0", "phy0", &["managed"]),
+            card("wlan1", "phy1", &["AP/VLAN"]),
+        ];
+        assert_eq!(
+            aggregate_sta_ap_capability(&ap_vlan),
+            StaApCapability::NotSupported
+        );
+        let independent = [
+            card("wlan0", "phy0", &["managed"]),
+            card("wlan1", "phy1", &["AP"]),
+        ];
+        assert_eq!(
+            aggregate_sta_ap_capability(&independent),
+            StaApCapability::DualCard
+        );
+        assert_eq!(
+            determine_ap_mode(&independent, aggregate_sta_ap_capability(&independent)),
+            ApMode::DedicatedCard
         );
     }
 
@@ -720,8 +722,9 @@ Wiphy phy0
 "#;
 
     #[test]
-    fn test_parse_ap_usable_channels_filters_dfs() {
-        let channels = parse_ap_usable_channels(SAMPLE_IW_WITH_DFS);
+    fn test_parse_ap_usable_channels_filters_dfs() -> Result<(), Box<dyn std::error::Error>> {
+        let receiving = input()?;
+        let channels = PhyInfo::from(SAMPLE_IW_WITH_DFS).channels(&receiving)?;
         let ch_nums: Vec<u32> = channels.iter().map(|c| c.channel).collect();
 
         // DFS channels 36, 40, 48 should be filtered out.
@@ -734,41 +737,54 @@ Wiphy phy0
         assert!(ch_nums.contains(&6));
         assert!(ch_nums.contains(&149));
         assert!(ch_nums.contains(&165));
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ap_usable_channels_band_assignment() {
-        let channels = parse_ap_usable_channels(SAMPLE_IW_WITH_DFS);
-        let ch6 = channels.iter().find(|c| c.channel == 6).unwrap();
+    fn test_parse_ap_usable_channels_band_assignment() -> Result<(), Box<dyn std::error::Error>> {
+        let receiving = input()?;
+        let channels = PhyInfo::from(SAMPLE_IW_WITH_DFS).channels(&receiving)?;
+        let ch6 = channels
+            .iter()
+            .find(|c| c.channel == 6)
+            .ok_or("channel6 omitted")?;
         assert_eq!(ch6.band, WifiBand::Band2_4Ghz);
         assert_eq!(ch6.frequency, 2437);
 
-        let ch149 = channels.iter().find(|c| c.channel == 149).unwrap();
+        let ch149 = channels
+            .iter()
+            .find(|c| c.channel == 149)
+            .ok_or("channel149 omitted")?;
         assert_eq!(ch149.band, WifiBand::Band5Ghz);
         assert_eq!(ch149.frequency, 5745);
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ap_usable_channels_all_dfs() {
+    fn test_parse_ap_usable_channels_all_dfs() -> Result<(), Box<dyn std::error::Error>> {
+        let receiving = input()?;
         let output = r#"
     Band 2:
         * 5180.0 MHz [36] (23.0 dBm) (no IR, radar detection)
         * 5200.0 MHz [40] (23.0 dBm) (no IR, radar detection)
 "#;
-        let channels = parse_ap_usable_channels(output);
+        let channels = PhyInfo::from(output).channels(&receiving)?;
         assert!(channels.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_parse_ap_usable_channels_disabled() {
+    fn test_parse_ap_usable_channels_disabled() -> Result<(), Box<dyn std::error::Error>> {
+        let receiving = input()?;
         let output = r#"
     Band 1:
         * 2412.0 MHz [1] (20.0 dBm)
         * 2484.0 MHz [14] (disabled)
 "#;
-        let channels = parse_ap_usable_channels(output);
+        let channels = PhyInfo::from(output).channels(&receiving)?;
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].channel, 1);
+        Ok(())
     }
 
     #[test]

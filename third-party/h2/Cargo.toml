@@ -1,0 +1,91 @@
+[package]
+name = "h2"
+# When releasing to crates.io:
+# - Update doc URL.
+#   - html_root_url.
+# - Update CHANGELOG.md.
+# - Create git tag
+version = "0.3.27"
+license = "MIT"
+authors = [
+  "Carl Lerche <me@carllerche.com>",
+  "Sean McArthur <sean@seanmonstar.com>",
+]
+description = "An HTTP/2 client and server"
+documentation = "https://docs.rs/h2"
+repository = "https://github.com/hyperium/h2"
+readme = "README.md"
+keywords = ["http", "async", "non-blocking"]
+categories = ["asynchronous", "web-programming", "network-programming"]
+exclude = ["fixtures/**", "ci/**"]
+edition = "2021"
+rust-version = "1.99.1"
+
+[features]
+# Enables `futures::Stream` implementations for various types.
+stream = []
+
+# Enables **unstable** APIs. Any API exposed by this feature has no backwards
+# compatibility guarantees. In other words, you should not use this feature for
+# anything besides experimentation. Definitely **do not** publish a crate that
+# depends on this feature.
+unstable = []
+
+[workspace]
+members = [
+    "tests/h2-fuzz",
+    "tests/h2-tests",
+    "tests/h2-support",
+    "util/genfixture",
+    "util/genhuff",
+]
+
+[dependencies]
+ng-gateway-runtime = { path = "../../ng-gateway-runtime" }
+futures-core = { version = "0.3", default-features = false }
+futures-sink = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+tokio-util = { version = "0.7.1", features = ["codec", "io"] }
+tokio = { version = "1", features = ["io-util"] }
+bytes = "1"
+http = "0.2"
+tracing = { version = "0.1.35", default-features = false, features = ["std"] }
+fnv = "1.0.5"
+slab = "=0.4.11"
+indexmap = { version = "=2.13.0", features = ["std"] }
+
+[dev-dependencies]
+
+# Existing source-identity examples use the current canonical runtime owner types.
+safer_owning_ref = "=0.5.1"
+triomphe = { version = "=0.1.17", default-features = false, features = ["std", "stable_deref_trait", "unsize"] }
+
+# Fuzzing
+quickcheck = { version = "1.0.3", default-features = false }
+rand = "0.10.3"
+
+# HPACK fixtures
+hex = "0.4.3"
+walkdir = "2.3.2"
+serde = "1.0.0"
+serde_json = "1.0.0"
+
+# Examples
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net"] }
+env_logger = { version = "0.11.8", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+webpki-roots = "1.0.9"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[package.metadata.docs.rs]
+features = ["stream"]
+
+[package.metadata.ng-gateway-security]
+base_version = "0.3.27"
+base_git_commit = "f6237accb3e37668a8d7fb2331f22eb7b808c1e8"
+security_reference_version = "0.4.20"
+security_reference_git_commit = "b0e890842ac16d3c76836fd4fcc06421acb15fa7"
+advisory = "RUSTSEC-2026-0258"
+patch_manifest = "NG_GATEWAY_SECURITY.json"

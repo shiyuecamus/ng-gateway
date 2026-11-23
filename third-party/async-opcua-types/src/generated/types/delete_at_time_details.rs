@@ -5,28 +5,26 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.9.6/#6.9.6.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeleteAtTimeDetails {
-    pub node_id: opcua::types::node_id::NodeId,
-    pub req_times: Option<Vec<opcua::types::data_types::UtcTime>>,
+    pub node_id: crate::node_id::NodeId,
+    pub req_times: Option<Vec<crate::data_types::UtcTime>>,
 }
-impl opcua::types::MessageInfo for DeleteAtTimeDetails {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteAtTimeDetails_Encoding_DefaultBinary
+impl crate::MessageInfo for DeleteAtTimeDetails {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteAtTimeDetailsEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteAtTimeDetails_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteAtTimeDetailsEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteAtTimeDetails_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteAtTimeDetailsEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DeleteAtTimeDetails
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DeleteAtTimeDetails
     }
 }

@@ -1,6 +1,6 @@
 use super::pk_auto;
 use crate::{
-    domain::prelude::NewPlugin,
+    domain::plugin::NewPlugin,
     enums::common::{OsArch, OsType, SourceType},
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,

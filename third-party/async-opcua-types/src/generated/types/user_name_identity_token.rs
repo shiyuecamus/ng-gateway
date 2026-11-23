@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.3.15/#12.3.15.3
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UserNameIdentityToken {
-    pub policy_id: opcua::types::string::UAString,
-    pub user_name: opcua::types::string::UAString,
-    pub password: opcua::types::byte_string::ByteString,
-    pub encryption_algorithm: opcua::types::string::UAString,
+    pub policy_id: crate::string::UAString,
+    pub user_name: crate::string::UAString,
+    pub password: crate::byte_string::ByteString,
+    pub encryption_algorithm: crate::string::UAString,
 }
-impl opcua::types::MessageInfo for UserNameIdentityToken {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UserNameIdentityToken_Encoding_DefaultBinary
+impl crate::MessageInfo for UserNameIdentityToken {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UserNameIdentityTokenEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UserNameIdentityToken_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UserNameIdentityTokenEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UserNameIdentityToken_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UserNameIdentityTokenEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::UserNameIdentityToken
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::UserNameIdentityToken
     }
 }

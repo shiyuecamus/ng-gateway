@@ -1,9 +1,9 @@
 use uuid::Uuid;
 
+use crate::extension_object::{body::ExtensionBody, DynEncodable, ExtensionObject};
 use crate::{
-    ByteString, DataValue, DateTime, DateTimeUtc, DiagnosticInfo, DynEncodable, Error,
-    ExpandedNodeId, ExtensionObject, Guid, LocalizedText, NodeId, QualifiedName, StatusCode,
-    UAString, VariantScalarTypeId,
+    ByteString, DataValue, DateTime, DateTimeUtc, DiagnosticInfo, Error, ExpandedNodeId, Guid,
+    LocalizedText, NodeId, QualifiedName, StatusCode, UAString, VariantScalarTypeId,
 };
 
 use super::{Variant, XmlElement};
@@ -96,21 +96,18 @@ impl TryFromVariant for DateTimeUtc {
     }
 }
 
-impl<T> TryFromVariant for T
-where
-    T: DynEncodable,
-{
-    fn try_from_variant(v: Variant) -> Result<Self, Error> {
-        let Variant::ExtensionObject(o) = v else {
+impl<T: DynEncodable> TryFromVariant for ExtensionBody<T> {
+    fn try_from_variant(value: Variant) -> Result<Self, Error> {
+        let Variant::ExtensionObject(object) = value else {
             return Err(Error::new(
                 StatusCode::BadTypeMismatch,
-                "Variant is not extension object",
+                "Variant is not an extension object",
             ));
         };
-        o.into_inner_as().map(|v| *v).ok_or_else(|| {
+        Self::try_from(object).map_err(|_| {
             Error::new(
                 StatusCode::BadTypeMismatch,
-                "Variant is extension object, but not requested type",
+                "Extension body has a different concrete type",
             )
         })
     }

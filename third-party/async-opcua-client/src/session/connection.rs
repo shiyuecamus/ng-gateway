@@ -1,10 +1,14 @@
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::admission::shared::SharedDecoded;
+use opcua_types::admission::Decoded;
 use std::{net::SocketAddr, str::FromStr, sync::Arc};
 
-use opcua_core::{comms::url::is_opc_ua_binary_url, config::Config, sync::RwLock};
+use opcua_core::{comms::url::is_opc_ua_binary_url, sync::RwLock};
 use opcua_crypto::{CertificateStore, SecurityPolicy};
+use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
-    ContextOwned, EndpointDescription, Error, MessageSecurityMode, NamespaceMap, NodeId,
-    StatusCode, TypeLoader, UserTokenType,
+    ContextOwned, EndpointDescription, Error, MessageSecurityMode, StatusCode, TypeLoader,
+    UserTokenType,
 };
 use tokio::net::TcpListener;
 
@@ -19,7 +23,7 @@ use crate::{
 use super::{Client, EndpointInfo, Session, SessionEventLoop};
 
 struct SessionBuilderInner {
-    session_id: Option<NodeId>,
+    allocation_budget: ByteBudget,
     user_identity_token: IdentityToken,
     type_loaders: Vec<Arc<dyn TypeLoader>>,
 }
@@ -44,7 +48,10 @@ pub trait ConnectionSource {
     type Builder: ConnectorBuilder;
 
     /// Get a connector builder for the given endpoint description.
-    fn get_connector(&self, endpoint: &EndpointDescription) -> Result<Self::Builder, Error>;
+    fn get_connector(
+        &self,
+        endpoint: &SharedDecoded<EndpointDescription>,
+    ) -> Result<Self::Builder, Error>;
 }
 
 /// Connection source for a direct OPC/TCP binary connection.
@@ -53,9 +60,12 @@ pub trait ConnectionSource {
 pub struct DirectConnectionSource;
 
 impl ConnectionSource for DirectConnectionSource {
-    type Builder = String;
-    fn get_connector(&self, endpoint: &EndpointDescription) -> Result<Self::Builder, Error> {
-        Ok(endpoint.endpoint_url.as_ref().to_string())
+    type Builder = crate::transport::TcpConnector;
+    fn get_connector(
+        &self,
+        endpoint: &SharedDecoded<EndpointDescription>,
+    ) -> Result<Self::Builder, Error> {
+        crate::transport::TcpConnector::try_from(endpoint.clone())
     }
 }
 
@@ -98,7 +108,10 @@ impl ReverseConnectionSource {
 impl ConnectionSource for ReverseConnectionSource {
     type Builder = ReverseTcpConnector;
 
-    fn get_connector(&self, endpoint: &EndpointDescription) -> Result<Self::Builder, Error> {
+    fn get_connector(
+        &self,
+        endpoint: &SharedDecoded<EndpointDescription>,
+    ) -> Result<Self::Builder, Error> {
         if let Some(verifier) = self.verifier.clone() {
             Ok(ReverseTcpConnector::new(
                 self.listener.clone(),
@@ -128,13 +141,13 @@ pub struct SessionBuilder<'a, T = (), R = (), C = DirectConnectionSource> {
 
 impl<'a> SessionBuilder<'a, (), (), DirectConnectionSource> {
     /// Create a new, empty session builder.
-    pub fn new(config: &'a ClientConfig) -> Self {
+    pub fn new(config: &'a ClientConfig, allocation_budget: ByteBudget) -> Self {
         Self {
             endpoint: (),
             config,
             endpoints: (),
             inner: SessionBuilderInner {
-                session_id: None,
+                allocation_budget,
                 user_identity_token: IdentityToken::Anonymous,
                 type_loaders: Vec::new(),
             },
@@ -149,8 +162,8 @@ impl<'a, T, C> SessionBuilder<'a, T, (), C> {
     /// You'll typically get this from [Client::get_server_endpoints].
     pub fn with_endpoints(
         self,
-        endpoints: Vec<EndpointDescription>,
-    ) -> SessionBuilder<'a, T, Vec<EndpointDescription>, C> {
+        endpoints: Decoded<Vec<EndpointDescription>>,
+    ) -> SessionBuilder<'a, T, Decoded<Vec<EndpointDescription>>, C> {
         SessionBuilder {
             inner: self.inner,
             endpoint: self.endpoint,
@@ -165,14 +178,6 @@ impl<'a, T, R, C> SessionBuilder<'a, T, R, C> {
     /// Set the user identity token to use.
     pub fn user_identity_token(mut self, identity_token: IdentityToken) -> Self {
         self.inner.user_identity_token = identity_token;
-        self
-    }
-
-    /// Set an initial session ID. The session will try to reactivate this session
-    /// before creating a new session. This can be useful to persist session IDs
-    /// between program executions, to avoid having to recreate subscriptions.
-    pub fn session_id(mut self, session_id: NodeId) -> Self {
-        self.inner.session_id = Some(session_id);
         self
     }
 
@@ -224,12 +229,12 @@ impl<'a, T, R, C> SessionBuilder<'a, T, R, C> {
     }
 }
 
-impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
+impl<'a, C> SessionBuilder<'a, (), Decoded<Vec<EndpointDescription>>, C> {
     /// Connect to an endpoint matching the given endpoint description.
     pub fn connect_to_matching_endpoint(
         self,
         endpoint: impl Into<EndpointDescription>,
-    ) -> Result<SessionBuilder<'a, EndpointDescription, Vec<EndpointDescription>, C>, Error> {
+    ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
         let endpoint = endpoint.into();
 
         let security_policy = SecurityPolicy::from_str(endpoint.security_policy_uri.as_ref())
@@ -258,9 +263,9 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
 
         Ok(SessionBuilder {
             inner: self.inner,
-            endpoint: server_endpoint,
+            endpoint: self.endpoints.map(|_| server_endpoint),
             config: self.config,
-            endpoints: self.endpoints,
+            endpoints: (),
             connection_source: self.connection_source,
         })
     }
@@ -269,7 +274,7 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
     /// default endpoint.
     pub fn connect_to_default_endpoint(
         mut self,
-    ) -> Result<SessionBuilder<'a, EndpointDescription, Vec<EndpointDescription>, C>, Error> {
+    ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
         let default_endpoint_id = self.config.default_endpoint.clone();
         let endpoint = if default_endpoint_id.is_empty() {
             return Err(Error::new(
@@ -284,16 +289,19 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
                 format!("Cannot find default endpoint with id {default_endpoint_id}"),
             ));
         };
-        let user_identity_token = self.config.client_identity_token(&endpoint.user_token_id)?;
+        let user_identity_token = self.config.client_identity_token(
+            &endpoint.user_token_id,
+            opcua_types::admission::DecodeScope::new(&self.inner.allocation_budget),
+        )?;
         let endpoint = self
             .config
             .endpoint_description_for_client_endpoint(&endpoint, &self.endpoints)?;
         self.inner.user_identity_token = user_identity_token;
         Ok(SessionBuilder {
             inner: self.inner,
-            endpoint,
+            endpoint: self.endpoints.map(|_| endpoint),
             config: self.config,
-            endpoints: self.endpoints,
+            endpoints: (),
             connection_source: self.connection_source,
         })
     }
@@ -303,7 +311,7 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
     pub fn connect_to_endpoint_id(
         mut self,
         endpoint_id: impl Into<String>,
-    ) -> Result<SessionBuilder<'a, EndpointDescription, Vec<EndpointDescription>, C>, Error> {
+    ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
         let endpoint_id = endpoint_id.into();
         let endpoint = self.config.endpoints.get(&endpoint_id).ok_or_else(|| {
             Error::new(
@@ -311,7 +319,10 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
                 format!("Cannot find endpoint with id {endpoint_id}"),
             )
         })?;
-        let user_identity_token = self.config.client_identity_token(&endpoint.user_token_id)?;
+        let user_identity_token = self.config.client_identity_token(
+            &endpoint.user_token_id,
+            opcua_types::admission::DecodeScope::new(&self.inner.allocation_budget),
+        )?;
 
         let endpoint = self
             .config
@@ -319,9 +330,9 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
         self.inner.user_identity_token = user_identity_token;
         Ok(SessionBuilder {
             inner: self.inner,
-            endpoint,
+            endpoint: self.endpoints.map(|_| endpoint),
             config: self.config,
-            endpoints: self.endpoints,
+            endpoints: (),
             connection_source: self.connection_source,
         })
     }
@@ -333,7 +344,7 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
     pub fn connect_to_best_endpoint(
         self,
         secure: bool,
-    ) -> Result<SessionBuilder<'a, EndpointDescription, Vec<EndpointDescription>, C>, Error> {
+    ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
         let endpoint = if secure {
             self.endpoints
                 .iter()
@@ -352,9 +363,22 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
         };
         Ok(SessionBuilder {
             inner: self.inner,
-            endpoint: endpoint.clone(),
+            endpoint: {
+                let selected = self
+                    .endpoints
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, endpoint))
+                    .ok_or_else(|| {
+                        Error::new(
+                            StatusCode::BadUnexpectedError,
+                            "Selected endpoint is absent",
+                        )
+                    })?;
+                self.endpoints
+                    .map(|mut endpoints| endpoints.swap_remove(selected))
+            },
             config: self.config,
-            endpoints: self.endpoints,
+            endpoints: (),
             connection_source: self.connection_source,
         })
     }
@@ -365,9 +389,8 @@ impl<'a, R, C> SessionBuilder<'a, (), R, C> {
     /// endpoints on the server first.
     pub fn connect_to_endpoint_directly(
         self,
-        endpoint: impl Into<EndpointDescription>,
-    ) -> Result<SessionBuilder<'a, EndpointDescription, R, C>, Error> {
-        let endpoint = endpoint.into();
+        endpoint: Decoded<EndpointDescription>,
+    ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, R, C>, Error> {
         if !is_opc_ua_binary_url(endpoint.endpoint_url.as_ref()) {
             return Err(Error::new(
                 StatusCode::BadTcpEndpointUrlInvalid,
@@ -390,7 +413,7 @@ impl<'a, R, C> SessionBuilder<'a, (), R, C> {
 type ResultEventLoop<C> =
     SessionEventLoop<<<C as ConnectionSource>::Builder as ConnectorBuilder>::ConnectorType>;
 
-impl<R, C> SessionBuilder<'_, EndpointDescription, R, C>
+impl<R, C> SessionBuilder<'_, Decoded<EndpointDescription>, R, C>
 where
     C: ConnectionSource,
 {
@@ -399,33 +422,35 @@ where
     pub fn build(
         self,
         certificate_store: Arc<RwLock<CertificateStore>>,
-    ) -> Result<(Arc<Session>, ResultEventLoop<C>), Error> {
+    ) -> Result<(SharedDecoded<Session>, ResultEventLoop<C>), Error> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            self.endpoint.allocation_budget(),
+            &self.inner.allocation_budget,
+        ) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
+        let ctx = self.make_encoding_context();
+        let endpoint = SharedDecoded::from(self.endpoint);
         let connector = self
             .connection_source
-            .get_connector(&self.endpoint)?
-            .build()?;
-        let ctx = self.make_encoding_context();
-        Ok(Session::new(
+            .get_connector(&endpoint)?
+            .build(&self.inner.allocation_budget)?;
+        Session::new(
             Self::build_channel_inner(
                 certificate_store,
                 self.inner.user_identity_token,
-                self.endpoint,
+                endpoint,
                 self.config,
                 ctx,
             ),
-            self.config.session_name.clone().into(),
-            self.config.application_description(),
-            self.config.session_retry_policy(),
-            self.config.decoding_options.as_comms_decoding_options(),
             self.config,
-            self.inner.session_id,
             connector,
-        ))
+        )
     }
 
     fn make_encoding_context(&self) -> ContextOwned {
         let mut encoding_context = ContextOwned::new_default(
-            NamespaceMap::new(),
+            NamespaceMap::new(self.inner.allocation_budget.clone()),
             self.config.decoding_options.as_comms_decoding_options(),
         );
 
@@ -439,7 +464,7 @@ where
     fn build_channel_inner(
         certificate_store: Arc<RwLock<CertificateStore>>,
         identity_token: IdentityToken,
-        endpoint: EndpointDescription,
+        endpoint: SharedDecoded<EndpointDescription>,
         config: &ClientConfig,
         ctx: ContextOwned,
     ) -> AsyncSecureChannel {
@@ -452,7 +477,6 @@ where
             },
             config.session_retry_policy(),
             config.performance.ignore_clock_skew,
-            Arc::default(),
             TransportConfiguration {
                 send_buffer_size: config.decoding_options.max_chunk_size,
                 recv_buffer_size: config.decoding_options.max_incoming_chunk_size,
@@ -472,13 +496,127 @@ where
         self,
         certificate_store: Arc<RwLock<CertificateStore>>,
     ) -> Result<AsyncSecureChannel, Error> {
+        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            self.endpoint.allocation_budget(),
+            &self.inner.allocation_budget,
+        ) {
+            return Err(StatusCode::BadInvalidArgument.into());
+        }
         let ctx = self.make_encoding_context();
+        let endpoint = SharedDecoded::from(self.endpoint);
         Ok(Self::build_channel_inner(
             certificate_store,
             self.inner.user_identity_token,
-            self.endpoint,
+            endpoint,
             self.config,
             ctx,
         ))
+    }
+}
+
+#[cfg(test)]
+mod shared_session_factory_tests {
+    use super::*;
+    use crate::{lifecycle::SessionLifecycle, ClientBuilder};
+    use opcua_core::config::Config;
+    use opcua_types::admission::{cloning::AdmittedClone, DecodeScope};
+
+    /// Construct actual caller-owned channel inputs before isolating Session factory admission.
+    fn fixture() -> anyhow::Result<(
+        Client,
+        AsyncSecureChannel,
+        crate::transport::TcpConnector,
+        tempfile::TempDir,
+        ByteBudget,
+    )> {
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(4 * 1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let directory = tempfile::tempdir()?;
+        let client = ClientBuilder::new(directory.path(), budget.clone())
+            .application_name("Shared Session identity")
+            .application_uri("urn:ng:shared-session")
+            .product_uri("urn:ng:shared-session-product")
+            .client()
+            .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+        let source = EndpointDescription::from("opc.tcp://127.0.0.1:4840/");
+        let scope = DecodeScope::new(&budget);
+        let copied = source.try_clone(&scope)?;
+        let endpoint = scope.finish(copied);
+        let builder = client
+            .session_builder()
+            .connect_to_endpoint_directly(endpoint)?;
+        let channel = builder.build_channel(Arc::clone(client.certificate_store()))?;
+        let connector =
+            crate::transport::TcpConnector::try_from(channel.endpoint_info().endpoint.clone())?;
+        Ok((client, channel, connector, directory, budget))
+    }
+
+    /// Lifecycle-only credit cannot hide the actual shared Session/header/text allocations.
+    #[test]
+    fn shared_session_factory_refuses_body_when_only_actual_lifecycle_credit_remains(
+    ) -> anyhow::Result<()> {
+        let (client, channel, connector, directory, budget) = fixture()?;
+        let baseline = budget.used_bytes();
+        let lifecycle = SessionLifecycle::new(&budget)?;
+        let lifecycle_bytes = budget.used_bytes() - baseline;
+        drop(lifecycle);
+        assert_eq!(budget.used_bytes(), baseline);
+        let pressure = budget
+            .reserve(budget.limit() - baseline - lifecycle_bytes)
+            .ok_or_else(|| anyhow::anyhow!("fixture original quota pressure"))?;
+        let result = Session::new(channel, &client.config, connector);
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("actual shared Session storage escaped original admission"),
+        };
+        assert_eq!(error.status(), StatusCode::BadEncodingLimitsExceeded);
+        drop(error);
+        drop(pressure);
+        drop(client);
+        drop(directory);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
+    }
+
+    /// Original identity semantics and actual shared allocation survive zero-credit observer cloning.
+    #[test]
+    fn shared_session_identity_clone_at_full_quota_and_final_observer_keep_exact_backing(
+    ) -> anyhow::Result<()> {
+        let (client, channel, connector, directory, budget) = fixture()?;
+        let expected = client.config.application_description();
+        let (session, event_loop) = Session::new(channel, &client.config, connector)?;
+        assert_eq!(session.application_description, expected);
+        assert_eq!(
+            session.session_name.as_ref(),
+            client.config.session_name.as_str()
+        );
+        let published = std::ptr::from_ref::<Session>(&session);
+        let retained = budget.used_bytes();
+        let pressure = budget
+            .reserve(budget.limit() - retained)
+            .ok_or_else(|| anyhow::anyhow!("fixture full original quota"))?;
+        let observer = session.clone();
+        assert!(SharedDecoded::ptr_eq(&session, &observer));
+        assert_eq!(std::ptr::from_ref::<Session>(&observer), published);
+        assert_eq!(budget.used_bytes(), budget.limit());
+        drop(session);
+        drop(event_loop);
+        drop(pressure);
+        assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
+        assert_eq!(std::ptr::from_ref::<Session>(&observer), published);
+        drop(observer);
+        drop(client);
+        drop(directory);
+        assert_eq!(
+            budget.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
+        Ok(())
     }
 }

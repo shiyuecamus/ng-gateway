@@ -10,10 +10,11 @@ use dnp3::{
     },
     master::{HeaderInfo, ReadHandler, ReadType, TaskError},
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PendingIngressBudget, PointPatch,
-        SampleIngress, TimedIngressReceipt,
+        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        TimedIngressReceipt,
     },
     northward::NorthwardData,
     sample::{PointSample, QualityValidity},
@@ -60,10 +61,14 @@ impl SampleIngress for Ingress {
         if self.reject.load(Ordering::Acquire) {
             return Err(IngressError::ObsoleteGeneration);
         }
-        self.data
-            .lock()
-            .expect("report test ingress")
-            .extend_from_slice(data);
+        let mut recorded = self.data.lock().expect("report test ingress");
+        for envelope in data {
+            recorded.push(match envelope {
+                NorthwardData::Telemetry(value) => NorthwardData::Telemetry(value.clone()),
+                NorthwardData::Attributes(value) => NorthwardData::Attributes(value.clone()),
+                _ => return Err(IngressError::UnsupportedEnvelope),
+            });
+        }
         Ok(IngressReceipt {
             accepted_samples: data
                 .iter()
@@ -89,7 +94,13 @@ impl SampleIngress for Ingress {
         if admitted_at >= deadline {
             return Err(IngressError::AdmissionExpired);
         }
-        recorded.extend_from_slice(data);
+        for envelope in data {
+            recorded.push(match envelope {
+                NorthwardData::Telemetry(value) => NorthwardData::Telemetry(value.clone()),
+                NorthwardData::Attributes(value) => NorthwardData::Attributes(value.clone()),
+                _ => return Err(IngressError::UnsupportedEnvelope),
+            });
+        }
         Ok(TimedIngressReceipt {
             receipt: IngressReceipt {
                 accepted_samples: data
@@ -104,6 +115,26 @@ impl SampleIngress for Ingress {
             admitted_at,
         })
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -113,13 +144,13 @@ impl SampleIngress for Ingress {
     }
 }
 
-struct Fixture {
-    handler: Dnp3SoeHandler,
+pub(crate) struct Fixture {
+    pub(crate) handler: Dnp3SoeHandler,
     ingress: Arc<Ingress>,
-    staging: Arc<PendingIngressBudget>,
+    pub(crate) staging: ByteBudget,
 }
 impl Fixture {
-    fn new(
+    pub(crate) fn new(
         group: Dnp3PointGroup,
         data_type: DataType,
         aliases: i32,
@@ -169,7 +200,20 @@ impl Fixture {
             .collect::<Vec<_>>();
         let ingress = Arc::new(Ingress::default());
         let ctx = SouthwardInitContext {
-            pending_ingress: Arc::new(PendingIngressBudget::new(host_bytes)),
+            allocation_budget: {
+                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    root.checked_add(256 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            },
+            pending_ingress: {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(host_bytes).expect("test quota total"))
+                    .expect("test budget admission")
+            },
             prepared: None,
             revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
             ethernet_captures: EthernetCaptureRegistry::new(1, 1024 * 1024)?,
@@ -191,7 +235,7 @@ impl Fixture {
             Arc::clone(&handle.points),
             Arc::clone(&ingress) as Arc<dyn SampleIngress>,
             ingress.generation()?,
-            Arc::clone(&ctx.pending_ingress),
+            ctx.pending_ingress.clone(),
             object_limit,
             byte_limit,
         );
@@ -201,7 +245,7 @@ impl Fixture {
             staging: ctx.pending_ingress,
         })
     }
-    fn samples(&self) -> Result<Vec<PointSample>, Box<dyn Error>> {
+    pub(crate) fn samples(&self) -> Result<Vec<PointSample>, Box<dyn Error>> {
         let data = self
             .ingress
             .data
@@ -216,7 +260,7 @@ impl Fixture {
             .collect())
     }
 }
-fn response_header() -> ResponseHeader {
+pub(crate) fn response_header() -> ResponseHeader {
     ResponseHeader {
         control: dnp3::app::ControlField {
             fir: true,
@@ -313,7 +357,10 @@ async fn repeated_events_in_one_fragment_keep_the_latest_complete_alias_state(
         .begin_fragment(ReadType::SinglePoll, header)
         .get()
         .await;
-    assert_eq!(fixture.staging.used_bytes(), 4096);
+    assert_eq!(
+        fixture.staging.used_bytes(),
+        4096 + ByteBudget::control_bytes().expect("root layout")
+    );
     fixture.handler.handle_binary_input(
         binary_info(true),
         &mut [
@@ -333,7 +380,10 @@ async fn repeated_events_in_one_fragment_keep_the_latest_complete_alias_state(
         .end_fragment(ReadType::SinglePoll, header, None)
         .get()
         .await?;
-    assert_eq!(fixture.staging.used_bytes(), 0);
+    assert_eq!(
+        fixture.staging.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
     let samples = fixture.samples()?;
     assert_eq!(samples.len(), 2);
     for sample in &samples {
@@ -402,7 +452,10 @@ async fn a_fragment_cannot_commit_after_its_original_read_expires_or_is_cancelle
             Err(TaskError::ReadInterrupted)
         ));
         assert!(fixture.samples()?.is_empty());
-        assert_eq!(fixture.staging.used_bytes(), 0);
+        assert_eq!(
+            fixture.staging.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
     }
     Ok(())
 }
@@ -454,7 +507,10 @@ async fn capacity_or_host_rejection_publishes_none_and_releases_the_exact_stagin
             Err(TaskError::ReadAdmissionRejected)
         ));
         assert!(fixture.samples()?.is_empty());
-        assert_eq!(fixture.staging.used_bytes(), 0);
+        assert_eq!(
+            fixture.staging.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
     }
     Ok(())
 }
@@ -503,7 +559,10 @@ async fn nonfinite_or_inexact_native_analog_rejects_the_whole_fragment_and_next_
             Err(TaskError::ReadAdmissionRejected)
         ));
         assert!(fixture.samples()?.is_empty());
-        assert_eq!(fixture.staging.used_bytes(), 0);
+        assert_eq!(
+            fixture.staging.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
         fixture
             .handler
             .begin_fragment(ReadType::SinglePoll, header)
@@ -523,7 +582,10 @@ async fn nonfinite_or_inexact_native_analog_rejects_the_whole_fragment_and_next_
             .get()
             .await?;
         assert_eq!(fixture.samples()?.len(), 2);
-        assert_eq!(fixture.staging.used_bytes(), 0);
+        assert_eq!(
+            fixture.staging.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
     }
     Ok(())
 }
@@ -559,7 +621,9 @@ async fn octets_are_exact_binary_or_explicit_valid_utf8_and_have_no_synthetic_so
             for sample in &samples {
                 assert_eq!(
                     sample.value,
-                    Some(NGValue::Binary(bytes::Bytes::from_static(&[0xff, 0x00])))
+                    Some(NGValue::Binary(
+                        ng_gateway_sdk::value::binary::BinaryValue::from(&[0xff, 0x00])
+                    ))
                 );
                 assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
                 assert!(sample.source_quality.raw.is_none());
@@ -567,7 +631,10 @@ async fn octets_are_exact_binary_or_explicit_valid_utf8_and_have_no_synthetic_so
                 assert!(sample.time_quality.is_none());
             }
         }
-        assert_eq!(fixture.staging.used_bytes(), 0);
+        assert_eq!(
+            fixture.staging.used_bytes(),
+            ByteBudget::control_bytes().expect("root layout")
+        );
     }
     Ok(())
 }

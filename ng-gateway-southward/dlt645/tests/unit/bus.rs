@@ -108,7 +108,7 @@ async fn a_waiting_control_expires_unsent_while_the_original_reader_keeps_the_wh
         address,
         Di(1),
         Instant::now() + Duration::from_millis(100),
-        CancellationToken::new(),
+        CancellationToken::new().into(),
     );
     let contender = async {
         let mut peer = Framed::new(peer, Framing::new(Version::V2007, 1024));
@@ -194,7 +194,7 @@ async fn logical_read_sends_the_original_version_followup_and_retains_one_value(
                 address,
                 di,
                 Instant::now() + Duration::from_secs(1),
-                CancellationToken::new()
+                CancellationToken::new().into()
             ),
             server
         );
@@ -232,7 +232,7 @@ async fn control_timeout_drops_partial_transport_and_later_reads_cannot_flush_it
             address,
             Di(1),
             Instant::now() + Duration::from_secs(1),
-            CancellationToken::new()
+            CancellationToken::new().into()
         )
         .await
         .is_err());

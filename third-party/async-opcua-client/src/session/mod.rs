@@ -1,3 +1,5 @@
+use crate::lifecycle::{SessionCloseError, SessionDropGuard, SessionLifecycle};
+use opcua_types::admission::shared::SharedDecoded;
 mod client;
 mod connect;
 mod connection;
@@ -8,18 +10,18 @@ mod services;
 
 /// Information about the server endpoint, security policy, security mode and user identity that the session will
 /// will use to establish a connection.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EndpointInfo {
     /// The endpoint
-    pub endpoint: EndpointDescription,
+    pub endpoint: SharedDecoded<EndpointDescription>,
     /// User identity token
     pub user_identity_token: IdentityToken,
     /// Preferred language locales
     pub preferred_locales: Vec<String>,
 }
 
-impl From<EndpointDescription> for EndpointInfo {
-    fn from(value: EndpointDescription) -> Self {
+impl From<SharedDecoded<EndpointDescription>> for EndpointInfo {
+    fn from(value: SharedDecoded<EndpointDescription>) -> Self {
         Self {
             endpoint: value,
             user_identity_token: IdentityToken::Anonymous,
@@ -28,8 +30,8 @@ impl From<EndpointDescription> for EndpointInfo {
     }
 }
 
-impl From<(EndpointDescription, IdentityToken)> for EndpointInfo {
-    fn from(value: (EndpointDescription, IdentityToken)) -> Self {
+impl From<(SharedDecoded<EndpointDescription>, IdentityToken)> for EndpointInfo {
+    fn from(value: (SharedDecoded<EndpointDescription>, IdentityToken)) -> Self {
         Self {
             endpoint: value.0,
             user_identity_token: value.1,
@@ -46,7 +48,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwap;
+use crate::session_identity::SessionIdentity;
 pub use client::Client;
 pub use connect::SessionConnectMode;
 pub use connection::{
@@ -115,15 +117,15 @@ macro_rules! session_trace {
 pub(crate) use session_trace;
 
 use opcua_core::ResponseMessage;
+use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
     ApplicationDescription, ContextOwned, DecodingOptions, EndpointDescription, Error, IntegerId,
-    NamespaceMap, NodeId, ReadValueId, RequestHeader, ResponseHeader, StatusCode,
-    TimestampsToReturn, TypeLoader, UAString, VariableId, Variant,
+    NodeId, ReadValueId, RequestHeader, ResponseHeader, StatusCode, TimestampsToReturn, TypeLoader,
+    UAString, VariableId, Variant,
 };
 
 use crate::{
     browser::Browser, transport::Connector, AsyncSecureChannel, ClientConfig, ExponentialBackoff,
-    SessionRetryPolicy,
 };
 
 use super::IdentityToken;
@@ -142,7 +144,7 @@ pub(crate) fn process_service_result(response_header: &ResponseHeader) -> Result
     }
 }
 
-pub(crate) fn process_unexpected_response(response: ResponseMessage) -> StatusCode {
+pub(crate) fn process_unexpected_response(response: &ResponseMessage) -> StatusCode {
     match response {
         ResponseMessage::ServiceFault(service_fault) => {
             error!(
@@ -158,13 +160,6 @@ pub(crate) fn process_unexpected_response(response: ResponseMessage) -> StatusCo
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SessionState {
-    Disconnected,
-    Connected,
-    Connecting,
-}
-
 static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(1);
 
 /// An OPC-UA session. This session provides methods for all supported services that require an open session.
@@ -175,9 +170,8 @@ static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(1);
 ///
 pub struct Session {
     pub(super) channel: AsyncSecureChannel,
-    pub(super) state_watch_rx: tokio::sync::watch::Receiver<SessionState>,
-    pub(super) state_watch_tx: tokio::sync::watch::Sender<SessionState>,
-    pub(super) session_id: Arc<ArcSwap<NodeId>>,
+    /// Original-budget terminal authority and immutable completion outcome.
+    pub(crate) lifecycle: SharedDecoded<SessionLifecycle>,
     pub(super) internal_session_id: AtomicU32,
     pub(super) session_name: UAString,
     pub(super) application_description: ApplicationDescription,
@@ -189,69 +183,87 @@ pub struct Session {
     pub(super) session_timeout: f64,
     /// Reference to the subscription cache for the client.
     pub subscription_state: Mutex<SubscriptionState>,
-    pub(super) publish_limits_watch_rx: tokio::sync::watch::Receiver<PublishLimits>,
-    pub(super) publish_limits_watch_tx: tokio::sync::watch::Sender<PublishLimits>,
+    /// Actual original-domain publication metadata and wakeup owner.
+    pub(crate) publication: SharedDecoded<crate::publication::PublicationDemand>,
     pub(super) monitored_item_handle: AtomicHandle,
-    pub(super) trigger_publish_tx: tokio::sync::watch::Sender<Instant>,
     pub(super) session_nonce_length: usize,
-    decoding_options: DecodingOptions,
+    decoding_options: DecodingOptions<'static>,
 }
 
 impl Session {
-    #[allow(clippy::too_many_arguments)]
+    /// Admit the actual shared Session and every copied identity string in the original channel domain.
     pub(crate) fn new<T: Connector + Send + Sync + 'static>(
         channel: AsyncSecureChannel,
-        session_name: UAString,
-        application_description: ApplicationDescription,
-        session_retry_policy: SessionRetryPolicy,
-        decoding_options: DecodingOptions,
         config: &ClientConfig,
-        session_id: Option<NodeId>,
         connector: T,
-    ) -> (Arc<Self>, SessionEventLoop<T>) {
-        let (publish_limits_watch_tx, publish_limits_watch_rx) =
-            tokio::sync::watch::channel(PublishLimits::new(config.max_pending_publish_requests));
-        let (state_watch_tx, state_watch_rx) =
-            tokio::sync::watch::channel(SessionState::Disconnected);
-        let (trigger_publish_tx, trigger_publish_rx) = tokio::sync::watch::channel(Instant::now());
-
-        let session = Arc::new(Session {
-            channel,
-            internal_session_id: AtomicU32::new(NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)),
-            state_watch_rx,
-            state_watch_tx,
-            session_id: Arc::new(ArcSwap::new(Arc::new(session_id.unwrap_or_default()))),
-            session_name,
-            application_description,
-            request_timeout: config.request_timeout,
-            session_timeout: config.session_timeout as f64,
-            publish_timeout: config.publish_timeout,
-            recreate_monitored_items_chunk: config.performance.recreate_monitored_items_chunk,
-            recreate_subscriptions: config.recreate_subscriptions,
-            should_reconnect: AtomicBool::new(true),
-            subscription_state: Mutex::new(SubscriptionState::new(
-                config.min_publish_interval,
-                publish_limits_watch_tx.clone(),
-            )),
-            monitored_item_handle: AtomicHandle::new(1000),
-            publish_limits_watch_rx,
-            publish_limits_watch_tx,
-            trigger_publish_tx,
-            session_nonce_length: config.session_nonce_length,
-            decoding_options,
-        });
-
-        (
+    ) -> Result<(SharedDecoded<Self>, SessionEventLoop<T>), Error> {
+        let allocation_budget = channel
+            .encoding_context()
+            .read()
+            .allocation_budget()
+            .clone();
+        let session = SharedDecoded::build(
+            opcua_types::admission::DecodeScope::new(&allocation_budget),
+            |scope| {
+                let session_name = UAString::copy_from(&config.session_name, scope)?;
+                let application_description = ApplicationDescription {
+                    application_uri: UAString::copy_from(&config.application_uri, scope)?,
+                    product_uri: UAString::copy_from(&config.product_uri, scope)?,
+                    application_name: opcua_types::LocalizedText {
+                        locale: UAString::copy_from("", scope)?,
+                        text: UAString::copy_from(&config.application_name, scope)?,
+                    },
+                    application_type: opcua_types::ApplicationType::Client,
+                    gateway_server_uri: UAString::null(),
+                    discovery_profile_uri: UAString::null(),
+                    discovery_urls: None,
+                };
+                let lifecycle = SessionLifecycle::new(&allocation_budget)?;
+                let publication = crate::publication::PublicationDemand::new(
+                    &allocation_budget,
+                    config.max_pending_publish_requests,
+                )?;
+                let session_id = NEXT_SESSION_ID
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        current.checked_add(1)
+                    })
+                    .map_err(|_| StatusCode::BadOutOfRange)?;
+                let decoding_options = config.decoding_options.as_comms_decoding_options();
+                Ok(Session {
+                    channel,
+                    lifecycle,
+                    internal_session_id: AtomicU32::new(session_id),
+                    session_name,
+                    application_description,
+                    request_timeout: config.request_timeout,
+                    session_timeout: config.session_timeout as f64,
+                    publish_timeout: config.publish_timeout,
+                    recreate_monitored_items_chunk: config
+                        .performance
+                        .recreate_monitored_items_chunk,
+                    recreate_subscriptions: config.recreate_subscriptions,
+                    should_reconnect: AtomicBool::new(true),
+                    subscription_state: Mutex::new(SubscriptionState::new(
+                        config.min_publish_interval,
+                        publication.clone(),
+                        &allocation_budget,
+                        decoding_options.max_array_length,
+                    )),
+                    monitored_item_handle: AtomicHandle::new(1000),
+                    publication,
+                    session_nonce_length: config.session_nonce_length,
+                    decoding_options,
+                })
+            },
+        )?;
+        let event_loop = SessionEventLoop::new(
             session.clone(),
-            SessionEventLoop::new(
-                session,
-                session_retry_policy,
-                trigger_publish_rx,
-                config.keep_alive_interval,
-                config.max_failed_keep_alive_count,
-                connector,
-            ),
-        )
+            config.session_retry_policy(),
+            config.keep_alive_interval,
+            config.max_failed_keep_alive_count,
+            connector,
+        );
+        Ok((session, event_loop))
     }
 
     /// Create a request header with the default timeout.
@@ -259,30 +271,24 @@ impl Session {
         self.channel.make_request_header(self.request_timeout)
     }
 
-    /// Reset the session after a hard disconnect, clearing the session ID and incrementing the internal
-    /// session counter.
-    pub(crate) fn reset(&self) {
-        self.session_id.store(Arc::new(NodeId::null()));
+    /// Retire the local server identity and invalidate builders from the old session.
+    /// Supervisors call this after joining their retired native event loop.
+    /// Escaped identity observers retain admission until their final owner exits.
+    pub fn retire_server_session(&self) {
+        self.channel.clear_session();
+        self.invalidate_requests();
+    }
+
+    /// Every builder from a retired native session must fail its local generation check.
+    pub(super) fn invalidate_requests(&self) {
+        self.subscription_state
+            .lock()
+            .acknowledgements
+            .retire_session();
         self.internal_session_id.store(
             NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             Ordering::Relaxed,
         );
-    }
-
-    /// Wait for the session to be in either a connected or disconnected state.
-    async fn wait_for_state(&self, connected: bool) -> bool {
-        let mut rx = self.state_watch_rx.clone();
-
-        let res = rx
-            .wait_for(|s| {
-                connected && matches!(*s, SessionState::Connected)
-                    || !connected && matches!(*s, SessionState::Disconnected)
-            })
-            .await
-            .is_ok();
-
-        // Compiler limitation
-        res
     }
 
     /// The internal ID of the session, used to keep track of multiple sessions in the same program.
@@ -290,17 +296,17 @@ impl Session {
         self.internal_session_id.load(Ordering::Relaxed)
     }
 
-    /// Get the current session ID. This is different from `session_id`, which is the client-side ID
-    /// to keep track of multiple sessions. This is the session ID the server uses to identify this session.
-    pub fn server_session_id(&self) -> NodeId {
-        (**(*self.session_id).load()).clone()
+    /// Retain the server identity without cloning variable identifier backing.
+    /// Its admission remains live through any observer that outlives this session.
+    pub fn server_session(&self) -> Option<SessionIdentity> {
+        self.channel.server_session()
     }
 
     /// Convenience method to wait for a connection to the server.
     ///
     /// You should also monitor the session event loop. If it ends, this method will never return.
     pub async fn wait_for_connection(&self) -> bool {
-        self.wait_for_state(true).await
+        self.lifecycle.wait_connected().await && self.channel.has_session()
     }
 
     /// Disable automatic reconnects.
@@ -319,25 +325,33 @@ impl Session {
     /// Inner method for disconnect. [`Session::disconnect`] and [`Session::disconnect_without_delete_subscriptions`]
     /// are shortands for this with `delete_subscriptions` set to `false` and `true` respectively, and
     /// `disable_reconnect` set to `true`.
-    pub async fn disconnect_inner(
+    pub(crate) async fn disconnect_inner(
         &self,
         delete_subscriptions: bool,
         disable_reconnect: bool,
-    ) -> Result<(), StatusCode> {
+        deadline: Instant,
+    ) -> Result<(), Error> {
         if disable_reconnect {
             self.should_reconnect.store(false, Ordering::Relaxed);
         }
         let mut res = Ok(());
-        if let Err(e) = self.close_session(delete_subscriptions).await {
-            res = Err(e);
+        if let Err(e) = self.close_session(delete_subscriptions, deadline).await {
             session_warn!(
                 self,
                 "Failed to close session, channel will be closed anyway: {e}"
             );
+            res = Err(e);
         }
-        self.channel.close_channel().await;
+        if let Err(error) = self.channel.close_channel(deadline).await {
+            if res.is_ok() {
+                res = Err(error);
+            }
+        }
 
-        self.wait_for_state(false).await;
+        self.lifecycle.wait_transport_stopped().await;
+        if disable_reconnect {
+            self.retire_server_session();
+        }
 
         res
     }
@@ -346,17 +360,53 @@ impl Session {
     /// This will set the `should_reconnect` flag to false on the session, indicating
     /// that it should not attempt to reconnect to the server. You may clear this flag
     /// yourself to
-    pub async fn disconnect(&self) -> Result<(), StatusCode> {
-        self.disconnect_inner(true, true).await
+    pub async fn disconnect(&self) -> Result<(), SessionCloseError> {
+        self.request_disconnect(true).await
     }
 
-    /// Disconnect the server without deleting subscriptions, then wait until disconnected.
-    pub async fn disconnect_without_delete_subscriptions(&self) -> Result<(), StatusCode> {
-        self.disconnect_inner(false, true).await
+    /// Disconnect without deleting retained subscriptions, using one original close deadline.
+    pub async fn disconnect_without_delete_subscriptions(&self) -> Result<(), SessionCloseError> {
+        self.request_disconnect(false).await
+    }
+
+    /// Own the once-only close intent and wait for the actual loop's retained completion.
+    async fn request_disconnect(
+        &self,
+        delete_subscriptions: bool,
+    ) -> Result<(), SessionCloseError> {
+        self.should_reconnect.store(false, Ordering::Release);
+        self.lifecycle
+            .request_close(self.request_timeout, delete_subscriptions)
+            .map_err(SessionCloseError::rejected)?;
+        if !self.lifecycle.loop_running() {
+            // No managed loop entered transport I/O. Manual low-level transports have their own owner.
+            let result = if self.channel.has_session() {
+                Err(StatusCode::BadInvalidState.into())
+            } else {
+                Ok(())
+            };
+            self.retire_server_session();
+
+            self.lifecycle.finish(result);
+        }
+        self.lifecycle.wait_closed().await;
+        if self.lifecycle.failed() {
+            Err(SessionCloseError::completed(self.lifecycle.clone()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Request the same bounded managed shutdown when the returned guard is dropped.
+    pub fn close_on_drop(&self) -> SessionDropGuard {
+        SessionDropGuard {
+            lifecycle: self.lifecycle.clone(),
+            timeout: self.request_timeout,
+        }
     }
 
     /// Get the decoding options used by the session.
-    pub fn decoding_options(&self) -> &DecodingOptions {
+    pub fn decoding_options(&self) -> &DecodingOptions<'static> {
         &self.decoding_options
     }
 
@@ -378,13 +428,6 @@ impl Session {
     /// Get the target endpoint for the session.
     pub fn endpoint_info(&self) -> &EndpointInfo {
         self.channel.endpoint_info()
-    }
-
-    /// Set the namespace array on the session.
-    /// Make sure that this namespace array contains the base namespace,
-    /// or the session may behave unexpectedly.
-    pub fn set_namespaces(&self, namespaces: NamespaceMap) {
-        *self.encoding_context().write().namespaces_mut() = namespaces;
     }
 
     /// Add a type loader to the encoding context.
@@ -419,31 +462,51 @@ impl Session {
         )
     }
 
-    /// Return namespace array from server and store in namespace cache
-    pub async fn read_namespace_array(&self) -> Result<NamespaceMap, Error> {
-        let nodeid: NodeId = VariableId::Server_NamespaceArray.into();
-        let result = self
-            .read(
-                &[ReadValueId::from(nodeid)],
-                TimestampsToReturn::Neither,
-                0.0,
+    /// Read and publish a validated namespace snapshot under one absolute deadline and identity.
+    pub async fn read_namespace_array(&self, deadline: Instant) -> Result<NamespaceMap, Error> {
+        let identity = self.server_session().ok_or_else(|| {
+            Error::new(
+                StatusCode::BadSessionIdInvalid,
+                "namespace read requires a live session",
             )
-            .await
-            .map_err(|status_code| {
-                Error::new(status_code, "Reading Server namespace array failed")
-            })?;
-        if let Some(Variant::Array(array)) = &result[0].value {
-            let map = NamespaceMap::try_from(array.as_ref())
-                .map_err(|e| Error::new(StatusCode::Bad, e))?;
-            let map_clone = map.clone();
-            self.set_namespaces(map);
-            Ok(map_clone)
-        } else {
-            Err(Error::new(
-                StatusCode::BadNoValue,
-                format!("Server namespace array is None. The server has an issue {result:?}"),
-            ))
+        })?;
+        let budget = self.encoding_context().read().allocation_budget().clone();
+        let response = Read::new(self)
+            .nodes_to_read(vec![ReadValueId::from(NodeId::from(
+                VariableId::ServerNamespaceArray,
+            ))])
+            .timestamps_to_return(TimestampsToReturn::Neither)
+            .max_age(0.0)
+            .deadline(deadline)
+            .send(self.channel())
+            .await?;
+        let results = response.results.as_ref().ok_or_else(|| {
+            Error::new(
+                StatusCode::BadDecodingError,
+                "NamespaceArray response omitted its result",
+            )
+        })?;
+        if results.len() != 1 {
+            return Err(Error::new(
+                StatusCode::BadDecodingError,
+                "NamespaceArray response count is not one",
+            ));
         }
+        let value = &results[0];
+        let status = value.status.unwrap_or(StatusCode::Good);
+        if !status.is_good() {
+            return Err(Error::new(status, "NamespaceArray is not good quality"));
+        }
+        let Some(Variant::Array(array)) = &value.value else {
+            return Err(Error::new(
+                StatusCode::BadTypeMismatch,
+                "NamespaceArray is not a String array",
+            ));
+        };
+        let namespaces = NamespaceMap::from_array(array.as_ref(), &budget)?;
+        self.channel
+            .install_namespaces(&identity, namespaces.clone(), deadline)?;
+        Ok(namespaces)
     }
 
     /// Return index of supplied namespace url from cache
@@ -457,13 +520,18 @@ impl Session {
         if let Some(idx) = self.get_namespace_index_from_cache(url) {
             return Ok(idx);
         };
-        let map = self.read_namespace_array().await?;
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or_else(|| {
+                Error::new(StatusCode::BadTimeout, "namespace lookup deadline overflow")
+            })?;
+        let map = self.read_namespace_array(deadline).await?;
         let idx = map.get_index(url).ok_or_else(|| {
             Error::new(
                 StatusCode::BadNoMatch,
                 format!(
                     "Url {} not found in namespace array. Namspace array is {:?}",
-                    url, &map
+                    url, map
                 ),
             )
         })?;

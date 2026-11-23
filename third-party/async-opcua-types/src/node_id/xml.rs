@@ -1,8 +1,8 @@
-use crate::xml::*;
 use std::{
     io::{Read, Write},
     str::FromStr,
 };
+use {crate::xml::encoding::*, crate::Context, crate::Error};
 
 use super::NodeId;
 
@@ -13,8 +13,8 @@ impl XmlType for NodeId {
 impl XmlEncodable for NodeId {
     fn encode(
         &self,
-        writer: &mut XmlStreamWriter<&mut dyn Write>,
-        ctx: &crate::xml::Context<'_>,
+        writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn Write>,
+        ctx: &crate::Context<'_>,
     ) -> Result<(), Error> {
         let namespace_index = ctx.resolve_namespace_index_inverse(self.namespace)?;
 
@@ -30,7 +30,7 @@ impl XmlEncodable for NodeId {
 
 impl XmlDecodable for NodeId {
     fn decode(
-        read: &mut XmlStreamReader<&mut dyn Read>,
+        read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn Read>,
         context: &Context<'_>,
     ) -> Result<Self, Error>
     where

@@ -1,6 +1,7 @@
 //! Native file-transfer facts borrow bounded segments; decoding never accesses a filesystem or grants transfer permission.
 use crate::asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES};
 use crate::time::Full;
+use bitfield_struct::bitfield;
 
 /// File layout validation preserves lengths and original fields instead of truncating or defaulting them.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -46,80 +47,53 @@ impl From<Length> for [u8; 3] {
     }
 }
 
-/// FRQ/SRQ retain the complete octet; bit7 marks negative/not-ready, not an acknowledged transfer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadyQualifier(u8);
-impl From<u8> for ReadyQualifier {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
+/// FRQ/SRQ retain low qualifier bits and the independent negative/not-ready flag.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReadyQualifier {
+    /// Every received qualifier bit remains raw.
+    #[bits(7)]
+    __qualifier: u8,
+    /// Bit7 means negative/not-ready, never file completion.
+    #[bits(1, access = RO)]
+    negative: bool,
 }
-impl From<ReadyQualifier> for u8 {
-    fn from(value: ReadyQualifier) -> Self {
-        value.0
-    }
-}
+
 impl ReadyQualifier {
-    /// Original bit7 being clear means positive/ready.
+    /// A clear negative bit means ready, independently of transfer completion.
     pub fn ready(self) -> bool {
-        self.0 & 0x80 == 0
+        !self.negative()
     }
 }
 
-/// AFQ separates acknowledgement identity from its error nibble, while retaining unknown codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Acknowledgement(u8);
-impl From<u8> for Acknowledgement {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
-}
-impl From<Acknowledgement> for u8 {
-    fn from(value: Acknowledgement) -> Self {
-        value.0
-    }
-}
-impl Acknowledgement {
-    /// Low four bits describe file/section positive/negative acknowledgement.
-    pub fn kind(self) -> u8 {
-        self.0 & 0x0f
-    }
-    /// High four bits retain the exact file-transfer error code.
-    pub fn error(self) -> u8 {
-        self.0 >> 4
-    }
+/// AFQ retains independent acknowledgement-kind and error nibbles including unknown codes.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Acknowledgement {
+    /// The low nibble is the original acknowledgement identity.
+    #[bits(4, access = RO)]
+    pub kind: u8,
+    /// The high nibble is the original error code.
+    #[bits(4, access = RO)]
+    pub error: u8,
 }
 
-/// SOF keeps status, directory membership and transfer activity as separate original facts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Status(u8);
-impl From<u8> for Status {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
-}
-impl From<Status> for u8 {
-    fn from(value: Status) -> Self {
-        value.0
-    }
-}
-impl Status {
-    /// Original low five status bits.
-    pub fn status(self) -> u8 {
-        self.0 & 0x1f
-    }
+/// SOF retains file status, directory membership and transfer activity independently.
+#[bitfield(u8, order = Lsb, new = false, default = false, conversion = false, debug = false)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The low five bits retain original file status.
+    #[bits(5, access = RO)]
+    pub status: u8,
     /// LFD identifies the final file of this directory listing.
-    pub fn last_file(self) -> bool {
-        self.0 & 0x20 != 0
-    }
-    /// FOR means the name refers to a subdirectory.
-    pub fn subdirectory(self) -> bool {
-        self.0 & 0x40 != 0
-    }
-    /// FA describes activity and cannot be interpreted as completion.
-    pub fn transfer_active(self) -> bool {
-        self.0 & 0x80 != 0
-    }
+    #[bits(1, access = RO)]
+    pub last_file: bool,
+    /// FOR identifies a subdirectory rather than file data.
+    #[bits(1, access = RO)]
+    pub subdirectory: bool,
+    /// FA is transfer activity and cannot mean completion.
+    #[bits(1, access = RO)]
+    pub transfer_active: bool,
 }
 
 /// QueryLog all-zero bounds explicitly request the start/end of the archive, not an invalid manufactured time.

@@ -123,13 +123,48 @@ struct Group {
     pieces: Vec<(usize, Range<usize>)>,
 }
 
+/// Response batches that contributed to one native observation.
+pub struct ReadSources<'a>(&'a [Fragment]);
+
+impl ReadSources<'_> {
+    /// Yield the original batch indices in native memory order.
+    pub fn batches(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().map(|fragment| fragment.batch)
+    }
+}
+
+/// Unique observations retained once and projected in the caller's original order.
+#[derive(Debug)]
+pub struct ReadResults<T> {
+    observations: Vec<T>,
+    inputs: Vec<usize>,
+}
+
+impl<T> Default for ReadResults<T> {
+    /// An empty input set has no observations or wire access.
+    fn default() -> Self {
+        Self {
+            observations: Vec::new(),
+            inputs: Vec::new(),
+        }
+    }
+}
+
+impl<T> ReadResults<T> {
+    /// Borrow one result for every original input, including aliases.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &T> {
+        self.inputs.iter().map(|&index| &self.observations[index])
+    }
+}
+
 /// Immutable bounded read plan; the constructor owns batching and projection invariants.
 #[derive(Debug, Clone)]
 pub struct ReadPlan {
     /// Each batch fits both request and response PDU bounds.
     pub batches: Vec<Vec<Variable>>,
-    originals: Vec<Variable>,
+    observations: Vec<Variable>,
     fragments: Vec<Vec<Fragment>>,
+    inputs: Vec<usize>,
 }
 
 impl ReadPlan {
@@ -138,11 +173,25 @@ impl ReadPlan {
     pub fn new(config: &PlannerConfig, variables: &[Variable]) -> Result<Self, Error> {
         config.admit(variables)?;
         let mut ordered: Vec<_> = variables.iter().copied().enumerate().collect();
-        ordered.sort_by_key(|(_, variable)| {
-            (key(*variable), variable.byte_address, variable.bit_index)
+        ordered.sort_unstable_by_key(|(_, variable)| {
+            (
+                key(*variable),
+                variable.byte_address,
+                variable.bit_index,
+                variable.count,
+            )
         });
         let mut groups: Vec<Group> = Vec::with_capacity(ordered.len());
-        for (index, variable) in ordered {
+        let mut observations = Vec::with_capacity(ordered.len());
+        let mut inputs = vec![0; ordered.len()];
+        for (input, variable) in ordered {
+            if observations.last() == Some(&variable) {
+                inputs[input] = observations.len() - 1;
+                continue;
+            }
+            let index = observations.len();
+            inputs[input] = index;
+            observations.push(variable);
             let element_bytes = variable.transport_size.element_bytes();
             let stride = if matches!(variable.area, Area::T | Area::C) {
                 1
@@ -158,18 +207,13 @@ impl ReadPlan {
                 {
                     return false;
                 }
-                let end =
-                    group.variable.byte_address + u32::from(group.variable.count) * stride as u32;
-                let Some(gap) = variable.byte_address.checked_sub(end) else {
-                    return false;
-                };
-                let gap_bytes = gap as usize / stride * element_bytes;
-                (gap as usize).is_multiple_of(stride)
+                let offset = (variable.byte_address - group.variable.byte_address) as usize;
+                let start = offset / stride;
+                let gap_bytes =
+                    start.saturating_sub(usize::from(group.variable.count)) * element_bytes;
+                offset.is_multiple_of(stride)
                     && gap_bytes <= config.gap_bytes.unwrap_or(0)
-                    && usize::from(group.variable.count)
-                        + gap as usize / stride
-                        + usize::from(variable.count)
-                        <= usize::from(u16::MAX)
+                    && start + usize::from(variable.count) <= usize::from(u16::MAX)
             });
             if let Some(group) = group {
                 let start = (variable.byte_address - group.variable.byte_address) as usize / stride
@@ -177,7 +221,8 @@ impl ReadPlan {
                 group
                     .pieces
                     .push((index, start..start + variable.byte_len()));
-                group.variable.count = ((start + variable.byte_len()) / element_bytes) as u16;
+                let end = ((start + variable.byte_len()) / element_bytes) as u16;
+                group.variable.count = group.variable.count.max(end);
             } else {
                 groups.push(Group {
                     variable,
@@ -185,15 +230,18 @@ impl ReadPlan {
                 });
             }
         }
+        let fragments = vec![Vec::new(); observations.len()];
         let mut plan = Self {
             batches: Vec::new(),
-            originals: variables.to_vec(),
-            fragments: vec![Vec::new(); variables.len()],
+            observations,
+            fragments,
+            inputs,
         };
         let cap = usize::from(config.s7_pdu_len);
         let mut response_bytes = 14usize;
         let mut planned_bytes = 0usize;
         let mut last_key = None;
+        let mut locations = Vec::new();
         for group in groups {
             let indexed = matches!(group.variable.area, Area::T | Area::C);
             let bit = group.variable.transport_size == ScalarType::Bit;
@@ -210,6 +258,8 @@ impl ReadPlan {
                     limit: cap,
                 });
             }
+            let slice_bytes = maximum_elements * element_bytes;
+            locations.clear();
             let mut start_element = 0usize;
             while start_element < total_elements {
                 let count = maximum_elements.min(total_elements - start_element);
@@ -260,139 +310,127 @@ impl ReadPlan {
                 let batch = &mut plan.batches[batch_index];
                 let item_index = batch.len();
                 batch.push(variable);
+                locations.push((batch_index, item_index));
                 response_bytes += needed + if new_batch { 0 } else { penalty };
                 last_key = Some(key(variable));
-                let range = start_element * element_bytes..(start_element + count) * element_bytes;
-                for (index, piece) in &group.pieces {
-                    let start = range.start.max(piece.start);
-                    let end = range.end.min(piece.end);
-                    if start < end {
-                        plan.fragments[*index].push(Fragment {
-                            batch: batch_index,
-                            item: item_index,
-                            source: start - range.start..end - range.start,
-                            target: start - piece.start..end - piece.start,
-                        });
-                    }
-                }
                 start_element += count;
+            }
+            for (index, piece) in group.pieces {
+                let first = piece.start / slice_bytes;
+                let end = piece.end.div_ceil(slice_bytes);
+                for (slice, &(batch, item)) in locations.iter().enumerate().take(end).skip(first) {
+                    let offset = slice * slice_bytes;
+                    let start = offset.max(piece.start);
+                    let stop = (offset + slice_bytes).min(piece.end);
+                    plan.fragments[index].push(Fragment {
+                        batch,
+                        item,
+                        source: start - offset..stop - offset,
+                        target: start - piece.start..stop - piece.start,
+                    });
+                }
             }
         }
         Ok(plan)
     }
 
-    /// Enumerate the response batches required to complete one original input.
-    /// Adapter reception clocks stay outside this pure native plan.
-    pub fn input_batches(&self, input: usize) -> impl Iterator<Item = usize> + '_ {
-        self.fragments
-            .get(input)
-            .into_iter()
-            .flatten()
-            .map(|fragment| fragment.batch)
+    /// Return raw memory with all aliases borrowing the same qualified bytes.
+    pub fn merge(self, responses: &[ReadBatch]) -> ReadResults<ReadItemMerged> {
+        let observations = self.merge_observations(responses);
+        ReadResults {
+            observations,
+            inputs: self.inputs,
+        }
     }
 
-    /// Decode each complete response once. Missing or malformed batches preserve
-    /// original result cardinality without indexing absent items or inventing success.
-    pub fn merge(&self, responses: &[ReadBatch]) -> Vec<ReadItemMerged> {
+    /// Decode each accepted response once and determine each unique observation.
+    fn merge_observations(&self, responses: &[ReadBatch]) -> Vec<ReadItemMerged> {
         let decoded: Vec<_> = self
             .batches
             .iter()
             .enumerate()
             .map(|(index, batch)| match responses.get(index) {
-                Some(ReadBatch::Payload(raw)) => {
-                    read_items(raw, batch.len()).map_err(|_| ReadStatus::Invalid)
-                }
+                Some(ReadBatch::Payload(raw)) => read_items(raw, batch.len())
+                    .map(|items| (raw, items))
+                    .map_err(|_| ReadStatus::Invalid),
                 Some(ReadBatch::HeaderRejected(code)) => Err(ReadStatus::HeaderRejected(*code)),
                 Some(ReadBatch::Unavailable) | None => Err(ReadStatus::Missing),
             })
             .collect();
-        let mut results = Vec::with_capacity(self.originals.len());
+        let mut results = Vec::with_capacity(self.observations.len());
         for (index, fragments) in self.fragments.iter().enumerate() {
-            let mut status = ReadStatus::Peer(ReturnCode::Success);
-            let total = self.originals[index].byte_len();
-            let mut output = BytesMut::with_capacity(total);
-            let mut ranges = Vec::with_capacity(fragments.len());
-            for fragment in fragments {
-                let item = match &decoded[fragment.batch] {
-                    Err(failure) => {
-                        status = failure.clone();
-                        break;
-                    }
-                    Ok(items) => items.get(fragment.item),
-                };
-                let Some(item) = item else {
-                    status = ReadStatus::Invalid;
-                    break;
-                };
-                if item.return_code != ReturnCode::Success {
-                    status = ReadStatus::Peer(item.return_code);
-                    break;
-                }
-                let specification = self.batches[fragment.batch][fragment.item];
-                if item.data.len() != specification.byte_len() {
-                    status = ReadStatus::Invalid;
-                    break;
-                }
-                let Some(data) = item.data.get(fragment.source.clone()) else {
-                    status = ReadStatus::Invalid;
-                    break;
-                };
-                ranges.push((fragment.target.clone(), data));
-            }
-            if status == ReadStatus::Peer(ReturnCode::Success) {
+            let total = self.observations[index].byte_len();
+            let observed = (|| {
                 let mut cursor = 0;
-                for (range, data) in ranges {
-                    if range.start != cursor || range.end - range.start != data.len() {
-                        status = ReadStatus::Invalid;
-                        break;
+                let mut output = BytesMut::new();
+                for fragment in fragments {
+                    let (raw, items) = decoded[fragment.batch].as_ref().map_err(Clone::clone)?;
+                    let item = items.get(fragment.item).ok_or(ReadStatus::Invalid)?;
+                    if item.return_code != ReturnCode::Success {
+                        return Err(ReadStatus::Peer(item.return_code));
+                    }
+                    if item.data.len() != self.batches[fragment.batch][fragment.item].byte_len() {
+                        return Err(ReadStatus::Invalid);
+                    }
+                    let data = item
+                        .data
+                        .get(fragment.source.clone())
+                        .ok_or(ReadStatus::Invalid)?;
+                    if fragment.target.start != cursor || fragment.target.len() != data.len() {
+                        return Err(ReadStatus::Invalid);
+                    }
+                    cursor = fragment.target.end;
+                    if fragments.len() == 1 && cursor == total {
+                        return Ok(raw.slice_ref(data));
+                    }
+                    if output.is_empty() {
+                        output.reserve(total);
                     }
                     output.extend_from_slice(data);
-                    cursor = range.end;
                 }
                 if cursor != total {
-                    status = ReadStatus::Invalid;
+                    return Err(ReadStatus::Invalid);
                 }
-            }
-            let data = if status == ReadStatus::Peer(ReturnCode::Success) {
-                output.freeze()
-            } else {
-                Bytes::new()
+                Ok(output.freeze())
+            })();
+            let (status, data) = match observed {
+                Ok(data) => (ReadStatus::Peer(ReturnCode::Success), data),
+                Err(status) => (status, Bytes::new()),
             };
             results.push(ReadItemMerged { status, data });
         }
         results
     }
 
-    /// Typed scalar decoding happens only after exact complete byte projection.
-    pub fn merge_typed(&self, responses: &[ReadBatch]) -> Vec<ReadItemTyped> {
-        self.merge(responses)
+    /// Decode and project each unique scalar with its own response provenance.
+    pub fn merge_typed<T>(
+        self,
+        responses: &[ReadBatch],
+        mut project: impl FnMut(ReadItemTyped, ReadSources<'_>) -> T,
+    ) -> ReadResults<T> {
+        let observations = self
+            .merge_observations(responses)
             .into_iter()
-            .zip(&self.originals)
-            .map(|(raw, variable)| {
-                if raw.status != ReadStatus::Peer(ReturnCode::Success) {
-                    return ReadItemTyped {
-                        status: raw.status,
-                        value: None,
-                    };
+            .zip(self.observations)
+            .zip(self.fragments)
+            .map(|((raw, variable), fragments)| {
+                let mut status = raw.status;
+                let mut value = None;
+                if status == ReadStatus::Peer(ReturnCode::Success) {
+                    if variable.count == 1 {
+                        value = Value::decode(variable.transport_size, &raw.data).ok();
+                    }
+                    if value.is_none() {
+                        status = ReadStatus::Invalid;
+                    }
                 }
-                if variable.count != 1 {
-                    return ReadItemTyped {
-                        status: ReadStatus::Invalid,
-                        value: None,
-                    };
-                }
-                match Value::decode(variable.transport_size, &raw.data) {
-                    Ok(value) => ReadItemTyped {
-                        status: raw.status,
-                        value: Some(value),
-                    },
-                    Err(_) => ReadItemTyped {
-                        status: ReadStatus::Invalid,
-                        value: None,
-                    },
-                }
+                project(ReadItemTyped { status, value }, ReadSources(&fragments))
             })
-            .collect()
+            .collect();
+        ReadResults {
+            observations,
+            inputs: self.inputs,
+        }
     }
 }
 

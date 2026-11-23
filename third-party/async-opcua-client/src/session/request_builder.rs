@@ -1,8 +1,11 @@
+use opcua_types::admission::Decoded;
+use opcua_types::Error;
 use std::{future::Future, time::Duration};
 
-use opcua_types::{DateTime, DiagnosticBits, IntegerId, NodeId, RequestHeader, StatusCode};
+use opcua_types::{DateTime, DiagnosticBits, IntegerId, RequestHeader};
 
 use crate::AsyncSecureChannel;
+use opcua_types::session::SessionAuthenticationToken;
 
 use super::Session;
 
@@ -15,7 +18,7 @@ pub trait UARequest {
     fn send<'a>(
         self,
         channel: &'a AsyncSecureChannel,
-    ) -> impl Future<Output = Result<Self::Out, StatusCode>> + Send + 'a
+    ) -> impl Future<Output = Result<Decoded<Self::Out>, Error>> + Send + 'a
     where
         Self: 'a;
 }
@@ -44,7 +47,7 @@ impl RequestHeaderBuilder {
     pub(crate) fn new(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {

@@ -57,6 +57,26 @@ impl SampleIngress for TestIngress {
     ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
         Err(IngressError::UnsupportedEnvelope)
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -190,9 +210,24 @@ pub async fn build_init_context(
     let prepared =
         ng_gateway_sdk::southward::preparation::Prepared::new(resources, Arc::new(capacity));
     let ctx = SouthwardInitContext {
-        pending_ingress: Arc::new(ng_gateway_sdk::ingress::PendingIngressBudget::new(
-            64 * 1024 * 1024,
-        )),
+        allocation_budget: {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        },
+        pending_ingress: {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(64 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        },
         prepared: Some(prepared),
         revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
         ethernet_captures:

@@ -6,9 +6,7 @@ use crate::{
     initializer::SeedableTrait,
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, IntoActiveModel, ModelTrait,
-};
+use sea_orm::{DeriveIntoActiveModel, IntoActiveModel};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_aux::prelude::*;
 use serde_json::Value as Json;
@@ -29,9 +27,8 @@ pub struct UserPageParams {
 }
 
 /// User information
-#[derive(Debug, Clone, Serialize, Deserialize, DerivePartialModel, FromQueryResult)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[sea_orm(entity = "<crate::entities::prelude::UserModel as ModelTrait>::Entity")]
 pub struct UserInfo {
     pub id: i32,
     pub username: String,
@@ -127,8 +124,8 @@ impl SeedableTrait for NewUserWithId {
     type ActiveModel = ActiveModel;
     type Entity = UserEntity;
 
-    fn get_active_model(&self) -> Self::ActiveModel {
-        self.clone().into_active_model()
+    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+        Ok(self.clone().into_active_model())
     }
 }
 

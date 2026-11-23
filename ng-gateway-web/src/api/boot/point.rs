@@ -1,21 +1,26 @@
-use std::{sync::Arc, time::Instant};
+mod receiver;
 
+use crate::ingress::RequestArrival;
+use crate::ingress::{ApiJsonLimits, RequestJson};
+use ng_gateway_models::web::input::RequestInput;
+use std::sync::Arc;
+
+use crate::extractors::{ValidatedJson, ValidatedPath, ValidatedQuery};
 use actix_web::{http::Method, web};
-use actix_web_validator::{Json, Path, Query};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     constants::SYSTEM_ADMIN_ROLE_CODE,
-    domain::prelude::{
-        BatchDeletePayload, ClearByDevicePayload, NewPoint, PageResult, PathId, PointInfo,
-        PointPageParams, UpdatePoint, WritePointPayload,
+    domain::{
+        common::{BatchDeletePayload, ClearByDevicePayload, PageResult, PathId},
+        point::{NewPoint, PointInfo, PointPageParams, UpdatePoint, WritePointPayload},
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
     web::WebResponse,
     PermChecker,
 };
-use ng_gateway_repository::PointRepository;
+use ng_gateway_repository::point::PointRepository;
 use sea_orm::IntoActiveModel;
 use tracing::{info, instrument};
 
@@ -39,7 +44,7 @@ pub(super) const ROUTER_PREFIX: &str = "/point";
 /// - POST `/create`: Create a new point
 /// - PUT `/update`: Update point information
 /// - DELETE `/delete/{id}`: Delete point
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
     cfg.route("", web::post().to(create))
         .route("", web::put().to(update))
         .route("/list", web::get().to(list))
@@ -47,7 +52,11 @@ pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
         .route("/detail/{id}", web::get().to(get_by_id))
         .route("/batch-delete", web::post().to(batch_delete))
         .route("/clear", web::post().to(clear))
-        .route("/write", web::post().to(write))
+        .service(
+            web::resource("/write")
+                .app_data(limits.control)
+                .route(web::post().to(write)),
+        )
         .route("/{id}", web::delete().to(delete));
 }
 
@@ -150,12 +159,20 @@ pub(crate) async fn init_rbac_rules(
     Ok(())
 }
 
-pub async fn get_by_id(req: Path<PathId>) -> WebResult<WebResponse<PointInfo>> {
-    Ok(WebResponse::ok(
-        PointRepository::find_info_by_id(req.id)
-            .await?
-            .ok_or(WebError::NotFound(EntityType::Point.to_string()))?,
-    ))
+/// Receive the complete point DTO while retaining its original request domain.
+pub async fn get_by_id(
+    req: ValidatedPath<PathId>,
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<PointInfo>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match PointRepository::detail(req.id, input.storage_credit()).await {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return Ok(input.map(|()| Err(WebError::NotFound(EntityType::Point.to_string()))))
+        }
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_detail(snapshot, input))
 }
 
 /// Retrieve all points
@@ -167,9 +184,16 @@ pub async fn get_by_id(req: Path<PathId>) -> WebResult<WebResponse<PointInfo>> {
 /// Requires `system_admin` role
 ///
 /// Returns
-/// - `WebResult<WebResponse<Vec<PointInfo>>>`: List of all points
-async fn list() -> WebResult<WebResponse<Vec<PointInfo>>> {
-    Ok(WebResponse::ok(PointRepository::find_all_info().await?))
+/// - The complete list and its original receiving receipt.
+async fn list(
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<PointInfo>>>>> {
+    let input = arrival.fixed(())?;
+    let snapshot = match PointRepository::list(input.storage_credit()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(input.map(|()| Err(receiver::failure(error)))),
+    };
+    Ok(receiver::receive_list(snapshot, input))
 }
 
 /// Retrieve paginated list of points
@@ -184,11 +208,22 @@ async fn list() -> WebResult<WebResponse<Vec<PointInfo>>> {
 /// Requires either `system_admin` role or point read permission
 ///
 /// Returns
-/// - `WebResult<WebResponse<PageResult<PointInfo>>>`: Paginated list of points
-async fn page(params: Query<PointPageParams>) -> WebResult<WebResponse<PageResult<PointInfo>>> {
-    Ok(WebResponse::ok(
-        PointRepository::page(params.into_inner()).await?,
-    ))
+/// - The original page shape and its receiving receipt.
+async fn page(
+    params: ValidatedQuery<PointPageParams>,
+) -> RequestInput<WebResult<WebResponse<PageResult<PointInfo>>>> {
+    let input = params.into_inner();
+    let receiving = input.context();
+    let result = input
+        .then(|params| async { PointRepository::page(params, receiving.storage_credit()).await })
+        .await;
+    match result.transpose() {
+        Ok(snapshot) => {
+            let parts = snapshot.into_parts();
+            receiver::receive_page(parts.value, parts.retention.wrap(()))
+        }
+        Err(error) => error.map(|error| Err(receiver::failure(error))),
+    }
 }
 
 /// Create a new point
@@ -207,18 +242,31 @@ async fn page(params: Query<PointPageParams>) -> WebResult<WebResponse<PageResul
 /// - Bad Request (400): When point data is invalid
 /// - Internal Server Error (500): When point creation fails
 pub async fn create(
-    point: Json<NewPoint>,
+    point: ValidatedJson<NewPoint>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let model = point.into_inner();
-    // Validate using ActiveModel shape
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = point.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&model.clone().into_active_model(), Operation::Create)
-        .await?;
-
-    state.gateway.create_points(vec![model]).await?;
-    Ok(WebResponse::ok(true))
+        .validate_input(&input, Operation::Create, |value| {
+            Ok(value.into_active_model())
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let result = {
+        let input = match input.singleton().transpose() {
+            Ok(input) => input,
+            Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
+        };
+        state.gateway.create_points(input).await
+    };
+    result.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    })
 }
 
 /// Update an existing point
@@ -238,17 +286,31 @@ pub async fn create(
 /// - Not Found (404): When point is not found
 /// - Internal Server Error (500): When point update fails
 pub async fn update(
-    point: Json<UpdatePoint>,
+    point: ValidatedJson<UpdatePoint>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let payload = point.into_inner();
-    state
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = point.into_inner();
+    if let Err(error) = state
         .validator
-        .validate(&payload.clone().into_active_model(), Operation::Write)
-        .await?;
-
-    state.gateway.update_points(vec![payload]).await?;
-    Ok(WebResponse::ok(true))
+        .validate_input(&input, Operation::Write, |value| {
+            Ok(value.into_active_model())
+        })
+        .await
+    {
+        return input.map(|_| Err(error));
+    }
+    let result = {
+        let input = match input.singleton().transpose() {
+            Ok(input) => input,
+            Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
+        };
+        state.gateway.update_points(input).await
+    };
+    result.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    })
 }
 
 /// Delete an existing point
@@ -267,11 +329,20 @@ pub async fn update(
 /// - Not Found (404): When point is not found
 /// - Internal Server Error (500): When point deletion fails
 pub async fn delete(
-    params: Path<PathId>,
+    params: ValidatedPath<PathId>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    state.gateway.delete_points(vec![params.id]).await?;
-    Ok(WebResponse::ok(true))
+    arrival: RequestArrival,
+) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+    let input = match arrival.fixed(params.id)?.singleton().transpose() {
+        Ok(input) => input,
+        Err(error) => return Ok(error.map(|_| Err(WebError::TooManyRequests))),
+    };
+    let result = state.gateway.delete_points(input).await;
+    Ok(result.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    }))
 }
 
 /// Batch delete points by IDs
@@ -285,18 +356,18 @@ pub async fn delete(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn batch_delete(
-    payload: Json<BatchDeletePayload>,
+    payload: ValidatedJson<BatchDeletePayload>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let ids = payload.into_inner().ids;
-
-    if ids.is_empty() {
-        // Nothing to delete; treat as success
-        return Ok(WebResponse::ok(true));
-    }
-
-    state.gateway.delete_points(ids).await?;
-    Ok(WebResponse::ok(true))
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    state
+        .gateway
+        .delete_points(payload.into_inner().map(|payload| payload.ids))
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(true))
+                .map_err(WebError::from)
+        })
 }
 
 /// Clear all points for a given device
@@ -310,58 +381,65 @@ pub async fn batch_delete(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn clear(
-    payload: Json<ClearByDevicePayload>,
+    payload: ValidatedJson<ClearByDevicePayload>,
     state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<bool>> {
-    let device_id = payload.device_id;
-
-    // Only fetch IDs to reduce DB I/O for large devices (e.g. hundreds of points).
-    // The gateway will perform DB delete + runtime sync.
-    let ids = PointRepository::find_ids_by_device_id(device_id).await?;
-
-    if ids.is_empty() {
-        return Ok(WebResponse::ok(true));
-    }
-
-    state.gateway.delete_points(ids).await?;
-    Ok(WebResponse::ok(true))
+) -> RequestInput<WebResult<WebResponse<bool>>> {
+    let input = payload.into_inner();
+    let ids = match PointRepository::find_ids_by_device_id(input.device_id).await {
+        Ok(ids) => ids,
+        Err(error) => return input.map(|_| Err(error.into())),
+    };
+    let ids = match input.derive(|| {
+        let mut scope = crate::ingress::decode::Scope::new(input.origin().allocation_budget());
+        let copy = crate::ingress::decode::Decode::copy_value(&ids, &mut scope)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        Ok((copy, scope.into_credit()))
+    }) {
+        Ok(ids) => ids,
+        Err(_) => return input.map(|_| Err(WebError::TooManyRequests)),
+    };
+    let result = state.gateway.delete_points(ids).await;
+    result.map(|result| {
+        result
+            .map(|()| WebResponse::ok(true))
+            .map_err(WebError::from)
+    })
 }
 
 /// Register a control request after server-side permission enforcement.
 #[instrument(name = "point-write", skip_all)]
 pub async fn write(
-    body: web::Json<WritePointPayload>,
+    body: RequestJson<WritePointPayload>,
     state: web::Data<Arc<AppState>>,
     context: RequestContext,
-) -> WebResult<WebResponse<ng_gateway_models::domain::control::ControlOperation>> {
-    let received_at = Instant::now();
-    let payload = body.into_inner();
-    let caller = super::control::caller(
-        context,
-        "control",
-        payload.idempotency_key,
-        payload.timeout_ms,
-        payload.expected_configuration_revision,
-        received_at,
-        ng_gateway_models::domain::control_request::ControlTargetExpectation {
-            channel_id: payload.expected_channel_id,
-            device_id: payload.expected_device_id,
-        },
-    )?;
-    Ok(WebResponse::ok(
-        state
-            .gateway
-            .submit_control(
-                ng_gateway_models::domain::control_request::ControlRequest::PointWrite {
-                    point_id: payload.point_id,
-                    value: ng_gateway_models::domain::control_request::ControlValue::Json(
-                        payload.value,
-                    ),
-                },
-                caller,
-            )
-            .await?,
-    ))
+) -> RequestInput<WebResult<WebResponse<ng_gateway_models::domain::control::ControlOperation>>> {
+    let input = body.into_inner().map(|payload| {
+        let caller = super::control::caller(
+            context,
+            "control",
+            payload.idempotency_key,
+            payload.timeout_ms,
+            payload.expected_configuration_revision,
+            ng_gateway_models::domain::control_request::ControlTargetExpectation {
+                channel_id: payload.expected_channel_id,
+                device_id: payload.expected_device_id,
+            },
+        )?;
+        Ok::<_, WebError>((
+            ng_gateway_models::domain::control_request::ControlRequest::PointWrite {
+                point_id: payload.point_id,
+                value: ng_gateway_models::domain::control_request::ControlValue::Json(
+                    payload.value,
+                ),
+            },
+            caller,
+        ))
+    });
+    let input = match input.transpose() {
+        Ok(value) => value,
+        Err(error) => return error.map(Err),
+    };
+    super::control::submit_response(state.gateway.submit_control(input).await)
 }
 
 /// Keep the operator capability and route policy identical.
@@ -370,3 +448,7 @@ pub(super) fn execution_rule() -> Result<Box<dyn PermRule>, RBACError> {
         .or(has_resource_operation(EntityType::Point, Operation::Write)?)
         .or(has_scope("point:write")?))
 }
+
+#[cfg(test)]
+#[path = "point/point_tests.rs"]
+mod receiving_tests;

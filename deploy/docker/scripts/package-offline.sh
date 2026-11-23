@@ -143,16 +143,16 @@ fi
 # 创建部署脚本
 echo ""
 echo "[创建] 部署脚本..."
-cat > "$PACKAGE_DIR/deploy.sh" <<'DEPLOY_SCRIPT'
-#!/bin/bash
-set -euo pipefail
+{
+  printf '%s\n' '#!/bin/bash' 'set -euo pipefail'
+  printf 'readonly packaged_image=%q\n' "$gateway_image"
+  cat <<'DEPLOY_SCRIPT'
 
 # NG Gateway 离线部署脚本
 # 在目标服务器上运行此脚本来部署网关
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IMAGES_DIR="${SCRIPT_DIR}/images"
-CONTAINER_NAME="${CONTAINER_NAME:-ng-gateway}"
 
 echo "=========================================="
 echo "NG Gateway 离线部署"
@@ -186,13 +186,32 @@ if [ ! -f "${SCRIPT_DIR}/.env" ]; then
   echo ""
   echo "警告: 未找到 .env 文件，将使用默认配置"
   echo "如需自定义配置，请在部署目录创建 .env 文件"
+else
+  set -a
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/.env"
+  set +a
 fi
+
+CONTAINER_NAME="${CONTAINER_NAME:-ng-gateway}"
+GATEWAY_IMAGE="${GATEWAY_IMAGE:-${packaged_image%:*}}"
+GATEWAY_TAG="${GATEWAY_TAG:-${packaged_image##*:}}"
+GATEWAY_HTTP_PORT="${GATEWAY_HTTP_PORT:-8978}"
+GATEWAY_WS_PORT="${GATEWAY_WS_PORT:-8979}"
+# Leave one second beyond the largest supported Gateway shutdown budget.
+stop_timeout_seconds=301
 
 # 停止旧容器（如果存在）
 echo ""
 echo "[停止] 旧容器（如果存在）..."
 cd "$SCRIPT_DIR"
-docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+containers="$(docker container ls --all --no-trunc --format '{{.ID}} {{.Names}}')"
+while read -r existing_id existing_name; do
+  [[ "$existing_name" == "$CONTAINER_NAME" ]] || continue
+  docker stop -t "$stop_timeout_seconds" "$existing_id"
+  docker rm "$existing_id"
+  break
+done <<< "$containers"
 
 # 创建持久化 volumes（幂等）
 echo ""
@@ -200,19 +219,6 @@ echo "[准备] 创建持久化 volumes..."
 docker volume create gateway-data >/dev/null
 docker volume create gateway-drivers >/dev/null
 docker volume create gateway-plugins >/dev/null
-
-# 读取镜像名（优先 .env，其次 fallback）
-GATEWAY_IMAGE="${GATEWAY_IMAGE:-ng-gateway}"
-GATEWAY_TAG="${GATEWAY_TAG:-latest}"
-GATEWAY_HTTP_PORT="${GATEWAY_HTTP_PORT:-8978}"
-GATEWAY_WS_PORT="${GATEWAY_WS_PORT:-8979}"
-
-if [ -f "${SCRIPT_DIR}/.env" ]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "${SCRIPT_DIR}/.env"
-  set +a
-fi
 
 # 启动服务
 echo ""
@@ -225,10 +231,11 @@ fi
 docker run -d \
   --name "$CONTAINER_NAME" \
   --restart unless-stopped \
+  --stop-timeout "$stop_timeout_seconds" \
   --privileged=true \
-  "${env_file_args[@]}" \
-  -p "${GATEWAY_HTTP_PORT}:8978" \
-  -p "${GATEWAY_WS_PORT}:8979" \
+  ${env_file_args[@]+"${env_file_args[@]}"} \
+  -p "${GATEWAY_HTTP_PORT}:5678" \
+  -p "${GATEWAY_WS_PORT}:5679" \
   -v gateway-data:/app/data \
   -v gateway-drivers:/app/drivers/custom \
   -v gateway-plugins:/app/plugins/custom \
@@ -250,15 +257,16 @@ echo "部署完成！"
 echo "=========================================="
 echo ""
 echo "服务访问地址:"
-echo "  - Web UI: http://localhost:\${GATEWAY_HTTP_PORT:-8978}/"
-echo "  - API: http://localhost:\${GATEWAY_HTTP_PORT:-8978}/api"
+echo "  - Web UI: http://localhost:${GATEWAY_HTTP_PORT}/"
+echo "  - API: http://localhost:${GATEWAY_HTTP_PORT}/api"
 echo ""
 echo "常用命令:"
 echo "  查看日志: docker logs -f $CONTAINER_NAME"
-echo "  停止服务: docker rm -f $CONTAINER_NAME"
+echo "  停止服务: docker stop -t $stop_timeout_seconds $CONTAINER_NAME"
 echo "  重启服务: docker restart $CONTAINER_NAME"
 echo ""
 DEPLOY_SCRIPT
+} > "$PACKAGE_DIR/deploy.sh"
 
 chmod +x "$PACKAGE_DIR/deploy.sh"
 
@@ -286,7 +294,7 @@ cat > "$PACKAGE_DIR/README.md" <<EOF
 ### 2. 解压部署包
 \`\`\`bash
 unzip ng-gateway-offline-${VERSION}.zip
-cd ng-gateway-offline-${VERSION}
+cd deploy-package-${VERSION}
 \`\`\`
 
 ### 3. 配置环境变量（可选）
@@ -315,7 +323,7 @@ docker logs -f ng-gateway
 
 ### 停止服务
 \`\`\`bash
-docker rm -f ng-gateway
+docker stop -t 301 ng-gateway
 \`\`\`
 
 ### 重启服务
@@ -325,7 +333,7 @@ docker restart ng-gateway
 
 ## 端口说明
 - Web UI / API: 默认 8978（同端口，网关进程内嵌 UI 静态资源）
-- Gateway WebSocket: 默认 8979
+- HTTPS 在启用 Web TLS 时使用宿主机 8979。
 
 可通过修改 \`.env\` 文件中的端口配置来更改。
 
@@ -372,6 +380,6 @@ echo ""
 echo "下一步:"
 echo "  1. 将 ${PACKAGE_NAME} 传输到目标服务器"
 echo "  2. 解压: unzip ${PACKAGE_NAME}"
-echo "  3. 运行: cd $(basename "${PACKAGE_NAME%.zip}") && ./deploy.sh"
+echo "  3. 运行: cd $(basename "$PACKAGE_DIR") && ./deploy.sh"
 echo ""
 

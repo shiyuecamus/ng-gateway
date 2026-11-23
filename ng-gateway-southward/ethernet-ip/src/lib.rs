@@ -5,6 +5,7 @@ mod converter;
 mod handle;
 mod material;
 pub mod metadata;
+mod operation;
 mod pool;
 mod session;
 pub mod types;

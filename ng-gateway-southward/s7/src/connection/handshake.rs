@@ -37,7 +37,10 @@ pub(super) async fn iso_connect(
         size_exponent: 10,
     };
     let deadline = Instant::now() + config.write_timeout.min(config.read_timeout);
-    budget.store(Some(Arc::new(WriteBudget { deadline, cancel })));
+    budget.store(Some(Arc::new(WriteBudget {
+        deadline,
+        cancel: cancel.into(),
+    })));
     tokio::time::timeout_at(deadline.into(), framed.send(offer.encode()?))
         .await
         .map_err(|_| Error::ErrRequestTimeout)??;
@@ -71,7 +74,10 @@ pub(super) async fn negotiation(
         config.maximum_fragments,
         config.read_timeout,
     )?;
-    budget.store(Some(Arc::new(WriteBudget { deadline, cancel })));
+    budget.store(Some(Arc::new(WriteBudget {
+        deadline,
+        cancel: cancel.into(),
+    })));
     timeout_at(
         deadline.into(),
         framed.send(data_packets(&offer.request(reference)?, maximum_tpdu)?),

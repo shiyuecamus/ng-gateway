@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part8/5.6.3/#5.6.3.3
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EUInformation {
-    pub namespace_uri: opcua::types::string::UAString,
+    pub namespace_uri: crate::string::UAString,
     pub unit_id: i32,
-    pub display_name: opcua::types::localized_text::LocalizedText,
-    pub description: opcua::types::localized_text::LocalizedText,
+    pub display_name: crate::localized_text::LocalizedText,
+    pub description: crate::localized_text::LocalizedText,
 }
-impl opcua::types::MessageInfo for EUInformation {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EUInformation_Encoding_DefaultBinary
+impl crate::MessageInfo for EUInformation {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EuInformationEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EUInformation_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EuInformationEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::EUInformation_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::EuInformationEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::EUInformation
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::EuInformation
     }
 }

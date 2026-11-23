@@ -1,71 +1,50 @@
-// OPCUA for Rust
-// SPDX-License-Identifier: MPL-2.0
-// Copyright (C) 2017-2024 Adam Lock
-
-//! The codec is an implementation of a tokio Encoder/Decoder which can be used to read
-//! data from the socket in terms of frames which in our case are any of the following:
-//!
-//! * HEL - Hello message
-//! * ACK - Acknowledge message
-//! * ERR - Error message
-//! * MSG - Message chunk
-//! * OPN - Open Secure Channel message
-//! * CLO - Close Secure Channel message
-use std::io;
-
-use bytes::{BufMut, BytesMut};
-use tokio_util::codec::{Decoder, Encoder};
-use tracing::error;
-
-use opcua_types::{
-    encoding::{DecodingOptions, SimpleBinaryDecodable, SimpleBinaryEncodable},
-    status_code::StatusCode,
-};
+//! Pure UACP frame validation and admitted decoding; IO backing belongs to FrameReader.
 
 use super::{
-    message_chunk::MessageChunk,
+    frame_buffer::FrameBuffer,
+    received_chunk::ReceivedChunk,
     tcp_types::{
         AcknowledgeMessage, ErrorMessage, HelloMessage, MessageHeader, MessageType,
         ReverseHelloMessage, MESSAGE_HEADER_LEN,
     },
 };
-
-#[derive(Debug)]
-/// Message type sent over OPC-UA streams.
-pub enum Message {
-    /// Hello message, the first part of a connection negotiation.
-    Hello(HelloMessage),
-    /// Acknowledge message, acceptance of negotiation.
-    Acknowledge(AcknowledgeMessage),
-    /// Error message, final fatal message describing reason for
-    /// why the channel will be closed.
-    Error(ErrorMessage),
-    /// Part of a general OPC-UA message.
-    Chunk(MessageChunk),
-    /// Reverse Hello message, sent by the server to the client.
-    ReverseHello(ReverseHelloMessage),
-}
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    DecodingOptions, Error, SimpleBinaryDecodable, StatusCode,
+};
+use std::io::Cursor;
 
 #[cfg(test)]
 #[path = "tcp_codec_admission_tests.rs"]
 mod admission_tests;
 
-/// Implements a tokio codec that as close as possible, allows incoming data to be transformed into
-/// OPC UA message chunks with no intermediate buffers. Chunks are subsequently transformed into
-/// messages so there is still some buffers within message chunks, but not at the raw socket level.
-pub struct TcpCodec {
-    /// Scalar/recursive decode limits with max_message_size normalized to the
-    /// finite wire-frame ceiling; complete Message bodies belong to transport.
-    decoding_options: DecodingOptions,
+/// A UACP message carries admission with every variable owned result.
+#[derive(Debug)]
+pub enum Message {
+    /// Parsed Hello fields retain their own aggregate allocation credit.
+    Hello(Decoded<HelloMessage>),
+    /// An acknowledgement contains only inline fixed-width fields.
+    Acknowledge(AcknowledgeMessage),
+    /// Owned diagnostic reason remains admitted until its final observer retires.
+    Error(Decoded<ErrorMessage>),
+    /// Wire backing is moved into its actual secure-conversation owner.
+    Chunk(ReceivedChunk),
+    /// Owned reverse-hello identities retain their original decode credit.
+    ReverseHello(Decoded<ReverseHelloMessage>),
 }
 
-/// A finite UACP wire-frame ceiling taken from the receiver's buffer contract.
+/// Finite UACP frame contract and the original domain for owned input fields.
+pub struct TcpCodec {
+    options: DecodingOptions<'static>,
+    budget: ByteBudget,
+}
+
+/// A finite UACP wire-frame ceiling from the receiver's negotiated buffer contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameSizeLimit(u32);
-
 impl TryFrom<u32> for FrameSizeLimit {
     type Error = StatusCode;
-
     fn try_from(bytes: u32) -> Result<Self, Self::Error> {
         if bytes < MESSAGE_HEADER_LEN as u32 {
             return Err(StatusCode::BadOutOfRange);
@@ -73,155 +52,117 @@ impl TryFrom<u32> for FrameSizeLimit {
         Ok(Self(bytes))
     }
 }
-
 impl TryFrom<usize> for FrameSizeLimit {
     type Error = StatusCode;
-
     fn try_from(bytes: usize) -> Result<Self, Self::Error> {
         Self::try_from(u32::try_from(bytes).map_err(|_| StatusCode::BadOutOfRange)?)
     }
 }
-
 impl From<FrameSizeLimit> for usize {
     fn from(limit: FrameSizeLimit) -> Self {
         limit.0 as usize
     }
 }
 
-impl Decoder for TcpCodec {
-    type Item = Message;
-    type Error = io::Error;
-
-    fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if buf.len() >= MESSAGE_HEADER_LEN {
-            // Every OPC UA message has at least 8 bytes of header to be read to see what follows
-
-            // Get the message header
-            let message_header = {
-                let mut buf = io::Cursor::new(&buf[0..MESSAGE_HEADER_LEN]);
-                MessageHeader::decode(&mut buf, &self.decoding_options)?
-            };
-
-            // Once we have the header we can infer the message size required to read the rest of
-            // the message. The buffer needs to have at least that amount of bytes in it for the
-            // whole message to be extracted.
-            let message_size = message_header.message_size as usize;
-            if message_header.message_type == MessageType::Invalid {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    StatusCode::BadTcpMessageTypeInvalid,
-                ));
-            }
-            if message_size < MESSAGE_HEADER_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    StatusCode::BadDecodingError,
-                ));
-            }
-            // Reject the fixed header before FramedRead waits for or grows its
-            // buffer toward the advertised body, including during HEL/ACK/RHE.
-            if message_size > self.decoding_options.max_message_size {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    StatusCode::BadTcpMessageTooLarge,
-                ));
-            }
-            if buf.len() >= message_size {
-                // Extract the message bytes from the buffer & decode them into a message
-                let mut buf = buf.split_to(message_size);
-                let message =
-                    Self::decode_message(message_header, &mut buf, &self.decoding_options)
-                        .map_err(|e| {
-                            error!("Codec got an error {} while decoding a message", e);
-                            io::Error::from(e)
-                        })?;
-                Ok(Some(message))
-            } else {
-                // Not enough bytes
-                Ok(None)
-            }
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-impl Encoder<Message> for TcpCodec {
-    type Error = io::Error;
-
-    fn encode(&mut self, data: Message, buf: &mut BytesMut) -> Result<(), io::Error> {
-        match data {
-            Message::Hello(msg) => self.write(msg, buf),
-            Message::Acknowledge(msg) => self.write(msg, buf),
-            Message::Error(msg) => self.write(msg, buf),
-            Message::Chunk(msg) => self.write(msg, buf),
-            Message::ReverseHello(msg) => self.write(msg, buf),
-        }
-    }
-}
-
 impl TcpCodec {
-    /// Construct a codec with an explicit finite receive-frame contract.
-    ///
-    /// The chunk decoder uses the wire-frame ceiling. The unencrypted Message
-    /// body limit is independently enforced by the transport assembling chunks.
-    pub fn new(mut decoding_options: DecodingOptions, frame_limit: FrameSizeLimit) -> TcpCodec {
-        decoding_options.max_message_size = frame_limit.into();
-        TcpCodec { decoding_options }
+    /// Bind a finite initial frame ceiling and its original shared allocation domain.
+    pub fn new(
+        mut options: DecodingOptions<'static>,
+        limit: FrameSizeLimit,
+        budget: ByteBudget,
+    ) -> Self {
+        options.max_message_size = limit.into();
+        Self { options, budget }
     }
-
-    /// Narrow the initial receive contract after HEL/ACK without ever widening it.
-    pub fn restrict_frame_size(&mut self, frame_limit: FrameSizeLimit) {
-        self.decoding_options.max_message_size = self
-            .decoding_options
-            .max_message_size
-            .min(frame_limit.into());
+    /// Borrow the original domain; frame leases never substitute a private per-frame pool.
+    pub fn allocation_budget(&self) -> &ByteBudget {
+        &self.budget
     }
-
-    // Writes the encodable thing into the buffer.
-    fn write<T>(&self, msg: T, buf: &mut BytesMut) -> Result<(), io::Error>
-    where
-        T: SimpleBinaryEncodable + std::fmt::Debug,
-    {
-        buf.reserve(msg.byte_len());
-        msg.encode(&mut buf.writer()).map(|_| ()).map_err(|err| {
-            error!("Error writing message {:?}, err = {}", msg, err);
-            io::Error::other(format!("Error = {err}"))
-        })
+    /// Negotiation may tighten the initial receive ceiling, including after reverse hello.
+    pub fn restrict_frame_size(&mut self, limit: FrameSizeLimit) {
+        self.options.max_message_size = self.options.max_message_size.min(limit.into());
     }
-
-    /// Reads a message out of the buffer, which is assumed by now to be the proper length
-    fn decode_message(
-        message_header: MessageHeader,
-        buf: &mut BytesMut,
-        decoding_options: &DecodingOptions,
-    ) -> Result<Message, StatusCode> {
-        let mut buf = io::Cursor::new(&buf[..]);
-        match message_header.message_type {
-            MessageType::Acknowledge => Ok(Message::Acknowledge(AcknowledgeMessage::decode(
-                &mut buf,
-                decoding_options,
-            )?)),
-            MessageType::Hello => Ok(Message::Hello(HelloMessage::decode(
-                &mut buf,
-                decoding_options,
-            )?)),
-            MessageType::Error => Ok(Message::Error(ErrorMessage::decode(
-                &mut buf,
-                decoding_options,
-            )?)),
-            MessageType::Chunk => Ok(Message::Chunk(MessageChunk::decode(
-                &mut buf,
-                decoding_options,
-            )?)),
-            MessageType::ReverseHello => Ok(Message::ReverseHello(ReverseHelloMessage::decode(
-                &mut buf,
-                decoding_options,
-            )?)),
-            MessageType::Invalid => {
-                error!("Message type for chunk is invalid.");
-                Err(StatusCode::BadCommunicationError)
-            }
+    /// Validate only fixed declarations before any body allocation or body read.
+    pub fn frame_size(&self, bytes: &[u8; MESSAGE_HEADER_LEN]) -> Result<usize, Error> {
+        let header = MessageHeader::decode(&mut Cursor::new(bytes), &self.options)?;
+        if header.message_type == MessageType::Invalid {
+            return Err(Error::new(
+                StatusCode::BadTcpMessageTypeInvalid,
+                "unrecognized UACP message type",
+            ));
         }
+        if (bytes.starts_with(b"OPN") || bytes.starts_with(b"CLO")) && bytes[3] != b'F' {
+            return Err(Error::new(
+                StatusCode::BadDecodingError,
+                "channel-control frames must be final",
+            ));
+        }
+        let size = header.message_size as usize;
+        if size < MESSAGE_HEADER_LEN {
+            return Err(Error::new(
+                StatusCode::BadDecodingError,
+                "UACP message is shorter than its fixed header",
+            ));
+        }
+        if size > self.options.max_message_size {
+            return Err(Error::new(
+                StatusCode::BadTcpMessageTooLarge,
+                "UACP wire frame exceeds negotiated receive ceiling",
+            ));
+        }
+        Ok(size)
+    }
+    /// Consume one admitted complete frame; chunks keep its backing without a wire copy.
+    pub fn decode_frame(&self, frame: FrameBuffer) -> Result<Message, Error> {
+        if !frame.lease.is_admitted_by(&self.budget) || frame.lease.bytes() < frame.data.capacity()
+        {
+            return Err(Error::new(
+                StatusCode::BadInvalidArgument,
+                "incoming frame has another or insufficient allocation owner",
+            ));
+        }
+        let fixed: &[u8; MESSAGE_HEADER_LEN] = frame
+            .data
+            .get(..MESSAGE_HEADER_LEN)
+            .ok_or_else(|| Error::new(StatusCode::BadDecodingError, "missing UACP fixed header"))?
+            .try_into()
+            .map_err(|_| Error::new(StatusCode::BadDecodingError, "invalid UACP header width"))?;
+        let size = self.frame_size(fixed)?;
+        if size != frame.data.len() {
+            return Err(Error::new(
+                StatusCode::BadDecodingError,
+                "incomplete UACP frame",
+            ));
+        }
+        let header = MessageHeader::decode(&mut Cursor::new(&frame.data), &self.options)?;
+        if header.message_type == MessageType::Chunk {
+            return ReceivedChunk::from_admitted(frame).map(Message::Chunk);
+        }
+        let scope = DecodeScope::new(&self.budget);
+        let options = DecodingOptions {
+            allocation: Some(&scope),
+            ..self.options.clone()
+        };
+        let mut input = Cursor::new(&frame.data);
+        let message = match header.message_type {
+            MessageType::Hello => HelloMessage::decode(&mut input, &options)
+                .map(|v| scope.finish(v))
+                .map(Message::Hello),
+            MessageType::Acknowledge => {
+                AcknowledgeMessage::decode(&mut input, &options).map(Message::Acknowledge)
+            }
+            MessageType::Error => ErrorMessage::decode(&mut input, &options)
+                .map(|v| scope.finish(v))
+                .map(Message::Error),
+            MessageType::ReverseHello => ReverseHelloMessage::decode(&mut input, &options)
+                .map(|v| scope.finish(v))
+                .map(Message::ReverseHello),
+            MessageType::Chunk | MessageType::Invalid => Err(Error::new(
+                StatusCode::BadTcpMessageTypeInvalid,
+                "unsupported UACP frame",
+            )),
+        };
+        drop(frame);
+        message
     }
 }

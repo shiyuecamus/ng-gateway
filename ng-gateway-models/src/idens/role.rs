@@ -1,7 +1,7 @@
 use super::pk_auto;
 use crate::{
     constants::{SYSTEM_ADMIN_ROLE_CODE, SYSTEM_ADMIN_ROLE_NAME},
-    domain::prelude::NewRoleWithId,
+    domain::role::NewRoleWithId,
     enums::{common::Status, role::RoleType},
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,

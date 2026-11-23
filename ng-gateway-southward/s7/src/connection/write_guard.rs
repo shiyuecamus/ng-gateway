@@ -1,6 +1,7 @@
 //! Fence every actual write/flush poll, including already buffered Framed bytes.
 
 use arc_swap::ArcSwapOption;
+use ng_gateway_runtime::cancellation::Cancellation;
 use std::{
     io,
     pin::Pin,
@@ -9,14 +10,13 @@ use std::{
     time::Instant,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::sync::CancellationToken;
 
 /// Immutable authority for one exact current transport send.
 pub(super) struct WriteBudget {
     /// Original operation deadline; subsequent polls cannot renew it.
     pub deadline: Instant,
     /// Original request cancellation, retained through the final flush.
-    pub cancel: CancellationToken,
+    pub cancel: Cancellation,
 }
 
 /// Socket adapter whose reads progress independently of the current write budget.

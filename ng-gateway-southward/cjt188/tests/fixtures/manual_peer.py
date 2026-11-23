@@ -75,6 +75,8 @@ def serve(conn):
                 with lock:
                     stats['writes'] += 1
                 raise ValueError('unsupported control')
+            if a.profile == 'standard2004' and not 2 <= wakeup <= 4:
+                raise ValueError('2004 read requires two to four preamble bytes')
             di = b'\x1f\x90' if a.profile == 'standard2018' else b'\x90\x1f'
             if header[1] != 0x10 or header[2:9] != b'\x01\0\0\0\0\0\0' or header[10] != 3 or tail[:2] != di:
                 raise ValueError('wrong qualified request')

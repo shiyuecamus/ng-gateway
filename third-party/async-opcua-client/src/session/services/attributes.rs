@@ -1,3 +1,7 @@
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::admission::Decoded;
+use opcua_types::session::SessionAuthenticationToken;
+use opcua_types::Error;
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -10,96 +14,175 @@ use crate::{
     AsyncSecureChannel, Session,
 };
 use opcua_core::ResponseMessage;
+use opcua_types::extension_object::{body::ExtensionBody, ExtensionObject};
 use opcua_types::{
-    DataValue, DeleteAtTimeDetails, DeleteEventDetails, DeleteRawModifiedDetails, ExtensionObject,
+    DataValue, DeleteAtTimeDetails, DeleteEventDetails, DeleteRawModifiedDetails,
     HistoryReadRequest, HistoryReadResponse, HistoryReadResult, HistoryReadValueId,
-    HistoryUpdateRequest, HistoryUpdateResponse, HistoryUpdateResult, IntegerId, NodeId,
-    ReadAtTimeDetails, ReadEventDetails, ReadProcessedDetails, ReadRawModifiedDetails, ReadRequest,
-    ReadResponse, ReadValueId, StatusCode, TimestampsToReturn, UpdateDataDetails,
-    UpdateEventDetails, UpdateStructureDataDetails, WriteValue,
+    HistoryUpdateRequest, HistoryUpdateResponse, HistoryUpdateResult, IntegerId, ReadAtTimeDetails,
+    ReadEventDetails, ReadProcessedDetails, ReadRawModifiedDetails, ReadRequest, ReadResponse,
+    ReadValueId, StatusCode, TimestampsToReturn, UpdateDataDetails, UpdateEventDetails,
+    UpdateStructureDataDetails, WriteValue,
 };
 
-/// Enumeration used with Session::history_read()
+/// Historical read alternatives retain original admitted typed extension bodies.
+/// Construct payloads inside `ExtensionObject::build`, then obtain their checked `ExtensionBody`.
 #[derive(Debug, Clone)]
 pub enum HistoryReadAction {
     /// Read historical events.
-    ReadEventDetails(ReadEventDetails),
+    ReadEventDetails(ExtensionBody<ReadEventDetails>),
     /// Read raw data values.
-    ReadRawModifiedDetails(ReadRawModifiedDetails),
+    ReadRawModifiedDetails(ExtensionBody<ReadRawModifiedDetails>),
     /// Read data values with processing.
-    ReadProcessedDetails(ReadProcessedDetails),
+    ReadProcessedDetails(ExtensionBody<ReadProcessedDetails>),
     /// Read data values at specific timestamps.
-    ReadAtTimeDetails(ReadAtTimeDetails),
+    ReadAtTimeDetails(ExtensionBody<ReadAtTimeDetails>),
+}
+
+impl HistoryReadAction {
+    // Every alternative retains the actual typed body in its original aggregate domain.
+    fn is_admitted_by(&self, budget: &ByteBudget) -> bool {
+        match self {
+            Self::ReadEventDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::ReadRawModifiedDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::ReadProcessedDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::ReadAtTimeDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+        }
+    }
 }
 
 impl From<HistoryReadAction> for ExtensionObject {
     fn from(action: HistoryReadAction) -> Self {
         match action {
-            HistoryReadAction::ReadEventDetails(v) => Self::from_message(v),
-            HistoryReadAction::ReadRawModifiedDetails(v) => Self::from_message(v),
-            HistoryReadAction::ReadProcessedDetails(v) => Self::from_message(v),
-            HistoryReadAction::ReadAtTimeDetails(v) => Self::from_message(v),
+            HistoryReadAction::ReadEventDetails(body) => body.into(),
+            HistoryReadAction::ReadRawModifiedDetails(body) => body.into(),
+            HistoryReadAction::ReadProcessedDetails(body) => body.into(),
+            HistoryReadAction::ReadAtTimeDetails(body) => body.into(),
         }
     }
 }
 
-/// Enumeration used with Session::history_update()
+/// Historical updates retain original admitted typed extension bodies.
+/// The body factory must reserve variable backing in its supplied original context scope.
 #[derive(Debug, Clone)]
 pub enum HistoryUpdateAction {
     /// Update historical data values.
-    UpdateDataDetails(UpdateDataDetails),
+    UpdateDataDetails(ExtensionBody<UpdateDataDetails>),
     /// Update historical structures.
-    UpdateStructureDataDetails(UpdateStructureDataDetails),
+    UpdateStructureDataDetails(ExtensionBody<UpdateStructureDataDetails>),
     /// Update historical events.
-    UpdateEventDetails(UpdateEventDetails),
+    UpdateEventDetails(ExtensionBody<UpdateEventDetails>),
     /// Delete raw data values.
-    DeleteRawModifiedDetails(DeleteRawModifiedDetails),
+    DeleteRawModifiedDetails(ExtensionBody<DeleteRawModifiedDetails>),
     /// Delete data values at specific timestamps.
-    DeleteAtTimeDetails(DeleteAtTimeDetails),
+    DeleteAtTimeDetails(ExtensionBody<DeleteAtTimeDetails>),
     /// Delete historical events.
-    DeleteEventDetails(DeleteEventDetails),
+    DeleteEventDetails(ExtensionBody<DeleteEventDetails>),
 }
 
-impl From<UpdateDataDetails> for HistoryUpdateAction {
-    fn from(value: UpdateDataDetails) -> Self {
+impl From<ExtensionBody<UpdateDataDetails>> for HistoryUpdateAction {
+    fn from(value: ExtensionBody<UpdateDataDetails>) -> Self {
         Self::UpdateDataDetails(value)
     }
 }
-impl From<UpdateStructureDataDetails> for HistoryUpdateAction {
-    fn from(value: UpdateStructureDataDetails) -> Self {
+impl From<ExtensionBody<UpdateStructureDataDetails>> for HistoryUpdateAction {
+    fn from(value: ExtensionBody<UpdateStructureDataDetails>) -> Self {
         Self::UpdateStructureDataDetails(value)
     }
 }
-impl From<UpdateEventDetails> for HistoryUpdateAction {
-    fn from(value: UpdateEventDetails) -> Self {
+impl From<ExtensionBody<UpdateEventDetails>> for HistoryUpdateAction {
+    fn from(value: ExtensionBody<UpdateEventDetails>) -> Self {
         Self::UpdateEventDetails(value)
     }
 }
-impl From<DeleteRawModifiedDetails> for HistoryUpdateAction {
-    fn from(value: DeleteRawModifiedDetails) -> Self {
+impl From<ExtensionBody<DeleteRawModifiedDetails>> for HistoryUpdateAction {
+    fn from(value: ExtensionBody<DeleteRawModifiedDetails>) -> Self {
         Self::DeleteRawModifiedDetails(value)
     }
 }
-impl From<DeleteAtTimeDetails> for HistoryUpdateAction {
-    fn from(value: DeleteAtTimeDetails) -> Self {
+impl From<ExtensionBody<DeleteAtTimeDetails>> for HistoryUpdateAction {
+    fn from(value: ExtensionBody<DeleteAtTimeDetails>) -> Self {
         Self::DeleteAtTimeDetails(value)
     }
 }
-impl From<DeleteEventDetails> for HistoryUpdateAction {
-    fn from(value: DeleteEventDetails) -> Self {
+impl From<ExtensionBody<DeleteEventDetails>> for HistoryUpdateAction {
+    fn from(value: ExtensionBody<DeleteEventDetails>) -> Self {
         Self::DeleteEventDetails(value)
+    }
+}
+
+impl HistoryUpdateAction {
+    // Every alternative retains the actual typed body in its original aggregate domain.
+    fn is_admitted_by(&self, budget: &ByteBudget) -> bool {
+        match self {
+            Self::UpdateDataDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::UpdateStructureDataDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::UpdateEventDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::DeleteRawModifiedDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::DeleteAtTimeDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+            Self::DeleteEventDetails(body) => {
+                ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                    body.allocation_budget(),
+                    budget,
+                )
+            }
+        }
     }
 }
 
 impl From<HistoryUpdateAction> for ExtensionObject {
     fn from(action: HistoryUpdateAction) -> Self {
         match action {
-            HistoryUpdateAction::UpdateDataDetails(v) => Self::from_message(v),
-            HistoryUpdateAction::UpdateStructureDataDetails(v) => Self::from_message(v),
-            HistoryUpdateAction::UpdateEventDetails(v) => Self::from_message(v),
-            HistoryUpdateAction::DeleteRawModifiedDetails(v) => Self::from_message(v),
-            HistoryUpdateAction::DeleteAtTimeDetails(v) => Self::from_message(v),
-            HistoryUpdateAction::DeleteEventDetails(v) => Self::from_message(v),
+            HistoryUpdateAction::UpdateDataDetails(body) => body.into(),
+            HistoryUpdateAction::UpdateStructureDataDetails(body) => body.into(),
+            HistoryUpdateAction::UpdateEventDetails(body) => body.into(),
+            HistoryUpdateAction::DeleteRawModifiedDetails(body) => body.into(),
+            HistoryUpdateAction::DeleteAtTimeDetails(body) => body.into(),
+            HistoryUpdateAction::DeleteEventDetails(body) => body.into(),
         }
     }
 }
@@ -133,7 +216,7 @@ impl Read {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -185,33 +268,42 @@ builder_base!(Read);
 impl UARequest for Read {
     type Out = ReadResponse;
 
-    async fn send<'b>(self, channel: &'b AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'b>(self, channel: &'b AsyncSecureChannel) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'b,
     {
-        if self.nodes_to_read.is_empty() {
-            builder_error!(self, "read(), was not supplied with any nodes to read");
-            return Err(StatusCode::BadNothingToDo);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            if self.nodes_to_read.is_empty() {
+                builder_error!(self, "read(), was not supplied with any nodes to read");
+                return Err(StatusCode::BadNothingToDo.into());
+            }
+            let request = ReadRequest {
+                request_header: self.header.header,
+                max_age: self.max_age,
+                timestamps_to_return: self.timestamps_to_return,
+                nodes_to_read: Some(self.nodes_to_read),
+            };
+            let deadline = self
+                .deadline
+                .or_else(|| Instant::now().checked_add(self.header.timeout))
+                .ok_or(StatusCode::BadTimeout)?;
+            let response = channel.send_until(request, deadline).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::Read(response) = response {
+                        builder_debug!(self, "read(), success");
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "read() value failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        let request = ReadRequest {
-            request_header: self.header.header,
-            max_age: self.max_age,
-            timestamps_to_return: self.timestamps_to_return,
-            nodes_to_read: Some(self.nodes_to_read),
-        };
-        let deadline = self
-            .deadline
-            .or_else(|| Instant::now().checked_add(self.header.timeout))
-            .ok_or(StatusCode::BadTimeout)?;
-        let response = channel.send_until(request, deadline).await?;
-        if let ResponseMessage::Read(response) = response {
-            builder_debug!(self, "read(), success");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            builder_error!(self, "read() value failed");
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -254,7 +346,7 @@ impl HistoryRead {
         details: HistoryReadAction,
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -296,37 +388,54 @@ impl HistoryRead {
 impl UARequest for HistoryRead {
     type Out = HistoryReadResponse;
 
-    async fn send<'b>(self, channel: &'b AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'b>(self, channel: &'b AsyncSecureChannel) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'b,
     {
-        let history_read_details = ExtensionObject::from(self.details);
-        builder_debug!(
-            self,
-            "history_read() requested to read nodes {:?}",
-            self.nodes_to_read
-        );
-        let request = HistoryReadRequest {
-            request_header: self.header.header,
-            history_read_details,
-            timestamps_to_return: self.timestamps_to_return,
-            release_continuation_points: self.release_continuation_points,
-            nodes_to_read: if self.nodes_to_read.is_empty() {
-                None
-            } else {
-                Some(self.nodes_to_read)
-            },
-        };
+        let request_handle = self.header.header.request_handle;
+        async move {
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            if !self.details.is_admitted_by(&budget) {
+                return Err(StatusCode::BadInvalidArgument.into());
+            }
+            let history_read_details = ExtensionObject::from(self.details);
+            builder_debug!(
+                self,
+                "history_read() requested to read nodes {:?}",
+                self.nodes_to_read
+            );
+            let request = HistoryReadRequest {
+                request_header: self.header.header,
+                history_read_details,
+                timestamps_to_return: self.timestamps_to_return,
+                release_continuation_points: self.release_continuation_points,
+                nodes_to_read: if self.nodes_to_read.is_empty() {
+                    None
+                } else {
+                    Some(self.nodes_to_read)
+                },
+            };
 
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::HistoryRead(response) = response {
-            builder_debug!(self, "history_read(), success");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            builder_error!(self, "history_read() value failed");
-            Err(process_unexpected_response(response))
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::HistoryRead(response) = response {
+                        builder_debug!(self, "history_read(), success");
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "history_read() value failed");
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -364,7 +473,7 @@ impl HistoryUpdate {
     pub fn new_manual(
         session_id: u32,
         timeout: Duration,
-        auth_token: NodeId,
+        auth_token: SessionAuthenticationToken,
         request_handle: IntegerId,
     ) -> Self {
         Self {
@@ -389,35 +498,56 @@ impl HistoryUpdate {
 impl UARequest for HistoryUpdate {
     type Out = HistoryUpdateResponse;
 
-    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Self::Out, StatusCode>
+    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Decoded<Self::Out>, Error>
     where
         Self: 'a,
     {
-        if self.details.is_empty() {
-            builder_error!(
-                self,
-                "history_update(), was not supplied with any detail to update"
-            );
-            return Err(StatusCode::BadNothingToDo);
+        let request_handle = self.header.header.request_handle;
+        async move {
+            if self.details.is_empty() {
+                builder_error!(
+                    self,
+                    "history_update(), was not supplied with any detail to update"
+                );
+                return Err(StatusCode::BadNothingToDo.into());
+            }
+            let budget = channel
+                .encoding_context()
+                .read()
+                .allocation_budget()
+                .clone();
+            if self
+                .details
+                .iter()
+                .any(|action| !action.is_admitted_by(&budget))
+            {
+                return Err(StatusCode::BadInvalidArgument.into());
+            }
+            let details = self
+                .details
+                .into_iter()
+                .map(ExtensionObject::from)
+                .collect();
+            let request = HistoryUpdateRequest {
+                request_header: self.header.header,
+                history_update_details: Some(details),
+            };
+            let response = channel.send(request, self.header.timeout).await?;
+            response
+                .try_map(|response| {
+                    if let ResponseMessage::HistoryUpdate(response) = response {
+                        builder_error!(self, "history_update(), success");
+                        process_service_result(&response.response_header)?;
+                        Ok(*response)
+                    } else {
+                        builder_error!(self, "history_update() failed {:?}", response);
+                        Err(process_unexpected_response(&response))
+                    }
+                })
+                .map_err(Error::from)
         }
-        let details = self
-            .details
-            .into_iter()
-            .map(ExtensionObject::from)
-            .collect();
-        let request = HistoryUpdateRequest {
-            request_header: self.header.header,
-            history_update_details: Some(details),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        if let ResponseMessage::HistoryUpdate(response) = response {
-            builder_error!(self, "history_update(), success");
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            builder_error!(self, "history_update() failed {:?}", response);
-            Err(process_unexpected_response(response))
-        }
+        .await
+        .map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
     }
 }
 
@@ -438,22 +568,21 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<DataValue>)` - A list of [`DataValue`] corresponding to each read operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn read(
         &self,
         nodes_to_read: &[ReadValueId],
         timestamps_to_return: TimestampsToReturn,
         max_age: f64,
-    ) -> Result<Vec<DataValue>, StatusCode> {
+    ) -> Result<Decoded<Vec<DataValue>>, Error> {
         Ok(Read::new(self)
             .nodes_to_read(nodes_to_read.to_vec())
             .timestamps_to_return(timestamps_to_return)
             .max_age(max_age)
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 
     /// Reads historical values or events of one or more nodes. The caller is expected to provide
@@ -476,7 +605,7 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<HistoryReadResult>)` - A list of [`HistoryReadResult`] results corresponding to history read operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn history_read(
         &self,
@@ -484,15 +613,14 @@ impl Session {
         timestamps_to_return: TimestampsToReturn,
         release_continuation_points: bool,
         nodes_to_read: &[HistoryReadValueId],
-    ) -> Result<Vec<HistoryReadResult>, StatusCode> {
+    ) -> Result<Decoded<Vec<HistoryReadResult>>, Error> {
         Ok(HistoryRead::new(history_read_details, self)
             .timestamps_to_return(timestamps_to_return)
             .release_continuation_points(release_continuation_points)
             .nodes_to_read(nodes_to_read.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 
     /// Writes values to nodes by sending a [`WriteRequest`] to the server. Note that some servers may reject DataValues
@@ -507,18 +635,17 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<StatusCode>)` - A list of [`StatusCode`] results corresponding to each write operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn write(
         &self,
         nodes_to_write: &[WriteValue],
-    ) -> Result<Vec<StatusCode>, StatusCode> {
+    ) -> Result<Decoded<Vec<StatusCode>>, Error> {
         Ok(Write::new(self)
             .nodes_to_write(nodes_to_write.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 
     /// Updates historical values. The caller is expected to provide one or more history update operations
@@ -540,17 +667,16 @@ impl Session {
     /// # Returns
     ///
     /// * `Ok(Vec<HistoryUpdateResult>)` - A list of [`HistoryUpdateResult`] results corresponding to history update operation.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn history_update(
         &self,
         history_update_details: &[HistoryUpdateAction],
-    ) -> Result<Vec<HistoryUpdateResult>, StatusCode> {
+    ) -> Result<Decoded<Vec<HistoryUpdateResult>>, Error> {
         Ok(HistoryUpdate::new(self)
             .details(history_update_details.to_vec())
             .send(&self.channel)
             .await?
-            .results
-            .unwrap_or_default())
+            .map(|response| response.results.unwrap_or_default()))
     }
 }

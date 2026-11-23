@@ -1,4 +1,7 @@
 use super::*;
+use crate::ingress::decode::{Decode, Scope};
+use ng_gateway_models::web::input::RequestInput;
+use std::io;
 use tracing::{debug, instrument};
 
 /// Manager for entity validators that handles registration and execution
@@ -9,6 +12,30 @@ pub struct ValidationManager {
 }
 
 impl ValidationManager {
+    /// Validate an admitted physical copy while its original typed owner stays live.
+    pub(crate) async fn validate_input<T: Decode, M: NGEntity>(
+        &self,
+        input: &RequestInput<T>,
+        operation: Operation,
+        convert: impl FnOnce(T) -> WebResult<M>,
+    ) -> WebResult<()> {
+        let copied = input
+            .derive(|| {
+                let mut scope = Scope::new(input.origin().allocation_budget());
+                let value = input
+                    .copy_value(&mut scope)
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                Ok((value, scope.into_credit()))
+            })
+            .map_err(|_| ng_gateway_error::web::WebError::TooManyRequests)?;
+        let result = copied
+            .then(|value| async move {
+                let model = convert(value)?;
+                self.validate(&model, operation).await
+            })
+            .await;
+        result.into_parts().value
+    }
     /// Creates a new validation manager
     pub fn new() -> Self {
         Self {

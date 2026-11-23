@@ -1,26 +1,34 @@
 use std::{num::NonZeroUsize, path::PathBuf, time::Duration};
 
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_core::config::{Config, ConfigError};
 use tracing::error;
 
 use super::{Client, ClientConfig, ClientEndpoint, ClientUserToken, ANONYMOUS_USER_TOKEN_ID};
 
-#[derive(Default)]
 /// Client builder.
 pub struct ClientBuilder {
     config: ClientConfig,
+    allocation_budget: ByteBudget,
 }
 
 impl ClientBuilder {
-    /// Creates a `ClientBuilder`
-    pub fn new() -> ClientBuilder {
-        ClientBuilder::default()
+    /// Construct a client using the caller's actual PKI authority and original allocation domain.
+    pub fn new(pki_dir: impl Into<PathBuf>, allocation_budget: ByteBudget) -> Self {
+        Self {
+            config: ClientConfig::new("", "", pki_dir),
+            allocation_budget,
+        }
     }
 
     /// Creates a `ClientBuilder` using a configuration file as the initial state.
-    pub fn from_config(path: impl Into<PathBuf>) -> Result<ClientBuilder, ConfigError> {
+    pub fn from_config(
+        path: impl Into<PathBuf>,
+        allocation_budget: ByteBudget,
+    ) -> Result<ClientBuilder, ConfigError> {
         Ok(ClientBuilder {
             config: ClientConfig::load(&path.into())?,
+            allocation_budget,
         })
     }
 
@@ -35,7 +43,7 @@ impl ClientBuilder {
             }
             Err(e)
         } else {
-            Ok(Client::new(self.config))
+            Ok(Client::new(self.config, self.allocation_budget))
         }
     }
 
@@ -121,10 +129,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets whether the client should verify server certificates. Regardless of this setting,
-    /// server certificates are always checked to see if they are trusted and have a valid key
-    /// length. In addition (if `verify_server_certs` is unset or is set to `true`) it will
-    /// verify the hostname, application uri and the not before / after values to ensure validity.
+    /// Select certificate verification. The validated application profile requires true;
+    /// false is rejected by configuration validation before connection or material publication.
     pub fn verify_server_certs(mut self, verify_server_certs: bool) -> Self {
         self.config.verify_server_certs = verify_server_certs;
         self
@@ -331,5 +337,37 @@ impl ClientBuilder {
     pub fn session_nonce_length(mut self, session_nonce_length: usize) -> Self {
         self.config.session_nonce_length = session_nonce_length;
         self
+    }
+}
+
+#[cfg(test)]
+mod certificate_profile_tests {
+    use super::*;
+    use ng_gateway_runtime::admission::ByteBudget;
+
+    /// Invalid verification overrides fail before creating any identity or trust files.
+    #[test]
+    fn disabled_certificate_verification_is_refused_before_material_io(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let pki = directory.path().join("must-not-be-created");
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let result = ClientBuilder::new(&pki, budget)
+            .application_name("Owned strict validation regression")
+            .application_uri("urn:ng:strict-validation-regression")
+            .verify_server_certs(false)
+            .client();
+        assert!(
+            matches!(result, Err(errors) if errors.iter().any(|error| error.contains("Certificate verification cannot be disabled")))
+        );
+        assert!(!pki.exists());
+        Ok(())
     }
 }

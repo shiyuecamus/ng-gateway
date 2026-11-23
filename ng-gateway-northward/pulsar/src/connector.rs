@@ -7,21 +7,23 @@
 //! Notes:
 //! - Connection governance (retry/backoff/state publication/handle publish) is handled by SDK
 //!   `SupervisorLoop`.
-//! - This connector MUST NOT spawn long-lived tasks in `new(ctx)`; all attempt-scoped tasks
-//!   belong to `PulsarSession::run`.
+//! - `new(ctx)` performs no I/O and starts no tasks. The connector retains native work
+//!   from the start of `connect`, including failed construction; Session shutdown and
+//!   Connector shutdown join that same work scope before a replacement attempt.
 
 use super::{
-    config::{DownlinkConfig, PulsarPluginConfig},
+    attempt::PulsarAttempt,
+    config::PulsarPluginConfig,
     handle::PulsarHandle,
-    producer::ProducerCache,
-    session::{connect_pulsar_client, PulsarSession, PulsarSessionArgs},
+    session::{PulsarSession, PulsarSessionArgs},
 };
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{
-        downlink::{build_route_table, DownlinkKind, DownlinkRoute, DownlinkRouteTable},
+        downlink::{DownlinkKind, DownlinkRouteTable},
         runtime_api::NorthwardRuntimeApi,
-        NorthwardEvent, NorthwardInitContext,
+        NorthwardIngress, NorthwardInitContext,
     },
     retry::RetryPolicy,
     supervision::{
@@ -30,16 +32,20 @@ use ng_gateway_sdk::{
     },
 };
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 
 /// Pulsar supervised connector (constructed from init context, no I/O).
 #[derive(Clone)]
 pub struct PulsarConnector {
     config: Arc<PulsarPluginConfig>,
+    /// Original SDK domain, never a numerically equivalent replacement root.
+    allocation_budget: ByteBudget,
+    /// Retain real work even when connection construction fails before Session exists.
+    pub(crate) attempt: Shared<Mutex<Option<Shared<PulsarAttempt>>>>,
     app_id: i32,
     app_name: String,
     runtime: Arc<dyn NorthwardRuntimeApi>,
-    events_tx: mpsc::Sender<NorthwardEvent>,
+    events_tx: mpsc::Sender<NorthwardIngress>,
     retry_policy: RetryPolicy,
     downlink_routes: Option<Arc<DownlinkRouteTable>>,
 }
@@ -55,11 +61,28 @@ impl PulsarConnector {
             })?;
 
         config.validate()?;
-        let downlink_routes = build_downlink_routes(&config.downlink)
-            .map_err(|e| NorthwardError::ConfigurationError { message: e })?;
+        let routes = &config.downlink;
+        let downlink_routes = DownlinkRouteTable::compile(
+            routes.enabled,
+            &[
+                (DownlinkKind::WritePoint, &routes.write_point),
+                (DownlinkKind::CommandReceived, &routes.command_received),
+                (
+                    DownlinkKind::RpcResponseReceived,
+                    &routes.rpc_response_received,
+                ),
+            ],
+            &ctx.allocation_budget,
+        )?;
 
         Ok(Self {
             config,
+            allocation_budget: ctx.allocation_budget.clone(),
+            attempt: Shared::try_new(&ctx.allocation_budget, || Mutex::new(None)).map_err(
+                |error| NorthwardError::RuntimeError {
+                    reason: format!("Pulsar connector owner admission failed: {error}"),
+                },
+            )?,
             app_id: ctx.app_id,
             app_name: ctx.app_name,
             runtime: ctx.runtime,
@@ -86,15 +109,34 @@ impl Connector for PulsarConnector {
 
     async fn connect(
         &self,
-        _ctx: SessionContext,
+        ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
-        let pulsar = connect_pulsar_client(&self.config.connection)
+        // Serialize actual lifecycle transactions; a failed predecessor stays in this slot.
+        let mut owner = self.attempt.lock().await;
+        if let Some(previous) = owner.as_ref() {
+            previous.shutdown().await?;
+        }
+        let attempt = PulsarAttempt::new(
+            &self.allocation_budget,
+            &self.config.connection,
+            ctx.cancel.child_token(),
+        )
+        .await?;
+        *owner = Some(Shared::clone(&attempt));
+        let pulsar = match attempt
+            .connect(&self.config.connection, &self.config.uplink.producer)
             .await
-            .map_err(|e| NorthwardError::RuntimeError {
-                reason: format!("pulsar client build failed: {e}"),
-            })?;
-
-        let producer = ProducerCache::new(pulsar.clone(), self.config.uplink.producer.clone())?;
+        {
+            Ok(client) => client,
+            Err(error) => {
+                if let Err(cleanup) = attempt.shutdown().await {
+                    return Err(NorthwardError::ShutdownIncomplete {
+                        reason: format!("{error}; Pulsar attempt cleanup also failed: {cleanup}"),
+                    });
+                }
+                return Err(error);
+            }
+        };
 
         // Attempt-scoped bounded queue for send-path side effects.
         let outbound_capacity = 100usize;
@@ -107,15 +149,29 @@ impl Connector for PulsarConnector {
                 self.app_name.clone(),
                 Arc::clone(&self.runtime),
                 outbound_tx,
+                ng_gateway_runtime::cancellation::Cancellation::from(&attempt.cancel),
+                self.allocation_budget.clone(),
             )),
             pulsar,
-            producer,
+            attempt,
             outbound_rx,
             downlink_routes: self.downlink_routes.clone(),
+            downlink_limits: pulsar::ConsumerMessageLimits::try_from(&self.config.downlink)?,
+            subscription_limits: crate::config::SubscriptionLimits::try_from(
+                &self.config.downlink,
+            )?,
             events_tx: self.events_tx.clone(),
             retry_policy: self.retry_policy,
             app_id: self.app_id,
         }))
+    }
+
+    /// Drain connector-owned work even when no Session could be constructed.
+    async fn shutdown(&self) -> Result<(), NorthwardError> {
+        if let Some(attempt) = self.attempt.lock().await.as_ref() {
+            attempt.shutdown().await?;
+        }
+        Ok(())
     }
 
     fn classify_error(
@@ -125,41 +181,10 @@ impl Connector for PulsarConnector {
     ) -> FailureKind {
         match err {
             NorthwardError::ShutdownIncomplete { .. } => FailureKind::ShutdownIncomplete,
-            NorthwardError::ConfigurationError { .. } => FailureKind::Fatal,
+            NorthwardError::ConfigurationError { .. }
+            | NorthwardError::AuthenticationFailed { .. }
+            | NorthwardError::TlsError { .. } => FailureKind::Fatal,
             _ => FailureKind::Retryable,
         }
     }
-}
-
-fn build_downlink_routes(cfg: &DownlinkConfig) -> Result<Option<Arc<DownlinkRouteTable>>, String> {
-    if !cfg.enabled {
-        return Ok(None);
-    }
-
-    let mut routes = Vec::new();
-    if cfg.write_point.enabled {
-        routes.push(DownlinkRoute {
-            kind: DownlinkKind::WritePoint,
-            mapping: cfg.write_point.clone(),
-        });
-    }
-    if cfg.command_received.enabled {
-        routes.push(DownlinkRoute {
-            kind: DownlinkKind::CommandReceived,
-            mapping: cfg.command_received.clone(),
-        });
-    }
-    if cfg.rpc_response_received.enabled {
-        routes.push(DownlinkRoute {
-            kind: DownlinkKind::RpcResponseReceived,
-            mapping: cfg.rpc_response_received.clone(),
-        });
-    }
-
-    if routes.is_empty() {
-        return Ok(None);
-    }
-
-    let table = build_route_table(routes)?;
-    Ok(Some(Arc::new(table)))
 }

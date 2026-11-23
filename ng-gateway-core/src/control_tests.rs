@@ -2,11 +2,16 @@
 use super::*;
 use ng_gateway_models::domain::control::{ControlRouteProposal, ControlVerification};
 use ng_gateway_repository::control_authority::ControlAuthorityRepository;
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::Shared,
+};
 use ng_gateway_sdk::{
     control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     ingress::IngressGeneration,
 };
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
+use serde_json::json;
 use std::{error::Error, sync::atomic::AtomicUsize};
 use tempfile::TempDir;
 use tokio::{
@@ -19,48 +24,65 @@ use tokio::{
 async fn action_protocol_partial_completion_preserves_audit_and_late_acceptance_cannot_clear_unknown(
 ) -> Result<(), Box<dyn Error>> {
     for late in [false, true] {
-        let fixture = Fixture::new().await?;
-        let (retained, original) = oneshot::channel();
-        let evidence = json!({"commands":[{"result":"protocolSucceeded","actCon":7,"actTerm":10},{"result":"notSent"}]});
-        let native_evidence = evidence.clone();
-        let operation=fixture.coordinator.launch(fixture.launch("definite-partial",true,Duration::from_secs(3)),move |context| async move {
+        for phase in [ControlSendPhase::Action, ControlSendPhase::Operate] {
+            let fixture = Fixture::new().await?;
+            let (retained, original) = oneshot::channel();
+            let evidence = json!({"commands":[{"result":"protocolSucceeded","actCon":7,"actTerm":10},{"result":"notSent"}]});
+            let native_evidence = evidence.clone();
+            let operation=fixture.coordinator.launch(fixture.launch("definite-partial",true,Duration::from_secs(3)),move |context| async move {
             context.validate_completion_evidence(json!({"driverCompletion":{"kind":"partialProtocolCompletion","evidence":native_evidence}})).await?;
-            context.before_send(ControlSendPhase::Action).await?;
+            if phase == ControlSendPhase::Operate {
+                context.before_send(ControlSendPhase::Select).await?;
+                context.selected(json!({"select":"confirmed","association":42})).await?;
+            }
+            context.before_send(phase).await?;
             let _=retained.send(context.clone());
             if late { return Ok(ControlOutcome::Indeterminate {reason:"confirmation wait expired".into(),evidence:None}); }
             context.awaiting_termination(json!({"actCon":7})).await?;
             context.terminated(ProtocolCompletion::Partial,native_evidence.clone()).await?;
             Ok(ControlOutcome::PartialProtocolCompletion {evidence:native_evidence})
         }).await?;
-        let context = original.await?;
-        if late {
-            assert_eq!(
-                fixture.finished(operation.operation_id).await?.state,
-                ControlOperationState::Indeterminate
-            );
-            context
-                .awaiting_termination(json!({"lateActCon":7}))
+            let context = original.await?;
+            if late {
+                assert_eq!(
+                    fixture.finished(operation.operation_id).await?.state,
+                    ControlOperationState::Indeterminate
+                );
+                context
+                    .awaiting_termination(json!({"lateActCon":7}))
+                    .await?;
+                let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+                    DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+                })?;
+                assert_eq!(
+                    fixture
+                        .coordinator
+                        .snapshot(operation.operation_id, &history_receiving)
+                        .await?
+                        .ok_or("missing operation")?
+                        .0
+                        .state,
+                    ControlOperationState::Indeterminate
+                );
+                context
+                    .terminated(ProtocolCompletion::Partial, evidence)
+                    .await?;
+            }
+            let completed = fixture.finished(operation.operation_id).await?;
+            let snapshot = fixture
+                .coordinator
+                .snapshot(operation.operation_id, context.receiving())
                 .await?;
             assert_eq!(
-                fixture
-                    .coordinator
-                    .snapshot(operation.operation_id)
-                    .await?
-                    .ok_or("missing operation")?
-                    .0
-                    .state,
-                ControlOperationState::Indeterminate
+                completed.state,
+                ControlOperationState::PartialProtocolCompleted,
+                "late={late} phase={phase:?} actual durable history: {snapshot:?}"
             );
-            context
-                .terminated(ProtocolCompletion::Partial, evidence)
-                .await?;
+            assert!(
+                !ControlOperationRepository::has_unresolved_channel(&fixture.database(), 1).await?
+            );
+            fixture.coordinator.shutdown().await?;
         }
-        assert_eq!(
-            fixture.finished(operation.operation_id).await?.state,
-            ControlOperationState::PartialProtocolCompleted
-        );
-        assert!(!ControlOperationRepository::has_unresolved_channel(&fixture.database(), 1).await?);
-        fixture.coordinator.shutdown().await?;
     }
     Ok(())
 }
@@ -95,9 +117,12 @@ async fn late_proven_zero_send_reconciles_the_original_dispatch_grant() -> Resul
     let _ = release.send(());
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
+            let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+                DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+            })?;
             let (operation, _) = fixture
                 .coordinator
-                .snapshot(operation.operation_id)
+                .snapshot(operation.operation_id, &history_receiving)
                 .await?
                 .ok_or("missing operation")?;
             if operation.state == ControlOperationState::FailedBeforeDispatch {
@@ -173,7 +198,8 @@ impl Fixture {
         ));
         options.max_connections(1).sqlx_logging(false);
         let db = Database::connect(options).await?;
-        Self::with_database(settings, directory, db).await
+        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+        Self::with_database(settings, directory, db, original).await
     }
 
     /// Authenticated cancellation tests share the real authority and control database.
@@ -181,17 +207,18 @@ impl Fixture {
         settings: ControlSettings,
         directory: TempDir,
         db: DatabaseConnection,
+        original: ng_gateway_runtime::admission::ByteBudget,
     ) -> Result<Self, Box<dyn Error>> {
         for sql in [
             "PRAGMA foreign_keys=ON",
             "PRAGMA journal_mode=DELETE",
             "PRAGMA synchronous=EXTRA",
         ] {
-            db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
                 .await?;
         }
         ng_gateway_storage::boot::initialize(&db).await?;
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
             vec![
@@ -205,9 +232,12 @@ impl Fixture {
             "INSERT INTO channel(id,driver_id,name,connection_policy,driver_config) VALUES(1,1,'fixture','{}','{}')",
             "INSERT INTO device(id,channel_id,device_name,device_type,driver_config) VALUES(7,1,'fixture','fixture','{}')",
         ] {
-            db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql)).await?;
+            db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql)).await?;
         }
-        let coordinator = ControlCoordinator::new(db.clone(), settings)?;
+        let coordinator = ControlCoordinator::new(db.clone(), settings, original)?;
+        let receiving = Shared::try_new(&coordinator.original, || {
+            DataLease::from(ByteLease::new(coordinator.original.clone()))
+        })?;
         let authority_id = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
         ControlAuthorityRepository::create(
             &db,
@@ -215,6 +245,7 @@ impl Fixture {
             "isolated fixture".into(),
             "engineer:1",
             coordinator.capacity(),
+            &receiving,
         )
         .await?;
         let verification = || ControlVerification {
@@ -228,6 +259,7 @@ impl Fixture {
             1,
             verification(),
             coordinator.capacity(),
+            &receiving,
         )
         .await?;
         ControlAuthorityRepository::propose_route(
@@ -242,11 +274,19 @@ impl Fixture {
             "engineer:1",
             "Fixture route",
             coordinator.capacity(),
+            &receiving,
         )
         .await?;
-        ControlAuthorityRepository::verify_route(&db, 7, 1, verification(), coordinator.capacity())
-            .await?;
-        coordinator.recover().await?;
+        ControlAuthorityRepository::verify_route(
+            &db,
+            7,
+            1,
+            verification(),
+            coordinator.capacity(),
+            &receiving,
+        )
+        .await?;
+        coordinator.recover(&receiving).await?;
         Ok(Self {
             directory,
             coordinator,
@@ -263,12 +303,18 @@ impl Fixture {
             requires_termination: enhanced,
             requires_release: false,
         };
+        let input_credit = Shared::try_new(&self.coordinator.original, || {
+            DataLease::from(ByteLease::new(self.coordinator.original.clone()))
+        })
+        .expect("fixture control input receipt admission");
         ControlLaunch {
-            user_authority: None,
-            admission: self
-                .coordinator
-                .admit()
-                .expect("fixture control admission has configured capacity"),
+            input_credit,
+            execution: ControlExecution::App {
+                _admission: self
+                    .coordinator
+                    .admit()
+                    .expect("fixture control admission has configured capacity"),
+            },
             registration: ControlRegistration {
                 session: None,
                 operation_id: Uuid::new_v4(),
@@ -300,10 +346,16 @@ impl Fixture {
             check_authority: Arc::new(|| Ok(())),
         }
     }
-    async fn finished(&self, id: Uuid) -> Result<ControlOperation, Box<dyn Error>> {
+    async fn finished(
+        &self,
+        id: Uuid,
+    ) -> Result<BackingOwner<ControlOperation, ByteLease>, Box<dyn Error>> {
+        let receiving = Shared::try_new(&self.coordinator.original, || {
+            DataLease::from(ByteLease::new(self.coordinator.original.clone()))
+        })?;
         let operation = self
             .coordinator
-            .wait(id, Instant::now() + Duration::from_secs(5))
+            .wait(id, Instant::now() + Duration::from_secs(5), &receiving)
             .await?;
         assert!(
             operation.state.is_terminal()
@@ -516,9 +568,12 @@ async fn operate_many_keeps_occupancy_until_its_recorded_result_and_cancel_are_b
                 ControlOperationState::ServiceAccepted
             }
         );
+        let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+            DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+        })?;
         let (_, events) = fixture
             .coordinator
-            .snapshot(registered.operation_id)
+            .snapshot(registered.operation_id, &history_receiving)
             .await?
             .ok_or("missing retained selection audit")?;
         assert!(events
@@ -675,9 +730,12 @@ async fn late_operate_many_termination_retains_occupancy_without_authorizing_can
         ControlOperationState::Indeterminate
     );
     fixture.coordinator.shutdown().await?;
+    let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     let (operation, events) = fixture
         .coordinator
-        .snapshot(operation.operation_id)
+        .snapshot(operation.operation_id, &history_receiving)
         .await?
         .ok_or("missing late retained operation")?;
     assert_eq!(operation.state, ControlOperationState::ReleasePendingLate);
@@ -740,9 +798,12 @@ async fn late_cancel_response_finishes_the_original_normal_operate_many_result(
         .send(())
         .map_err(|_| "Late Cancel fixture owner disappeared")?;
     fixture.coordinator.shutdown().await?;
+    let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     let (operation, events) = fixture
         .coordinator
-        .snapshot(registered.operation_id)
+        .snapshot(registered.operation_id, &history_receiving)
         .await?
         .ok_or("missing released control")?;
     assert_eq!(operation.state, ControlOperationState::ServiceAccepted);
@@ -851,9 +912,12 @@ async fn timeout_after_dispatch_remains_unknown_and_late_verified_termination_cl
             json!({"association":42,"ctlNum":7,"termination":"verified"}),
         )
         .await?;
+    let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     let (result, events) = fixture
         .coordinator
-        .snapshot(operation.operation_id)
+        .snapshot(operation.operation_id, &history_receiving)
         .await?
         .ok_or("missing operation")?;
     assert_eq!(result.state, ControlOperationState::ProtocolSucceeded);
@@ -905,7 +969,7 @@ async fn revoked_authority_and_expired_queue_do_not_grant_a_send() -> Result<(),
 #[tokio::test]
 async fn dispatch_journal_failure_prevents_side_effects() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new().await?;
-    fixture.coordinator.db.execute(Statement::from_string(DatabaseBackend::Sqlite,
+    fixture.coordinator.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
         "CREATE TRIGGER fail_dispatch BEFORE INSERT ON control_operation_event WHEN NEW.state='dispatching' BEGIN SELECT RAISE(ABORT,'fixture persistence failure'); END;")).await?;
     let sends = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&sends);
@@ -1016,20 +1080,36 @@ async fn deadline_exposes_unknown_but_retains_completion_and_resource_ownership(
         fixture.finished(operation.operation_id).await?.state,
         ControlOperationState::Indeterminate
     );
-    assert_eq!(fixture.coordinator.status().active_operations, 1);
+    let status_receiving = DataLease::from(ByteLease::new(fixture.coordinator.original.clone()));
+    assert_eq!(
+        fixture
+            .coordinator
+            .status(&status_receiving)?
+            .active_operations,
+        1
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(10), fixture.coordinator.shutdown())
             .await
             .is_err()
     );
-    assert_eq!(fixture.coordinator.status().active_operations, 1);
+    assert_eq!(
+        fixture
+            .coordinator
+            .status(&status_receiving)?
+            .active_operations,
+        1
+    );
     finish_tx
         .send(())
         .map_err(|_| "completion owner disappeared")?;
     fixture.coordinator.shutdown().await?;
+    let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     let (operation, events) = fixture
         .coordinator
-        .snapshot(operation.operation_id)
+        .snapshot(operation.operation_id, &history_receiving)
         .await?
         .ok_or("missing operation")?;
     assert_eq!(operation.state, ControlOperationState::Indeterminate);
@@ -1041,7 +1121,13 @@ async fn deadline_exposes_unknown_but_retains_completion_and_resource_ownership(
                 |evidence| evidence["driverCompletion"]["evidence"]["acceptedItems"] == json!([0])
             )
     ));
-    assert_eq!(fixture.coordinator.status().active_operations, 0);
+    assert_eq!(
+        fixture
+            .coordinator
+            .status(&status_receiving)?
+            .active_operations,
+        0
+    );
     Ok(())
 }
 
@@ -1075,9 +1161,12 @@ async fn late_positive_termination_report_closes_unknown_without_erasing_it(
         .send(())
         .map_err(|_| "Completion owner disappeared")?;
     fixture.coordinator.shutdown().await?;
+    let history_receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     let (operation, events) = fixture
         .coordinator
-        .snapshot(operation.operation_id)
+        .snapshot(operation.operation_id, &history_receiving)
         .await?
         .ok_or("missing operation")?;
     assert_eq!(operation.state, ControlOperationState::ProtocolSucceeded);
@@ -1091,111 +1180,536 @@ async fn late_positive_termination_report_closes_unknown_without_erasing_it(
 #[tokio::test]
 async fn operator_cancellation_is_owned_and_prevents_operate_before_releasing_selection(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_models::authentication::{
-        AuthenticationAuthority, ControlRegistrationSession, Permission,
-    };
-    use ng_gateway_models::domain::control_request::CancelControlRequest;
-    let auth = crate::auth::tests::Fixture::new().await?;
-    let principal = auth.ready().await?;
-    let fixture =
-        Fixture::with_database(ControlSettings::default(), TempDir::new()?, auth.db.clone())
+    for iec104_batch in [false, true] {
+        use ng_gateway_models::authentication::{
+            AuthenticationAuthority, ControlRegistrationSession, Permission,
+        };
+        use ng_gateway_models::domain::control_request::CancelControlRequest;
+        let auth = crate::auth::tests::Fixture::new().await?;
+        let principal = auth.ready().await?;
+        let fixture = Fixture::with_database(
+            ControlSettings::default(),
+            TempDir::new()?,
+            auth.db.clone(),
+            auth.original_runtime.clone(),
+        )
+        .await?;
+        let metrics = Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?);
+        let southward = Arc::new(crate::southward::NGSouthwardManager::new(
+            Default::default(),
+            Arc::clone(&metrics),
+            Arc::new(ng_gateway_models::settings::Southward::default()),
+            Arc::new(ng_gateway_sdk::revocation::Unavailable),
+            Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            auth.original_runtime.clone(),
+        )?);
+        let northward = crate::northward::manager::NGNorthwardManager::new(
+            Default::default(),
+            metrics,
+            Arc::clone(&southward),
+            auth.db.clone(),
+            tokio::runtime::Handle::current(),
+            ng_gateway_models::settings::ExtensionStoreSettings::default(),
+        )?;
+        let runtime = crate::control_runtime::ControlRuntime::new(
+            Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+            Arc::clone(&fixture.coordinator),
+            auth.db.clone(),
+            southward,
+            northward,
+            Arc::new(crate::configuration::ChannelOperationGates::default()),
+        );
+        let permission = Permission::operation(
+            ng_gateway_models::enums::common::EntityType::Point,
+            ng_gateway_models::enums::common::Operation::Write,
+            "point:write",
+        );
+        let mut launch = fixture.launch("operator-selected", false, Duration::from_secs(10));
+        let ControlExecution::App {
+            _admission: admission,
+        } = launch.execution
+        else {
+            return Err("fixture launch needs its original execution admission".into());
+        };
+        let lease = auth
+            .service
+            .control_lease(&principal, permission.clone(), Box::new(admission))
             .await?;
-    let permission = Permission::operation(
-        ng_gateway_models::enums::common::EntityType::Point,
-        ng_gateway_models::enums::common::Operation::Write,
-        "point:write",
-    );
-    let lease = auth.service.control_lease(&principal, permission).await?;
-    let decision = auth.service.dispatch_authorization(&lease).await?;
-    let mut launch = fixture.launch("operator-selected", false, Duration::from_secs(10));
-    launch.registration.principal = format!("user:{}", principal.user_id);
-    launch.registration.scope = "control".into();
-    launch.registration.session = Some(ControlRegistrationSession::try_from(&principal)?);
-    launch.registration.binding.footprints = vec![ControlFootprint::Object {
-        space: "iec61850.mms.control".into(),
-        key: "Plant/GGIO1$CO$SPCSO1".into(),
-    }];
-    launch.target.binding = launch.registration.binding.clone();
-    launch.user_authority = Some(ControlUserAuthorization {
-        authority: Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
-        lease,
+        let decision = auth.service.dispatch_authorization(&lease).await?;
+        let mut held_authorizations = Vec::new();
+        for _ in 1..ControlSettings::default().max_pending {
+            let admission = fixture.coordinator.admit()?;
+            held_authorizations.push(
+                auth.service
+                    .control_lease(&principal, permission.clone(), Box::new(admission))
+                    .await?,
+            );
+        }
+        assert!(matches!(
+            fixture.coordinator.admit(),
+            Err(NGError::ResourceExhausted(_))
+        ));
+        let occupied = fixture.coordinator.quota_snapshot();
+        assert_eq!(occupied.pending.used, occupied.pending.limit);
+        // The rest of this fixture observes only the selected operation's custody.
+        drop(held_authorizations);
+        assert_eq!(fixture.coordinator.quota_snapshot().pending.used.0, 1);
+
+        launch.registration.principal = format!("user:{}", principal.user_id);
+        launch.registration.scope = "control".into();
+        launch.registration.session = Some(ControlRegistrationSession::try_from(&principal)?);
+        launch.registration.binding.footprints = if iec104_batch {
+            launch.registration.binding.requires_termination = true;
+            vec![
+                ControlFootprint::Object {
+                    space: "iec104.ca-ioa".into(),
+                    key: "[4660,65543]".into(),
+                },
+                ControlFootprint::Object {
+                    space: "iec104.ca-ioa".into(),
+                    key: "[4660,65544]".into(),
+                },
+            ]
+        } else {
+            vec![ControlFootprint::Object {
+                space: "iec61850.mms.control".into(),
+                key: "Plant/GGIO1$CO$SPCSO1".into(),
+            }]
+        };
+        launch.target.binding = launch.registration.binding.clone();
+        launch.execution = ControlExecution::User(ControlUserAuthorization {
+            authority: Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+            lease,
+        });
+        let (selected_tx, selected_rx) = oneshot::channel();
+        let (continue_tx, continue_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (confirm_tx, confirm_rx) = oneshot::channel();
+        let operation = fixture
+            .coordinator
+            .launch(launch, move |context| async move {
+                context.before_send(ControlSendPhase::Select).await?;
+                context
+                    .selected(json!({"service":"SelectAccepted","association":42}))
+                    .await?;
+                let _ = selected_tx.send(());
+                continue_rx
+                    .await
+                    .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+                assert!(context
+                    .before_send(ControlSendPhase::Operate)
+                    .await
+                    .is_err());
+                context.before_send(ControlSendPhase::Cancel).await?;
+                let _ = cancel_tx.send(());
+                confirm_rx
+                    .await
+                    .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+                Ok(ControlOutcome::SelectionCancelled {
+                    evidence: json!({"service":"CancelAccepted","association":42}),
+                })
+            })
+            .await?;
+        selected_rx.await?;
+        let request = CancelControlRequest {
+            idempotency_key: "cancel-live-original".into(),
+            expected_fingerprint: operation.fingerprint.clone(),
+            reason: "Operator confirmed original selection should be released".into(),
+        };
+        let accepted = runtime
+            .cancel_operation_fixture(operation.operation_id, request.clone(), principal.clone())
+            .await?;
+        assert_eq!(accepted.state, ControlOperationState::Selected);
+        assert!(accepted.cancellation.is_some());
+        assert!(fixture.coordinator.has_live_owner(operation.operation_id));
+        continue_tx.send(()).map_err(|_| "continue owner stopped")?;
+        cancel_rx.await?;
+        let read_receiving = Shared::try_new(&fixture.coordinator.original, || {
+            DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+        })?;
+        let after = fixture
+            .coordinator
+            .get(operation.operation_id, &read_receiving)
+            .await?
+            .ok_or("operation missing")?;
+        assert_eq!(after.phase, Some(ControlSendPhase::Cancel));
+        assert_eq!(after.phase_mask & ControlSendPhase::Operate.bit(), 0);
+        let status_receiving =
+            DataLease::from(ByteLease::new(fixture.coordinator.original.clone()));
+        assert_eq!(
+            fixture
+                .coordinator
+                .status(&status_receiving)?
+                .active_operations,
+            1
+        );
+        confirm_tx.send(()).map_err(|_| "confirm owner stopped")?;
+        let finished = fixture.finished(operation.operation_id).await?;
+        assert_eq!(finished.state, ControlOperationState::Cancelled);
+        fixture.coordinator.shutdown().await?;
+        // This owner stopped accepting new mutations; durable retry is checked through a fresh owner.
+        let replay = ControlCoordinator::new(
+            auth.db.clone(),
+            ControlSettings::default(),
+            auth.original_runtime.clone(),
+        )?;
+        let recovery_receiving = Shared::try_new(&replay.original, || {
+            DataLease::from(ByteLease::new(replay.original.clone()))
+        })?;
+        replay.recover(&recovery_receiving).await?;
+        let retried = replay
+            .request_cancellation_fixture(
+                operation.operation_id,
+                request,
+                principal,
+                decision.policy_revision,
+            )
+            .await?;
+        assert_eq!(retried.state, ControlOperationState::Cancelled);
+        assert_eq!(retried.cancellation, finished.cancellation);
+        assert!(!replay.has_live_owner(operation.operation_id));
+        replay.shutdown().await?;
+        auth.service.stop().await?;
+    }
+    Ok(())
+}
+
+impl ControlCoordinator {
+    /// Bind the durable retry fixture to the same original-domain cancellation task.
+    pub(crate) async fn request_cancellation_fixture(
+        self: &Arc<Self>,
+        id: Uuid,
+        request: CancelControlRequest,
+        principal: AuthenticatedPrincipal,
+        revision: i64,
+    ) -> NGResult<ControlOperation> {
+        let input = crate::request_input_fixture::input(&self.original, || request)
+            .map_err(|_| NGError::ServiceUnavailable)?;
+        self.request_cancellation(id, input, principal, revision)
+            .await
+            .into_parts()
+            .value
+    }
+}
+
+/// Physical data backing checks its original receipt before native cleanup destroys it.
+struct RetainedControlPayload {
+    /// Actual payload storage is retired before observer handles.
+    bytes: Vec<u8>,
+    /// The exact original process counter is observed at retirement.
+    original: ng_gateway_runtime::admission::ByteBudget,
+    /// Native retirement is independent of registration acknowledgement or HTTP waiters.
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Drop for RetainedControlPayload {
+    fn drop(&mut self) {
+        assert!(self.original.used_bytes() >= self.bytes.capacity());
+        self.drops.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[tokio::test]
+async fn unpolled_control_invocation_retires_captured_payload_before_transferred_credit(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let original = fixture.coordinator.original.clone();
+    let baseline = original.used_bytes();
+    let input = crate::request_input_fixture::input(&original, || ())?;
+    input.reserve(32 * 1024)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(32 * 1024)?;
+    assert_eq!(bytes.capacity(), 32 * 1024);
+    bytes.resize(32 * 1024, 5);
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let input = input.map(|()| RetainedControlPayload {
+        bytes,
+        original: original.clone(),
+        drops: Arc::clone(&drops),
     });
-    let (selected_tx, selected_rx) = oneshot::channel();
-    let (continue_tx, continue_rx) = oneshot::channel();
-    let (cancel_tx, cancel_rx) = oneshot::channel();
-    let (confirm_tx, confirm_rx) = oneshot::channel();
+    let mut launch = fixture.launch("unpolled-storage", false, Duration::from_secs(1));
+    launch.input_credit = input.storage_credit().clone();
+    let parts = input.into_parts();
+    let payload = parts.value;
+    drop(parts.retention);
+    let future = fixture.coordinator.launch(launch, move |_| async move {
+        drop(payload);
+        Ok(ControlOutcome::ServiceAccepted { response: None })
+    });
+    drop(future);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    assert!(original.used_bytes() <= baseline);
+    let status_receiving = DataLease::from(ByteLease::new(fixture.coordinator.original.clone()));
+    assert_eq!(
+        fixture
+            .coordinator
+            .status(&status_receiving)?
+            .active_operations,
+        0
+    );
+    fixture.coordinator.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transferred_http_storage_survives_ack_deadline_and_cancelled_shutdown_until_real_control_retires(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let original = fixture.coordinator.original.clone();
+    let baseline = original.used_bytes();
+    let input = crate::request_input_fixture::input(&original, || ())?;
+    input.reserve(32 * 1024)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(32 * 1024)?;
+    assert_eq!(bytes.capacity(), 32 * 1024);
+    bytes.resize(32 * 1024, 7);
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let payload = RetainedControlPayload {
+        bytes,
+        original: original.clone(),
+        drops: Arc::clone(&drops),
+    };
+    let input = input.map(|()| payload);
+    let mut launch = fixture.launch("typed-storage", false, Duration::from_millis(200));
+    launch.input_credit = input.storage_credit().clone();
+    let parts = input.into_parts();
+    let payload = parts.value;
+    drop(parts.retention);
+    let (entered, waiting) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
     let operation = fixture
         .coordinator
         .launch(launch, move |context| async move {
-            context.before_send(ControlSendPhase::Select).await?;
             context
-                .selected(json!({"service":"SelectAccepted","association":42}))
+                .before_send(ControlSendPhase::ParameterWrite)
                 .await?;
-            let _ = selected_tx.send(());
-            continue_rx
-                .await
-                .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
-            assert!(context
-                .before_send(ControlSendPhase::Operate)
-                .await
-                .is_err());
-            context.before_send(ControlSendPhase::Cancel).await?;
-            let _ = cancel_tx.send(());
-            confirm_rx
-                .await
-                .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
-            Ok(ControlOutcome::SelectionCancelled {
-                evidence: json!({"service":"CancelAccepted","association":42}),
-            })
+            assert_eq!(payload.bytes.len(), 32 * 1024);
+            let _ = entered.send(());
+            gate.await
+                .map_err(|_| DriverError::ExecutionError("native control gate lost".into()))?;
+            drop(payload);
+            Ok(ControlOutcome::ServiceAccepted { response: None })
         })
         .await?;
-    selected_rx.await?;
-    let request = CancelControlRequest {
-        idempotency_key: "cancel-live-original".into(),
-        expected_fingerprint: operation.fingerprint.clone(),
-        reason: "Operator confirmed original selection should be released".into(),
-    };
-    let accepted = fixture
+    tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let status_receiving = DataLease::from(ByteLease::new(fixture.coordinator.original.clone()));
+    assert_eq!(
+        fixture
+            .coordinator
+            .status(&status_receiving)?
+            .active_operations,
+        1
+    );
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+    assert!(original.used_bytes() >= baseline + 32 * 1024);
+    let closing = Arc::clone(&fixture.coordinator);
+    let stop = tokio::spawn(async move { closing.shutdown().await });
+    tokio::task::yield_now().await;
+    assert!(!stop.is_finished());
+    stop.abort();
+    assert!(stop.await.is_err());
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+    release
+        .send(())
+        .map_err(|_| "real invocation ended before release")?;
+    tokio::time::timeout(Duration::from_secs(3), fixture.coordinator.shutdown()).await??;
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    assert_eq!(
+        fixture
+            .coordinator
+            .status(&status_receiving)?
+            .active_operations,
+        0
+    );
+    assert!(original.used_bytes() <= baseline);
+    let read_receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
+    assert!(fixture
         .coordinator
-        .request_cancellation(
-            operation.operation_id,
-            request.clone(),
-            principal.clone(),
-            decision.policy_revision,
-        )
-        .await?;
-    assert_eq!(accepted.state, ControlOperationState::Selected);
-    assert!(accepted.cancellation.is_some());
-    assert!(fixture.coordinator.has_live_owner(operation.operation_id));
-    continue_tx.send(()).map_err(|_| "continue owner stopped")?;
-    cancel_rx.await?;
-    let after = fixture
-        .coordinator
-        .get(operation.operation_id)
+        .get(operation.operation_id, &read_receiving)
         .await?
-        .ok_or("operation missing")?;
-    assert_eq!(after.phase, Some(ControlSendPhase::Cancel));
-    assert_eq!(after.phase_mask & ControlSendPhase::Operate.bit(), 0);
-    assert_eq!(fixture.coordinator.status().active_operations, 1);
-    confirm_tx.send(()).map_err(|_| "confirm owner stopped")?;
-    let finished = fixture.finished(operation.operation_id).await?;
-    assert_eq!(finished.state, ControlOperationState::Cancelled);
-    fixture.coordinator.shutdown().await?;
-    // This owner stopped accepting new mutations; durable retry is checked through a fresh owner.
-    let replay = ControlCoordinator::new(auth.db.clone(), ControlSettings::default())?;
-    replay.recover().await?;
-    let retried = replay
-        .request_cancellation(
-            operation.operation_id,
-            request,
-            principal,
-            decision.policy_revision,
-        )
-        .await?;
-    assert_eq!(retried.state, ControlOperationState::Cancelled);
-    assert_eq!(retried.cancellation, finished.cancellation);
-    assert!(!replay.has_live_owner(operation.operation_id));
-    replay.shutdown().await?;
+        .is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_repair_stays_available_with_sends_fenced_and_queued_mutation_rechecks_session(
+) -> Result<(), Box<dyn Error>> {
+    let auth = crate::auth::tests::Fixture::new().await?;
+    let principal = auth.ready().await?;
+    let original = auth.original_runtime.clone();
+    let coordinator = ControlCoordinator::new(
+        auth.db.clone(),
+        ControlSettings::default(),
+        original.clone(),
+    )?;
+    let recovery_receiving = Shared::try_new(&coordinator.original, || {
+        DataLease::from(ByteLease::new(coordinator.original.clone()))
+    })?;
+    coordinator.recover(&recovery_receiving).await?;
+    let metrics = Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?);
+    let southward = Arc::new(crate::southward::NGSouthwardManager::new(
+        Default::default(),
+        Arc::clone(&metrics),
+        Arc::new(ng_gateway_models::settings::Southward::default()),
+        Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        Arc::new(ng_gateway_sdk::engineering::Unavailable),
+        original.clone(),
+    )?);
+    let northward = crate::northward::manager::NGNorthwardManager::new(
+        Default::default(),
+        metrics,
+        Arc::clone(&southward),
+        auth.db.clone(),
+        tokio::runtime::Handle::current(),
+        Default::default(),
+    )?;
+    let runtime = crate::control_runtime::ControlRuntime::new(
+        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        Arc::clone(&coordinator),
+        auth.db.clone(),
+        southward,
+        northward,
+        Arc::new(crate::configuration::ChannelOperationGates::default()),
+    );
+    coordinator.ready.store(false, Ordering::Release);
+    let repair_id = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
+    let repair = crate::request_input_fixture::input(&original, || {
+        ng_gateway_models::domain::control_request::CreateControlAuthority {
+            authority_id: repair_id,
+            label: "operator repair with physical sends fenced".into(),
+        }
+    })?;
+    let repaired = runtime
+        .create_authority(repair, principal.clone())
+        .await
+        .into_parts()
+        .value?;
+    assert_eq!(repaired.authority_id, repair_id);
+    assert!(!coordinator.status(&recovery_receiving)?.available);
+    let id = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
+    let input = crate::request_input_fixture::input(&original, || {
+        ng_gateway_models::domain::control_request::CreateControlAuthority {
+            authority_id: id,
+            label: "must not commit after logout".into(),
+        }
+    })?;
+    let registry = coordinator.tasks.lock().await;
+    let caller = principal.clone();
+    let request = tokio::spawn(async move { runtime.create_authority(input, caller).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while coordinator.quota_snapshot().preflight.used.0 == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    auth.service.logout(&principal).await?;
+    drop(registry);
+    let result = tokio::time::timeout(Duration::from_secs(2), request).await??;
+    assert!(result.into_parts().value.is_err());
+    assert!(
+        ControlAuthorityRepository::read_authority(&auth.db, id, &recovery_receiving)
+            .await?
+            .is_none()
+    );
+    coordinator.shutdown().await?;
     auth.service.stop().await?;
+    Ok(())
+}
+
+/// Native facts can outlive the calling invocation without restoring its sending authority.
+#[tokio::test]
+async fn late_selection_facts_keep_unknown_and_definite_rejection_closes_only_original_selection(
+) -> Result<(), Box<dyn Error>> {
+    for accepted in [true, false] {
+        let fixture = Fixture::new().await?;
+        let (retained, original) = oneshot::channel();
+        let operation = fixture
+            .coordinator
+            .launch(
+                fixture.launch("late-selection-fact", true, Duration::from_secs(3)),
+                move |context| async move {
+                    context.before_send(ControlSendPhase::Select).await?;
+                    let _ = retained.send(context.clone());
+                    Ok(ControlOutcome::Indeterminate {
+                        reason: "native selection wait ended without application confirmation"
+                            .into(),
+                        evidence: None,
+                    })
+                },
+            )
+            .await?;
+        let context = original.await?;
+        assert_eq!(
+            fixture.finished(operation.operation_id).await?.state,
+            ControlOperationState::Indeterminate
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture.coordinator.has_live_owner(operation.operation_id) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        let before = fixture
+            .coordinator
+            .snapshot(operation.operation_id, context.receiving())
+            .await?
+            .ok_or("missing original operation")?;
+        assert!(before.0.completion_fingerprint.is_some());
+        if accepted {
+            context.selected(json!({"service":"SelectAccepted","association":42,"operationId":operation.operation_id})).await?;
+        } else {
+            context.terminated(ProtocolCompletion::Rejected,
+                json!({"service":"SelectRejected","association":42,"operationId":operation.operation_id})).await?;
+        }
+        let after = fixture
+            .coordinator
+            .snapshot(operation.operation_id, context.receiving())
+            .await?
+            .ok_or("missing original selection")?;
+        assert_eq!(
+            after.0.state,
+            if accepted {
+                ControlOperationState::Indeterminate
+            } else {
+                ControlOperationState::ProtocolRejected
+            }
+        );
+        if accepted {
+            assert!(context
+                .selected(json!({"duplicatePositiveSelection":true}))
+                .await
+                .is_err());
+            let duplicate = fixture
+                .coordinator
+                .snapshot(operation.operation_id, context.receiving())
+                .await?
+                .ok_or("original selection missing after duplicate")?;
+            assert_eq!(duplicate.0.event_count, after.0.event_count);
+            assert_eq!(duplicate.0.state, ControlOperationState::Indeterminate);
+        }
+        assert_eq!(after.0.deadline, before.0.deadline);
+        assert_eq!(after.0.fingerprint, before.0.fingerprint);
+        assert_eq!(
+            after.0.completion_fingerprint,
+            before.0.completion_fingerprint
+        );
+        assert_eq!(after.0.event_count, before.0.event_count + 1);
+        assert!(after
+            .1
+            .iter()
+            .any(|event| event.state == ControlOperationState::Indeterminate));
+        assert_eq!(
+            ControlOperationRepository::has_unresolved_channel(&fixture.database(), 1).await?,
+            accepted
+        );
+        assert!(context
+            .before_send(ControlSendPhase::Operate)
+            .await
+            .is_err());
+        assert!(context.before_send(ControlSendPhase::Cancel).await.is_err());
+        fixture.coordinator.shutdown().await?;
+    }
     Ok(())
 }

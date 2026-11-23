@@ -121,6 +121,19 @@ pub struct ControlBinding {
 }
 
 impl ControlBinding {
+    /// Only native owners with a governed selection-release path support operator cancellation.
+    /// Runtime state separately prohibits cancellation after an Operate or Cancel grant.
+    pub fn supports_operator_cancellation(&self) -> bool {
+        matches!(self.footprints.as_slice(), [ControlFootprint::Object { space, .. }] if space == "iec61850.mms.control")
+            || (self.requires_termination
+                && !self.requires_release
+                && !self.footprints.is_empty()
+                && self.footprints.iter().all(|footprint| {
+                    matches!(footprint,
+                    ControlFootprint::Object { space, .. } if space == "iec104.ca-ioa")
+                }))
+    }
+
     /// Recheck a fresh execution plan against the admitted scope without inventing limits.
     /// The completion profile must remain identical; a range union may contain no gaps.
     pub fn covers(&self, actual: &Self) -> bool {
@@ -180,12 +193,12 @@ impl ControlBinding {
         })
     }
 
-    /// Validate before allocation, then normalize the union into stable, bounded claims.
-    pub fn normalize(
-        mut self,
+    /// Validate the original count, encoded-byte and coordinate rules without allocating a copy.
+    pub fn validate(
+        &self,
         max_footprints: usize,
         max_bytes: usize,
-    ) -> Result<Self, ControlBindingError> {
+    ) -> Result<(), ControlBindingError> {
         if max_footprints == 0 || max_bytes == 0 {
             return Err(ControlBindingError::InvalidLimits);
         }
@@ -222,6 +235,16 @@ impl ControlBinding {
                 ControlFootprint::WholeAuthority => {}
             }
         }
+        Ok(())
+    }
+
+    /// Validate before allocation, then normalize the union into stable, bounded claims.
+    pub fn normalize(
+        mut self,
+        max_footprints: usize,
+        max_bytes: usize,
+    ) -> Result<Self, ControlBindingError> {
+        self.validate(max_footprints, max_bytes)?;
         if self.footprints.contains(&ControlFootprint::WholeAuthority) {
             self.footprints = vec![ControlFootprint::WholeAuthority];
             return Ok(self);
@@ -303,7 +326,7 @@ fn validate_space(space: &str) -> Result<(), ControlBindingError> {
 }
 
 fn serialize_address<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&value.to_string())
+    serializer.collect_str(value)
 }
 
 fn deserialize_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -338,6 +361,45 @@ impl Write for BindingSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cancellation support follows the complete physical scope and native completion profile.
+    #[test]
+    fn cancellation_admits_iec104_object_batches_without_widening_other_profiles(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let object = |space: &str, key: &str| ControlFootprint::Object {
+            space: space.into(),
+            key: key.into(),
+        };
+        let mut binding = ControlBinding {
+            authority_id: Uuid::new_v4().try_into()?,
+            footprints: vec![
+                object("iec104.ca-ioa", "[1,7]"),
+                object("iec104.ca-ioa", "[1,8]"),
+            ],
+            requires_termination: true,
+            requires_release: false,
+        };
+        assert!(binding.supports_operator_cancellation());
+        binding.requires_release = true;
+        assert!(!binding.supports_operator_cancellation());
+        binding.requires_release = false;
+        binding.requires_termination = false;
+        assert!(!binding.supports_operator_cancellation());
+        binding.requires_termination = true;
+        binding.footprints.push(object("another.protocol", "7"));
+        assert!(!binding.supports_operator_cancellation());
+        binding.footprints = vec![ControlFootprint::WholeAuthority];
+        assert!(!binding.supports_operator_cancellation());
+        binding.footprints.clear();
+        assert!(!binding.supports_operator_cancellation());
+        binding.footprints = vec![object("iec61850.mms.control", "Plant/GGIO1$CO$SPCSO1")];
+        assert!(binding.supports_operator_cancellation());
+        binding
+            .footprints
+            .push(object("iec61850.mms.control", "Plant/GGIO1$CO$SPCSO2"));
+        assert!(!binding.supports_operator_cancellation());
+        Ok(())
+    }
 
     #[test]
     fn overlapping_ranges_are_normalized_without_changing_exclusion_semantics(

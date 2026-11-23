@@ -32,6 +32,10 @@ use ng_gateway_repository::{
         ControlError, ControlOperationRepository as Repository, RegistrationOutcome,
     },
 };
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::{BackingOwner, Shared},
+};
 use ng_gateway_sdk::{
     control::{ControlOutcome, ControlSendPhase as Phase},
     control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
@@ -72,7 +76,10 @@ fn verification() -> ControlVerification {
     }
 }
 
-async fn remove_channel_one(db: &DatabaseConnection) -> Result<(), Box<dyn Error>> {
+async fn remove_channel_one(
+    db: &DatabaseConnection,
+    receiving: &Shared<DataLease>,
+) -> Result<(), Box<dyn Error>> {
     let transaction = db.begin().await?;
     Authorities::remove_routes(
         &transaction,
@@ -80,6 +87,7 @@ async fn remove_channel_one(db: &DatabaseConnection) -> Result<(), Box<dyn Error
         "engineer:1",
         "Remove the disconnected test route",
         &limits(),
+        receiving,
     )
     .await?;
     execute(&transaction, "DELETE FROM channel WHERE id=1").await?;
@@ -114,7 +122,7 @@ fn request(key: &str, target: &str) -> ControlRegistration {
 }
 
 async fn execute<C: ConnectionTrait>(db: &C, sql: &str) -> Result<(), DbErr> {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         sql.to_owned(),
     ))
@@ -134,6 +142,7 @@ async fn connection(path: &Path) -> Result<DatabaseConnection, DbErr> {
 struct DatabaseFixture {
     directory: TempDir,
     db: DatabaseConnection,
+    receiving: Shared<DataLease>,
 }
 
 impl DatabaseFixture {
@@ -149,11 +158,16 @@ impl DatabaseFixture {
 async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
     let directory = TempDir::new()?;
     let db = connection(&directory.path().join("control.db")).await?;
+    // One original receiving domain belongs to this existing database fixture.
+    let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+    let receiving = Shared::try_new(&original, || {
+        DataLease::from(ByteLease::new(original.clone()))
+    })?;
     ng_gateway_storage::boot::initialize(&db).await?;
     for id in [1, 2] {
         let bytes = format!("fixture-driver-image-{id}");
         let checksum = hex::encode(Sha256::digest(bytes.as_bytes()));
-        db.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+        db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(?,?,?,0,'0.0.0-boot',?, ?,2,1,?, ?,?,'{}')",
             vec![id.into(),format!("fixture-{id}").into(),format!("fixture-protocol-{id}").into(),ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),ng_gateway_sdk::sdk::SDK_VERSION.into(),
                 (bytes.len() as i64).into(),format!("/fixture/driver-{id}").into(),checksum.into()],
@@ -167,9 +181,18 @@ async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
         "test physical IED".into(),
         "engineer:1",
         &limits(),
+        &receiving,
     )
     .await?;
-    Authorities::verify(&db, authority_id(), 1, verification(), &limits()).await?;
+    Authorities::verify(
+        &db,
+        authority_id(),
+        1,
+        verification(),
+        &limits(),
+        &receiving,
+    )
+    .await?;
     for (channel_id, device_id) in [(1, 7), (2, 8)] {
         Authorities::propose_route(
             &db,
@@ -183,14 +206,19 @@ async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
             "engineer:1",
             "Declare a route alias",
             &limits(),
+            &receiving,
         )
         .await?;
-        Authorities::verify_route(&db, device_id, 1, verification(), &limits()).await?;
+        Authorities::verify_route(&db, device_id, 1, verification(), &limits(), &receiving).await?;
     }
-    Ok(DatabaseFixture { directory, db })
+    Ok(DatabaseFixture {
+        directory,
+        db,
+        receiving,
+    })
 }
 
-fn operation(outcome: RegistrationOutcome) -> ControlOperation {
+fn operation(outcome: RegistrationOutcome) -> BackingOwner<ControlOperation, ByteLease> {
     match outcome {
         RegistrationOutcome::Created(value) | RegistrationOutcome::Existing(value) => value,
     }
@@ -206,7 +234,7 @@ fn evidence(state: State) -> ControlTransition {
 
 async fn number(db: &DatabaseConnection, sql: &str, column: &str) -> Result<i64, Box<dyn Error>> {
     Ok(db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_owned(),
         ))
@@ -219,6 +247,7 @@ async fn number(db: &DatabaseConnection, sql: &str, column: &str) -> Result<i64,
 async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let directory = fixture.directory();
     let db = fixture.connection();
     let other = connection(&directory.path().join("control.db")).await?;
@@ -233,8 +262,8 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
     retry.target_snapshot = json!({"newRuntime":true});
     let capacity = limits();
     let (one, two) = tokio::join!(
-        Repository::register(&db, first.clone(), &capacity),
-        Repository::register(&other, retry, &capacity)
+        Repository::register(&db, &first, &capacity, &receiving),
+        Repository::register(&other, &retry, &capacity, &receiving)
     );
     let (one, two) = (one?, two?);
     assert!(matches!(
@@ -267,13 +296,13 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
     let mut conflict = first;
     conflict.client_request = json!({"pointId":7,"value":false});
     assert!(matches!(
-        Repository::register(&db, conflict, &capacity).await,
+        Repository::register(&db, &conflict, &capacity, &receiving).await,
         Err(ControlError::IdempotencyConflict)
     ));
     let mut collision = request("different-key", "object:8");
     collision.operation_id = one.operation_id;
     assert!(matches!(
-        Repository::register(&db, collision, &capacity).await,
+        Repository::register(&db, &collision, &capacity, &receiving).await,
         Err(ControlError::OperationIdConflict(_))
     ));
     Ok(())
@@ -283,13 +312,17 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
 async fn object_occupancy_blocks_competing_requests_and_channel_deletion(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let first = operation(Repository::register(&db, request("one", "object:7"), &limits()).await?);
-    assert!(
-        matches!(Repository::register(&db,request("two","object:7"),&limits()).await,Err(ControlError::TargetBusy{operation_id,..}) if operation_id==first.operation_id)
+    let first = operation(
+        Repository::register(&db, &request("one", "object:7"), &limits(), &receiving).await?,
     );
-    let separate =
-        operation(Repository::register(&db, request("three", "object:8"), &limits()).await?);
+    assert!(
+        matches!(Repository::register(&db,&request("two","object:7"),&limits(), &receiving).await,Err(ControlError::TargetBusy{operation_id,..}) if operation_id==first.operation_id)
+    );
+    let separate = operation(
+        Repository::register(&db, &request("three", "object:8"), &limits(), &receiving).await?,
+    );
     assert!(Repository::has_unresolved_channel(&db, 1).await?);
     assert!(execute(&db, "DELETE FROM channel WHERE id=1")
         .await
@@ -304,11 +337,12 @@ async fn object_occupancy_blocks_competing_requests_and_channel_deletion(
             State::Registered,
             None,
             evidence(State::Cancelled),
+            &receiving,
         )
         .await?;
     }
     assert!(!Repository::has_unresolved_channel(&db, 1).await?);
-    remove_channel_one(&db).await?;
+    remove_channel_one(&db, &receiving).await?;
     assert_eq!(
         number(&db, "SELECT COUNT(*) AS n FROM control_operation", "n").await?,
         2
@@ -329,13 +363,31 @@ async fn object_occupancy_blocks_competing_requests_and_channel_deletion(
 async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_complete_path(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let operation =
-        operation(Repository::register(&db, request("sbo", "object:7"), &limits()).await?);
+    let operation = operation(
+        Repository::register(&db, &request("sbo", "object:7"), &limits(), &receiving).await?,
+    );
     let id = operation.operation_id;
     let (one, two) = tokio::join!(
-        Repository::record_dispatch(&db, id, State::Registered, None, Phase::Select, None),
-        Repository::record_dispatch(&db, id, State::Registered, None, Phase::Select, None)
+        Repository::record_dispatch(
+            &db,
+            id,
+            State::Registered,
+            None,
+            Phase::Select,
+            None,
+            &receiving
+        ),
+        Repository::record_dispatch(
+            &db,
+            id,
+            State::Registered,
+            None,
+            Phase::Select,
+            None,
+            &receiving
+        )
     );
     assert_eq!(usize::from(one.is_ok()) + usize::from(two.is_ok()), 1);
     assert!(matches!(
@@ -347,7 +399,8 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         id,
         State::Dispatching,
         Some(Phase::Select),
-        evidence(State::Dispatching)
+        evidence(State::Dispatching),
+        &receiving
     )
     .await
     .is_err());
@@ -357,6 +410,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         State::Dispatching,
         Some(Phase::Select),
         evidence(State::Selected),
+        &receiving,
     )
     .await?;
     assert!(matches!(
@@ -366,7 +420,8 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
             State::Selected,
             Some(Phase::SelectWithValue),
             Phase::Operate,
-            None
+            None,
+            &receiving
         )
         .await,
         Err(ControlError::StateConflict { .. })
@@ -377,7 +432,8 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         State::Selected,
         Some(Phase::Select),
         Phase::Select,
-        None
+        None,
+        &receiving
     )
     .await
     .is_err());
@@ -388,6 +444,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         Some(Phase::Select),
         Phase::Operate,
         None,
+        &receiving,
     )
     .await?;
     assert!(Repository::record_transition(
@@ -395,7 +452,8 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         id,
         State::Dispatching,
         Some(Phase::Operate),
-        evidence(State::FailedBeforeDispatch)
+        evidence(State::FailedBeforeDispatch),
+        &receiving
     )
     .await
     .is_err());
@@ -405,6 +463,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         State::Dispatching,
         Some(Phase::Operate),
         evidence(State::AwaitingTermination),
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -413,6 +472,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         State::AwaitingTermination,
         Some(Phase::Operate),
         evidence(State::Indeterminate),
+        &receiving,
     )
     .await?;
     assert!(Repository::record_transition(
@@ -420,7 +480,8 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         id,
         State::Indeterminate,
         Some(Phase::Operate),
-        evidence(State::ProtocolSucceeded)
+        evidence(State::ProtocolSucceeded),
+        &receiving
     )
     .await
     .is_err());
@@ -432,6 +493,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
             reason: "Verified late termination".into(),
             evidence: json!({"association":1,"ctlNum":17,"late":true}),
         },
+        &receiving,
     )
     .await?;
     assert_eq!(resolved.state, State::ProtocolSucceeded);
@@ -458,6 +520,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
         &db,
         id,
         json!({"driver":"completed after late termination"}),
+        &receiving,
     )
     .await?;
     assert_eq!(completed.event_count, 8);
@@ -470,15 +533,25 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
 async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occupancy(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let directory = fixture.directory();
     let db = fixture.connection();
-    let registered =
-        operation(Repository::register(&db, request("registered", "object:1"), &limits()).await?);
+    let registered = operation(
+        Repository::register(
+            &db,
+            &request("registered", "object:1"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
+    );
     let mut expired_request = request("expired", "object:2");
     expired_request.deadline = Utc::now() + Duration::seconds(1);
-    let expired = operation(Repository::register(&db, expired_request, &limits()).await?);
-    let selected =
-        operation(Repository::register(&db, request("selected", "object:3"), &limits()).await?);
+    let expired =
+        operation(Repository::register(&db, &expired_request, &limits(), &receiving).await?);
+    let selected = operation(
+        Repository::register(&db, &request("selected", "object:3"), &limits(), &receiving).await?,
+    );
     Repository::record_dispatch(
         &db,
         selected.operation_id,
@@ -486,6 +559,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         None,
         Phase::SelectWithValue,
         None,
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -494,10 +568,18 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         State::Dispatching,
         Some(Phase::SelectWithValue),
         evidence(State::Selected),
+        &receiving,
     )
     .await?;
-    let dispatching =
-        operation(Repository::register(&db, request("dispatching", "object:4"), &limits()).await?);
+    let dispatching = operation(
+        Repository::register(
+            &db,
+            &request("dispatching", "object:4"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
+    );
     Repository::record_dispatch(
         &db,
         dispatching.operation_id,
@@ -505,10 +587,12 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         None,
         Phase::ParameterWrite,
         None,
+        &receiving,
     )
     .await?;
-    let awaiting =
-        operation(Repository::register(&db, request("awaiting", "object:5"), &limits()).await?);
+    let awaiting = operation(
+        Repository::register(&db, &request("awaiting", "object:5"), &limits(), &receiving).await?,
+    );
     Repository::record_dispatch(
         &db,
         awaiting.operation_id,
@@ -516,6 +600,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         None,
         Phase::Operate,
         None,
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -524,11 +609,14 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         State::Dispatching,
         Some(Phase::Operate),
         evidence(State::AwaitingTermination),
+        &receiving,
     )
     .await?;
     db.close().await?;
     let db = connection(&directory.path().join("control.db")).await?;
-    let summary = Repository::recover_after_restart(&db, Utc::now() + Duration::seconds(2)).await?;
+    let summary =
+        Repository::recover_after_restart(&db, Utc::now() + Duration::seconds(2), &receiving)
+            .await?;
     assert_eq!(
         (summary.cancelled, summary.expired, summary.indeterminate),
         (1, 1, 3)
@@ -557,7 +645,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         );
     }
     assert_eq!(
-        Repository::recover_after_restart(&db, Utc::now())
+        Repository::recover_after_restart(&db, Utc::now(), &receiving)
             .await?
             .indeterminate,
         0
@@ -571,6 +659,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
             reason: "IED selection cleared and confirmed by operator".into(),
             evidence: json!({"inspection":"work-order-123"}),
         },
+        &receiving,
     )
     .await?;
     let events = Repository::get_events(&db, selected.operation_id).await?;
@@ -584,9 +673,11 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
 async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lose_unknown_evidence(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let registered =
-        operation(Repository::register(&db, request("readonly", "object:7"), &limits()).await?);
+    let registered = operation(
+        Repository::register(&db, &request("readonly", "object:7"), &limits(), &receiving).await?,
+    );
     execute(&db, "PRAGMA query_only=ON").await?;
     assert!(matches!(
         Repository::record_dispatch(
@@ -595,13 +686,20 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
             State::Registered,
             None,
             Phase::Operate,
-            None
+            None,
+            &receiving
         )
         .await,
         Err(ControlError::Database(_))
     ));
     assert!(matches!(
-        Repository::register(&db, request("new-readonly", "object:8"), &limits()).await,
+        Repository::register(
+            &db,
+            &request("new-readonly", "object:8"),
+            &limits(),
+            &receiving
+        )
+        .await,
         Err(ControlError::Database(_))
     ));
     assert_eq!(
@@ -619,6 +717,7 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
         None,
         Phase::Operate,
         None,
+        &receiving,
     )
     .await?;
     let pages = number(&db, "PRAGMA page_count", "page_count").await?;
@@ -633,6 +732,7 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
             reason: "Large retained protocol evidence".into(),
             evidence: Some(json!({"raw":"x".repeat(96*1024)})),
         },
+        &receiving,
     )
     .await;
     assert!(
@@ -660,12 +760,14 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
 async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let mut capacity = limits();
     capacity.max_event_bytes = 1024;
     let mut normal_request = request("reserved", "object:7");
     normal_request.binding.requires_termination = false;
-    let registered = operation(Repository::register(&db, normal_request, &capacity).await?);
+    let registered =
+        operation(Repository::register(&db, &normal_request, &capacity, &receiving).await?);
     let used = number(
         &db,
         "SELECT used_bytes AS n FROM control_operation_capacity",
@@ -676,7 +778,13 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
     capacity.max_request_bytes = 1024;
     capacity.max_binding_bytes = 1024;
     assert!(matches!(
-        Repository::register(&db, request("over-capacity", "object:8"), &capacity).await,
+        Repository::register(
+            &db,
+            &request("over-capacity", "object:8"),
+            &capacity,
+            &receiving
+        )
+        .await,
         Err(ControlError::CapacityExhausted)
     ));
     Repository::record_dispatch(
@@ -686,6 +794,7 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
         None,
         Phase::Action,
         None,
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -694,6 +803,7 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
         State::Dispatching,
         Some(Phase::Action),
         evidence(State::ServiceAccepted),
+        &receiving,
     )
     .await?;
     assert!(
@@ -716,11 +826,17 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
     );
     capacity.max_operations = 1;
     assert!(matches!(
-        Repository::register(&db, request("count-full", "object:8"), &capacity).await,
+        Repository::register(
+            &db,
+            &request("count-full", "object:8"),
+            &capacity,
+            &receiving
+        )
+        .await,
         Err(ControlError::CapacityExhausted)
     ));
     assert!(matches!(
-        Repository::register(&db, request("reserved", "object:7"), &capacity).await?,
+        Repository::register(&db, &request("reserved", "object:7"), &capacity, &receiving).await?,
         RegistrationOutcome::Existing(_)
     ));
     Ok(())
@@ -730,9 +846,17 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
 async fn audit_and_identity_cannot_be_erased_or_mutated_outside_append_transition(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let registered =
-        operation(Repository::register(&db, request("immutable", "object:7"), &limits()).await?);
+    let registered = operation(
+        Repository::register(
+            &db,
+            &request("immutable", "object:7"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
+    );
     for sql in [
         "DELETE FROM control_operation",
         "DELETE FROM control_operation_event",
@@ -770,14 +894,15 @@ async fn audit_and_identity_cannot_be_erased_or_mutated_outside_append_transitio
 async fn canonical_order_and_individual_request_work_limits_are_enforced(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let mut first = request("canonical", "object:7");
     first.client_request = serde_json::from_str(r#"{"b":2,"a":{"y":1,"x":0}}"#)?;
-    let registered = operation(Repository::register(&db, first.clone(), &limits()).await?);
+    let registered = operation(Repository::register(&db, &first, &limits(), &receiving).await?);
     first.operation_id = Uuid::new_v4();
     first.client_request = serde_json::from_str(r#"{"a":{"x":0,"y":1},"b":2}"#)?;
     assert_eq!(
-        operation(Repository::register(&db, first, &limits()).await?).operation_id,
+        operation(Repository::register(&db, &first, &limits(), &receiving).await?).operation_id,
         registered.operation_id
     );
     let mut capacity = limits();
@@ -789,19 +914,19 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
     oversized.client_request = json!({"v":"x".repeat(600)});
     oversized.target_snapshot = json!({"v":"y".repeat(600)});
     assert!(matches!(
-        Repository::register(&db, oversized, &capacity).await,
+        Repository::register(&db, &oversized, &capacity, &receiving).await,
         Err(ControlError::InvalidInput(_))
     ));
     let mut deep = request("deep", "object:8");
     deep.client_request = json!({"a":{"b":{"c":true}}});
     assert!(matches!(
-        Repository::register(&db, deep, &capacity).await,
+        Repository::register(&db, &deep, &capacity, &receiving).await,
         Err(ControlError::InvalidInput(_))
     ));
     let mut wide = request("wide", "object:8");
     wide.client_request = json!({"a":vec![0;17]});
     assert!(matches!(
-        Repository::register(&db, wide, &capacity).await,
+        Repository::register(&db, &wide, &capacity, &receiving).await,
         Err(ControlError::InvalidInput(_))
     ));
     assert_eq!(
@@ -813,7 +938,7 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
         .await?,
         1
     );
-    let serialized = serde_json::to_value(registered)?;
+    let serialized = serde_json::to_value(&*registered)?;
     assert!(serialized["configurationRevision"].is_string());
     assert!(serialized["eventCount"].is_string());
     Ok(())
@@ -823,18 +948,20 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
 async fn idempotent_result_survives_deleted_target_and_expired_server_resolution(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let original = request("deleted-target", "object:7");
-    let registered = operation(Repository::register(&db, original.clone(), &limits()).await?);
+    let registered = operation(Repository::register(&db, &original, &limits(), &receiving).await?);
     Repository::record_transition(
         &db,
         registered.operation_id,
         State::Registered,
         None,
         evidence(State::Cancelled),
+        &receiving,
     )
     .await?;
-    remove_channel_one(&db).await?;
+    remove_channel_one(&db, &receiving).await?;
     let found = Repository::get_by_idempotency(
         &db,
         &original.principal,
@@ -842,6 +969,7 @@ async fn idempotent_result_survives_deleted_target_and_expired_server_resolution
         &original.idempotency_key,
         &original.client_request,
         &limits(),
+        &receiving,
     )
     .await?
     .ok_or("idempotency identity lost")?;
@@ -854,6 +982,7 @@ async fn idempotent_result_survives_deleted_target_and_expired_server_resolution
         &original.idempotency_key,
         &original.client_request,
         &limits(),
+        &receiving,
     )
     .await?
     .is_none());
@@ -864,7 +993,7 @@ async fn idempotent_result_survives_deleted_target_and_expired_server_resolution
     retry.configuration_revision = 0;
     retry.target_snapshot = serde_json::Value::Null;
     assert!(
-        matches!(Repository::register(&db, retry, &limits()).await?, RegistrationOutcome::Existing(operation)
+        matches!(Repository::register(&db, &retry, &limits(), &receiving).await?, RegistrationOutcome::Existing(operation)
         if operation.operation_id == registered.operation_id)
     );
     Ok(())
@@ -874,22 +1003,40 @@ async fn idempotent_result_survives_deleted_target_and_expired_server_resolution
 async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_evidence(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
-    let registered =
-        operation(Repository::register(&db, request("cancel", "object:7"), &limits()).await?);
-    let id = registered.operation_id;
-    assert!(
-        Repository::record_dispatch(&db, id, State::Registered, None, Phase::Cancel, None)
-            .await
-            .is_err()
+    let registered = operation(
+        Repository::register(&db, &request("cancel", "object:7"), &limits(), &receiving).await?,
     );
-    Repository::record_dispatch(&db, id, State::Registered, None, Phase::Select, None).await?;
+    let id = registered.operation_id;
+    assert!(Repository::record_dispatch(
+        &db,
+        id,
+        State::Registered,
+        None,
+        Phase::Cancel,
+        None,
+        &receiving
+    )
+    .await
+    .is_err());
+    Repository::record_dispatch(
+        &db,
+        id,
+        State::Registered,
+        None,
+        Phase::Select,
+        None,
+        &receiving,
+    )
+    .await?;
     assert!(Repository::record_transition(
         &db,
         id,
         State::Dispatching,
         Some(Phase::Select),
-        evidence(State::ServiceAccepted)
+        evidence(State::ServiceAccepted),
+        &receiving
     )
     .await
     .is_err());
@@ -899,6 +1046,7 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
         State::Dispatching,
         Some(Phase::Select),
         evidence(State::Selected),
+        &receiving,
     )
     .await?;
     assert!(Repository::record_transition(
@@ -906,7 +1054,8 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
         id,
         State::Selected,
         Some(Phase::Select),
-        evidence(State::Expired)
+        evidence(State::Expired),
+        &receiving
     )
     .await
     .is_err());
@@ -917,6 +1066,7 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
         Some(Phase::Select),
         Phase::Cancel,
         None,
+        &receiving,
     )
     .await?;
     assert!(Repository::record_transition(
@@ -928,7 +1078,8 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
             state: State::Cancelled,
             reason: "Unverified local timeout".into(),
             evidence: None,
-        }
+        },
+        &receiving
     )
     .await
     .is_err());
@@ -939,6 +1090,7 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
         State::Dispatching,
         Some(Phase::Cancel),
         evidence(State::Cancelled),
+        &receiving,
     )
     .await?;
     assert!(!Repository::has_unresolved_channel(&db, 1).await?);
@@ -950,18 +1102,35 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
 async fn late_cancel_response_resolves_only_its_selected_granted_operation(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let operation = operation(
-        Repository::register(&db, request("late-cancel", "object:late-cancel"), &limits()).await?,
+        Repository::register(
+            &db,
+            &request("late-cancel", "object:late-cancel"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
     );
     let id = operation.operation_id;
-    Repository::record_dispatch(&db, id, State::Registered, None, Phase::Select, None).await?;
+    Repository::record_dispatch(
+        &db,
+        id,
+        State::Registered,
+        None,
+        Phase::Select,
+        None,
+        &receiving,
+    )
+    .await?;
     Repository::record_transition(
         &db,
         id,
         State::Dispatching,
         Some(Phase::Select),
         evidence(State::Selected),
+        &receiving,
     )
     .await?;
     Repository::record_dispatch(
@@ -971,6 +1140,7 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
         Some(Phase::Select),
         Phase::Cancel,
         None,
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -979,6 +1149,7 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
         State::Dispatching,
         Some(Phase::Cancel),
         evidence(State::Indeterminate),
+        &receiving,
     )
     .await?;
     assert!(Repository::reconcile_unresolved(
@@ -989,6 +1160,7 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
             reason: "Forged termination kind".into(),
             evidence: json!({"service":"CancelAccepted"}),
         },
+        &receiving,
     )
     .await
     .is_err());
@@ -999,6 +1171,7 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
             reason: "Original association confirmed Cancel".into(),
             evidence: json!({"service":"CancelAccepted","invokeId":17}),
         },
+        &receiving,
     )
     .await?;
     assert_eq!(resolved.state, State::Cancelled);
@@ -1014,6 +1187,7 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
 async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     for (label, select, requires_termination) in [
         ("normal", Phase::Select, false),
@@ -1022,19 +1196,29 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
         let mut input = request(label, &format!("object:{label}"));
         input.binding.requires_termination = requires_termination;
         input.binding.requires_release = true;
-        let registered = operation(Repository::register(&db, input, &limits()).await?);
+        let registered = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
         let id = registered.operation_id;
-        Repository::record_dispatch(&db, id, State::Registered, None, select, None).await?;
+        Repository::record_dispatch(&db, id, State::Registered, None, select, None, &receiving)
+            .await?;
         Repository::record_transition(
             &db,
             id,
             State::Dispatching,
             Some(select),
             evidence(State::Selected),
+            &receiving,
         )
         .await?;
-        Repository::record_dispatch(&db, id, State::Selected, Some(select), Phase::Operate, None)
-            .await?;
+        Repository::record_dispatch(
+            &db,
+            id,
+            State::Selected,
+            Some(select),
+            Phase::Operate,
+            None,
+            &receiving,
+        )
+        .await?;
         if requires_termination {
             Repository::record_transition(
                 &db,
@@ -1042,6 +1226,7 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
                 State::Dispatching,
                 Some(Phase::Operate),
                 evidence(State::AwaitingTermination),
+                &receiving,
             )
             .await?;
         }
@@ -1075,6 +1260,7 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
                 reason: "Operate result retained under remote selection".into(),
                 evidence: Some(json!({"operateOutcome":result})),
             },
+            &receiving,
         )
         .await?;
         assert_eq!(Repository::retained_outcome_state(&db, id).await?, terminal);
@@ -1085,6 +1271,7 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
             State::ReleasePending,
             Some(Phase::Operate),
             evidence(terminal),
+            &receiving,
         )
         .await
         .is_err());
@@ -1095,6 +1282,7 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
             Some(Phase::Operate),
             Phase::Cancel,
             None,
+            &receiving,
         )
         .await?;
         Repository::record_transition(
@@ -1107,6 +1295,7 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
                 reason: "Cancel released selected object".into(),
                 evidence: Some(json!({"cancel":"accepted"})),
             },
+            &receiving,
         )
         .await?;
         assert!(!Repository::has_unresolved_channel(&db, 1).await?);
@@ -1118,10 +1307,11 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
 async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let mut input = request("late-release", "object:late-release");
     input.binding.requires_release = true;
-    let registered = operation(Repository::register(&db, input, &limits()).await?);
+    let registered = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
     let id = registered.operation_id;
     Repository::record_dispatch(
         &db,
@@ -1130,6 +1320,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
         None,
         Phase::SelectWithValue,
         None,
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -1138,6 +1329,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
         State::Dispatching,
         Some(Phase::SelectWithValue),
         evidence(State::Selected),
+        &receiving,
     )
     .await?;
     Repository::record_dispatch(
@@ -1147,6 +1339,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
         Some(Phase::SelectWithValue),
         Phase::Operate,
         None,
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -1155,6 +1348,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
         State::Dispatching,
         Some(Phase::Operate),
         evidence(State::AwaitingTermination),
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -1163,6 +1357,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
         State::AwaitingTermination,
         Some(Phase::Operate),
         evidence(State::Indeterminate),
+        &receiving,
     )
     .await?;
     let retained = Repository::reconcile_unresolved(
@@ -1174,6 +1369,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
                 evidence:json!({"termination":"negative"})
             }}),
         },
+        &receiving,
     )
     .await?;
     assert_eq!(retained.state, State::ReleasePendingLate);
@@ -1184,6 +1380,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
         Some(Phase::Operate),
         Phase::Cancel,
         None,
+        &receiving
     )
     .await
     .is_err());
@@ -1196,6 +1393,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
             reason: "Physical selection independently cleared".into(),
             evidence: json!({"fieldVerification":"confirmed"}),
         },
+        &receiving,
     )
     .await?;
     assert!(!Repository::has_unresolved_channel(&db, 1).await?);
@@ -1206,6 +1404,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
 async fn late_cancel_response_releases_only_the_original_retained_result(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     for (label, select, enhanced) in [
         ("normal-late-cancel", Phase::Select, false),
@@ -1214,19 +1413,29 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
         let mut input = request(label, &format!("object:{label}"));
         input.binding.requires_termination = enhanced;
         input.binding.requires_release = true;
-        let registered = operation(Repository::register(&db, input, &limits()).await?);
+        let registered = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
         let id = registered.operation_id;
-        Repository::record_dispatch(&db, id, State::Registered, None, select, None).await?;
+        Repository::record_dispatch(&db, id, State::Registered, None, select, None, &receiving)
+            .await?;
         Repository::record_transition(
             &db,
             id,
             State::Dispatching,
             Some(select),
             evidence(State::Selected),
+            &receiving,
         )
         .await?;
-        Repository::record_dispatch(&db, id, State::Selected, Some(select), Phase::Operate, None)
-            .await?;
+        Repository::record_dispatch(
+            &db,
+            id,
+            State::Selected,
+            Some(select),
+            Phase::Operate,
+            None,
+            &receiving,
+        )
+        .await?;
         if enhanced {
             Repository::record_transition(
                 &db,
@@ -1234,6 +1443,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
                 State::Dispatching,
                 Some(Phase::Operate),
                 evidence(State::AwaitingTermination),
+                &receiving,
             )
             .await?;
         }
@@ -1265,6 +1475,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
                 reason: "Correlated Operate result retains selection".into(),
                 evidence: Some(json!({"operateOutcome":outcome})),
             },
+            &receiving,
         )
         .await?;
         Repository::record_dispatch(
@@ -1274,6 +1485,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
             Some(Phase::Operate),
             Phase::Cancel,
             None,
+            &receiving,
         )
         .await?;
         Repository::record_transition(
@@ -1282,6 +1494,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
             State::Dispatching,
             Some(Phase::Cancel),
             evidence(State::Indeterminate),
+            &receiving,
         )
         .await?;
         assert!(Repository::has_unresolved_channel(&db, 1).await?);
@@ -1293,6 +1506,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
                 reason: "forged termination after Cancel".into(),
                 evidence: json!({"forged":true}),
             },
+            &receiving,
         )
         .await
         .is_err());
@@ -1304,6 +1518,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
                 reason: "wrong retained result".into(),
                 evidence: json!({"cancel":"accepted"}),
             },
+            &receiving,
         )
         .await
         .is_err());
@@ -1315,6 +1530,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
                 reason: "Original association confirmed Cancel".into(),
                 evidence: json!({"cancel":"accepted","operateResultState":terminal}),
             },
+            &receiving,
         )
         .await?;
         assert_eq!(released.state, terminal);
@@ -1331,12 +1547,19 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
 async fn verified_security_model_prevents_service_acceptance_from_completing_enhanced_control(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let mut normal = request("normal", "object:normal");
     normal.binding.requires_termination = false;
-    let normal = operation(Repository::register(&db, normal, &limits()).await?);
+    let normal = operation(Repository::register(&db, &normal, &limits(), &receiving).await?);
     let enhanced = operation(
-        Repository::register(&db, request("enhanced", "object:enhanced"), &limits()).await?,
+        Repository::register(
+            &db,
+            &request("enhanced", "object:enhanced"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
     );
     for value in [&normal, &enhanced] {
         Repository::record_dispatch(
@@ -1346,6 +1569,7 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
             None,
             Phase::Operate,
             None,
+            &receiving,
         )
         .await?;
     }
@@ -1354,7 +1578,8 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
         enhanced.operation_id,
         State::Dispatching,
         Some(Phase::Operate),
-        evidence(State::ServiceAccepted)
+        evidence(State::ServiceAccepted),
+        &receiving
     )
     .await
     .is_err());
@@ -1370,6 +1595,7 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
         State::Dispatching,
         Some(Phase::Operate),
         evidence(State::ServiceAccepted),
+        &receiving,
     )
     .await?;
     assert!(Repository::has_unresolved_channel(&db, 1).await?);
@@ -1379,6 +1605,7 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
         State::Dispatching,
         Some(Phase::Operate),
         evidence(State::AwaitingTermination),
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -1387,6 +1614,7 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
         State::AwaitingTermination,
         Some(Phase::Operate),
         evidence(State::ProtocolSucceeded),
+        &receiving,
     )
     .await?;
     assert!(!Repository::has_unresolved_channel(&db, 1).await?);
@@ -1397,6 +1625,7 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
 async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_audit_together(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let initial_bytes = number(
         &db,
@@ -1408,7 +1637,7 @@ async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_
     missing_channel.channel_id = 999;
     let id = missing_channel.operation_id;
     assert!(matches!(
-        Repository::register(&db, missing_channel, &limits()).await,
+        Repository::register(&db, &missing_channel, &limits(), &receiving).await,
         Err(ControlError::RouteBindingUnverified(7))
     ));
     assert!(Repository::get(&db, id).await?.is_none());
@@ -1416,8 +1645,9 @@ async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_
     insufficient_event.max_event_bytes = 16;
     assert!(Repository::register(
         &db,
-        request("insufficient-audit", "object:7"),
-        &insufficient_event
+        &request("insufficient-audit", "object:7"),
+        &insufficient_event,
+        &receiving
     )
     .await
     .is_err());
@@ -1456,6 +1686,7 @@ async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_
 async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     for wait in [false, true] {
         let mut input = request(
@@ -1467,7 +1698,7 @@ async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required
             "object:7",
         );
         input.binding.requires_termination = false;
-        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        let operation = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
         Repository::record_dispatch(
             &db,
             operation.operation_id,
@@ -1475,6 +1706,7 @@ async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required
             None,
             Phase::Operate,
             None,
+            &receiving,
         )
         .await?;
         let expected = if wait {
@@ -1484,6 +1716,7 @@ async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required
                 State::Dispatching,
                 Some(Phase::Operate),
                 evidence(State::AwaitingTermination),
+                &receiving,
             )
             .await?;
             State::AwaitingTermination
@@ -1496,6 +1729,7 @@ async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required
             expected,
             Some(Phase::Operate),
             evidence(State::ProtocolSucceeded),
+            &receiving,
         )
         .await?;
         assert!(!Repository::has_unresolved_channel(&db, 1).await?);
@@ -1507,9 +1741,16 @@ async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required
 async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_resolvable(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let operation = operation(
-        Repository::register(&db, request("broken-driver", "object:7"), &limits()).await?,
+        Repository::register(
+            &db,
+            &request("broken-driver", "object:7"),
+            &limits(),
+            &receiving,
+        )
+        .await?,
     );
     let id = operation.operation_id;
     assert!(Repository::record_transition(
@@ -1521,7 +1762,8 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
             state: State::Indeterminate,
             reason: "driver skipped dispatch permission".into(),
             evidence: None,
-        }
+        },
+        &receiving
     )
     .await
     .is_err());
@@ -1538,6 +1780,7 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
                 json!({"contractViolation":"missingSendGrant","claimedOutcome":"serviceAccepted"}),
             ),
         },
+        &receiving,
     )
     .await?;
     let unknown = Repository::get(&db, id).await?.ok_or("missing unknown")?;
@@ -1552,13 +1795,14 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
                 state,
                 reason: "cannot correlate a grant that never existed".into(),
                 evidence: json!({"ctlNum":17}),
-            }
+            },
+            &receiving
         )
         .await
         .is_err());
     }
     assert_eq!(
-        Repository::recover_after_restart(&db, Utc::now())
+        Repository::recover_after_restart(&db, Utc::now(), &receiving)
             .await?
             .indeterminate,
         0
@@ -1571,6 +1815,7 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
             reason: "Physically verified object and disabled faulty driver".into(),
             evidence: json!({"inspection":"inspection-7"}),
         },
+        &receiving,
     )
     .await?;
     let events = Repository::get_events(&db, id).await?;
@@ -1584,6 +1829,7 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
 async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_sending(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     execute(&db, "INSERT INTO user(id,username,password,nickname,status) VALUES(42,'operator','not-used-in-this-dispatch-test','Operator',0)").await?;
     execute(
@@ -1594,7 +1840,7 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
     let mut registration = request("policy-race", "object-policy-race");
     registration.principal = "user:42".into();
     let session_id = Uuid::new_v4();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "INSERT INTO auth_session VALUES(?,?,42,1,unixepoch(),unixepoch()+3600,NULL)",
         [
@@ -1611,7 +1857,7 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
         },
     );
     let id = registration.operation_id;
-    Repository::register(&db, registration, &limits()).await?;
+    Repository::register(&db, &registration, &limits(), &receiving).await?;
     let revision =
         ng_gateway_repository::auth_session::AuthSessionRepository::policy_revision(&db).await?;
     let witness = ng_gateway_models::authentication::DispatchAuthorization {
@@ -1631,7 +1877,8 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
             State::Registered,
             None,
             Phase::Select,
-            Some(witness)
+            Some(witness),
+            &receiving
         )
         .await
         .is_err(),
@@ -1658,6 +1905,7 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
         None,
         Phase::Select,
         Some(witness),
+        &receiving,
     )
     .await?;
     let mut late = request("after-logout", "another-object");
@@ -1670,7 +1918,9 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
         },
     );
     assert!(
-        Repository::register(&db, late, &limits()).await.is_err(),
+        Repository::register(&db, &late, &limits(), &receiving)
+            .await
+            .is_err(),
         "logout must reject a new registration while preserving the existing one"
     );
     Ok(())

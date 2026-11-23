@@ -10,7 +10,7 @@
 //! - This module depends on `jmespath` and is intended for async runtimes.
 
 use crate::northward::{envelope::wire::EnvelopeKind, NorthwardData};
-use jmespath::Expression;
+use jmespath::{Context, Expression, Variable, DEFAULT_RUNTIME};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
@@ -26,6 +26,107 @@ pub struct MappedRule {
     pub expr: String,
 }
 
+/// Bounded mapping resource profile, serialized with each mapped payload configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct MappingLimits {
+    /// Maximum ordered rules per mapping.
+    pub max_rules: usize,
+    /// Combined expression/output-path bytes admitted before compilation.
+    pub max_expression_bytes: usize,
+    /// Parser, AST, data, output-path and interpreter depth (1..=128).
+    pub max_depth: usize,
+    /// Logical nodes per input/intermediate/output value and AST.
+    pub max_value_nodes: usize,
+    /// UTF-8 data/key bytes per input/intermediate/output value.
+    pub max_value_bytes: usize,
+    /// Shared traversal/copy/evaluation units across all rules in one application.
+    pub max_work_units: usize,
+}
+impl Default for MappingLimits {
+    /// Finite configurable defaults, independent of native private allocation accounting.
+    fn default() -> Self {
+        Self {
+            max_rules: 256,
+            max_expression_bytes: 65536,
+            max_depth: 64,
+            max_value_nodes: 65536,
+            max_value_bytes: 4 * 1024 * 1024,
+            max_work_units: 64 * 1024 * 1024,
+        }
+    }
+}
+impl From<&MappingLimits> for jmespath::Limits {
+    /// Preserve one explicit profile at the actual native parser/interpreter boundary.
+    fn from(limits: &MappingLimits) -> Self {
+        Self {
+            max_expression_bytes: limits.max_expression_bytes,
+            max_depth: limits.max_depth,
+            max_nodes: limits.max_value_nodes,
+            max_bytes: limits.max_value_bytes,
+            max_work_units: limits.max_work_units,
+        }
+    }
+}
+impl MappingLimits {
+    /// Compare the limits that govern construction of the owned input tree.
+    pub(crate) fn same_input_limits(&self, other: &Self) -> bool {
+        self.max_depth == other.max_depth
+            && self.max_value_nodes == other.max_value_nodes
+            && self.max_value_bytes == other.max_value_bytes
+            && self.max_work_units == other.max_work_units
+    }
+
+    /// Reject invalid profiles before any rule compilation or value copy.
+    pub fn validate(&self) -> Result<(), MappingError> {
+        if self.max_rules == 0 {
+            return Err(MappingError::Resource("mapping rule count".into()));
+        }
+        jmespath::Limits::from(self)
+            .validate("")
+            .map_err(native_error)
+    }
+    /// Validate borrowed configuration before cloning rule strings for compilation.
+    pub(crate) fn validate_config(
+        &self,
+        config: &BTreeMap<String, String>,
+    ) -> Result<(), MappingError> {
+        self.validate()?;
+        if config.len() > self.max_rules {
+            return Err(MappingError::Resource("mapping rule count".into()));
+        }
+        let mut bytes = 0usize;
+        for (path, expression) in config {
+            bytes = bytes
+                .checked_add(path.len())
+                .and_then(|bytes| bytes.checked_add(expression.len()))
+                .filter(|bytes| *bytes <= self.max_expression_bytes)
+                .ok_or_else(|| MappingError::Resource("mapping source bytes".into()))?;
+            if path
+                .split('.')
+                .filter(|segment| !segment.trim().is_empty())
+                .count()
+                > self.max_depth
+            {
+                return Err(MappingError::Resource("output path depth".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub mod control;
+mod input;
+
+/// Bound downlink JSON before producing its owned mapping tree.
+pub(crate) fn decode_input(
+    bytes: &[u8],
+    limits: &MappingLimits,
+    control: &control::MappingControl,
+) -> Result<Value, MappingError> {
+    input::decode(bytes, limits, control)
+}
+
 /// Mapping spec as a list of rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +134,9 @@ pub struct MappedJsonSpec {
     /// Ordered rules (stable evaluation order).
     #[serde(default)]
     pub rules: Vec<MappedRule>,
+    /// Explicit whole-mapping resource profile.
+    #[serde(default)]
+    pub limits: MappingLimits,
 }
 
 impl From<BTreeMap<String, String>> for MappedJsonSpec {
@@ -41,7 +145,10 @@ impl From<BTreeMap<String, String>> for MappedJsonSpec {
             .into_iter()
             .map(|(out_path, expr)| MappedRule { out_path, expr })
             .collect();
-        Self { rules }
+        Self {
+            rules,
+            limits: MappingLimits::default(),
+        }
     }
 }
 
@@ -58,6 +165,21 @@ pub enum OutPathConflictPolicy {
 /// Mapping compilation/execution errors.
 #[derive(Debug, Error)]
 pub enum MappingError {
+    /// Original attempt was revoked, never an ordinary lossy expression failure.
+    #[error("mapping cancelled by original attempt")]
+    Cancelled,
+    /// Original absolute delivery deadline elapsed during synchronous work.
+    #[error("mapping original deadline elapsed")]
+    DeadlineElapsed,
+    /// Preserve the original JSON parser failure.
+    #[error("mapping input JSON failed: {0}")]
+    InputJson(serde_json::Error),
+    /// Business resource refusal; lossy mappings must never swallow it.
+    #[error("mapping resource limit exceeded: {0}")]
+    Resource(String),
+    /// Controlled native/SDK output backing allocation refused.
+    #[error("mapping allocation failed")]
+    Allocation,
     /// Rule is malformed (e.g. empty out_path or expr).
     #[error("invalid rule: {0}")]
     InvalidRule(String),
@@ -77,6 +199,7 @@ pub enum MappingError {
 pub struct CompiledMappedJson {
     rules: Arc<[CompiledRule]>,
     conflict_policy: OutPathConflictPolicy,
+    limits: MappingLimits,
 }
 
 #[derive(Debug, Clone)]
@@ -89,19 +212,96 @@ struct CompiledRule {
 
 impl CompiledMappedJson {
     /// Compile a mapping spec into an executable mapping.
-    pub fn compile(spec: &MappedJsonSpec) -> Result<Self, MappingError> {
-        Self::compile_with_policy(spec, OutPathConflictPolicy::default())
+    pub fn compile(
+        spec: &MappedJsonSpec,
+        control: &control::MappingControl,
+    ) -> Result<Self, MappingError> {
+        Self::compile_with_policy(spec, OutPathConflictPolicy::default(), control)
     }
 
     /// Compile with a specific conflict policy.
     pub fn compile_with_policy(
         spec: &MappedJsonSpec,
         conflict_policy: OutPathConflictPolicy,
+        control: &control::MappingControl,
     ) -> Result<Self, MappingError> {
-        let mut out: Vec<CompiledRule> = Vec::with_capacity(spec.rules.len());
-        for r in spec.rules.iter() {
-            let out_path = r.out_path.trim();
-            let expr = r.expr.trim();
+        Self::compile_rules(
+            spec.rules
+                .iter()
+                .map(|rule| (rule.out_path.as_str(), rule.expr.as_str())),
+            &spec.limits,
+            conflict_policy,
+            control,
+        )
+    }
+
+    /// Compile borrowed configuration in its stable sorted order.
+    pub(crate) fn compile_config(
+        config: &BTreeMap<String, String>,
+        limits: &MappingLimits,
+        control: &control::MappingControl,
+    ) -> Result<Self, MappingError> {
+        Self::compile_rules(
+            config
+                .iter()
+                .map(|(path, expr)| (path.as_str(), expr.as_str())),
+            limits,
+            OutPathConflictPolicy::default(),
+            control,
+        )
+    }
+
+    /// Reserve application-owned rule descriptors and their construction peak.
+    pub(crate) fn configuration_bytes(config: &BTreeMap<String, String>) -> Option<usize> {
+        let descriptors = config.len().checked_mul(2 * size_of::<CompiledRule>())?;
+        config.iter().try_fold(descriptors, |total, (path, expr)| {
+            let segments = path
+                .split('.')
+                .filter(|segment| !segment.trim().is_empty())
+                .count();
+            total
+                .checked_add(path.len().checked_mul(2)?)?
+                .checked_add(expr.len())?
+                .checked_add(segments.checked_mul(2 * size_of::<String>())?)
+        })
+    }
+
+    /// Qualify every rule before constructing the retained executable mapping.
+    fn compile_rules<'a>(
+        rules: impl ExactSizeIterator<Item = (&'a str, &'a str)> + Clone,
+        limits: &MappingLimits,
+        conflict_policy: OutPathConflictPolicy,
+        control: &control::MappingControl,
+    ) -> Result<Self, MappingError> {
+        control.check()?;
+        limits.validate()?;
+        if rules.len() > limits.max_rules {
+            return Err(MappingError::Resource("mapping rule count".into()));
+        }
+        let mut source_bytes = 0usize;
+        for (path, expr) in rules.clone() {
+            source_bytes = source_bytes
+                .checked_add(path.len())
+                .and_then(|bytes| bytes.checked_add(expr.len()))
+                .filter(|bytes| *bytes <= limits.max_expression_bytes)
+                .ok_or_else(|| MappingError::Resource("mapping source bytes".into()))?;
+            if path
+                .split('.')
+                .filter(|part| !part.trim().is_empty())
+                .count()
+                > limits.max_depth
+            {
+                return Err(MappingError::Resource("output path depth".into()));
+            }
+        }
+        let mut out: Vec<CompiledRule> = Vec::new();
+        out.try_reserve_exact(rules.len())
+            .map_err(|_| MappingError::Allocation)?;
+        let cancelled = || control.is_cancelled();
+        for (path, expression) in rules {
+            control.check()?;
+            let out_path = path.trim();
+            let expr = expression.trim();
             if out_path.is_empty() {
                 return Err(MappingError::InvalidRule(
                     "out_path must not be empty".to_string(),
@@ -124,10 +324,33 @@ impl CompiledMappedJson {
                 )));
             }
 
-            let compiled = jmespath::compile(expr).map_err(|e| MappingError::Compile {
-                expr: expr.to_string(),
-                error: e.to_string(),
-            })?;
+            let compiled = DEFAULT_RUNTIME
+                .compile_bounded(
+                    expr,
+                    limits.into(),
+                    jmespath::Control {
+                        deadline: control.deadline(),
+                        cancelled: Some(&cancelled),
+                    },
+                )
+                .map_err(|error| {
+                    if matches!(
+                        error.reason,
+                        jmespath::ErrorReason::Runtime(
+                            jmespath::RuntimeError::ResourceLimit(_)
+                                | jmespath::RuntimeError::Allocation
+                                | jmespath::RuntimeError::Cancelled
+                                | jmespath::RuntimeError::DeadlineElapsed
+                        )
+                    ) {
+                        native_error(error)
+                    } else {
+                        MappingError::Compile {
+                            expr: expr.into(),
+                            error: error.to_string(),
+                        }
+                    }
+                })?;
             out.push(CompiledRule {
                 out_path: out_path.to_string(),
                 segments: Arc::from(segments.into_boxed_slice()),
@@ -139,6 +362,7 @@ impl CompiledMappedJson {
         Ok(Self {
             rules: Arc::from(out.into_boxed_slice()),
             conflict_policy,
+            limits: limits.clone(),
         })
     }
 
@@ -146,51 +370,170 @@ impl CompiledMappedJson {
     ///
     /// This is intended to be used on hot paths. It avoids allocations by reusing compiled
     /// expressions and pre-parsed out_path segments.
-    pub fn apply(&self, input: &Value) -> Result<Value, MappingError> {
+    pub fn apply(
+        &self,
+        input: &Value,
+        control: &control::MappingControl,
+    ) -> Result<Value, MappingError> {
+        self.apply_rules(input, false, control)
+    }
+
+    /// Tolerate ordinary expression errors while always propagating resource/allocation refusal.
+    pub fn apply_lossy(
+        &self,
+        input: &Value,
+        control: &control::MappingControl,
+    ) -> Result<Value, MappingError> {
+        self.apply_rules(input, true, control)
+    }
+
+    /// One input and one native work owner across the complete ordered rule set.
+    fn apply_rules(
+        &self,
+        input: &Value,
+        lossy: bool,
+        control: &control::MappingControl,
+    ) -> Result<Value, MappingError> {
+        control.check()?;
+        if self.rules.is_empty() {
+            return Ok(Value::Object(Map::new()));
+        }
+        let cancelled = || control.is_cancelled();
+        let mut context = Context::with_limits(
+            "",
+            &DEFAULT_RUNTIME,
+            (&self.limits).into(),
+            jmespath::Control {
+                deadline: control.deadline(),
+                cancelled: Some(&cancelled),
+            },
+        )
+        .map_err(native_error)?;
+        input::check_value(input, &self.limits, &mut context)?;
+        let input = native_mapping_input(input, &mut context)?;
         let mut out = Value::Object(Map::new());
-        for r in self.rules.iter() {
-            let v = eval_compiled_expr(input, &r.compiled, r.expr.as_str())?;
+        let mut output_nodes = 1usize;
+        let mut output_bytes = 0usize;
+        for rule in self.rules.iter() {
+            context.expression = rule.expr.as_str();
+            context.offset = 0;
+            let value = match eval_compiled_expr(&input, &rule.compiled, &rule.expr, &mut context) {
+                Ok(value) => value,
+                Err(
+                    error @ (MappingError::Resource(_)
+                    | MappingError::Allocation
+                    | MappingError::Cancelled
+                    | MappingError::DeadlineElapsed),
+                ) => return Err(error),
+                Err(error) => {
+                    if lossy {
+                        Value::Null
+                    } else {
+                        return Err(error);
+                    }
+                }
+            };
+            let stats = input::check_value(&value, &self.limits, &mut context)?;
+            let (nodes, bytes) = (stats.nodes, stats.bytes);
+            if stats.depth.saturating_add(rule.segments.len()) > self.limits.max_depth {
+                return Err(MappingError::Resource("mapped output depth".into()));
+            }
+            // Cumulative output admission is conservative for overwrite conflicts, and bounded.
+            output_nodes = output_nodes
+                .checked_add(nodes)
+                .and_then(|nodes| nodes.checked_add(rule.segments.len()))
+                .filter(|nodes| *nodes <= self.limits.max_value_nodes)
+                .ok_or_else(|| MappingError::Resource("mapped output nodes".into()))?;
+            output_bytes = output_bytes
+                .checked_add(bytes)
+                .and_then(|bytes| bytes.checked_add(rule.out_path.len()))
+                .filter(|bytes| *bytes <= self.limits.max_value_bytes)
+                .ok_or_else(|| MappingError::Resource("mapped output bytes".into()))?;
             set_out_path_segments(
                 &mut out,
-                r.out_path.as_str(),
-                r.segments.as_ref(),
-                v,
-                self.conflict_policy,
+                &rule.out_path,
+                &rule.segments,
+                value,
+                if lossy {
+                    OutPathConflictPolicy::Overwrite
+                } else {
+                    self.conflict_policy
+                },
             )?;
         }
         Ok(out)
     }
+}
 
-    /// Apply mapping and return best-effort JSON output.
-    ///
-    /// Any evaluation/write errors are turned into `null` assignments or dropped writes,
-    /// depending on the failure point. This is useful for tolerant pipelines.
-    pub fn apply_lossy(&self, input: &Value) -> Value {
-        let mut out = Value::Object(Map::new());
-        for r in self.rules.iter() {
-            let v = eval_compiled_expr(input, &r.compiled, r.expr.as_str()).unwrap_or(Value::Null);
-            let _ = set_out_path_segments(
-                &mut out,
-                r.out_path.as_str(),
-                r.segments.as_ref(),
-                v,
-                OutPathConflictPolicy::Overwrite,
-            );
+/// Preserve native resource/allocation categories without parsing an error string.
+fn native_error(error: jmespath::JmespathError) -> MappingError {
+    match error.reason {
+        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::ResourceLimit(resource)) => {
+            MappingError::Resource(resource.into())
         }
-        out
+        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::Cancelled) => {
+            MappingError::Cancelled
+        }
+        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::DeadlineElapsed) => {
+            MappingError::DeadlineElapsed
+        }
+        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::Allocation) => {
+            MappingError::Allocation
+        }
+        _ => MappingError::Eval {
+            expr: error.expression.clone(),
+            error: error.to_string(),
+        },
     }
 }
 
-fn eval_compiled_expr(
+/// Preserve public JSON variants without Serde's feature-dependent number encoding.
+fn native_mapping_input(
     input: &Value,
+    context: &mut Context<'_>,
+) -> Result<Arc<Variable>, MappingError> {
+    context.work(1).map_err(native_error)?;
+    let value = match input {
+        Value::Null => Variable::Null,
+        Value::Bool(value) => Variable::Bool(*value),
+        Value::Number(value) => Variable::Number(value.clone()),
+        Value::String(value) => {
+            context.work(value.len()).map_err(native_error)?;
+            Variable::String(value.clone())
+        }
+        Value::Array(values) => Variable::Array(
+            values
+                .iter()
+                .map(|value| native_mapping_input(value, context))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(values) => Variable::Object(
+            values
+                .iter()
+                .map(|(key, value)| {
+                    context.work(key.len()).map_err(native_error)?;
+                    Ok((key.clone(), native_mapping_input(value, context)?))
+                })
+                .collect::<Result<_, MappingError>>()?,
+        ),
+    };
+    Ok(Arc::new(value))
+}
+
+fn eval_compiled_expr(
+    input: &Arc<Variable>,
     compiled: &Expression<'static>,
     expr: &str,
+    context: &mut Context<'_>,
 ) -> Result<Value, MappingError> {
-    let result = compiled.search(input).map_err(|e| MappingError::Eval {
+    let result = jmespath::interpret(input, compiled.as_ast(), context).map_err(native_error)?;
+    context.work(0).map_err(native_error)?;
+    let value = serde_json::to_value(result.as_ref()).map_err(|error| MappingError::Eval {
         expr: expr.to_string(),
-        error: e.to_string(),
+        error: error.to_string(),
     })?;
-    Ok(serde_json::to_value(result.as_ref()).unwrap_or(Value::Null))
+    context.work(0).map_err(native_error)?;
+    Ok(value)
 }
 
 /// Set a nested value using pre-parsed segments.
@@ -275,28 +618,30 @@ pub fn build_mapping_input(
     app_id: i32,
     app_name: &str,
     data: &NorthwardData,
-) -> Value {
+    limits: &MappingLimits,
+    control: &control::MappingControl,
+) -> Result<Value, MappingError> {
     #[derive(Debug, Serialize)]
-    struct MappingApp {
+    struct MappingApp<'a> {
         id: i32,
-        name: String,
-        plugin_type: String,
+        name: &'a str,
+        plugin_type: &'a str,
     }
     #[derive(Debug, Serialize)]
-    struct MappingDevice {
+    struct MappingDevice<'a> {
         id: i32,
-        name: String,
+        name: &'a str,
         #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-        r#type: Option<String>,
+        r#type: Option<&'a str>,
     }
     #[derive(Debug, Serialize)]
-    struct MappingInput {
+    struct MappingInput<'a> {
         boot_contract: &'static str,
         event_kind: EnvelopeKind,
         ts_ms: i64,
-        app: MappingApp,
-        device: MappingDevice,
-        data: Value,
+        app: MappingApp<'a>,
+        device: MappingDevice<'a>,
+        data: &'a NorthwardData,
     }
 
     let kind = data.envelope_kind();
@@ -314,39 +659,363 @@ pub fn build_mapping_input(
     let (device_id, device_name, device_type) = match data {
         NorthwardData::DeviceConnected(d) => (
             d.device_id,
-            d.device_name.clone(),
-            Some(d.device_type.clone()),
+            d.device_name.as_str(),
+            Some(d.device_type.as_str()),
         ),
         NorthwardData::DeviceDisconnected(d) => (
             d.device_id,
-            d.device_name.clone(),
-            Some(d.device_type.clone()),
+            d.device_name.as_str(),
+            Some(d.device_type.as_str()),
         ),
-        NorthwardData::Telemetry(t) => (t.device_id, t.device_name.clone(), None),
-        NorthwardData::Attributes(a) => (a.device_id, a.device_name.clone(), None),
-        NorthwardData::Alarm(a) => (a.device_id, a.device_name.clone(), None),
-        NorthwardData::RpcResponse(r) => {
-            (r.device_id, r.device_name.clone().unwrap_or_default(), None)
-        }
-        NorthwardData::WritePointResponse(r) => (r.device_id, String::new(), None),
+        NorthwardData::Telemetry(t) => (t.device_id, t.device_name.as_str(), None),
+        NorthwardData::Attributes(a) => (a.device_id, a.device_name.as_str(), None),
+        NorthwardData::Alarm(a) => (a.device_id, a.device_name.as_str(), None),
+        NorthwardData::RpcResponse(r) => (
+            r.device_id,
+            r.device_name.as_deref().unwrap_or_default(),
+            None,
+        ),
+        NorthwardData::WritePointResponse(r) => (r.device_id, "", None),
     };
 
-    let data_v = serde_json::to_value(data).unwrap_or(Value::Null);
-    serde_json::to_value(MappingInput {
-        boot_contract: crate::sdk::SDK_BOOT_CONTRACT,
-        event_kind: kind,
-        ts_ms,
-        app: MappingApp {
-            id: app_id,
-            name: app_name.to_string(),
-            plugin_type: plugin_type.to_string(),
+    input::from_serializable(
+        &MappingInput {
+            boot_contract: crate::sdk::SDK_BOOT_CONTRACT,
+            event_kind: kind,
+            ts_ms,
+            app: MappingApp {
+                id: app_id,
+                name: app_name,
+                plugin_type,
+            },
+            device: MappingDevice {
+                id: device_id,
+                name: device_name,
+                r#type: device_type,
+            },
+            data,
         },
-        device: MappingDevice {
-            id: device_id,
-            name: device_name,
-            r#type: device_type,
-        },
-        data: data_v,
-    })
-    .unwrap_or(Value::Null)
+        limits,
+        control,
+    )
+}
+
+impl From<MappingError> for crate::error::NorthwardError {
+    /// Preserve terminal control and controlled allocation categories at the SDK boundary.
+    fn from(error: MappingError) -> Self {
+        match error {
+            MappingError::Cancelled => Self::NotConnected,
+            MappingError::DeadlineElapsed => Self::Timeout {
+                timeout_ms: 0,
+                operation: "mapping execution".into(),
+            },
+            MappingError::Allocation => Self::MemoryAdmission {
+                kind: std::io::ErrorKind::OutOfMemory,
+            },
+            error => Self::SerializationError {
+                reason: format!("mapping failed: {error}"),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompiledMappedJson, MappedJsonSpec, MappedRule, MappingError, MappingLimits};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn mapping_preserves_numbers_and_private_looking_objects_across_native_queries(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let input = json!({
+            "ids": [i32::MIN, i32::MAX, u64::MAX],
+            "numbers": [1, 2.5, 4],
+            "nested": {"$serde_json::private::Number": "ordinary user object"},
+            "values": [null, true, "18446744073709551615", {"value": 55.5}]
+        });
+        let spec = MappedJsonSpec {
+            limits: MappingLimits::default(),
+            rules: vec![
+                MappedRule {
+                    out_path: "exact".into(),
+                    expr: "@".into(),
+                },
+                MappedRule {
+                    out_path: "selected".into(),
+                    expr: "ids[2]".into(),
+                },
+                MappedRule {
+                    out_path: "sum".into(),
+                    expr: "sum(numbers)".into(),
+                },
+            ],
+        };
+        let compiled = CompiledMappedJson::compile(
+            &spec,
+            &crate::northward::mapping::control::MappingControl::default(),
+        )?;
+        let result = compiled.apply(
+            &input,
+            &crate::northward::mapping::control::MappingControl::default(),
+        )?;
+        assert_eq!(result["exact"], input);
+        assert_eq!(result["selected"], json!(u64::MAX));
+        assert_eq!(result["sum"], json!(7.5));
+        assert_eq!(
+            compiled.apply_lossy(
+                &input,
+                &crate::northward::mapping::control::MappingControl::default()
+            )?,
+            result
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mapping_evaluation_errors_keep_strict_and_explicit_lossy_policies_distinct(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let compiled = CompiledMappedJson::compile(
+            &MappedJsonSpec {
+                limits: MappingLimits::default(),
+                rules: vec![MappedRule {
+                    out_path: "result".into(),
+                    expr: "unknown_function(@)".into(),
+                }],
+            },
+            &crate::northward::mapping::control::MappingControl::default(),
+        )?;
+        assert!(matches!(
+            compiled.apply(
+                &json!({"value":7}),
+                &crate::northward::mapping::control::MappingControl::default()
+            ),
+            Err(MappingError::Eval { .. })
+        ));
+        assert_eq!(
+            compiled.apply_lossy(
+                &json!({"value":7}),
+                &crate::northward::mapping::control::MappingControl::default()
+            )?,
+            json!({"result":Value::Null})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mapping_json_literals_keep_numeric_and_ordinary_object_meaning(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let compiled = CompiledMappedJson::compile(
+            &MappedJsonSpec {
+                limits: MappingLimits::default(),
+                rules: vec![
+                    MappedRule {
+                        out_path: "literal".into(),
+                        expr: "`55.5`".into(),
+                    },
+                    MappedRule {
+                        out_path: "filtered".into(),
+                        expr: "sum(numbers[?@ > `1.5`])".into(),
+                    },
+                    MappedRule {
+                        out_path: "object".into(),
+                        expr: "`{\"$serde_json::private::Number\":\"ordinary literal object\"}`"
+                            .into(),
+                    },
+                ],
+            },
+            &crate::northward::mapping::control::MappingControl::default(),
+        )?;
+        let result = compiled.apply(
+            &json!({"numbers":[1,2.5,4]}),
+            &crate::northward::mapping::control::MappingControl::default(),
+        )?;
+        assert_eq!(result["literal"], json!(55.5));
+        assert_eq!(result["filtered"], json!(6.5));
+        assert_eq!(
+            result["object"],
+            json!({"$serde_json::private::Number":"ordinary literal object"})
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod resource_boundary_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A small expression must not construct a much larger intermediate join String.
+    #[test]
+    fn mapped_resource_limits_refuse_join_expansion_before_owned_output(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let expression = format!("join('{}', [{}])", "x".repeat(256), ["''"; 512].join(","));
+        assert!(expression.len() < 4096);
+        let spec: MappedJsonSpec = serde_json::from_value(json!({
+            "rules": [{"outPath":"expanded", "expr":expression}],
+            "limits": {"maxRules":8,"maxExpressionBytes":4096,"maxDepth":32,
+                "maxValueNodes":2048,"maxValueBytes":1024,"maxWorkUnits":1048576}
+        }))?;
+        let mapping = CompiledMappedJson::compile(
+            &spec,
+            &crate::northward::mapping::control::MappingControl::default(),
+        )?;
+        assert!(
+            mapping
+                .apply(
+                    &json!({}),
+                    &crate::northward::mapping::control::MappingControl::default()
+                )
+                .is_err(),
+            "JMESPath must refuse the 130816-byte intermediate join before copying its output"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limit_profile_tests {
+    use super::*;
+    use serde_json::json;
+    /// Resource denials cannot be swallowed by the explicitly lossy mapping mode.
+    #[test]
+    fn one_rule_set_work_budget_survives_rule_boundaries_and_lossy_mode(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut admitted = None;
+        for units in 1..=128 {
+            let spec: MappedJsonSpec = serde_json::from_value(
+                json!({"rules":[{"outPath":"first","expr":"value"}],"limits":{"maxWorkUnits":units}}),
+            )?;
+            if let Ok(compiled) = CompiledMappedJson::compile(
+                &spec,
+                &crate::northward::mapping::control::MappingControl::default(),
+            ) {
+                if compiled
+                    .apply(
+                        &json!({"value":7}),
+                        &crate::northward::mapping::control::MappingControl::default(),
+                    )
+                    .is_ok()
+                {
+                    admitted = Some(spec);
+                    break;
+                }
+            }
+        }
+        let mut spec = admitted.ok_or("single rule never admitted")?;
+        assert_eq!(
+            CompiledMappedJson::compile(
+                &spec,
+                &crate::northward::mapping::control::MappingControl::default()
+            )?
+            .apply(
+                &json!({"value":7}),
+                &crate::northward::mapping::control::MappingControl::default()
+            )?,
+            json!({"first":7})
+        );
+        spec.rules.push(MappedRule {
+            out_path: "second".into(),
+            expr: "value".into(),
+        });
+        let compiled = CompiledMappedJson::compile(
+            &spec,
+            &crate::northward::mapping::control::MappingControl::default(),
+        )?;
+        assert!(matches!(
+            compiled.apply(
+                &json!({"value":7}),
+                &crate::northward::mapping::control::MappingControl::default()
+            ),
+            Err(MappingError::Resource(_))
+        ));
+        assert!(matches!(
+            compiled.apply_lossy(
+                &json!({"value":7}),
+                &crate::northward::mapping::control::MappingControl::default()
+            ),
+            Err(MappingError::Resource(_))
+        ));
+        Ok(())
+    }
+    /// Public JSON variants and arbitrary-precision numbers stay distinct in the bounded decoder.
+    #[test]
+    fn bounded_input_preserves_private_looking_objects_and_exact_numbers(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let value = json!({"marker":{"$serde_json::private::Number":"ordinary"},"wide":u64::MAX});
+        let bytes = serde_json::to_vec(&value)?;
+        assert_eq!(
+            decode_input(
+                &bytes,
+                &MappingLimits::default(),
+                &crate::northward::mapping::control::MappingControl::default()
+            )?,
+            value
+        );
+        let mut limits = MappingLimits {
+            max_depth: 2,
+            ..MappingLimits::default()
+        };
+        assert!(matches!(
+            decode_input(
+                br#"{"a":{"b":[1]}}"#,
+                &limits,
+                &crate::northward::mapping::control::MappingControl::default()
+            ),
+            Err(MappingError::Resource(_))
+        ));
+        limits = MappingLimits {
+            max_value_nodes: 2,
+            ..MappingLimits::default()
+        };
+        assert!(matches!(
+            decode_input(
+                b"[1,2]",
+                &limits,
+                &crate::northward::mapping::control::MappingControl::default()
+            ),
+            Err(MappingError::Resource(_))
+        ));
+        assert!(matches!(
+            decode_input(
+                b"[1,",
+                &MappingLimits::default(),
+                &crate::northward::mapping::control::MappingControl::default()
+            ),
+            Err(MappingError::InputJson(_))
+        ));
+        Ok(())
+    }
+    /// Configuration rejects invalid counts/source/depth before rule compilation and cloning.
+    #[test]
+    fn explicit_limits_reject_invalid_config_and_keep_old_defaults(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let old: MappedJsonSpec =
+            serde_json::from_value(json!({"rules":[{"outPath":"v","expr":"value"}]}))?;
+        assert_eq!(
+            CompiledMappedJson::compile(
+                &old,
+                &crate::northward::mapping::control::MappingControl::default()
+            )?
+            .apply(
+                &json!({"value":7}),
+                &crate::northward::mapping::control::MappingControl::default()
+            )?,
+            json!({"v":7})
+        );
+        for limits in [
+            json!({"maxRules":0}),
+            json!({"maxDepth":129}),
+            json!({"maxExpressionBytes":1}),
+        ] {
+            let spec: MappedJsonSpec = serde_json::from_value(
+                json!({"rules":[{"outPath":"v","expr":"value"}],"limits":limits}),
+            )?;
+            assert!(CompiledMappedJson::compile(
+                &spec,
+                &crate::northward::mapping::control::MappingControl::default()
+            )
+            .is_err());
+        }
+        Ok(())
+    }
 }

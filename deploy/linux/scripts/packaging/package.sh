@@ -70,6 +70,12 @@ case "${FORMAT}" in
     ;;
 esac
 
+case "${TARGET_TRIPLE}:${FORMAT}:${PKG_ARCH}" in
+  x86_64-unknown-linux-gnu:deb:amd64|aarch64-unknown-linux-gnu:deb:arm64|\
+  x86_64-unknown-linux-gnu:rpm:x86_64|aarch64-unknown-linux-gnu:rpm:aarch64) ;;
+  *) echo "error: ${FORMAT} architecture ${PKG_ARCH} does not match ${TARGET_TRIPLE}" >&2; exit 1 ;;
+esac
+
 # ─── Build ───
 
 workdir="$(mktemp -d)"
@@ -81,29 +87,27 @@ mkdir -p "${rootfs}"
 ROOTFS_DIR="${rootfs}" TARGET_TRIPLE="${TARGET_TRIPLE}" PROFILE="release" \
   bash "${SCRIPT_DIR}/stage-rootfs.sh"
 
+# Resolve relative output paths at the caller before entering the staging directory.
+[[ "${OUT_DIR}" == /* ]] || OUT_DIR="${PWD}/${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
-
-SYSTEMD_UNIT="${REPO_ROOT}/deploy/linux/systemd/ng-gateway.service"
-POSTINSTALL="${REPO_ROOT}/deploy/linux/scripts/hooks/postinstall.sh"
-PREREMOVE="${REPO_ROOT}/deploy/linux/scripts/hooks/preremove.sh"
-POSTREMOVE="${REPO_ROOT}/deploy/linux/scripts/hooks/postremove.sh"
-
-chmod +x "${POSTINSTALL}" "${PREREMOVE}" "${POSTREMOVE}" || true
-
-nfpm_cfg="${workdir}/${nfpm_cfg_name}"
-
-# Export the correct arch variable name for render-nfpm-config.sh.
-export "${ARCH_VAR}=${PKG_ARCH}"
-
-TMPL="${nfpm_tmpl}" OUT="${nfpm_cfg}" \
-PKG_VERSION="${PKG_VERSION}" ROOTFS_DIR="${rootfs}" \
-SYSTEMD_UNIT="${SYSTEMD_UNIT}" POSTINSTALL="${POSTINSTALL}" PREREMOVE="${PREREMOVE}" \
-POSTREMOVE="${POSTREMOVE}" \
-  bash "${SCRIPT_DIR}/render-nfpm-config.sh"
-
 out_path="${OUT_DIR}/${pkg_name}"
 
-echo "[nfpm] building ${FORMAT} -> ${out_path}"
-nfpm package -f "${nfpm_cfg}" -p "${FORMAT}" -t "${out_path}"
+# Keep caller paths out of YAML values and nFPM file glob patterns.
+(
+  cd -- "${workdir}"
+  hook_dir="${REPO_ROOT}/deploy/linux/scripts/hooks"
+  mkdir hooks
+  install -m 0755 "${hook_dir}/postinstall.sh" "${hook_dir}/preremove.sh" "${hook_dir}/postremove.sh" hooks/
+
+  export "${ARCH_VAR}=${PKG_ARCH}"
+  TMPL="${nfpm_tmpl}" OUT="${nfpm_cfg_name}" \
+  PKG_VERSION="${PKG_VERSION}" ROOTFS_DIR=rootfs \
+  SYSTEMD_UNIT=rootfs/opt/ng-gateway/systemd/ng-gateway.service \
+  POSTINSTALL=hooks/postinstall.sh PREREMOVE=hooks/preremove.sh POSTREMOVE=hooks/postremove.sh \
+    bash "${SCRIPT_DIR}/render-nfpm-config.sh"
+
+  echo "[nfpm] building ${FORMAT} -> ${out_path}"
+  nfpm package -f "${nfpm_cfg_name}" -p "${FORMAT}" -t "${out_path}"
+)
 
 echo "[ok] built: ${out_path}"

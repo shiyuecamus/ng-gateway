@@ -102,7 +102,7 @@ mod json {
 
 #[cfg(feature = "xml")]
 mod xml {
-    use crate::xml::*;
+    use {crate::xml::encoding::*, crate::Context, crate::EncodingResult, crate::Error};
 
     impl XmlType for super::XmlElement {
         const TAG: &'static str = "XmlElement";
@@ -111,7 +111,7 @@ mod xml {
     impl XmlEncodable for super::XmlElement {
         fn encode(
             &self,
-            writer: &mut XmlStreamWriter<&mut dyn std::io::Write>,
+            writer: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
             _context: &Context<'_>,
         ) -> EncodingResult<()> {
             writer.write_raw(self.0.as_ref().as_bytes())?;
@@ -121,15 +121,23 @@ mod xml {
 
     impl XmlDecodable for super::XmlElement {
         fn decode(
-            read: &mut XmlStreamReader<&mut dyn std::io::Read>,
+            read: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
             _context: &Context<'_>,
         ) -> Result<Self, Error>
         where
             Self: Sized,
         {
-            let raw = read.consume_raw()?;
+            let raw = read.read_inner_xml()?;
             let string = String::from_utf8(raw).map_err(Error::decoding)?;
             Ok(Self(string.into()))
         }
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for XmlElement {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self(crate::admission::cloning::AdmittedClone::try_clone(
+            &self.0, scope,
+        )?))
     }
 }

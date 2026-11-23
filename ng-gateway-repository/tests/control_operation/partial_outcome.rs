@@ -5,11 +5,12 @@ use super::*;
 async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     for late in [false, true] {
         let mut input = request(&format!("protocol-partial-{late}"), "ignored");
         input.binding.requires_termination = true;
-        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        let operation = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
         Repository::record_dispatch(
             &db,
             operation.operation_id,
@@ -17,6 +18,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
             None,
             Phase::Action,
             None,
+            &receiving,
         )
         .await?;
         let evidence = json!({"commands":[{"result":"protocolSucceeded","actCon":7,"actTerm":10},{"result":"protocolRejected","actCon":71},{"result":"notSent"}]});
@@ -31,6 +33,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
                     reason: "caller deadline".into(),
                     evidence: None,
                 },
+                &receiving,
             )
             .await?;
             Repository::reconcile_unresolved(
@@ -41,6 +44,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
                     reason: "late original association evidence".into(),
                     evidence,
                 },
+                &receiving,
             )
             .await?
         } else {
@@ -54,6 +58,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
                     reason: "all effects known".into(),
                     evidence: Some(evidence),
                 },
+                &receiving,
             )
             .await?
         };
@@ -67,7 +72,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
     }
     let mut input = request("late-native-zero-send", "ignored");
     input.binding.requires_termination = true;
-    let operation = operation(Repository::register(&db, input, &limits()).await?);
+    let operation = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
     Repository::record_dispatch(
         &db,
         operation.operation_id,
@@ -75,6 +80,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
         None,
         Phase::ParameterWrite,
         None,
+        &receiving,
     )
     .await?;
     Repository::record_transition(
@@ -87,6 +93,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
             reason: "deadline raced native dequeue".into(),
             evidence: None,
         },
+        &receiving,
     )
     .await?;
     let result = Repository::reconcile_unresolved(
@@ -97,6 +104,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
             reason: "native writer never claimed any item".into(),
             evidence: json!({"sent":0,"commands":["notSent"]}),
         },
+        &receiving,
     )
     .await?;
     assert_eq!(result.state, State::FailedBeforeDispatch);
@@ -109,6 +117,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
 async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_batch_contract(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     for (index, termination, phase, evidence) in [
         (0, false, Phase::Action, Some(json!({"mixed":true}))),
@@ -117,7 +126,7 @@ async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_bat
     ] {
         let mut input = request(&format!("illegal-protocol-partial-{index}"), "ignored");
         input.binding.requires_termination = termination;
-        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        let operation = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
         Repository::record_dispatch(
             &db,
             operation.operation_id,
@@ -125,6 +134,7 @@ async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_bat
             None,
             phase,
             None,
+            &receiving,
         )
         .await?;
         assert!(Repository::record_transition(
@@ -136,7 +146,8 @@ async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_bat
                 state: State::PartialProtocolCompleted,
                 reason: "invalid proof".into(),
                 evidence
-            }
+            },
+            &receiving
         )
         .await
         .is_err());
@@ -163,6 +174,7 @@ async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_bat
                 reason: "fixture cleanup".into(),
                 evidence: Some(json!({"rejected":true})),
             },
+            &receiving,
         )
         .await?;
     }
@@ -183,6 +195,7 @@ fn definite_partial() -> ControlTransition {
 async fn normal_action_and_parameter_write_partial_results_release_all_definite_claims(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     for phase in [Phase::Action, Phase::ParameterWrite] {
         let mut input = request(&format!("partial-{phase:?}"), "ignored");
@@ -197,7 +210,7 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
                 key: "rejected-item".into(),
             },
         ];
-        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        let operation = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
         Repository::record_dispatch(
             &db,
             operation.operation_id,
@@ -205,6 +218,7 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
             None,
             phase,
             None,
+            &receiving,
         )
         .await?;
         let finished = Repository::record_transition(
@@ -213,6 +227,7 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
             State::Dispatching,
             Some(phase),
             definite_partial(),
+            &receiving,
         )
         .await?;
         assert_eq!(finished.state, State::PartialServiceAccepted);
@@ -238,7 +253,8 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
             State::PartialServiceAccepted,
             Some(phase),
             phase,
-            None
+            None,
+            &receiving
         )
         .await
         .is_err());
@@ -268,6 +284,7 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
 async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     for (index, requires_termination, phase) in [
         (0, true, Phase::Action),
@@ -280,7 +297,7 @@ async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
             &format!("target-{index}"),
         );
         input.binding.requires_termination = requires_termination;
-        let operation = operation(Repository::register(&db, input, &limits()).await?);
+        let operation = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
         Repository::record_dispatch(
             &db,
             operation.operation_id,
@@ -288,6 +305,7 @@ async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
             None,
             phase,
             None,
+            &receiving,
         )
         .await?;
         assert!(matches!(
@@ -296,7 +314,8 @@ async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
                 operation.operation_id,
                 State::Dispatching,
                 Some(phase),
-                definite_partial()
+                definite_partial(),
+                &receiving
             )
             .await,
             Err(ControlError::InvalidTransition { .. })
@@ -326,10 +345,11 @@ async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
 async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unknown(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
+    let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let mut input = request("uncertain-batch", "object");
     input.binding.requires_termination = false;
-    let operation = operation(Repository::register(&db, input, &limits()).await?);
+    let operation = operation(Repository::register(&db, &input, &limits(), &receiving).await?);
     Repository::record_dispatch(
         &db,
         operation.operation_id,
@@ -337,6 +357,7 @@ async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unkno
         None,
         Phase::Action,
         None,
+        &receiving,
     )
     .await?;
     for missing in [None, Some(serde_json::Value::Null)] {
@@ -348,7 +369,8 @@ async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unkno
                 operation.operation_id,
                 State::Dispatching,
                 Some(Phase::Action),
-                invalid
+                invalid,
+                &receiving
             )
             .await,
             Err(ControlError::InvalidInput(_))
@@ -367,6 +389,7 @@ async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unkno
                 json!({"expectedItems":3,"results":["Good","Uncertain"],"missingResults":1}),
             ),
         },
+        &receiving,
     )
     .await?;
     assert!(Repository::has_unresolved_channel(&db, 1).await?);

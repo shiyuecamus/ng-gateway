@@ -4,7 +4,9 @@ use std::{
     str::FromStr,
 };
 
-use crate::{node_id::id_ref::IdentifierRef, ByteString, Guid, GuidRef, UAString};
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+
+use crate::{node_id::id_ref::IdentifierRef, ByteString, Guid, UAString};
 
 /// The kind of identifier, numeric, string, guid or byte
 #[derive(Eq, PartialEq, Clone, Debug)]
@@ -41,7 +43,7 @@ impl std::hash::Hash for Identifier {
             }
             Identifier::Guid(v) => {
                 IDENTIFIER_HASH_GUID.hash(state);
-                v.as_bytes().hash(state)
+                v.as_ref().hash(state)
             }
             Identifier::ByteString(v) => {
                 IDENTIFIER_HASH_BYTE_STRING.hash(state);
@@ -57,7 +59,9 @@ impl fmt::Display for Identifier {
             Identifier::Numeric(v) => write!(f, "i={}", *v),
             Identifier::String(v) => write!(f, "s={v}"),
             Identifier::Guid(v) => write!(f, "g={v:?}"),
-            Identifier::ByteString(v) => write!(f, "b={}", v.as_base64()),
+            Identifier::ByteString(v) => {
+                write!(f, "b={}", Base64Display::new(v.as_ref(), &STANDARD))
+            }
         }
     }
 }
@@ -66,18 +70,15 @@ impl FromStr for Identifier {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() < 2 {
-            Err(())
-        } else {
-            let k = &s[..2];
-            let v = &s[2..];
-            match k {
-                "i=" => v.parse::<u32>().map(|v| v.into()).map_err(|_| ()),
-                "s=" => Ok(UAString::from(v).into()),
-                "g=" => Guid::from_str(v).map(|v| v.into()).map_err(|_| ()),
-                "b=" => ByteString::from_base64(v).map(|v| v.into()).ok_or(()),
-                _ => Err(()),
-            }
+        let (kind, value) = s.split_once('=').ok_or(())?;
+        match kind {
+            "i" => value.parse::<u32>().map(Self::Numeric).map_err(|_| ()),
+            "s" => Ok(Self::String(UAString::from(value))),
+            "g" => Guid::from_str(value).map(Self::Guid).map_err(|_| ()),
+            "b" => ByteString::from_base64(value)
+                .map(Self::ByteString)
+                .ok_or(()),
+            _ => Err(()),
         }
     }
 }
@@ -206,7 +207,6 @@ impl_identifier_ref!(
     Identifier::ByteString(x),
     x
 );
-impl_identifier_ref!(x, GuidRef<'_>, IDENTIFIER_HASH_GUID, Identifier::Guid(x), x);
 
 impl IdentifierRef for Identifier {
     fn hash_as_identifier<H: Hasher>(&self, state: &mut H) {

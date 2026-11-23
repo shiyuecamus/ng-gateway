@@ -5,31 +5,29 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part5/12.3.7
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeleteReferencesItem {
-    pub source_node_id: opcua::types::node_id::NodeId,
-    pub reference_type_id: opcua::types::node_id::NodeId,
+    pub source_node_id: crate::node_id::NodeId,
+    pub reference_type_id: crate::node_id::NodeId,
     pub is_forward: bool,
-    pub target_node_id: opcua::types::expanded_node_id::ExpandedNodeId,
+    pub target_node_id: crate::expanded_node_id::ExpandedNodeId,
     pub delete_bidirectional: bool,
 }
-impl opcua::types::MessageInfo for DeleteReferencesItem {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteReferencesItem_Encoding_DefaultBinary
+impl crate::MessageInfo for DeleteReferencesItem {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteReferencesItemEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteReferencesItem_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteReferencesItemEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DeleteReferencesItem_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DeleteReferencesItemEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DeleteReferencesItem
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DeleteReferencesItem
     }
 }

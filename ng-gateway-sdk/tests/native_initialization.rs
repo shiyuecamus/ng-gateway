@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/native_budget.rs"]
+mod native_budget;
+
 #[path = "support/identity_fixture.rs"]
 mod identity_fixture;
 
@@ -28,12 +31,16 @@ async fn failed_initialization_keeps_callback_and_identity_fence_until_process_e
 ) -> Result<(), Box<dyn std::error::Error>> {
     let first = IdentityFixture::compile(SDK_BOOT_CONTRACT, SDK_VERSION, Some(SDK_BUILD_ID))?;
     let second = IdentityFixture::compile(SDK_BOOT_CONTRACT, SDK_VERSION, Some(SDK_BUILD_ID))?;
-    let images = NativeImageRegistry::process(NativeImageLimits {
-        max_images: 2,
-        max_total_bytes: 128 * 1024 * 1024,
-        max_image_bytes: 64 * 1024 * 1024,
-        max_concurrent_loads: 1,
-    })?;
+    let images = NativeImageRegistry::process(
+        NativeImageLimits {
+            max_images: 2,
+            max_total_bytes: 128 * 1024 * 1024,
+            max_image_bytes: 64 * 1024 * 1024,
+            max_concurrent_loads: 1,
+        },
+        &native_budget::original(),
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let first = images.with_image(first.path(), None, Ok).await?;
     let second = images.with_image(second.path(), None, Ok).await?;
     assert_ne!(first.checksum(), second.checksum());

@@ -6,8 +6,6 @@ version = { workspace = true }
 rust-version = { workspace = true }
 
 # Local
-[dependencies.ng-gateway-storage]
-workspace = true
 [dependencies.ng-gateway-common]
 workspace = true
 [dependencies.ng-gateway-core]
@@ -26,21 +24,12 @@ version = "=0.0.0-boot"
 # Actix
 [dependencies.actix-web]
 workspace = true
-[dependencies.actix-files]
-workspace = true
-[dependencies.actix-rt]
-workspace = true
 [dependencies.actix-cors]
 workspace = true
 [dependencies.actix-service]
 workspace = true
-[dependencies.actix-web-validator]
-workspace = true
 [dependencies.actix-multipart]
 workspace = true
-[dependencies.actix-multipart-derive]
-workspace = true
-
 [dependencies.actix-ws]
 workspace = true
 
@@ -67,17 +56,13 @@ workspace = true
 workspace = true
 
 # Lazy Initialization
-[dependencies.once_cell]
-workspace = true
-
-# Asynchronous Runtime
 [dependencies.tokio]
 workspace = true
 [dependencies.tokio-util]
 workspace = true
 [dependencies.tokio-stream]
 workspace = true
-[dependencies.futures]
+[dependencies.futures-util]
 workspace = true
 
 # UUID
@@ -85,10 +70,6 @@ workspace = true
 workspace = true
 
 # JWT
-[dependencies.jsonwebtoken]
-workspace = true
-
-# Date and Time
 [dependencies.chrono]
 workspace = true
 
@@ -104,25 +85,33 @@ workspace = true
 [dependencies.url]
 workspace = true
 
-[dependencies.zip]
-version = "6.0"
+[dependencies.rust-embed]
+workspace = true
+optional = true
+
+[dependencies.hex]
+workspace = true
+
+[build-dependencies.ng-gateway-ui-artifact]
+workspace = true
 
 [dependencies.rust_xlsxwriter]
-version = "0.94"
+version = "0.100.0"
 
 [features]
-# Enable embedded UI (ui-dist.zip) support. This is intended for:
+# Enable immutable public UI directory embedding. This is intended for:
 # - Single-binary distribution (Homebrew philosophy)
 # - Offline single-file deployments
-ui-embedded = []
+ui-embedded = ["dep:rust-embed"]
 
 [[test]]
 name = "embedded_ui_build"
-path = "build.rs"
+path = "build_support.rs"
 
 [dev-dependencies]
-calamine = "0.34"
-rcgen = "=0.14.5"
+ng-gateway-ui-artifact = { workspace = true }
+calamine = "0.38.0"
+rcgen = "0.14.10"
 
 [dependencies.rand]
 workspace = true
@@ -131,4 +120,95 @@ workspace = true
 workspace = true
 
 [dependencies.x509-parser]
-version = "0.18"
+version = "0.18.1"
+
+[dependencies.validator]
+workspace = true
+
+[dependencies.ng-gateway-runtime]
+workspace = true
+
+[dependencies.ng-gateway-ui-manifest]
+workspace = true
+
+[dependencies.hashbrown]
+workspace = true
+
+[dependencies.memchr]
+workspace = true
+
+[dependencies.mime_guess]
+workspace = true
+
+[dependencies.percent-encoding]
+workspace = true
+
+[dependencies.cap-std]
+workspace = true
+
+[dependencies.cap-fs-ext]
+workspace = true
+
+[dependencies.sha2]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[target.'cfg(unix)'.dependencies.libc]
+workspace = true
+
+[dev-dependencies.actix-files]
+workspace = true
+
+[dependencies.ng-gateway-compression]
+workspace = true
+
+[dependencies.pin-project-lite]
+workspace = true
+
+[dependencies.ng-gateway-pki]
+workspace = true
+
+[dependencies.rustls]
+workspace = true
+
+[dependencies.rcgen]
+workspace = true
+
+[dependencies.aws-lc-rs]
+workspace = true
+
+[dependencies.zeroize]
+workspace = true
+
+[dependencies.time]
+workspace = true
+
+[dependencies.pem-rfc7468]
+workspace = true
+
+[target.'cfg(unix)'.dependencies.nix]
+version = "0.31.3"
+default-features = false
+features = ["fs", "user", "dir"]
+[target.'cfg(target_os = "macos")'.dependencies.exacl]
+version = "0.13.0"
+default-features = false
+
+[dependencies.arc-swap]
+workspace = true
+
+[dependencies.fallible_collections]
+version = "=0.5.2"
+default-features = false
+
+[dependencies.maitake-sync]
+workspace = true
+
+[dev-dependencies.ng-gateway-storage]
+workspace = true
+
+[dev-dependencies.zip]
+version = "=9.0.5"
+default-features = false

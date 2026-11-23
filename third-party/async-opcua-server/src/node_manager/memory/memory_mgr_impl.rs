@@ -1,8 +1,8 @@
 use async_trait::async_trait;
+use opcua_types::admission::{DecodeScope, Decoded};
 
 use crate::{
-    address_space::AddressSpace,
-    diagnostics::NamespaceMetadata,
+    diagnostics::namespace::NamespaceMetadata,
     node_manager::{
         AddNodeItem, AddReferenceItem, DeleteNodeItem, DeleteReferenceItem, HistoryNode,
         HistoryUpdateNode, MethodCall, MonitoredItemRef, MonitoredItemUpdateRef, ParsedReadValueId,
@@ -11,8 +11,9 @@ use crate::{
     subscriptions::CreateMonitoredItem,
 };
 use opcua_core::sync::RwLock;
+use opcua_nodes::address_space::AddressSpace;
 use opcua_types::{
-    DataValue, ExpandedNodeId, MonitoringMode, NodeId, ReadAnnotationDataDetails,
+    DataValue, EncodingResult, ExpandedNodeId, MonitoringMode, NodeId, ReadAnnotationDataDetails,
     ReadAtTimeDetails, ReadEventDetails, ReadProcessedDetails, ReadRawModifiedDetails, StatusCode,
     TimestampsToReturn,
 };
@@ -26,16 +27,24 @@ pub trait InMemoryNodeManagerImplBuilder {
     type Impl: InMemoryNodeManagerImpl;
 
     /// Build the node manager impl.
-    fn build(self, context: ServerContext, address_space: &mut AddressSpace) -> Self::Impl;
+    fn build(
+        self,
+        context: ServerContext,
+        address_space: &mut AddressSpace,
+    ) -> EncodingResult<Self::Impl>;
 }
 
 impl<T, R: InMemoryNodeManagerImpl> InMemoryNodeManagerImplBuilder for T
 where
-    T: FnOnce(ServerContext, &mut AddressSpace) -> R,
+    T: FnOnce(ServerContext, &mut AddressSpace) -> EncodingResult<R>,
 {
     type Impl = R;
 
-    fn build(self, context: ServerContext, address_space: &mut AddressSpace) -> Self::Impl {
+    fn build(
+        self,
+        context: ServerContext,
+        address_space: &mut AddressSpace,
+    ) -> EncodingResult<Self::Impl> {
         self(context, address_space)
     }
 }
@@ -44,14 +53,28 @@ where
 #[allow(unused)]
 /// Trait for user-provided implementation of the [InMemoryNodeManager](crate::node_manager::memory::InMemoryNodeManager)
 pub trait InMemoryNodeManagerImpl: Send + Sync + 'static {
+    /// Join owned background work after normal operation or partial initialization.
+    async fn shutdown(&self) -> EncodingResult<()>;
+
     /// Populate the address space.
-    async fn init(&self, address_space: &mut AddressSpace, context: ServerContext);
+    async fn init(
+        &self,
+        address_space: &mut AddressSpace,
+        context: ServerContext,
+    ) -> EncodingResult<()>;
 
     /// Name of this node manager, for debug purposes.
     fn name(&self) -> &str;
 
     /// Return the static list of namespaces this node manager uses.
-    fn namespaces(&self) -> Vec<NamespaceMetadata>;
+    fn namespaces(
+        &self,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
+    ) -> opcua_types::EncodingResult<
+        opcua_types::admission::buffer::StagedVec<
+            opcua_types::admission::Decoded<NamespaceMetadata>,
+        >,
+    >;
 
     /// Return whether this node should handle requests to create a node
     /// for the given parent ID. This is only called if no new node ID is
@@ -94,12 +117,20 @@ pub trait InMemoryNodeManagerImpl: Send + Sync + 'static {
         nodes: &[&ParsedReadValueId],
         max_age: f64,
         timestamps_to_return: TimestampsToReturn,
-    ) -> Vec<DataValue> {
+    ) -> EncodingResult<Decoded<Vec<Decoded<DataValue>>>> {
         let address_space = address_space.read();
-        nodes
-            .iter()
-            .map(|n| address_space.read(context, n, max_age, timestamps_to_return))
-            .collect()
+        let scope = DecodeScope::new(&context.info.allocation_budget);
+        let mut values = scope.vector::<Decoded<DataValue>>(nodes.len())?;
+        for node in nodes {
+            values.push(crate::node_manager::access::read_node(
+                &address_space,
+                context,
+                node,
+                max_age,
+                timestamps_to_return,
+            )?);
+        }
+        Ok(scope.finish(values))
     }
 
     /// Create monitored items for the Value attribute, as needed.
@@ -114,8 +145,38 @@ pub trait InMemoryNodeManagerImpl: Send + Sync + 'static {
         address_space: &RwLock<AddressSpace>,
         items: &mut [&mut &mut CreateMonitoredItem],
     ) {
-        let source_reads: Vec<_> = items.iter().map(|request| request.source_read()).collect();
-        let to_read: Vec<_> = source_reads.iter().collect();
+        let source_scope = DecodeScope::new(&context.info.allocation_budget);
+        let mut source_reads = match source_scope.vector::<Decoded<ParsedReadValueId>>(items.len())
+        {
+            Ok(values) => values,
+            Err(error) => {
+                for item in items {
+                    item.set_status(error.status());
+                }
+                return;
+            }
+        };
+        for item in items.iter_mut() {
+            match item.source_read() {
+                Ok(source) => source_reads.push(source),
+                Err(error) => {
+                    for item in items {
+                        item.set_status(error.status());
+                    }
+                    return;
+                }
+            }
+        }
+        let mut to_read = match source_scope.vector::<&ParsedReadValueId>(source_reads.len()) {
+            Ok(values) => values,
+            Err(error) => {
+                for item in items {
+                    item.set_status(error.status());
+                }
+                return;
+            }
+        };
+        to_read.extend(source_reads.iter().map(AsRef::as_ref));
         let values = self
             .read_values(
                 context,
@@ -125,13 +186,33 @@ pub trait InMemoryNodeManagerImpl: Send + Sync + 'static {
                 TimestampsToReturn::Both,
             )
             .await;
-
-        for (value, node) in values.into_iter().zip(items.iter_mut()) {
-            if value.status() != StatusCode::BadAttributeIdInvalid {
-                node.set_initial_source_value(value);
+        let values = match values {
+            Ok(values) if values.len() == items.len() => values,
+            Ok(_) => {
+                for item in items {
+                    item.set_status(StatusCode::BadInternalError);
+                }
+                return;
             }
-            node.set_status(StatusCode::Good);
-        }
+            Err(error) => {
+                for item in items {
+                    item.set_status(error.status());
+                }
+                return;
+            }
+        };
+
+        values.map(|values| {
+            for (value, node) in values.into_iter().zip(items.iter_mut()) {
+                if value.status() != StatusCode::BadAttributeIdInvalid {
+                    if let Err(error) = node.set_initial_source_value(value) {
+                        node.set_status(error.status());
+                        continue;
+                    }
+                }
+                node.set_status(StatusCode::Good);
+            }
+        });
     }
 
     /// Create monitored items for events.
@@ -288,7 +369,7 @@ pub trait InMemoryNodeManagerImpl: Send + Sync + 'static {
         &self,
         context: &RequestContext,
         address_space: &RwLock<AddressSpace>,
-        methods_to_call: &mut [&mut &mut MethodCall],
+        methods_to_call: &mut [&mut &mut MethodCall<'_>],
     ) -> Result<(), StatusCode> {
         Err(StatusCode::BadServiceUnsupported)
     }

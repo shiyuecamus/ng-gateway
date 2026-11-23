@@ -3,22 +3,29 @@ use async_trait::async_trait;
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_models::{
     domain::{
+        channel::{ChangeChannelStatus, UpdateChannel},
         configuration::ConfigurationState,
         control::{
             ControlRegistration, ControlRouteProposal, ControlTransition, ControlVerification,
             ControlVerificationState,
         },
-        prelude::{NewDevice, UpdateChannel, UpdateDevice},
+        device::{NewDevice, UpdateDevice},
+        point::NewPoint,
     },
     entities::{channel, device},
     enums::common::{CollectionType as StoredCollectionType, ReportType as StoredReportType},
-    settings::{Collector, ControlSettings},
+    settings::{Collector, ControlSettings, EngineeringSettings},
 };
 use ng_gateway_repository::{
-    channel_configuration::ChannelConfigurationRepository,
-    control_operation::ControlOperationRepository, ChannelRepository,
+    channel::ChannelRepository, channel_configuration::ChannelConfigurationRepository,
+    control_operation::ControlOperationRepository,
+};
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::Shared,
 };
 use ng_gateway_sdk::{
+    collection::output::CollectionOutput,
     control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlSendPhase},
     control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     control_operation::ControlOperationState,
@@ -29,7 +36,7 @@ use ng_gateway_sdk::{
             ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, PointModel,
             SouthwardInitContext,
         },
-        types::{CollectionType, ReportType},
+        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType},
         CollectItem, Driver, DriverConfig, DriverFactory, RuntimeAction, RuntimeChannel,
         RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
@@ -40,13 +47,14 @@ use ng_gateway_sdk::{
     value::NGValue,
 };
 use sea_orm::{
-    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, EntityTrait,
-    IntoActiveModel, Set, Statement,
+    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, EntityTrait, Set,
+    Statement,
 };
-use std::{sync::atomic::AtomicUsize, time::Instant};
+use std::{future::pending, sync::atomic::AtomicUsize, time::Instant};
 use tokio::{
     runtime::Builder,
     sync::{watch, Notify},
+    task::JoinSet,
 };
 use uuid::Uuid;
 
@@ -248,10 +256,21 @@ impl DriverFactory for TestFactory {
         })))
     }
 
-    fn capabilities(&self) -> &'static [ng_gateway_sdk::southward::capability::Definition] {
+    fn capabilities(&self) -> &'static [ng_gateway_sdk::capability::Definition] {
         capability_tests::DEFINITIONS
     }
-    async fn create_driver(&self, ctx: SouthwardInitContext) -> DriverResult<Box<dyn Driver>> {
+    async fn create_driver(
+        &self,
+        ctx: SouthwardInitContext,
+    ) -> DriverResult<ng_gateway_runtime::allocation::Shared<dyn Driver>> {
+        let output_storage =
+            ng_gateway_runtime::allocation::PreparedShared::try_new(&ctx.allocation_budget)
+                .map_err(|error| {
+                    ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+                        "fixture driver output admission refused: {error}"
+                    ))
+                })?;
+
         self.controls.created.fetch_add(1, Ordering::AcqRel);
         let channel = ctx
             .runtime_channel
@@ -287,13 +306,21 @@ impl DriverFactory for TestFactory {
             });
         let (state, _) = watch::channel(ConnectionState::arc_now(Phase::Disconnected, 0));
         let prepared = ctx.prepared.clone();
-        Ok(Box::new(TestDriver {
-            _prepared: prepared,
-            controls: Arc::clone(&self.controls),
-            observer,
-            state,
-            fail_start: channel.model.driver_config["startFail"] == true,
-        }))
+        Ok(output_storage
+            .initialize(TestDriver {
+                _prepared: prepared,
+                controls: Arc::clone(&self.controls),
+                observer,
+                state,
+                fail_start: channel.model.driver_config["startFail"] == true,
+                stall_start: channel.model.driver_config["startStall"] == true,
+            })
+            .map_err(|error| {
+                ng_gateway_sdk::error::DriverError::ExecutionError(format!(
+                    "driver output initialization failed: {error}"
+                ))
+            })?
+            .map(|value| value as &dyn ng_gateway_sdk::southward::Driver))
     }
     fn convert_runtime_channel(
         &self,
@@ -335,6 +362,7 @@ struct TestDriver {
     observer: Arc<dyn Observer>,
     state: watch::Sender<Arc<ConnectionState>>,
     fail_start: bool,
+    stall_start: bool,
 }
 
 impl TestDriver {
@@ -351,8 +379,8 @@ impl Driver for TestDriver {
         &self,
         id: &str,
         request: bytes::Bytes,
-        context: ng_gateway_sdk::southward::capability::Context,
-    ) -> DriverResult<ng_gateway_sdk::southward::capability::Reply> {
+        context: ng_gateway_sdk::capability::Context,
+    ) -> DriverResult<ng_gateway_sdk::capability::Reply> {
         if id != capability_tests::ID || serde_json::from_slice::<()>(&request).is_err() {
             return Err(DriverError::ConfigurationError(
                 "invalid fixture observation".into(),
@@ -366,11 +394,13 @@ impl Driver for TestDriver {
             context
                 .observe(async {
                     self.controls.capability_release.notified().await;
-                    Ok(())
+                    Ok::<(), DriverError>(())
                 })
                 .await?;
         }
-        context.respond(&serde_json::json!({"observed":true}))
+        context
+            .respond(&serde_json::json!({"observed":true}))
+            .map_err(Into::into)
     }
     fn resolve_control_binding(
         &self,
@@ -383,6 +413,9 @@ impl Driver for TestDriver {
     }
     async fn start(&self) -> DriverResult<()> {
         self.set_state(Phase::Connecting);
+        if self.stall_start {
+            pending::<()>().await;
+        }
         if self.fail_start || self.controls.unavailable.load(Ordering::Acquire) {
             return Err(DriverError::SessionError("fixture IED unavailable".into()));
         }
@@ -405,11 +438,20 @@ impl Driver for TestDriver {
     }
     async fn collect_data(
         &self,
-        _: &[CollectItem],
+        items: &[CollectItem],
         context: ng_gateway_sdk::collection::CollectionContext,
     ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let data = context.run(async { Ok(Vec::new()) }).await?;
-        ng_gateway_sdk::collection::CollectionOutcome::from_data(&context, data)
+        let output = CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
+        context
+            .run(async { Ok(output) })
+            .await?
+            .finish(chrono::Utc::now())
     }
     async fn execute_action(
         &self,
@@ -473,7 +515,54 @@ impl RuntimePoint for TestPoint {
     }
 }
 
+#[test]
+fn mixed_access_topology_publishes_a_stable_readable_snapshot() {
+    let index = crate::southward::index::RuntimeIndex::new();
+    let make_point = |id: i32, access_mode| {
+        Arc::new(TestPoint {
+            model: PointModel {
+                id,
+                device_id: 7,
+                name: id.to_string(),
+                key: id.to_string(),
+                r#type: DataPointType::Telemetry,
+                data_type: DataType::Int32,
+                access_mode,
+                unit: None,
+                min_value: None,
+                max_value: None,
+                transform: ng_gateway_sdk::transform::Transform::default(),
+                driver_config: serde_json::json!({}),
+            },
+        }) as Arc<dyn RuntimePoint>
+    };
+    let read = make_point(1, AccessMode::ReadWrite);
+    let write = make_point(2, AccessMode::Write);
+    index.set_device_points(7, vec![Arc::clone(&read)]);
+    assert!(Arc::ptr_eq(
+        &index.get_device_points(7),
+        &index.readable_device_points(7)
+    ));
+
+    index.set_device_points(7, vec![Arc::clone(&read), Arc::clone(&write)]);
+    let readable = index.readable_device_points(7);
+    assert_eq!(
+        readable.iter().map(|point| point.id()).collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(index.get_device_points(7).len(), 2);
+    assert_eq!(index.get_writable_data_points(7).len(), 2);
+    assert!(Arc::ptr_eq(&readable, &index.readable_device_points(7)));
+
+    index.mutate_device_points(7, |points| points.retain(|point| point.id() != 1));
+    assert_eq!(index.get_device_points(7).len(), 1);
+    assert!(index.readable_device_points(7).is_empty());
+    assert_eq!(readable.len(), 1);
+}
+
 struct Fixture {
+    /// Metadata observations share the coordinator's existing original domain.
+    receiving: Shared<DataLease>,
     coordinator: Arc<ConfigurationCoordinator>,
     controls: Arc<Controls>,
 }
@@ -484,26 +573,28 @@ impl Fixture {
         options.max_connections(1);
         let db = Database::connect(options).await?;
         ng_gateway_storage::boot::initialize(&db).await?;
-        Self::with_database(settings, db).await
+        Self::with_database(settings, db, (&EngineeringSettings::default()).into(), None).await
     }
 
     /// Reuse the real authority database when testing authenticated engineering publication.
     async fn with_database(
         settings: Southward,
         db: sea_orm::DatabaseConnection,
+        publication_limits: EngineeringPublicationQuotaLimits,
+        engineering: Option<Arc<EngineeringService>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "PRAGMA foreign_keys=ON",
         ))
         .await?;
         ng_gateway_storage::boot::initialize(&db).await?;
-        db.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+        db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
             vec![ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(), ng_gateway_sdk::sdk::SDK_VERSION.into(), "b".repeat(64).into()],
         )).await?;
         let channel = ChannelRepository::create(
-            new_channel("existing", serde_json::json!({})).into_active_model(),
+            new_channel("existing", serde_json::json!({})).try_into()?,
             Some(&db),
         )
         .await?;
@@ -511,9 +602,24 @@ impl Fixture {
         let metrics = Arc::new(NGMetricsHub::new()?);
         let controls = Arc::new(Controls::default());
         let registry = Arc::new(DashMap::new());
-        let factory: Arc<dyn DriverFactory + Send + Sync> = Arc::new(TestFactory {
-            controls: Arc::clone(&controls),
-        });
+        let allocation_budget = {
+            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                .expect("test root layout");
+            ng_gateway_runtime::admission::ByteBudget::try_new(
+                root.checked_add(256 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        };
+        let factory: Shared<dyn DriverFactory> = Shared::try_new(&allocation_budget, || {
+            TestFactory {
+                controls: Arc::clone(&controls),
+            }
+        })
+        .map_err(|error| {
+            ng_gateway_error::NGError::Error(format!("fixture factory admission refused: {error}"))
+        })?
+        .map(|value| value as &dyn DriverFactory);
         let artifact = ng_gateway_models::domain::driver::DriverArtifactIdentity {
             checksum: "b".repeat(64),
             driver_type: "fixture".into(),
@@ -535,6 +641,7 @@ impl Fixture {
             Arc::clone(&settings),
             Arc::new(ng_gateway_sdk::revocation::Unavailable),
             Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            allocation_budget.clone(),
         )?);
         let collector = Arc::new(NGCollector::new(
             Collector::default(),
@@ -550,13 +657,42 @@ impl Fixture {
             bus: Arc::new(SouthwardDataBus::new()),
             gates: Arc::new(ChannelOperationGates::default()),
             settings,
+            publication_limits,
+            engineering,
             control_capacity: ControlCapacity::from(&ControlSettings::default()),
             host_runtime: tokio::runtime::Handle::current(),
-        });
+            original: allocation_budget.clone(),
+        })?;
+        let receiving = Shared::try_new(&coordinator.original, || {
+            DataLease::from(ByteLease::new(coordinator.original.clone()))
+        })?;
         Ok(Self {
+            receiving,
             coordinator,
             controls,
         })
+    }
+
+    fn material_quota(
+        &self,
+    ) -> ng_gateway_models::domain::resource_quota::southward_materials::SouthwardMaterialQuotaSnapshot{
+        self.coordinator
+            .runtime
+            .runtime
+            .material_quota
+            .snapshot(true)
+    }
+
+    /// Observe the five UI topology counters through the real aggregate hub.
+    async fn topology_counts(&self) -> [usize; 5] {
+        let metrics = self.coordinator.runtime.get_metrics().await;
+        [
+            metrics.total_channels,
+            metrics.connected_channels,
+            metrics.total_devices,
+            metrics.active_devices,
+            metrics.total_data_points,
+        ]
     }
 
     async fn state(
@@ -596,22 +732,18 @@ fn activated_collection_outlives_the_configuration_requests_runtime(
         .build()?;
     let request_runtime = Builder::new_current_thread().enable_all().build()?;
     let fixture = host.block_on(Fixture::new(Southward::default()))?;
-    request_runtime.block_on(
-        fixture
-            .coordinator
-            .apply(ConfigurationChange::UpdateChannel(Box::new(
-                UpdateChannel {
-                    id: 1,
-                    name: "runtime-owner".into(),
-                    driver_id: 1,
-                    collection_type: StoredCollectionType::Collection,
-                    period: Some(1000),
-                    report_type: StoredReportType::Change,
-                    connection_policy: ConnectionPolicy::default(),
-                    driver_config: serde_json::json!({}),
-                },
-            ))),
-    )?;
+    request_runtime.block_on(fixture.coordinator.apply_fixture(
+        ConfigurationChange::UpdateChannel(Box::new(UpdateChannel {
+            id: 1,
+            name: "runtime-owner".into(),
+            driver_id: 1,
+            collection_type: StoredCollectionType::Collection,
+            period: Some(1000),
+            report_type: StoredReportType::Change,
+            connection_policy: ConnectionPolicy::default(),
+            driver_config: serde_json::json!({}),
+        })),
+    ))?;
     assert_eq!(
         host.block_on(fixture.state(1))?.state,
         ConfigurationState::Active
@@ -620,7 +752,11 @@ fn activated_collection_outlives_the_configuration_requests_runtime(
     host.block_on(async {
         fixture.coordinator.shutdown().await?;
         fixture.coordinator.collector.stop().await?;
-        fixture.coordinator.runtime.shutdown().await
+        fixture
+            .coordinator
+            .runtime
+            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await
     })?;
     Ok(())
 }
@@ -650,7 +786,7 @@ async fn complete_wire_channel_update_clears_polling_period_when_switching_to_re
         }))?;
         fixture
             .coordinator
-            .apply(ConfigurationChange::UpdateChannel(Box::new(request)))
+            .apply_fixture(ConfigurationChange::UpdateChannel(Box::new(request)))
             .await?;
         let stored = channel::Entity::find_by_id(1)
             .one(&fixture.coordinator.db)
@@ -688,7 +824,7 @@ async fn strict_validation_rolls_back_desired_and_keeps_old_runtime_live(
     let before = fixture.controls.created.load(Ordering::Acquire);
     assert!(fixture
         .coordinator
-        .apply(update_channel(
+        .apply_fixture(update_channel(
             1,
             "invalid",
             serde_json::json!({"invalid": true})
@@ -725,7 +861,7 @@ async fn factory_failure_keeps_committed_desired_and_permanently_revokes_old_sou
         .ok_or("missing runtime")?;
     fixture
         .coordinator
-        .apply(update_channel(
+        .apply_fixture(update_channel(
             1,
             "saved-new",
             serde_json::json!({"factoryFail": true}),
@@ -754,6 +890,54 @@ async fn factory_failure_keeps_committed_desired_and_permanently_revokes_old_sou
 }
 
 #[tokio::test]
+async fn activation_deadline_marks_the_fenced_runtime_failed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = serde_json::from_value(serde_json::json!({ "start_timeout_ms": 50 }))?;
+    let fixture = Fixture::new(settings).await?;
+    fixture.coordinator.reactivate(1, 1).await?;
+    fixture
+        .coordinator
+        .apply_fixture(update_channel(
+            1,
+            "unreachable",
+            serde_json::json!({ "startStall": true }),
+        ))
+        .await?;
+
+    let persisted = fixture.state(1).await?;
+    assert_eq!(persisted.state, ConfigurationState::Failed);
+    assert_eq!(persisted.desired_revision, 2);
+    assert_eq!(persisted.applied_revision, Some(1));
+
+    let channel = fixture
+        .coordinator
+        .runtime
+        .get_channel(1)
+        .ok_or("missing fenced runtime generation")?;
+    assert_eq!(channel.configuration_revision, 2);
+    assert_eq!(channel.state.phase, Phase::Failed);
+    let failure = channel
+        .state
+        .last_failure
+        .as_ref()
+        .ok_or("missing failure")?;
+    assert_eq!(
+        failure.code.as_deref(),
+        Some("configuration_activation_failed")
+    );
+    assert_eq!(
+        Some(failure.summary.as_ref()),
+        persisted.last_error.as_deref()
+    );
+    let ingress = Arc::clone(&channel.ingress);
+    drop(channel);
+    assert!(ingress.shutdown_confirmed()?);
+    assert!(ingress.generation().is_err());
+    fixture.coordinator.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn caller_cancellation_after_commit_does_not_cancel_activation_or_hold_database_transaction(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new(Southward::default()).await?;
@@ -761,7 +945,7 @@ async fn caller_cancellation_after_commit_does_not_cancel_activation_or_hold_dat
     let coordinator = Arc::clone(&fixture.coordinator);
     let caller = tokio::spawn(async move {
         coordinator
-            .apply(update_channel(
+            .apply_fixture(update_channel(
                 1,
                 "survives-caller",
                 serde_json::json!({"pauseFactory": true}),
@@ -808,7 +992,7 @@ async fn create_disable_and_delete_use_the_same_fenced_workflow(
     let fixture = Fixture::new(Southward::default()).await?;
     fixture
         .coordinator
-        .create_channel(new_channel("created", serde_json::json!({})))
+        .create_channel_fixture(new_channel("created", serde_json::json!({})))
         .await?;
     let ids = all_channel_ids(&fixture.coordinator.db).await?;
     let id = *ids
@@ -818,13 +1002,19 @@ async fn create_disable_and_delete_use_the_same_fenced_workflow(
     assert_eq!(fixture.state(id).await?.state, ConfigurationState::Active);
     fixture
         .coordinator
-        .change_channel_status(id, Status::Disabled)
+        .change_channel_status_fixture(id, Status::Disabled)
         .await?;
     let state = fixture.state(id).await?;
     assert_eq!(state.desired_revision, 2);
     assert_eq!(state.applied_revision, Some(2));
     assert_eq!(state.state, ConfigurationState::Disabled);
-    fixture.coordinator.delete_channel(id).await?;
+    let deletion = crate::request_input_fixture::input(&fixture.coordinator.original, || id)?;
+    fixture
+        .coordinator
+        .delete_channel(deletion)
+        .await
+        .into_parts()
+        .value?;
     assert!(
         ChannelConfigurationRepository::get(&fixture.coordinator.db, id)
             .await?
@@ -842,7 +1032,7 @@ async fn moved_device_changes_both_channel_revisions_without_partial_index_owner
     fixture.coordinator.reactivate(1, 1).await?;
     fixture
         .coordinator
-        .create_channel(new_channel("other", serde_json::json!({})))
+        .create_channel_fixture(new_channel("other", serde_json::json!({})))
         .await?;
     let other = *all_channel_ids(&fixture.coordinator.db)
         .await?
@@ -851,7 +1041,7 @@ async fn moved_device_changes_both_channel_revisions_without_partial_index_owner
         .ok_or("other channel")?;
     fixture
         .coordinator
-        .apply(ConfigurationChange::CreateDevices(vec![NewDevice {
+        .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
             channel_id: 1,
             device_name: "moving".into(),
             device_type: "fixture".into(),
@@ -866,7 +1056,7 @@ async fn moved_device_changes_both_channel_revisions_without_partial_index_owner
     let new_revision = fixture.state(other).await?.desired_revision;
     fixture
         .coordinator
-        .apply(ConfigurationChange::UpdateDevices(vec![UpdateDevice {
+        .apply_fixture(ConfigurationChange::UpdateDevices(vec![UpdateDevice {
             id: device.id,
             channel_id: other,
             device_name: device.device_name,
@@ -911,12 +1101,12 @@ async fn startup_returns_after_pending_is_durable_and_one_failed_ied_does_not_bl
             connection_policy: ConnectionPolicy::default(),
             driver_config: serde_json::json!({"pauseFactory": true, "startFail": true}),
         }
-        .into(),
+        .try_into()?,
         Some(&fixture.coordinator.db),
     )
     .await?;
     let other = ChannelRepository::create(
-        new_channel("healthy", serde_json::json!({})).into_active_model(),
+        new_channel("healthy", serde_json::json!({})).try_into()?,
         Some(&fixture.coordinator.db),
     )
     .await?;
@@ -982,7 +1172,7 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
     let coordinator = Arc::clone(&fixture.coordinator);
     let caller = tokio::spawn(async move {
         coordinator
-            .apply(update_channel(
+            .apply_fixture(update_channel(
                 1,
                 "waiting",
                 serde_json::json!({"pauseFactory": true}),
@@ -994,20 +1184,26 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
         fixture.controls.entering_factory.notified(),
     )
     .await?;
+    let busy = fixture.coordinator.quota_snapshot()?;
+    assert_eq!(busy.pending.used.0, 1);
+    assert_eq!(busy.pending.peak.0, 1);
+    assert!(busy.bytes.used.0 > 0);
+    assert_eq!(busy.bytes.used, busy.bytes.peak);
     assert!(matches!(
         fixture
             .coordinator
-            .change_channel_status(1, Status::Disabled)
+            .change_channel_status_fixture(1, Status::Disabled)
             .await,
         Err(NGError::ServiceUnavailable)
     ));
     assert_eq!(fixture.coordinator.tasks.lock().await.len(), 1);
+    assert_eq!(fixture.coordinator.quota_snapshot()?.refused_pending.0, 1);
     fixture.controls.release_factory.notify_one();
     caller.await??;
     assert!(matches!(
         fixture
             .coordinator
-            .apply(update_channel(
+            .apply_fixture(update_channel(
                 1,
                 "too-large",
                 serde_json::json!({"content": "x".repeat(5000)})
@@ -1016,7 +1212,30 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
         Err(NGError::ServiceUnavailable)
     ));
     assert_eq!(fixture.state(1).await?.desired_revision, 2);
+    let settled = fixture.coordinator.quota_snapshot()?;
+    assert_eq!(settled.pending.used.0, 0);
+    assert_eq!(settled.bytes.used.0, 0);
+    assert_eq!(settled.refused_payload.0, 1);
+    assert_eq!(settled.bytes.peak, busy.bytes.peak);
     fixture.coordinator.shutdown().await?;
+    assert!(!fixture.coordinator.quota_snapshot()?.accepting);
+
+    let settings = serde_json::from_value::<Southward>(serde_json::json!({
+        "configuration_max_pending": 2, "configuration_max_pending_bytes": 12,
+    }))?;
+    let byte_owner = Fixture::new(settings).await?;
+    let permit = byte_owner.coordinator.reserve(&super::Operation::Restore)?;
+    assert!(matches!(
+        byte_owner.coordinator.reserve(&super::Operation::Restore),
+        Err(NGError::ServiceUnavailable)
+    ));
+    let held = byte_owner.coordinator.quota_snapshot()?;
+    assert_eq!(held.pending.used.0, 1);
+    assert_eq!(held.refused_pending.0, 0);
+    assert_eq!(held.refused_bytes.0, 1);
+    drop(permit);
+    assert_eq!(byte_owner.coordinator.quota_snapshot()?.bytes.used.0, 0);
+    drop(byte_owner.coordinator.reserve(&super::Operation::Restore)?);
     Ok(())
 }
 
@@ -1028,7 +1247,7 @@ async fn bind_device(
 ) -> Result<i32, Box<dyn std::error::Error>> {
     fixture
         .coordinator
-        .apply(ConfigurationChange::CreateDevices(vec![NewDevice {
+        .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
             channel_id,
             device_name: format!("device-{channel_id}"),
             device_type: "fixture".into(),
@@ -1043,6 +1262,9 @@ async fn bind_device(
         .ok_or("bound device missing")?
         .id;
     let capacity = &fixture.coordinator.control_capacity;
+    let receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     ControlAuthorityRepository::propose_route(
         &fixture.coordinator.db,
         ControlRouteProposal {
@@ -1055,6 +1277,7 @@ async fn bind_device(
         "engineer:fixture",
         "Independent physical route inspection",
         capacity,
+        &receiving,
     )
     .await?;
     ControlAuthorityRepository::verify_route(
@@ -1063,6 +1286,7 @@ async fn bind_device(
         1,
         engineering_verification(),
         capacity,
+        &receiving,
     )
     .await?;
     Ok(device_id)
@@ -1080,12 +1304,16 @@ async fn physical_authority(
     fixture: &Fixture,
 ) -> Result<PhysicalAuthorityId, Box<dyn std::error::Error>> {
     let id = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
+    let receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     ControlAuthorityRepository::create(
         &fixture.coordinator.db,
         id,
         "physical fixture".into(),
         "engineer:fixture",
         &fixture.coordinator.control_capacity,
+        &receiving,
     )
     .await?;
     ControlAuthorityRepository::verify(
@@ -1094,6 +1322,7 @@ async fn physical_authority(
         1,
         engineering_verification(),
         &fixture.coordinator.control_capacity,
+        &receiving,
     )
     .await?;
     Ok(id)
@@ -1105,9 +1334,12 @@ async fn unknown_operation(
     device_id: i32,
 ) -> Result<Uuid, Box<dyn std::error::Error>> {
     let id = Uuid::new_v4();
+    let receiving = Shared::try_new(&fixture.coordinator.original, || {
+        DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
+    })?;
     ControlOperationRepository::register(
         &fixture.coordinator.db,
-        ControlRegistration {
+        &ControlRegistration {
             session: None,
             operation_id: id,
             principal: "app:1".into(),
@@ -1131,6 +1363,7 @@ async fn unknown_operation(
             deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
         },
         &fixture.coordinator.control_capacity,
+        &receiving,
     )
     .await?;
     ControlOperationRepository::record_dispatch(
@@ -1140,6 +1373,7 @@ async fn unknown_operation(
         None,
         ControlSendPhase::Operate,
         None,
+        &receiving,
     )
     .await?;
     ControlOperationRepository::record_transition(
@@ -1152,6 +1386,7 @@ async fn unknown_operation(
             reason: "Termination lost after sending".into(),
             evidence: Some(serde_json::json!({"association": 1})),
         },
+        &receiving,
     )
     .await?;
     Ok(id)
@@ -1165,7 +1400,7 @@ async fn unknown_control_freezes_all_route_aliases_but_same_revision_monitoring_
     let first = bind_device(&fixture, 1, authority).await?;
     fixture
         .coordinator
-        .create_channel(new_channel("alias", serde_json::json!({})))
+        .create_channel_fixture(new_channel("alias", serde_json::json!({})))
         .await?;
     let alias = *all_channel_ids(&fixture.coordinator.db)
         .await?
@@ -1185,18 +1420,20 @@ async fn unknown_control_freezes_all_route_aliases_but_same_revision_monitoring_
         ConfigurationChange::DeleteChannel(alias),
     ] {
         assert!(matches!(
-            fixture.coordinator.apply(change).await,
+            fixture.coordinator.apply_fixture(change).await,
             Err(NGError::ConfigurationConflict(_))
         ));
         assert_eq!(
             fixture.state(alias).await?.desired_revision_value()?,
             revision
         );
-        assert!(
-            ControlAuthorityRepository::get_route(&fixture.coordinator.db, second)
-                .await?
-                .is_some()
-        );
+        assert!(ControlAuthorityRepository::read_route(
+            &fixture.coordinator.db,
+            second,
+            &fixture.receiving
+        )
+        .await?
+        .is_some());
     }
     fixture.coordinator.reactivate(alias, revision).await?;
     assert_eq!(
@@ -1210,7 +1447,14 @@ async fn unknown_control_freezes_all_route_aliases_but_same_revision_monitoring_
             .state,
         ControlOperationState::Indeterminate
     );
-    assert!(ControlAuthorityRepository::has_unresolved(&fixture.coordinator.db, authority).await?);
+    assert!(
+        ControlAuthorityRepository::has_unresolved(
+            &fixture.coordinator.db,
+            authority,
+            &fixture.receiving
+        )
+        .await?
+    );
     fixture.coordinator.shutdown().await?;
     Ok(())
 }
@@ -1223,20 +1467,28 @@ async fn route_verification_changes_only_with_physical_configuration_and_rolls_b
     let device_id = bind_device(&fixture, 1, authority).await?;
     fixture
         .coordinator
-        .apply(update_channel(1, "renamed", serde_json::json!({})))
+        .apply_fixture(update_channel(1, "renamed", serde_json::json!({})))
         .await?;
-    let route = ControlAuthorityRepository::get_route(&fixture.coordinator.db, device_id)
-        .await?
-        .ok_or("route")?;
+    let route = ControlAuthorityRepository::read_route(
+        &fixture.coordinator.db,
+        device_id,
+        &fixture.receiving,
+    )
+    .await?
+    .ok_or("route")?;
     assert_eq!(route.state, ControlVerificationState::Verified);
     assert_eq!(route.revision, 2);
-    let events = ControlAuthorityRepository::events(&fixture.coordinator.db, authority)
-        .await?
-        .len();
+    let events = ControlAuthorityRepository::read_events(
+        &fixture.coordinator.db,
+        authority,
+        &fixture.receiving,
+    )
+    .await?
+    .len();
     assert!(matches!(
         fixture
             .coordinator
-            .apply(update_channel(
+            .apply_fixture(update_channel(
                 1,
                 "invalid",
                 serde_json::json!({"invalid": true})
@@ -1245,29 +1497,41 @@ async fn route_verification_changes_only_with_physical_configuration_and_rolls_b
         Err(NGError::ConfigurationError(_))
     ));
     assert_eq!(
-        ControlAuthorityRepository::events(&fixture.coordinator.db, authority)
-            .await?
-            .len(),
+        ControlAuthorityRepository::read_events(
+            &fixture.coordinator.db,
+            authority,
+            &fixture.receiving
+        )
+        .await?
+        .len(),
         events
     );
     assert_eq!(
-        ControlAuthorityRepository::get_route(&fixture.coordinator.db, device_id)
-            .await?
-            .ok_or("route")?
-            .revision,
+        ControlAuthorityRepository::read_route(
+            &fixture.coordinator.db,
+            device_id,
+            &fixture.receiving
+        )
+        .await?
+        .ok_or("route")?
+        .revision,
         2
     );
     fixture
         .coordinator
-        .apply(update_channel(
+        .apply_fixture(update_channel(
             1,
             "changed-route",
             serde_json::json!({"address": "new"}),
         ))
         .await?;
-    let changed = ControlAuthorityRepository::get_route(&fixture.coordinator.db, device_id)
-        .await?
-        .ok_or("route")?;
+    let changed = ControlAuthorityRepository::read_route(
+        &fixture.coordinator.db,
+        device_id,
+        &fixture.receiving,
+    )
+    .await?
+    .ok_or("route")?;
     assert_eq!(changed.authority_id, authority);
     assert_eq!(changed.state, ControlVerificationState::Unverified);
     assert_eq!(changed.revision, 3);
@@ -1277,9 +1541,13 @@ async fn route_verification_changes_only_with_physical_configuration_and_rolls_b
     );
     assert!(changed.verification_evidence.is_none());
     assert_eq!(
-        ControlAuthorityRepository::events(&fixture.coordinator.db, authority)
-            .await?
-            .len(),
+        ControlAuthorityRepository::read_events(
+            &fixture.coordinator.db,
+            authority,
+            &fixture.receiving
+        )
+        .await?
+        .len(),
         events + 1
     );
     fixture.coordinator.shutdown().await?;
@@ -1294,7 +1562,7 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
     let device_id = bind_device(&fixture, 1, authority).await?;
     fixture
         .coordinator
-        .create_channel(new_channel("destination", serde_json::json!({})))
+        .create_channel_fixture(new_channel("destination", serde_json::json!({})))
         .await?;
     let other = *all_channel_ids(&fixture.coordinator.db)
         .await?
@@ -1303,7 +1571,7 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
         .ok_or("other")?;
     fixture
         .coordinator
-        .apply(ConfigurationChange::UpdateDevices(vec![UpdateDevice {
+        .apply_fixture(ConfigurationChange::UpdateDevices(vec![UpdateDevice {
             id: device_id,
             channel_id: other,
             device_name: "moved".into(),
@@ -1312,11 +1580,13 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
             driver_config: Some(Some(serde_json::json!({"address": 7}))),
         }]))
         .await?;
-    assert!(
-        ControlAuthorityRepository::get_route(&fixture.coordinator.db, device_id)
-            .await?
-            .is_none()
-    );
+    assert!(ControlAuthorityRepository::read_route(
+        &fixture.coordinator.db,
+        device_id,
+        &fixture.receiving
+    )
+    .await?
+    .is_none());
     assert_eq!(
         device::Entity::find_by_id(device_id)
             .one(&fixture.coordinator.db)
@@ -1325,23 +1595,40 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
             .channel_id,
         other
     );
-    let events = ControlAuthorityRepository::events(&fixture.coordinator.db, authority).await?;
+    let events = ControlAuthorityRepository::read_events(
+        &fixture.coordinator.db,
+        authority,
+        &fixture.receiving,
+    )
+    .await?;
     assert_eq!(
         events.last().ok_or("engineering history")?.kind,
         "routeRemoved"
     );
-    fixture.coordinator.delete_channel(other).await?;
+    let deletion = crate::request_input_fixture::input(&fixture.coordinator.original, || other)?;
+    fixture
+        .coordinator
+        .delete_channel(deletion)
+        .await
+        .into_parts()
+        .value?;
     assert_eq!(
-        ControlAuthorityRepository::events(&fixture.coordinator.db, authority)
-            .await?
-            .len(),
+        ControlAuthorityRepository::read_events(
+            &fixture.coordinator.db,
+            authority,
+            &fixture.receiving
+        )
+        .await?
+        .len(),
         events.len()
     );
-    assert!(
-        ControlAuthorityRepository::get(&fixture.coordinator.db, authority)
-            .await?
-            .is_some()
-    );
+    assert!(ControlAuthorityRepository::read_authority(
+        &fixture.coordinator.db,
+        authority,
+        &fixture.receiving
+    )
+    .await?
+    .is_some());
     fixture.coordinator.shutdown().await?;
     Ok(())
 }
@@ -1356,7 +1643,7 @@ async fn channel_readers_share_dispatch_access_and_configuration_writer_waits(
     let coordinator = Arc::clone(&fixture.coordinator);
     let mut change = tokio::spawn(async move {
         coordinator
-            .apply(update_channel(1, "after-readers", serde_json::json!({})))
+            .apply_fixture(update_channel(1, "after-readers", serde_json::json!({})))
             .await
     });
     assert!(timeout(Duration::from_millis(20), &mut change)
@@ -1387,11 +1674,11 @@ async fn failed_engineering_audit_rolls_back_device_delete_before_runtime_revoke
         .get_channel(1)
         .map(|channel| Arc::clone(&channel.ingress))
         .ok_or("runtime channel")?;
-    fixture.coordinator.db.execute(Statement::from_string(DatabaseBackend::Sqlite,
+    fixture.coordinator.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
         "CREATE TRIGGER fail_engineering_audit BEFORE INSERT ON control_authority_event BEGIN SELECT RAISE(ABORT,'fixture audit storage failure'); END")).await?;
     assert!(fixture
         .coordinator
-        .apply(ConfigurationChange::DeleteDevices(vec![device_id]))
+        .apply_fixture(ConfigurationChange::DeleteDevices(vec![device_id]))
         .await
         .is_err());
     assert!(device::Entity::find_by_id(device_id)
@@ -1399,10 +1686,14 @@ async fn failed_engineering_audit_rolls_back_device_delete_before_runtime_revoke
         .await?
         .is_some());
     assert_eq!(
-        ControlAuthorityRepository::get_route(&fixture.coordinator.db, device_id)
-            .await?
-            .ok_or("route")?
-            .state,
+        ControlAuthorityRepository::read_route(
+            &fixture.coordinator.db,
+            device_id,
+            &fixture.receiving
+        )
+        .await?
+        .ok_or("route")?
+        .state,
         ControlVerificationState::Verified
     );
     assert_eq!(fixture.state(1).await?.desired_revision, revision);
@@ -1424,7 +1715,7 @@ async fn material_rejection_preserves_desired_topology_before_sql_commit(
         .await?;
     let result = fixture
         .coordinator
-        .apply(update_channel(
+        .apply_fixture(update_channel(
             1,
             "invalid-material",
             serde_json::json!({"material": true, "materialInvalid": true}),
@@ -1441,17 +1732,13 @@ async fn material_rejection_preserves_desired_topology_before_sql_commit(
         channel
     );
     assert_eq!(fixture.controls.created.load(Ordering::Acquire), 0);
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_compiling
-            .available_permits(),
-        4
-    );
+    assert_eq!(fixture.material_quota().compilations.available.0, 4);
     fixture.coordinator.shutdown().await?;
-    fixture.coordinator.runtime.shutdown().await?;
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     Ok(())
 }
 
@@ -1463,16 +1750,11 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
         .controls
         .material_pause
         .store(true, Ordering::Release);
-    let bytes = fixture
-        .coordinator
-        .runtime
-        .runtime
-        .material_bytes
-        .available_permits();
+    let bytes = fixture.material_quota().bytes.available.0;
     let coordinator = Arc::clone(&fixture.coordinator);
     let request = tokio::spawn(async move {
         coordinator
-            .apply(update_channel(
+            .apply_fixture(update_channel(
                 1,
                 "compiled",
                 serde_json::json!({"material":true}),
@@ -1489,24 +1771,8 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
     // The sole real SQLite connection remains available while native preparation waits.
     let before = tokio::time::timeout(Duration::from_secs(1), fixture.state(1)).await??;
     assert_eq!(before.desired_revision_value()?, 1);
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_compiling
-            .available_permits(),
-        3
-    );
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_bytes
-            .available_permits(),
-        bytes - 256
-    );
+    assert_eq!(fixture.material_quota().compilations.available.0, 3);
+    assert_eq!(fixture.material_quota().bytes.available.0, bytes - 256);
     fixture.controls.material_release.notify_one();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1519,25 +1785,13 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
     .await??;
     fixture.coordinator.shutdown().await?;
     assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 1);
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_compiling
-            .available_permits(),
-        4
-    );
-    fixture.coordinator.runtime.shutdown().await?;
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_bytes
-            .available_permits(),
-        bytes
-    );
+    assert_eq!(fixture.material_quota().compilations.available.0, 4);
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
+    assert_eq!(fixture.material_quota().bytes.available.0, bytes);
     Ok(())
 }
 
@@ -1552,7 +1806,7 @@ async fn shutdown_joins_actual_material_completion_before_releasing_admission(
     let coordinator = Arc::clone(&fixture.coordinator);
     let request = tokio::spawn(async move {
         coordinator
-            .apply(update_channel(
+            .apply_fixture(update_channel(
                 1,
                 "retired-material",
                 serde_json::json!({"material":true}),
@@ -1571,29 +1825,17 @@ async fn shutdown_joins_actual_material_completion_before_releasing_admission(
             .await
             .is_err()
     );
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_compiling
-            .available_permits(),
-        3
-    );
+    assert_eq!(fixture.material_quota().compilations.available.0, 3);
     fixture.controls.material_release.notify_one();
     shutdown.await??;
     assert!(request.await?.is_err());
     assert_eq!(fixture.state(1).await?.desired_revision_value()?, 1);
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_compiling
-            .available_permits(),
-        4
-    );
-    fixture.coordinator.runtime.shutdown().await?;
+    assert_eq!(fixture.material_quota().compilations.available.0, 4);
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     Ok(())
 }
 
@@ -1622,15 +1864,7 @@ async fn compiled_resource_byte_admission_is_retained_and_never_evicts_an_owner(
                 .await?,
         );
     }
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_bytes
-            .available_permits(),
-        0
-    );
+    assert_eq!(fixture.material_quota().bytes.available.0, 0);
     assert!(matches!(
         fixture
             .coordinator
@@ -1646,6 +1880,7 @@ async fn compiled_resource_byte_admission_is_retained_and_never_evicts_an_owner(
         ))
     ));
     assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 4);
+    assert_eq!(fixture.material_quota().refused_bytes.0, 1);
     retained.pop();
     let next = fixture
         .coordinator
@@ -1659,17 +1894,13 @@ async fn compiled_resource_byte_admission_is_retained_and_never_evicts_an_owner(
     assert!(next.is_some());
     drop(next);
     drop(retained);
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_bytes
-            .available_permits(),
-        1024
-    );
+    assert_eq!(fixture.material_quota().bytes.available.0, 1024);
     fixture.coordinator.shutdown().await?;
-    fixture.coordinator.runtime.shutdown().await?;
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     Ok(())
 }
 
@@ -1702,7 +1933,11 @@ async fn startup_material_failure_is_durable_without_advancing_the_desired_revis
     .await??;
     assert_eq!(fixture.controls.created.load(Ordering::Acquire), 0);
     fixture.coordinator.shutdown().await?;
-    fixture.coordinator.runtime.shutdown().await?;
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     Ok(())
 }
 
@@ -1754,6 +1989,11 @@ async fn material_compilation_count_admission_cannot_start_a_fifth_worker(
         ))
     ));
     assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 4);
+    let saturated = fixture.material_quota();
+    assert_eq!(saturated.compilations.used.0, 4);
+    assert_eq!(saturated.compilations.peak.0, 4);
+    assert_eq!(saturated.refused_compilation.0, 1);
+
     fixture
         .controls
         .material_pause
@@ -1762,17 +2002,13 @@ async fn material_compilation_count_admission_cannot_start_a_fifth_worker(
     while let Some(result) = workers.join_next().await {
         assert!(result??.is_some());
     }
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_compiling
-            .available_permits(),
-        4
-    );
+    assert_eq!(fixture.material_quota().compilations.available.0, 4);
     fixture.coordinator.shutdown().await?;
-    fixture.coordinator.runtime.shutdown().await?;
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
     Ok(())
 }
 
@@ -1797,37 +2033,217 @@ async fn material_staging_is_returned_only_after_compile_and_retained_bytes_foll
         )
         .await?
         .ok_or("prepared resource")?;
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_bytes
-            .available_permits(),
-        768
-    );
+    assert_eq!(fixture.material_quota().bytes.available.0, 768);
+    let charged = fixture.material_quota();
+    assert_eq!(charged.bytes.used.0, 256);
+    assert_eq!(charged.bytes.peak.0, 512);
     let retained = prepared.clone();
     drop(prepared);
-    assert_eq!(
-        fixture
-            .coordinator
-            .runtime
-            .runtime
-            .material_bytes
-            .available_permits(),
-        768
-    );
+    assert_eq!(fixture.material_quota().bytes.available.0, 768);
     drop(retained);
+    assert_eq!(fixture.material_quota().bytes.used.0, 0);
+    assert_eq!(fixture.material_quota().bytes.peak.0, 512);
+    assert_eq!(fixture.material_quota().bytes.available.0, 1024);
+    fixture.coordinator.shutdown().await?;
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
+    Ok(())
+}
+
+/// Runtime gauges follow committed topology and fenced connection transitions, including retirement.
+#[tokio::test]
+async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(Southward::default()).await?;
+    fixture.controls.engineering.store(true, Ordering::Release);
+    assert_eq!(fixture.topology_counts().await, [0, 0, 0, 0, 0]);
+    fixture.coordinator.reactivate(1, 1).await?;
     assert_eq!(
+        fixture.topology_counts().await,
+        [1, 1, 0, 0, 0],
+        "an installed live channel must not retain the empty startup totals"
+    );
+    fixture
+        .coordinator
+        .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
+            channel_id: 1,
+            device_name: "metrics-device".into(),
+            device_type: "fixture".into(),
+            driver_config: None,
+        }]))
+        .await?;
+    let device = device::Entity::find()
+        .one(&fixture.coordinator.db)
+        .await?
+        .ok_or("missing metrics device")?;
+    assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 0]);
+    let point: NewPoint = serde_json::from_value(serde_json::json!({
+        "deviceId": device.id, "name": "metrics-point", "key": "metrics_value",
+        "type": 1, "dataType": 3, "accessMode": 2,
+        "unit": null, "minValue": null, "maxValue": null,
+        "transformDataType": 10, "transformScale": 0.5,
+        "transformOffset": null, "transformNegate": false, "driverConfig": {}
+    }))?;
+    fixture
+        .coordinator
+        .apply_fixture(ConfigurationChange::CreatePoints(vec![point]))
+        .await?;
+    let points = fixture.coordinator.runtime.get_device_points(device.id);
+    let point_id = points.first().ok_or("missing metrics point")?.id();
+    assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 1]);
+    let driver = fixture
+        .coordinator
+        .runtime
+        .get_channel(1)
+        .map(|channel| channel.driver.clone())
+        .ok_or("missing metrics channel")?;
+    driver.stop().await?;
+    assert_eq!(fixture.topology_counts().await, [1, 0, 1, 0, 1]);
+    driver.start().await?;
+    assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 1]);
+    driver.start().await?;
+    assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 1]);
+    assert!(matches!(
         fixture
             .coordinator
-            .runtime
-            .runtime
-            .material_bytes
-            .available_permits(),
-        1024
-    );
+            .apply_fixture(update_channel(
+                1,
+                "invalid-metrics",
+                serde_json::json!({"invalid": true})
+            ))
+            .await,
+        Err(NGError::ConfigurationError(_))
+    ));
+    assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 1]);
+    fixture
+        .coordinator
+        .apply_fixture(ConfigurationChange::DeletePoints(vec![point_id]))
+        .await?;
+    assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 0]);
+    // An old driver's late phase cannot decrement the replacement generation's counters.
+    driver.stop().await?;
+    assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 0]);
+    fixture
+        .coordinator
+        .apply_fixture(ConfigurationChange::DeleteDevices(vec![device.id]))
+        .await?;
+    assert_eq!(fixture.topology_counts().await, [1, 1, 0, 0, 0]);
+    fixture
+        .coordinator
+        .apply_fixture(ConfigurationChange::DeleteChannel(1))
+        .await?;
+    assert_eq!(fixture.topology_counts().await, [0, 0, 0, 0, 0]);
     fixture.coordinator.shutdown().await?;
-    fixture.coordinator.runtime.shutdown().await?;
+    fixture
+        .coordinator
+        .runtime
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
+    assert_eq!(fixture.topology_counts().await, [0, 0, 0, 0, 0]);
+    Ok(())
+}
+
+impl ConfigurationCoordinator {
+    /// The real accepted coordinator task receives an explicit test origin and receipt.
+    pub(crate) async fn apply_fixture(
+        self: &Arc<Self>,
+        change: ConfigurationChange,
+    ) -> NGResult<()> {
+        let input = crate::request_input_fixture::input(&self.original, || change)
+            .map_err(|_| overloaded())?;
+        self.apply(input).await.into_parts().value
+    }
+    async fn create_channel_fixture(self: &Arc<Self>, channel: NewChannel) -> NGResult<()> {
+        let input = crate::request_input_fixture::input(&self.original, || channel)
+            .map_err(|_| overloaded())?;
+        self.create_channel(input).await.into_parts().value
+    }
+    async fn change_channel_status_fixture(
+        self: &Arc<Self>,
+        id: i32,
+        status: Status,
+    ) -> NGResult<()> {
+        self.apply_fixture(ConfigurationChange::SetChannelStatus(ChangeChannelStatus {
+            id,
+            status,
+        }))
+        .await
+    }
+}
+
+impl ConfigurationCoordinator {
+    /// Bind an actual publication worker to this fixture's canonical original domain.
+    pub(crate) async fn publish_fixture(
+        self: &Arc<Self>,
+        proposal: PreparedPublication,
+    ) -> NGResult<PublicationReceipt> {
+        let input = crate::request_input_fixture::input(&self.original, || proposal)
+            .map_err(|_| overloaded())?;
+        self.publish(input).await.into_parts().value
+    }
+}
+
+#[tokio::test]
+async fn startup_and_manual_recovery_wait_for_existing_sqlite_writer_before_reading_snapshot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for startup in [true, false] {
+        let directory = tempfile::TempDir::new()?;
+        let mut options = ConnectOptions::new(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("recovery.db").display()
+        ));
+        options.max_connections(4).sqlx_logging(false);
+        let database = Database::connect(options).await?;
+        let fixture = Fixture::with_database(
+            Southward::default(),
+            database,
+            (&EngineeringSettings::default()).into(),
+            None,
+        )
+        .await?;
+        let writer = fixture.coordinator.db.begin().await?;
+        writer
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "UPDATE channel SET name = name WHERE id = 1",
+            ))
+            .await?;
+        let coordinator = Arc::clone(&fixture.coordinator);
+        let mut recovery = tokio::spawn(async move {
+            if startup {
+                coordinator.restore().await
+            } else {
+                coordinator.reactivate(1, 1).await
+            }
+        });
+        let early = timeout(Duration::from_millis(100), &mut recovery).await;
+        writer.commit().await?;
+        match early {
+            Err(_) => timeout(Duration::from_secs(5), recovery).await???,
+            Ok(result) => {
+                result??;
+                return Err("recovery completed before the competing writer released".into());
+            }
+        }
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let state = fixture.state(1).await?;
+                if state.state == ConfigurationState::Active {
+                    assert_eq!(state.desired_revision, 1);
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
+                if state.state == ConfigurationState::Failed {
+                    return Err(format!("recovery failed: {state:?}").into());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        fixture.coordinator.shutdown().await?;
+        fixture.coordinator.db.clone().close().await?;
+    }
     Ok(())
 }

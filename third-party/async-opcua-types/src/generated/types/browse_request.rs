@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.9.2/#5.9.2.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrowseRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
+    pub request_header: crate::request_header::RequestHeader,
     pub view: super::view_description::ViewDescription,
-    pub requested_max_references_per_node: opcua::types::Counter,
+    pub requested_max_references_per_node: crate::Counter,
     pub nodes_to_browse: Option<Vec<super::browse_description::BrowseDescription>>,
 }
-impl opcua::types::MessageInfo for BrowseRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrowseRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for BrowseRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrowseRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrowseRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrowseRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::BrowseRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::BrowseRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::BrowseRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::BrowseRequest
     }
 }

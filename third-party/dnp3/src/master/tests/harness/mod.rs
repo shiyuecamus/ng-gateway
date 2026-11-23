@@ -7,7 +7,7 @@ use crate::app::{BufferSize, Timeout};
 use crate::decode::AppDecodeLevel;
 use crate::link::header::{FrameInfo, FrameType};
 use crate::link::reader::LinkModes;
-use crate::link::EndpointAddress;
+use crate::link::{EndpointAddress, LinkErrorMode};
 use crate::master::association::AssociationConfig;
 use crate::master::task::MasterTask;
 use crate::master::{AssociationHandle, MasterChannel, ReadHandler};
@@ -44,7 +44,8 @@ pub(crate) async fn create_association(mut config: AssociationConfig) -> TestHar
     let (tx, rx) = crate::util::channel::request_channel();
     let mut task = MasterTask::new(
         Enabled::Yes,
-        LinkModes::serial(),
+        // Stream framing with discarded link errors does not require a serial device feature.
+        LinkModes::stream(LinkErrorMode::Discard),
         ParseOptions::default(),
         task_config,
         rx,

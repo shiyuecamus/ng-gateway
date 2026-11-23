@@ -5,24 +5,51 @@ use crate::{
     configuration_change::{load_channels, ChannelTopology},
 };
 use chrono::Utc;
-use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_error::{engineering::EngineeringError, NGError, NGResult};
 use ng_gateway_models::{
     domain::{
         configuration::ConfigurationRevision,
         engineering_publication::{EngineeringPublicationRecord, IedContractRecord},
         ied_contract::{CapturedContract, CapturedDeclarations},
     },
-    settings::EngineeringSettings,
+    settings::EngineeringPublicationQuotaLimits,
 };
 use ng_gateway_sdk::engineering::declarations::{IedContract, MAX_CONTRACT_BYTES};
 use ng_gateway_sdk::engineering::AssetDigest;
-use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, QueryResult, Statement};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Admission precedes materialization; every mutation uses the coordinator's connection.
 pub struct EngineeringPublicationRepository;
 
+/// Result of the original atomic durable publication admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the publication caller must account for durable admission before committing"]
+pub enum PublicationInsert {
+    /// The record and its charge were staged in the caller's transaction.
+    Inserted,
+    /// Retained record count leaves no room for another revision.
+    CountLimit,
+    /// The new revision cannot fit the remaining logical byte allowance.
+    ByteLimit,
+}
+
 impl EngineeringPublicationRepository {
+    /// Read the original singleton accounting row without materializing history.
+    pub async fn usage<C: ConnectionTrait>(db: &C) -> NGResult<(u64, u64)> {
+        let row = db
+            .query_one_raw(statement(
+                "SELECT used_count,used_bytes FROM engineering_publication_capacity WHERE singleton=1",
+                vec![],
+            ))
+            .await?
+            .ok_or(EngineeringError::Integrity("engineering publication capacity row is absent"))?;
+        Ok((
+            u64::try_from(row.try_get::<i64>("", "used_count")?)?,
+            u64::try_from(row.try_get::<i64>("", "used_bytes")?)?,
+        ))
+    }
+
     /// Lock one exact desired revision only inside the caller's short transaction.
     /// Network IO and file hashing must occur after that transaction has been released.
     pub async fn capture_declarations<C: ConnectionTrait>(
@@ -31,7 +58,7 @@ impl EngineeringPublicationRepository {
         revision: ConfigurationRevision,
         maximum_bytes: usize,
     ) -> NGResult<CapturedDeclarations> {
-        let result = db.execute(statement(
+        let result = db.execute_raw(statement(
             "UPDATE channel_configuration SET desired_revision=desired_revision WHERE channel_id=? AND desired_revision=?",
             vec![channel_id.into(), i64::from(revision).into()],
         )).await?;
@@ -73,7 +100,7 @@ impl EngineeringPublicationRepository {
                 .join(",");
             let sql=format!("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id IN ({placeholders})");
             for row in db
-                .query_all(statement(
+                .query_all_raw(statement(
                     &sql,
                     chunk.iter().map(|id| (*id).into()).collect(),
                 ))
@@ -92,7 +119,7 @@ impl EngineeringPublicationRepository {
         maximum_rows: usize,
         maximum_bytes: usize,
     ) -> NGResult<ChannelTopology> {
-        let row = db.query_one(statement(
+        let row = db.query_one_raw(statement(
             "SELECT COUNT(*) AS count, COALESCE(SUM(bytes),0) AS bytes FROM (SELECT length(CAST(name AS BLOB))+length(CAST(connection_policy AS BLOB))+length(CAST(driver_config AS BLOB))+512 AS bytes FROM channel WHERE id=? UNION ALL SELECT length(CAST(device_name AS BLOB))+length(CAST(device_type AS BLOB))+COALESCE(length(CAST(driver_config AS BLOB)),0)+512 FROM device WHERE channel_id=? UNION ALL SELECT length(CAST(p.name AS BLOB))+length(CAST(p.key AS BLOB))+COALESCE(length(CAST(p.unit AS BLOB)),0)+length(CAST(p.driver_config AS BLOB))+1024 FROM point p JOIN device d ON p.device_id=d.id WHERE d.channel_id=? UNION ALL SELECT length(CAST(a.name AS BLOB))+length(CAST(a.command AS BLOB))+length(CAST(a.inputs AS BLOB))+512 FROM action a JOIN device d ON a.device_id=d.id WHERE d.channel_id=?)",
             vec![channel_id.into();4],
         )).await?.ok_or_else(|| invalid("snapshot accounting returned no row"))?;
@@ -128,7 +155,7 @@ impl EngineeringPublicationRepository {
         retained_id: Option<i32>,
     ) -> NGResult<()> {
         let row = db
-            .query_one(statement(
+            .query_one_raw(statement(
                 "SELECT id FROM channel WHERE name=? AND (? IS NULL OR id!=?) LIMIT 1",
                 vec![name.into(), retained_id.into(), retained_id.into()],
             ))
@@ -141,15 +168,42 @@ impl EngineeringPublicationRepository {
         Ok(())
     }
 
-    /// Reserve bounded durable evidence and insert it with the desired revision atomically.
-    pub async fn insert<C: ConnectionTrait>(
+    /// Publications share the runtime's global business-device name index.
+    pub async fn check_device_names<C: ConnectionTrait>(
         db: &C,
+        names: &[&str],
+        retained_channel: Option<i32>,
+    ) -> NGResult<()> {
+        for chunk in names.chunks(512) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT device_name FROM device WHERE (? IS NULL OR channel_id<>?) AND device_name IN ({placeholders}) LIMIT 1"
+            );
+            let values = [retained_channel.into(), retained_channel.into()]
+                .into_iter()
+                .chain(chunk.iter().map(|name| (*name).into()))
+                .collect();
+            if let Some(row) = db.query_one_raw(statement(&sql, values)).await? {
+                let name: String = row.try_get("", "device_name")?;
+                return Err(NGError::ConfigurationConflict(format!(
+                    "engineering device name '{name}' belongs to another channel"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve bounded durable evidence and insert it with the desired revision atomically.
+    pub async fn insert(
+        db: &DatabaseTransaction,
         record: &EngineeringPublicationRecord,
         request_json: &str,
         contract: Option<&IedContract>,
         dependencies: &[AssetDigest],
-        settings: &EngineeringSettings,
-    ) -> NGResult<()> {
+        limits: &EngineeringPublicationQuotaLimits,
+    ) -> NGResult<PublicationInsert> {
         if let Some(contract) = contract {
             contract.validate()?;
         }
@@ -171,18 +225,27 @@ impl EngineeringPublicationRepository {
                 .ok_or_else(|| invalid("publication byte charge overflow"))?,
         )
         .map_err(|_| invalid("publication byte charge overflow"))?;
-        let maximum = i64::try_from(settings.max_publication_bytes)
+        let maximum = i64::try_from(limits.max_publication_bytes)
             .map_err(|_| invalid("publication budget overflow"))?;
-        let result = db.execute(statement(
+        let result = db.execute_raw(statement(
             "UPDATE engineering_publication_capacity SET used_count=used_count+1,used_bytes=used_bytes+? WHERE singleton=1 AND used_count<? AND used_bytes<=?-?",
-            vec![charged.into(),(settings.max_publications as i64).into(),maximum.into(),charged.into()],
+            vec![charged.into(),i64::try_from(limits.max_publications)?.into(),maximum.into(),charged.into()],
         )).await?;
         if result.rows_affected() != 1 {
-            return Err(NGError::ResourceExhausted(
-                "durable engineering publication count/bytes".into(),
-            ));
+            // The transaction still holds the original write boundary.
+            let (count, bytes) = Self::usage(db).await?;
+            if count >= limits.max_publications as u64 {
+                return Ok(PublicationInsert::CountLimit);
+            }
+            if bytes.saturating_add(u64::try_from(charged)?) > limits.max_publication_bytes {
+                return Ok(PublicationInsert::ByteLimit);
+            }
+            return Err(EngineeringError::Integrity(
+                "engineering publication capacity predicate did not charge",
+            )
+            .into());
         }
-        db.execute(statement(
+        db.execute_raw(statement(
             "INSERT INTO engineering_publication(channel_id,desired_revision,base_revision,source_digest,preview_digest,published_by,request_json,contract_json,charged_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             vec![record.channel_id.into(), i64::from(record.desired_revision.parse::<ConfigurationRevision>()?).into(),record.base_revision.as_deref().map(str::parse::<ConfigurationRevision>).transpose()?.map(i64::from).into(),record.source_digest.to_string().into(),record.preview_digest.to_string().into(),record.published_by.clone().into(),request_json.into(),contract_json.into(),charged.into(),record.created_at.into()],
         )).await?;
@@ -190,19 +253,19 @@ impl EngineeringPublicationRepository {
             .into_iter()
             .flat_map(|contract| &contract.documents)
         {
-            db.execute(statement(
+            db.execute_raw(statement(
                 "INSERT INTO engineering_publication_document(channel_id,desired_revision,digest) VALUES(?,?,?)",
                 vec![record.channel_id.into(), i64::from(record.desired_revision.parse::<ConfigurationRevision>()?).into(), document.digest.to_string().into()],
             )).await?;
         }
         for digest in dependencies {
-            let inserted=db.execute(statement("INSERT INTO engineering_publication_dependency(channel_id,desired_revision,digest,source_json) SELECT ?,?,digest,source_json FROM engineering_asset WHERE digest=?",
+            let inserted=db.execute_raw(statement("INSERT INTO engineering_publication_dependency(channel_id,desired_revision,digest,source_json) SELECT ?,?,digest,source_json FROM engineering_asset WHERE digest=?",
                 vec![record.channel_id.into(),i64::from(record.desired_revision.parse::<ConfigurationRevision>()?).into(),digest.to_string().into()])).await?;
             if inserted.rows_affected() != 1 {
                 return Err(invalid("immutable publication dependency is absent"));
             }
         }
-        Ok(())
+        Ok(PublicationInsert::Inserted)
     }
 
     /// Read current provenance without materializing historical request bodies.
@@ -210,7 +273,38 @@ impl EngineeringPublicationRepository {
         db: &C,
         channel_id: i32,
     ) -> NGResult<Option<EngineeringPublicationRecord>> {
-        db.query_one(statement("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id=?",vec![channel_id.into()])).await?.as_ref().map(record).transpose()
+        db.query_one_raw(statement("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id=?",vec![channel_id.into()])).await?.as_ref().map(record).transpose()
+    }
+
+    /// Read a bounded, deduplicated page of immutable originals for one published revision.
+    pub async fn activation_originals_page<C: ConnectionTrait>(
+        db: &C,
+        channel_id: i32,
+        revision: u64,
+        after: Option<AssetDigest>,
+    ) -> NGResult<Vec<AssetDigest>> {
+        let revision = i64::try_from(revision)?;
+        let after = after.map(|digest| digest.to_string()).unwrap_or_default();
+        let rows = db
+            .query_all_raw(statement(
+                "SELECT digest FROM (\
+                 SELECT source_digest AS digest FROM engineering_publication \
+                 WHERE channel_id=?1 AND desired_revision=?2 AND source_digest>?3 \
+                 UNION SELECT digest FROM engineering_publication_document \
+                 WHERE channel_id=?1 AND desired_revision=?2 AND digest>?3 \
+                 UNION SELECT digest FROM engineering_publication_dependency \
+                 WHERE channel_id=?1 AND desired_revision=?2 AND digest>?) \
+                 ORDER BY digest LIMIT 32",
+                vec![channel_id.into(), revision.into(), after.into()],
+            ))
+            .await?;
+        rows.iter()
+            .map(|row| {
+                row.try_get::<String>("", "digest")?
+                    .parse()
+                    .map_err(|_| invalid("persisted publication original digest is invalid"))
+            })
+            .collect()
     }
 
     /// Bound detail projection never reads a historical mapping request or all channel contracts.
@@ -219,7 +313,7 @@ impl EngineeringPublicationRepository {
         channel_id: i32,
         maximum_bytes: usize,
     ) -> NGResult<Option<IedContractRecord>> {
-        let row = db.query_one(statement("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at,CASE WHEN length(CAST(p.contract_json AS BLOB))<=? THEN p.contract_json ELSE NULL END AS contract_json FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id=?", vec![i64::try_from(maximum_bytes).map_err(|_| invalid("IED projection byte bound overflow"))?.into(),channel_id.into()])).await?;
+        let row = db.query_one_raw(statement("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at,CASE WHEN length(CAST(p.contract_json AS BLOB))<=? THEN p.contract_json ELSE NULL END AS contract_json FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id=?", vec![i64::try_from(maximum_bytes).map_err(|_| invalid("IED projection byte bound overflow"))?.into(),channel_id.into()])).await?;
         row.as_ref()
             .map(|row| {
                 let json = row

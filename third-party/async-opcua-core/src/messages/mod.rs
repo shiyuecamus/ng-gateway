@@ -2,27 +2,35 @@
 
 use std::io::Read;
 
-use opcua_types::{BinaryEncodable, EncodingResult, NodeId, ObjectId};
+use opcua_types::{BinaryEncodable, ContextOwned, EncodingResult, NodeId, ObjectId};
+
+pub mod body;
 
 mod request;
-mod response;
+/// Typed outbound responses and decoded response discrimination.
+pub mod response;
 
 pub use request::RequestMessage;
 pub use response::ResponseMessage;
 
 use crate::comms::message_chunk::MessageChunkType;
 
-/// Trait implemented by messages and message chunks.
-pub trait MessageType {
+/// Outbound protocol content, whether typed or already encoded for an async handoff.
+pub trait OutboundMessage: BinaryEncodable {
     /// Get the message chunk type.
     fn message_type(&self) -> MessageChunkType;
-}
-
-/// Trait implemented by messages.
-pub trait Message: BinaryEncodable + MessageType {
     /// Get the message request handle.
     fn request_handle(&self) -> u32;
 
+    /// Get the binary encoding type identifier placed before this message payload.
+    fn type_id(&self) -> NodeId;
+
+    /// Validate the original allocation domain before retaining or encoding this content.
+    fn validate_for(&self, context: &ContextOwned) -> EncodingResult<()>;
+}
+
+/// A typed service message decoded from its binary encoding identifier.
+pub trait Message: OutboundMessage {
     /// Decode the message by object ID.
     fn decode_by_object_id<S: Read>(
         stream: &mut S,
@@ -31,7 +39,4 @@ pub trait Message: BinaryEncodable + MessageType {
     ) -> EncodingResult<Self>
     where
         Self: Sized;
-
-    /// Get the type ID of the message.
-    fn type_id(&self) -> NodeId;
 }

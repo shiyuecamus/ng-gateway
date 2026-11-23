@@ -374,6 +374,76 @@ fn actual_b6_cdc_conditions_use_the_amended_optional_branch() -> Result<(), Box<
         );
         assert_eq!(condition.evaluate(Evidence::Unknown)?, Outcome::Unknown);
     }
+    for (class, dependent, sibling) in [
+        ("APC", "dbRef", "db"),
+        ("BAC", "dbRef", "db"),
+        ("MV", "rangeC", "range"),
+        ("CMV", "rangeC", "range"),
+    ] {
+        let original = docs[1].definition(Kind::Cdc, class, None).ok_or(class)?;
+        let scope = set.presence_scope(
+            original,
+            Usage::Normal,
+            RuleSet::Iec71Amendment2020,
+            SetLimits::default(),
+            &mut || Ok(()),
+        )?;
+        let condition = scope
+            .conditions()
+            .iter()
+            .find(|value| value.member.attribute("name") == Some(dependent))
+            .ok_or(dependent)?;
+        assert_eq!(
+            condition.definition.component(),
+            docs[0].identity().component()
+        );
+        assert_eq!(condition.member.component(), docs[1].identity().component());
+        assert_eq!(condition.arguments, Some(sibling));
+        assert_eq!(
+            condition.evaluate(Evidence::Sibling {
+                name: sibling,
+                fact: Fact::False
+            })?,
+            Outcome::Single(Requirement::Optional)
+        );
+        assert_eq!(
+            condition.evaluate(Evidence::Sibling {
+                name: sibling,
+                fact: Fact::True
+            })?,
+            Outcome::Single(Requirement::Mandatory)
+        );
+        assert_eq!(condition.evaluate(Evidence::Unknown)?, Outcome::Unknown);
+        for sibling_instances in [
+            Instances::Single(1),
+            Instances::Single(0),
+            Instances::Unknown,
+        ] {
+            let observations: Vec<_> = scope
+                .conditions()
+                .iter()
+                .map(|condition| Observation {
+                    member: condition.member,
+                    instances: match condition.member.attribute("name") {
+                        Some(name) if name == sibling => sibling_instances,
+                        Some(name) if name == dependent => Instances::Single(0),
+                        _ => Instances::Unknown,
+                    },
+                    evidence: Evidence::Unknown,
+                })
+                .collect();
+            let assessment = scope.validate(&observations, SetLimits::default(), &mut || Ok(()))?;
+            if matches!(sibling_instances, Instances::Single(1)) {
+                assert!(matches!(
+                    assessment,
+                    Assessment::Violated { member, violation: Violation::Missing }
+                        if member.attribute("name") == Some(dependent)
+                ));
+            } else {
+                assert!(matches!(assessment, Assessment::Indeterminate));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -463,6 +533,26 @@ fn amended_condition_subset_preserves_optional_false_and_original_applicability(
             .rule,
         Rule::Context { name: "MOsbo" }
     ));
+    Ok(())
+}
+
+/// Similar names in another original do not confer amended sibling semantics.
+#[test]
+fn amended_mo_requires_the_amended_standard_condition_owner() -> Result<(), Box<dyn StdError>> {
+    let body = r#"<DataObject name="Sibling" type="SPS" presCond="O"/><DataObject name="Dependent" type="SPS" presCond="MO" presCondArgs="Sibling"/>"#;
+    for (id, revision) in [("Vendor", 'B'), ("IEC 61850-7-2", 'A')] {
+        let doc = parse_revision(id, body, revision)?;
+        let set = NamespaceSet::resolve([&doc], [], SetLimits::default(), &mut || Ok(()))?;
+        let condition = set.presence(
+            member(&doc, "Dependent")?,
+            Usage::Normal,
+            RuleSet::Iec71Amendment2020,
+            SetLimits::default(),
+            &mut || Ok(()),
+        )?;
+        assert!(matches!(condition.rule, Rule::Context { name: "MO" }));
+        assert_eq!(condition.evaluate(Evidence::Unknown)?, Outcome::Unknown);
+    }
     Ok(())
 }
 

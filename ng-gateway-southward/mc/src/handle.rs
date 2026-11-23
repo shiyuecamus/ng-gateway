@@ -8,11 +8,10 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlSendPhase},
     control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
-    northward::buffer::DeviceBuffers,
     sample::PointSample,
     southward::{
         codec::ValueCodec, concurrency::CollectorConcurrencyProfile, supervised::SouthwardHandle,
@@ -22,12 +21,9 @@ use ng_gateway_sdk::{
     value::NGValue,
 };
 use ng_proto_mc::planner::{ReadPlan, ReadReply, ReadSpec, ReadStatus};
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 
 /// Independent serial associations provide bounded channel-level parallelism.
@@ -138,9 +134,15 @@ impl SouthwardHandle for McHandle {
         items: &[CollectItem],
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let mut output = CollectionOutput::new(
+            &context,
+            items
+                .iter()
+                .map(|(device, _)| (device.id(), device.device_name())),
+            0,
+        )?;
         let collection = async {
             let limits = self.inner.config.limits()?;
-            let mut buffers = HashMap::with_capacity(items.len());
             let mut points = Vec::new();
             let mut specs = Vec::new();
             for (device, device_points) in items {
@@ -152,9 +154,6 @@ impl SouthwardHandle for McHandle {
                         "MC collection device belongs to another channel".into(),
                     ));
                 }
-                buffers
-                    .entry(device.id)
-                    .or_insert_with(|| DeviceBuffers::new(device.device_name.clone()));
                 for point in device_points.iter() {
                     let point = point.downcast_ref::<McPoint>().ok_or_else(|| {
                         DriverError::ConfigurationError("collection point is not MC".into())
@@ -187,7 +186,7 @@ impl SouthwardHandle for McHandle {
                 }
             }
             if points.is_empty() {
-                return Ok(Vec::new());
+                return Ok(output);
             }
             // Native frame ownership remains global: aliases and coupled fields read once.
             let plan = ReadPlan::new(limits, &specs)
@@ -243,7 +242,10 @@ impl SouthwardHandle for McHandle {
                 let address = point.address.logical.ok_or_else(|| {
                     DriverError::ConfigurationError("MC point address is unresolved".into())
                 })?;
-                let wire_value = match McCodec::decode(
+                let heap_bytes =
+                    McCodec::projection_heap_bytes(point.wire_data_type(), payload.len())?;
+                output.project(point.id, heap_bytes, |expected| {
+                    let wire_value = match McCodec::decode(
                     address,
                     point.wire_data_type(),
                     point.string_len_bytes,
@@ -252,7 +254,7 @@ impl SouthwardHandle for McHandle {
                     Ok(value) => value,
                     Err(error) => {
                         tracing::warn!(point_id = point.id, %error, "MC native scalar was rejected");
-                        continue;
+                        return Ok(None);
                     }
                 };
                 let value = match ValueCodec::wire_to_logical_value(
@@ -264,34 +266,20 @@ impl SouthwardHandle for McHandle {
                     Ok(value) => value,
                     Err(error) => {
                         tracing::warn!(point_id = point.id, %error, "MC wire-to-logical conversion failed");
-                        continue;
+                        return Ok(None);
                     }
                 };
-                if let Some(buffer) = buffers.get_mut(&point.device_id) {
-                    buffer.push(
-                        point.r#type,
-                        PointSample::observed(
+                    Ok(Some(PointSample::observed(
                             point.id,
-                            Arc::from(point.key.as_str()),
+                            Arc::clone(&expected.point_key),
                             value,
                             received_at,
-                        ),
-                    );
-                }
+                        )))
+                })?;
             }
-            let mut device_ids: Vec<_> = buffers.keys().copied().collect();
-            device_ids.sort_unstable();
-            let mut data = Vec::with_capacity(device_ids.len() * 2);
-            let published_at = Utc::now();
-            for device_id in device_ids {
-                if let Some(buffer) = buffers.remove(&device_id) {
-                    data.extend(buffer.into_northward(device_id, published_at));
-                }
-            }
-            Ok(data)
+            Ok(output)
         };
-        let data = context.run(collection).await?;
-        CollectionOutcome::from_data(&context, data)
+        context.run(collection).await?.finish(Utc::now())
     }
 
     async fn execute_action(

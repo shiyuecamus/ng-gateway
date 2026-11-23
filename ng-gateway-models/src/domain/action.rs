@@ -7,7 +7,7 @@ use ng_gateway_sdk::{
     error::DriverError,
     ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
 };
-use sea_orm::{DeriveIntoActiveModel, DerivePartialModel, FromQueryResult, ModelTrait};
+use sea_orm::DeriveIntoActiveModel;
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::*;
 use serde_json::Value as Json;
@@ -39,8 +39,7 @@ pub struct ActionPageParams {
 }
 
 /// Action information used for read-only responses
-#[derive(Debug, Serialize, Deserialize, DerivePartialModel, FromQueryResult)]
-#[sea_orm(entity = "<crate::entities::prelude::ActionModel as ModelTrait>::Entity")]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionInfo {
     /// Action id
@@ -132,15 +131,21 @@ impl FromValidatedRow for NewAction {
         let max_value = row.values.get("param_max_value").and_then(|v| v.as_f64());
         let transform_data_type = row
             .values
-            .get("transform_data_type")
+            .get("param_transform_data_type")
             .and_then(|v| v.as_i64())
             .and_then(|n| i16::try_from(n).ok())
             .and_then(|n| DataType::try_from(n).ok());
-        let transform_scale = row.values.get("transform_scale").and_then(|v| v.as_f64());
-        let transform_offset = row.values.get("transform_offset").and_then(|v| v.as_f64());
+        let transform_scale = row
+            .values
+            .get("param_transform_scale")
+            .and_then(|v| v.as_f64());
+        let transform_offset = row
+            .values
+            .get("param_transform_offset")
+            .and_then(|v| v.as_f64());
         let transform_negate = row
             .values
-            .get("transform_negate")
+            .get("param_transform_negate")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let driver_config = row

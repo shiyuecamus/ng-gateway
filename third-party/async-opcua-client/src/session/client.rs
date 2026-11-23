@@ -1,3 +1,6 @@
+use ng_gateway_runtime::admission::ByteBudget;
+use opcua_types::admission::shared::SharedDecoded;
+use opcua_types::admission::{DecodeScope, Decoded};
 use std::{str::FromStr, sync::Arc};
 
 use chrono::Duration;
@@ -20,11 +23,12 @@ use opcua_core::{
     ResponseMessage,
 };
 use opcua_crypto::{CertificateStore, SecurityPolicy};
+use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
     ApplicationDescription, ContextOwned, DecodingOptions, EndpointDescription, Error,
     FindServersOnNetworkRequest, FindServersOnNetworkResponse, FindServersRequest,
-    GetEndpointsRequest, MessageSecurityMode, NamespaceMap, RegisterServerRequest,
-    RegisteredServer, StatusCode, UAString,
+    GetEndpointsRequest, MessageSecurityMode, RegisterServerRequest, RegisteredServer, StatusCode,
+    UAString,
 };
 
 use super::{
@@ -37,6 +41,7 @@ use super::{
 pub struct Client {
     /// Client configuration
     pub(super) config: ClientConfig,
+    allocation_budget: ByteBudget,
     /// Certificate store is where certificates go.
     certificate_store: Arc<RwLock<CertificateStore>>,
 }
@@ -49,7 +54,7 @@ impl Client {
     /// # Arguments
     ///
     /// * `config` - Client configuration object.
-    pub fn new(config: ClientConfig) -> Self {
+    pub fn new(config: ClientConfig, allocation_budget: ByteBudget) -> Self {
         let application_description = if config.create_sample_keypair {
             Some(config.application_description())
         } else {
@@ -63,6 +68,7 @@ impl Client {
                 config.certificate_path.as_deref(),
                 config.private_key_path.as_deref(),
                 application_description,
+                allocation_budget.clone(),
             );
         if client_certificate.is_none() || client_pkey.is_none() {
             error!("Client is missing its application instance certificate and/or its private key. Encrypted endpoints will not function correctly.")
@@ -79,13 +85,14 @@ impl Client {
 
         Self {
             config,
+            allocation_budget,
             certificate_store: Arc::new(RwLock::new(certificate_store)),
         }
     }
 
     /// Get a new session builder that can be used to build a session dynamically.
     pub fn session_builder(&self) -> SessionBuilder<'_> {
-        SessionBuilder::<'_>::new(&self.config)
+        SessionBuilder::<'_>::new(&self.config, self.allocation_budget.clone())
     }
 
     /// Connects to a named endpoint that you have defined in the `ClientConfig`
@@ -94,13 +101,13 @@ impl Client {
     ///
     /// # Returns
     ///
-    /// * `Ok((Arc<Session>, SessionEventLoop))` - Session and event loop.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Ok((SharedDecoded<Session>, SessionEventLoop))` - Session and event loop.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn connect_to_endpoint_id(
         &mut self,
         endpoint_id: impl Into<String>,
-    ) -> Result<(Arc<Session>, SessionEventLoop<TcpConnector>), Error> {
+    ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
         self.session_builder()
             .with_endpoints(self.get_server_endpoints().await?)
             .connect_to_endpoint_id(endpoint_id)?
@@ -123,14 +130,14 @@ impl Client {
     ///
     /// # Returns
     ///
-    /// * `Ok((Arc<Session>, SessionEventLoop))` - Session and event loop.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Ok((SharedDecoded<Session>, SessionEventLoop))` - Session and event loop.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn connect_to_matching_endpoint(
         &mut self,
         endpoint: impl Into<EndpointDescription>,
         user_identity_token: IdentityToken,
-    ) -> Result<(Arc<Session>, SessionEventLoop<TcpConnector>), Error> {
+    ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
         let endpoint = endpoint.into();
 
         // Get the server endpoints
@@ -158,16 +165,19 @@ impl Client {
     ///
     /// # Returns
     ///
-    /// * `Ok((Arc<Session>, SessionEventLoop))` - Session and event loop.
+    /// * `Ok((SharedDecoded<Session>, SessionEventLoop))` - Session and event loop.
     /// * `Err(Error)` - Endpoint is invalid.
     ///
     pub fn connect_to_endpoint_directly(
         &mut self,
         endpoint: impl Into<EndpointDescription>,
         identity_token: IdentityToken,
-    ) -> Result<(Arc<Session>, SessionEventLoop<TcpConnector>), Error> {
+    ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
+        let endpoint = endpoint.into();
+        let admitted = Decoded::cloned(&endpoint, DecodeScope::new(&self.allocation_budget))?;
+        drop(endpoint);
         self.session_builder()
-            .connect_to_endpoint_directly(endpoint)?
+            .connect_to_endpoint_directly(admitted)?
             .user_identity_token(identity_token)
             .build(self.certificate_store.clone())
     }
@@ -187,12 +197,12 @@ impl Client {
     ///
     /// # Returns
     ///
-    /// * `Ok((Arc<Session>, SessionEventLoop))` - Session and event loop.
+    /// * `Ok((SharedDecoded<Session>, SessionEventLoop))` - Session and event loop.
     /// * `Err(String)` - Endpoint is invalid.
     ///
     pub async fn connect_to_default_endpoint(
         &mut self,
-    ) -> Result<(Arc<Session>, SessionEventLoop<TcpConnector>), Error> {
+    ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
         self.session_builder()
             .with_endpoints(self.get_server_endpoints().await?)
             .connect_to_default_endpoint()?
@@ -213,7 +223,6 @@ impl Client {
             endpoint_info,
             self.config.session_retry_policy(),
             self.config.performance.ignore_clock_skew,
-            Arc::default(),
             TransportConfiguration {
                 send_buffer_size: self.config.decoding_options.max_chunk_size,
                 recv_buffer_size: self.config.decoding_options.max_incoming_chunk_size,
@@ -225,7 +234,7 @@ impl Client {
             channel_lifetime,
             // We should only ever need the default decoding context for temporary connections.
             Arc::new(RwLock::new(ContextOwned::new_default(
-                NamespaceMap::new(),
+                NamespaceMap::new(self.allocation_budget.clone()),
                 self.decoding_options(),
             ))),
         )
@@ -256,8 +265,8 @@ impl Client {
     /// # Returns
     ///
     /// * `Ok(Vec<EndpointDescription>)` - A list of the available endpoints on the server.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
-    pub async fn get_server_endpoints(&self) -> Result<Vec<EndpointDescription>, Error> {
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    pub async fn get_server_endpoints(&self) -> Result<Decoded<Vec<EndpointDescription>>, Error> {
         let default_endpoint = self
             .default_endpoint()
             .map_err(|e| Error::new(StatusCode::BadConfigurationError, e))?;
@@ -278,7 +287,7 @@ impl Client {
         }
     }
 
-    fn decoding_options(&self) -> DecodingOptions {
+    fn decoding_options(&self) -> DecodingOptions<'static> {
         let decoding_options = &self.config.decoding_options;
         DecodingOptions {
             max_chunk_count: decoding_options.max_chunk_count,
@@ -297,7 +306,7 @@ impl Client {
         channel: &AsyncSecureChannel,
         locale_ids: Option<Vec<UAString>>,
         profile_uris: Option<Vec<UAString>>,
-    ) -> Result<Vec<EndpointDescription>, StatusCode> {
+    ) -> Result<Decoded<Vec<EndpointDescription>>, Error> {
         let request = GetEndpointsRequest {
             request_header: channel.make_request_header(self.config.request_timeout),
             endpoint_url: endpoint.endpoint_url.clone(),
@@ -306,15 +315,19 @@ impl Client {
         };
         // Send the message and wait for a response.
         let response = channel.send(request, self.config.request_timeout).await?;
-        if let ResponseMessage::GetEndpoints(response) = response {
-            process_service_result(&response.response_header)?;
-            match response.endpoints {
-                None => Ok(Vec::new()),
-                Some(endpoints) => Ok(endpoints),
-            }
-        } else {
-            Err(process_unexpected_response(response))
-        }
+        response
+            .try_map(|response| {
+                if let ResponseMessage::GetEndpoints(response) = response {
+                    process_service_result(&response.response_header)?;
+                    match response.endpoints {
+                        None => Ok(Vec::new()),
+                        Some(endpoints) => Ok(endpoints),
+                    }
+                } else {
+                    Err(process_unexpected_response(&response))
+                }
+            })
+            .map_err(Error::from)
     }
 
     /// Get the list of endpoints for the server at the given URL.
@@ -331,7 +344,7 @@ impl Client {
     pub async fn get_server_endpoints_from_url(
         &self,
         server: impl ConnectorBuilder,
-    ) -> Result<Vec<EndpointDescription>, Error> {
+    ) -> Result<Decoded<Vec<EndpointDescription>>, Error> {
         self.get_endpoints(server, &[], &[]).await
     }
 
@@ -353,25 +366,25 @@ impl Client {
         server: impl ConnectorBuilder,
         locale_ids: &[&str],
         profile_uris: &[&str],
-    ) -> Result<Vec<EndpointDescription>, Error> {
-        let server = server.build()?;
+    ) -> Result<Decoded<Vec<EndpointDescription>>, Error> {
+        let server = server.build(&self.allocation_budget)?;
         let preferred_locales = Vec::new();
         // Most of these fields mean nothing when getting endpoints
-        let endpoint = server.default_endpoint();
+        let endpoint = server.default_endpoint(&self.allocation_budget)?;
         let endpoint_info = EndpointInfo {
-            endpoint: endpoint.clone(),
+            endpoint: SharedDecoded::from(endpoint),
             user_identity_token: IdentityToken::Anonymous,
             preferred_locales,
         };
         let channel = self.channel_from_endpoint_info(endpoint_info, self.config.channel_lifetime);
 
-        let mut evt_loop = channel
-            .connect(&server)
-            .await
-            .map_err(|e| Error::new(e, "Failed to connect to server"))?;
+        let mut evt_loop = channel.connect(&server).await?;
 
+        let close_deadline = std::time::Instant::now()
+            .checked_add(self.config.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
         let send_fut = self.get_server_endpoints_inner(
-            &endpoint,
+            &channel.endpoint_info().endpoint,
             &channel,
             if locale_ids.is_empty() {
                 None
@@ -393,16 +406,24 @@ impl Client {
                         return Err(Error::new(e, "Transport closed unexpectedly"));
                     }
                 },
-                res = &mut send_fut => break res.map_err(|e| Error::new(e, "Failed to get endpoints")),
+                res = &mut send_fut => break res,
             }
         };
 
-        channel.close_channel().await;
-
-        loop {
-            if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
-                break;
+        if let Err(error) = channel.close_channel(close_deadline).await {
+            tracing::warn!(status = %error.status(), "Discovery channel cleanup did not send close");
+        }
+        if tokio::time::timeout_at(close_deadline.into(), async {
+            loop {
+                if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
+                    break;
+                }
             }
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("Discovery cleanup exhausted its original request deadline");
         }
 
         res
@@ -414,7 +435,7 @@ impl Client {
         channel: &AsyncSecureChannel,
         locale_ids: Option<Vec<UAString>>,
         server_uris: Option<Vec<UAString>>,
-    ) -> Result<Vec<ApplicationDescription>, StatusCode> {
+    ) -> Result<Decoded<Vec<ApplicationDescription>>, Error> {
         let request = FindServersRequest {
             request_header: channel.make_request_header(self.config.request_timeout),
             endpoint_url: endpoint_url.into(),
@@ -423,12 +444,16 @@ impl Client {
         };
 
         let response = channel.send(request, self.config.request_timeout).await?;
-        if let ResponseMessage::FindServers(response) = response {
-            process_service_result(&response.response_header)?;
-            Ok(response.servers.unwrap_or_default())
-        } else {
-            Err(process_unexpected_response(response))
-        }
+        response
+            .try_map(|response| {
+                if let ResponseMessage::FindServers(response) = response {
+                    process_service_result(&response.response_header)?;
+                    Ok(response.servers.unwrap_or_default())
+                } else {
+                    Err(process_unexpected_response(&response))
+                }
+            })
+            .map_err(Error::from)
     }
 
     /// Connects to a discovery server and asks the server for a list of
@@ -443,17 +468,17 @@ impl Client {
     /// # Returns
     ///
     /// * `Ok(Vec<ApplicationDescription>)` - List of descriptions for servers known to the discovery server.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     pub async fn find_servers(
         &self,
         discovery_endpoint: impl ConnectorBuilder,
         locale_ids: Option<Vec<UAString>>,
         server_uris: Option<Vec<UAString>>,
-    ) -> Result<Vec<ApplicationDescription>, StatusCode> {
-        let discovery_endpoint = discovery_endpoint.build()?;
-        let endpoint = discovery_endpoint.default_endpoint();
+    ) -> Result<Decoded<Vec<ApplicationDescription>>, Error> {
+        let discovery_endpoint = discovery_endpoint.build(&self.allocation_budget)?;
+        let endpoint = discovery_endpoint.default_endpoint(&self.allocation_budget)?;
         let session_info = EndpointInfo {
-            endpoint: endpoint.clone(),
+            endpoint: SharedDecoded::from(endpoint),
             user_identity_token: IdentityToken::Anonymous,
             preferred_locales: Vec::new(),
         };
@@ -461,6 +486,9 @@ impl Client {
 
         let mut evt_loop = channel.connect(&discovery_endpoint).await?;
 
+        let close_deadline = std::time::Instant::now()
+            .checked_add(self.config.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
         let send_fut = self.find_servers_inner(
             evt_loop.connected_url().to_owned(),
             &channel,
@@ -473,19 +501,27 @@ impl Client {
             select! {
                 r = evt_loop.poll() => {
                     if let TransportPollResult::Closed(e) = r {
-                        return Err(e);
+                        return Err(Error::new(e,"Discovery transport closed"));
                     }
                 },
                 res = &mut send_fut => break res
             }
         };
 
-        channel.close_channel().await;
-
-        loop {
-            if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
-                break;
+        if let Err(error) = channel.close_channel(close_deadline).await {
+            tracing::warn!(status = %error.status(), "Discovery channel cleanup did not send close");
+        }
+        if tokio::time::timeout_at(close_deadline.into(), async {
+            loop {
+                if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
+                    break;
+                }
             }
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("Discovery cleanup exhausted its original request deadline");
         }
 
         res
@@ -497,7 +533,7 @@ impl Client {
         max_records_to_return: u32,
         server_capability_filter: Option<Vec<UAString>>,
         channel: &AsyncSecureChannel,
-    ) -> Result<FindServersOnNetworkResponse, StatusCode> {
+    ) -> Result<Decoded<FindServersOnNetworkResponse>, Error> {
         let request = FindServersOnNetworkRequest {
             request_header: channel.make_request_header(self.config.request_timeout),
             starting_record_id,
@@ -506,12 +542,16 @@ impl Client {
         };
 
         let response = channel.send(request, self.config.request_timeout).await?;
-        if let ResponseMessage::FindServersOnNetwork(response) = response {
-            process_service_result(&response.response_header)?;
-            Ok(*response)
-        } else {
-            Err(process_unexpected_response(response))
-        }
+        response
+            .try_map(|response| {
+                if let ResponseMessage::FindServersOnNetwork(response) = response {
+                    process_service_result(&response.response_header)?;
+                    Ok(*response)
+                } else {
+                    Err(process_unexpected_response(&response))
+                }
+            })
+            .map_err(Error::from)
     }
 
     /// Connects to a discovery server and asks for a list of available servers on the network.
@@ -531,18 +571,18 @@ impl Client {
     /// # Returns
     ///
     /// * `Ok(FindServersOnNetworkResponse)` - Full service response object.
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     pub async fn find_servers_on_network(
         &self,
         discovery_endpoint: impl ConnectorBuilder,
         starting_record_id: u32,
         max_records_to_return: u32,
         server_capability_filter: Option<Vec<UAString>>,
-    ) -> Result<FindServersOnNetworkResponse, StatusCode> {
-        let discovery_endpoint = discovery_endpoint.build()?;
-        let endpoint = discovery_endpoint.default_endpoint();
+    ) -> Result<Decoded<FindServersOnNetworkResponse>, Error> {
+        let discovery_endpoint = discovery_endpoint.build(&self.allocation_budget)?;
+        let endpoint = discovery_endpoint.default_endpoint(&self.allocation_budget)?;
         let session_info = EndpointInfo {
-            endpoint: endpoint.clone(),
+            endpoint: SharedDecoded::from(endpoint),
             user_identity_token: IdentityToken::Anonymous,
             preferred_locales: Vec::new(),
         };
@@ -550,6 +590,9 @@ impl Client {
 
         let mut evt_loop = channel.connect(&discovery_endpoint).await?;
 
+        let close_deadline = std::time::Instant::now()
+            .checked_add(self.config.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
         let send_fut = self.find_servers_on_network_inner(
             starting_record_id,
             max_records_to_return,
@@ -562,19 +605,27 @@ impl Client {
             select! {
                 r = evt_loop.poll() => {
                     if let TransportPollResult::Closed(e) = r {
-                        return Err(e);
+                        return Err(Error::new(e,"Discovery transport closed"));
                     }
                 },
                 res = &mut send_fut => break res
             }
         };
 
-        channel.close_channel().await;
-
-        loop {
-            if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
-                break;
+        if let Err(error) = channel.close_channel(close_deadline).await {
+            tracing::warn!(status = %error.status(), "Discovery channel cleanup did not send close");
+        }
+        if tokio::time::timeout_at(close_deadline.into(), async {
+            loop {
+                if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
+                    break;
+                }
             }
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("Discovery cleanup exhausted its original request deadline");
         }
 
         res
@@ -600,7 +651,7 @@ impl Client {
         security_mode: MessageSecurityMode,
     ) -> Option<EndpointDescription> {
         if security_policy == SecurityPolicy::Unknown {
-            panic!("Cannot match against unknown security policy");
+            return None;
         }
 
         let mut matching_endpoint = endpoints
@@ -645,17 +696,20 @@ impl Client {
         &self,
         server: RegisteredServer,
         channel: &AsyncSecureChannel,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), Error> {
         let request = RegisterServerRequest {
             request_header: channel.make_request_header(self.config.request_timeout),
             server,
         };
         let response = channel.send(request, self.config.request_timeout).await?;
-        if let ResponseMessage::RegisterServer(response) = response {
+        if let ResponseMessage::RegisterServer(response) = response.as_ref() {
             process_service_result(&response.response_header)?;
             Ok(())
         } else {
-            Err(process_unexpected_response(response))
+            Err(Error::new(
+                process_unexpected_response(&response),
+                "RegisterServer response rejected",
+            ))
         }
     }
 
@@ -667,13 +721,8 @@ impl Client {
     pub async fn get_best_endpoint(
         &self,
         discovery_endpoint: impl ConnectorBuilder,
-    ) -> Result<EndpointDescription, Error> {
-        let discovery_endpoint = discovery_endpoint.build()?;
-        let endpoints = self
-            .get_server_endpoints_from_url(
-                discovery_endpoint.default_endpoint().endpoint_url.as_ref(),
-            )
-            .await?;
+    ) -> Result<Decoded<EndpointDescription>, Error> {
+        let endpoints = self.get_endpoints(discovery_endpoint, &[], &[]).await?;
         if endpoints.is_empty() {
             return Err(Error::new(
                 StatusCode::BadUnexpectedError,
@@ -681,19 +730,15 @@ impl Client {
             ));
         }
 
-        let Some(endpoint) = endpoints
-            .into_iter()
-            .filter(|e| self.is_supported_endpoint(e))
-            .max_by(|a, b| a.security_level.cmp(&b.security_level))
-        else {
-            error!("Cannot find an endpoint that we can use");
-            return Err(Error::new(
-                StatusCode::BadUnexpectedError,
-                "No supported endpoints returned from server",
-            ));
-        };
-
-        Ok(endpoint)
+        endpoints
+            .try_map(|endpoints| {
+                endpoints
+                    .into_iter()
+                    .filter(|endpoint| self.is_supported_endpoint(endpoint))
+                    .max_by_key(|endpoint| endpoint.security_level)
+                    .ok_or(StatusCode::BadUnexpectedError)
+            })
+            .map_err(|status| Error::new(status, "No supported endpoints returned from server"))
     }
 
     /// This function is used by servers that wish to register themselves with a discovery server.
@@ -714,24 +759,30 @@ impl Client {
     /// # Returns
     ///
     /// * `Ok(())` - Success
-    /// * `Err(StatusCode)` - Request failed, [Status code](StatusCode) is the reason for failure.
+    /// * `Err(Error)` - Request failed, [Status code](StatusCode) is the reason for failure.
     ///
     pub async fn register_server(
         &self,
         connector: impl ConnectorBuilder,
         server_endpoint: &EndpointDescription,
         server: RegisteredServer,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<(), Error> {
         let endpoint_info = EndpointInfo {
-            endpoint: server_endpoint.clone(),
+            endpoint: SharedDecoded::from(Decoded::cloned(
+                server_endpoint,
+                DecodeScope::new(&self.allocation_budget),
+            )?),
             user_identity_token: IdentityToken::Anonymous,
             preferred_locales: Vec::new(),
         };
-        let connector = connector.build()?;
+        let connector = connector.build(&self.allocation_budget)?;
         let channel = self.channel_from_endpoint_info(endpoint_info, self.config.channel_lifetime);
 
         let mut evt_loop = channel.connect(&connector).await?;
 
+        let close_deadline = std::time::Instant::now()
+            .checked_add(self.config.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
         let send_fut = self.register_server_inner(server, &channel);
         pin!(send_fut);
 
@@ -739,19 +790,27 @@ impl Client {
             select! {
                 r = evt_loop.poll() => {
                     if let TransportPollResult::Closed(e) = r {
-                        return Err(e);
+                        return Err(Error::new(e,"Discovery transport closed"));
                     }
                 },
                 res = &mut send_fut => break res
             }
         };
 
-        channel.close_channel().await;
-
-        loop {
-            if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
-                break;
+        if let Err(error) = channel.close_channel(close_deadline).await {
+            tracing::warn!(status = %error.status(), "Discovery channel cleanup did not send close");
+        }
+        if tokio::time::timeout_at(close_deadline.into(), async {
+            loop {
+                if matches!(evt_loop.poll().await, TransportPollResult::Closed(_)) {
+                    break;
+                }
             }
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("Discovery cleanup exhausted its original request deadline");
         }
 
         res
@@ -760,5 +819,184 @@ impl Client {
     /// Get the certificate store.
     pub fn certificate_store(&self) -> &Arc<RwLock<CertificateStore>> {
         &self.certificate_store
+    }
+}
+
+#[cfg(test)]
+mod allocation_budget_tests {
+    use super::*;
+    use crate::ClientBuilder;
+
+    #[test]
+    fn one_shot_discovery_channels_share_the_explicit_client_decoded_domain(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
+                .expect("test budget admission")
+        };
+        let client = ClientBuilder::new(directory.path(), budget.clone())
+            .application_name("Shared discovery admission")
+            .application_uri("urn:ng:shared-discovery-admission")
+            .product_uri("urn:ng:shared-discovery-admission")
+            .client()
+            .map_err(|errors| errors.join("; "))?;
+        for _ in 0..3 {
+            let endpoint = SharedDecoded::from(EndpointDescription::unsecured(
+                "opc.tcp://127.0.0.1:4840/",
+                DecodeScope::new(&budget),
+            )?);
+            let channel =
+                client.channel_from_endpoint_info(endpoint.into(), client.config.channel_lifetime);
+            let context = channel.encoding_context().read();
+            assert!(ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                context.allocation_budget(),
+                &budget
+            ));
+            let occupied = budget
+                .reserve(budget.limit() - budget.used_bytes())
+                .ok_or("could not fill original domain")?;
+            let scope = DecodeScope::new(context.allocation_budget());
+            assert!(matches!(scope.reserve_array::<u8>(1),
+                Err(error) if error.status()==StatusCode::BadEncodingLimitsExceeded));
+            drop(scope);
+            drop(occupied);
+            drop(context);
+            drop(channel);
+            assert_eq!(
+                budget.used_bytes(),
+                ByteBudget::control_bytes().expect("root layout")
+            );
+        }
+        Ok(())
+    }
+
+    /// Unsupported policy input is refused before matching, allocation or network admission.
+    #[test]
+    fn unknown_security_policy_is_refused_without_panicking_or_selecting_a_weaker_endpoint() {
+        let endpoints = [EndpointDescription::from((
+            "opc.tcp://127.0.0.1:4840/",
+            SecurityPolicy::None.to_uri(),
+            MessageSecurityMode::None,
+            opcua_types::UserTokenPolicy::anonymous(),
+        ))];
+        for mode in [
+            MessageSecurityMode::None,
+            MessageSecurityMode::Sign,
+            MessageSecurityMode::SignAndEncrypt,
+        ] {
+            assert!(Client::find_matching_endpoint(
+                &endpoints,
+                "opc.tcp://127.0.0.1:4840/",
+                SecurityPolicy::Unknown,
+                mode
+            )
+            .is_none());
+        }
+    }
+
+    /// Rejection of Unknown preserves the exact existing legacy and modern policy/mode matches.
+    #[test]
+    fn supported_endpoint_selection_keeps_exact_policy_and_security_mode() {
+        for policy in [
+            SecurityPolicy::None,
+            SecurityPolicy::Basic128Rsa15,
+            SecurityPolicy::Basic256,
+            SecurityPolicy::Basic256Sha256,
+            SecurityPolicy::Aes128Sha256RsaOaep,
+            SecurityPolicy::Aes256Sha256RsaPss,
+        ] {
+            let modes: &[MessageSecurityMode] = if policy == SecurityPolicy::None {
+                &[MessageSecurityMode::None]
+            } else {
+                &[
+                    MessageSecurityMode::Sign,
+                    MessageSecurityMode::SignAndEncrypt,
+                ]
+            };
+            for mode in modes {
+                let endpoint = EndpointDescription::from((
+                    "opc.tcp://127.0.0.1:4840/",
+                    policy.to_uri(),
+                    *mode,
+                    opcua_types::UserTokenPolicy::anonymous(),
+                ));
+                let selected = Client::find_matching_endpoint(
+                    &[endpoint],
+                    "opc.tcp://127.0.0.1:4840/",
+                    policy,
+                    *mode,
+                )
+                .expect("supported endpoint must retain its exact policy");
+                assert_eq!(selected.security_mode, *mode);
+                assert_eq!(
+                    SecurityPolicy::from_uri(selected.security_policy_uri.as_ref()),
+                    policy
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retained_endpoint_tests {
+    use super::*;
+    use crate::ClientBuilder;
+    use opcua_types::ByteString;
+
+    #[test]
+    fn actual_direct_session_keeps_large_endpoint_certificate_copy_in_original_domain(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut charges = Vec::new();
+        for certificate_bytes in [0usize, 32768] {
+            let budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(root.checked_add(4 * 1024 * 1024).expect("test quota total"))
+                    .expect("test budget admission")
+            };
+            let mut client = ClientBuilder::new(directory.path(), budget.clone())
+                .application_name("admitted original endpoint")
+                .application_uri("urn:ng:admitted-endpoint")
+                .product_uri("urn:ng:admitted-endpoint")
+                .client()
+                .map_err(|errors| errors.join("; "))?;
+            let mut endpoint = EndpointDescription::from((
+                "opc.tcp://127.0.0.1:1/",
+                SecurityPolicy::None.to_uri(),
+                MessageSecurityMode::None,
+                opcua_types::UserTokenPolicy::anonymous(),
+            ));
+            endpoint.server_certificate = ByteString::from(vec![7u8; certificate_bytes]);
+            let (session, event_loop) =
+                client.connect_to_endpoint_directly(endpoint, IdentityToken::Anonymous)?;
+            assert!(ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+                session.endpoint_info().endpoint.allocation_budget(),
+                &budget
+            ));
+            assert_eq!(
+                session.endpoint_info().endpoint.server_certificate.len(),
+                certificate_bytes
+            );
+            charges.push(budget.used_bytes());
+            let observer = session.clone();
+            drop(event_loop);
+            drop(session);
+            assert_eq!(
+                budget.used_bytes(),
+                *charges.last().ok_or("missing real endpoint charge")?
+            );
+            drop(observer);
+            assert_eq!(
+                budget.used_bytes(),
+                ByteBudget::control_bytes().expect("root layout")
+            );
+        }
+        assert!(
+            charges[1] >= charges[0] + 32768,
+            "original endpoint certificate backing escaped the native aggregate domain"
+        );
+        Ok(())
     }
 }

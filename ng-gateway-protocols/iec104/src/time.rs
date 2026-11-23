@@ -79,6 +79,21 @@ pub struct Fields {
     pub summer_time: bool,
 }
 
+impl Fields {
+    /// Reject a day that cannot exist for this month and two-digit year.
+    fn possible_calendar_day(self) -> bool {
+        let last_day = match self.month {
+            // Year 00 may be a leap year. The adapter supplies the actual century.
+            2 if self.year.is_multiple_of(4) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => return false,
+        };
+        (1..=last_day).contains(&self.day)
+    }
+}
+
 /// Full binary source time, retaining every original octet even if it is invalid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full {
@@ -123,18 +138,15 @@ impl Full {
             summer_time: self.octets[3] & 0x80 != 0,
         }
     }
-    /// Field ranges do not establish a complete calendar or UTC interpretation.
+    /// Check field ranges and calendar feasibility without choosing a century or UTC offset.
     pub fn fields_valid(self) -> bool {
         let value = self.fields();
         !value.invalid
             && value.milliseconds < 60_000
             && value.minute < 60
             && value.hour < 24
-            && value.month >= 1
-            && value.month <= 12
-            && value.day >= 1
-            && value.day <= 31
             && value.year <= 99
+            && value.possible_calendar_day()
             && self.octets[3] & 0x60 == 0
             && self.octets[5] & 0xf0 == 0
             && self.octets[6] & 0x80 == 0
@@ -163,6 +175,9 @@ impl TryFrom<Fields> for Full {
         }
         if value.year > 99 {
             return Err(Error::Field("year"));
+        }
+        if !value.possible_calendar_day() {
+            return Err(Error::Field("day"));
         }
         let milliseconds = value.milliseconds.to_le_bytes();
         Ok(Self {

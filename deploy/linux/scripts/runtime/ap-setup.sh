@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ap-setup.sh
-#
-# Called by ng-gateway-ap-setup.service (oneshot).
-# Sets up the AP interface, assigns IP, and configures NAT forwarding.
-#
-# Environment variables (read from /etc/ng-gateway/ap-env via systemd EnvironmentFile):
-#   AP_IFACE       - AP interface name (virtual or primary)
-#   STA_IFACE      - Station interface name (primary Wi-Fi)
-#   UPLINK_IFACE   - Fallback uplink interface for NAT
-#   AP_EXCLUSIVE   - "true" if AP uses the primary interface (no STA+AP concurrency)
-#   AP_IP          - Static IP for the AP interface (e.g. 10.47.0.1)
-#   AP_PREFIX      - CIDR prefix length (e.g. 24)
-
+# Prepare the explicit AP_MODE from ap-env: concurrent, dedicated_card, or exclusive.
+# RUNTIME_DIRECTORY is systemd's private preserved owner directory (/run/ng-gateway-ap).
+# AP_EXCLUSIVE is a derived flag, retained only for existing generated bootstrap files.
 LOG_TAG="[ap-setup]"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SCRIPT_DIR}/_common.sh" ]]; then
@@ -22,46 +12,58 @@ else
   source "${SCRIPT_DIR}/../shared/_common.sh"
 fi
 
-# ─── Step 1: Create / prepare AP interface ───
+resolve_ap_mode
+require_commands iw ip flock awk
+ap_open_owner
+[[ ! -e "${AP_OWNER_FILE}" && ! -L "${AP_OWNER_FILE}" && ! -e "${AP_OWNER_FILE}.next" && ! -L "${AP_OWNER_FILE}.next" ]] || die "AP owner receipt requires recovery before another start"
+ap_interface_identity "${STA_IFACE}" || die "Cannot identify the configured station radio"
+sta_phy="${AP_NATIVE_PHY}"
+sta_wdev="${AP_NATIVE_WDEV}"
+sta_mac="${AP_NATIVE_MAC}"
 
-if [ "${AP_EXCLUSIVE}" != "true" ]; then
-  # Concurrent mode: create a virtual AP interface on the same phy.
-  iw dev "${STA_IFACE}" interface add "${AP_IFACE}" type __ap 2>/dev/null || true
-
-  # Best effort immediate handoff: even with the persistent NM rule in place,
-  # the just-created virtual interface may already have been discovered by NM.
-  # Releasing it here prevents NM from racing our static AP address assignment.
-  release_iface_from_nm "${AP_IFACE}"
-
-  # Derive a locally-administered MAC to avoid conflicts with STA.
-  BASE_MAC=$(cat "/sys/class/net/${STA_IFACE}/address" 2>/dev/null || echo "02:00:00:00:00:00")
-  OCTET1=$(echo "$BASE_MAC" | cut -d: -f1)
-  LAST_OCTET=$(echo "$BASE_MAC" | cut -d: -f6)
-  DERIVED_MAC=$(printf "%02x" $(( 0x${OCTET1} | 0x02 ))):$(echo "$BASE_MAC" | cut -d: -f2-5):$(printf "%02x" $(( 0x${LAST_OCTET} ^ 0x01 )))
-  ip link set "${AP_IFACE}" address "${DERIVED_MAC}" 2>/dev/null || true
-
-  # Verify the virtual interface can actually be brought up.
-  # Some drivers (Realtek RTL8852BE / rtw89) allow creation but refuse
-  # activation with EBUSY. Fall back to exclusive mode if bring-up fails.
-  if ! ip link set "${AP_IFACE}" up 2>/dev/null; then
-    warn "Virtual AP interface ${AP_IFACE} created but bring-up failed (EBUSY) — falling back to exclusive mode"
-    iw dev "${AP_IFACE}" del 2>/dev/null || true
-    AP_IFACE="${STA_IFACE}"
-    AP_EXCLUSIVE="true"
-    setup_ap_interface_exclusive "${AP_IFACE}" "${AP_IP}" "${AP_PREFIX}"
-    log "Exclusive fallback: released ${AP_IFACE} from NetworkManager"
-  else
-    release_iface_from_nm "${AP_IFACE}"
-    ip addr flush dev "${AP_IFACE}"
-    ip addr add "${AP_IP}/${AP_PREFIX}" dev "${AP_IFACE}"
+# Failure cleanup uses only the accepted native owner. Unknown births remain fenced for recovery.
+cleanup_failed_start() {
+  local result=$?
+  trap - EXIT
+  if [[ ${result} -ne 0 && -e "${AP_OWNER_FILE}" ]]; then
+    ap_release_owner || warn "AP cleanup failed; its owner receipt remains for recovery"
   fi
-else
-  setup_ap_interface_exclusive "${AP_IFACE}" "${AP_IP}" "${AP_PREFIX}"
-  log "Exclusive: released ${AP_IFACE} from NetworkManager"
-fi
+  exit "${result}"
+}
+trap cleanup_failed_start EXIT
 
-# ─── Step 2: NAT / IP Forwarding ───
+case "${AP_MODE}" in
+  concurrent)
+    [[ "${AP_NATIVE_TYPE}" == managed ]] || die "Concurrent AP requires a managed station interface"
+    if iw dev "${AP_IFACE}" info >/dev/null 2>&1; then
+      die "Concurrent AP name already exists; refusing to claim or delete it"
+    fi
+    AP_OWN_PHY="${sta_phy}"; AP_OWN_INDEX=0; AP_OWN_WDEV=pending
+    ap_create_owner pending
+    iw dev "${STA_IFACE}" interface add "${AP_IFACE}" type __ap || die "Virtual AP create failed; no exclusive fallback is allowed"
+    ap_interface_identity "${AP_IFACE}" || die "Virtual AP create identity is unknown"
+    [[ "${AP_NATIVE_PHY}" == "${sta_phy}" && "${AP_NATIVE_WDEV}" != "${sta_wdev}" && ( "${AP_NATIVE_TYPE}" == AP || "${AP_NATIVE_TYPE}" == __ap ) ]] || die "Virtual AP create identity does not match its requested radio"
+    AP_OWN_INDEX="${AP_NATIVE_INDEX}"; AP_OWN_WDEV="${AP_NATIVE_WDEV}"
+    ap_record_owned || die "Cannot record the accepted virtual AP identity"
+    release_iface_from_nm "${AP_IFACE}"
+    # Keep the derived address local and unicast; never change the station's native MAC.
+    first="${sta_mac%%:*}"; last="${sta_mac##*:}"; middle="${sta_mac#*:}"; middle="${middle%:*}"
+    printf -v derived_mac '%02x:%s:%02x' "$(( (16#${first} | 2) & 254 ))" "${middle}" "$((16#${last} ^ 1))"
+    ip link set dev "${AP_IFACE}" address "${derived_mac}"
+    ip link set dev "${AP_IFACE}" up || die "Concurrent AP activation failed; station mode is preserved"
+    ip addr flush dev "${AP_IFACE}"
+    ip addr add "${AP_IP}/${AP_PREFIX}" dev "${AP_IFACE}" ;;
+  dedicated_card|exclusive)
+    ap_interface_identity "${AP_IFACE}" || die "Cannot identify the configured physical AP card"
+    [[ "${AP_NATIVE_TYPE}" == managed ]] || die "Unowned physical AP or unsupported role requires explicit recovery before a new start"
+    if [[ "${AP_MODE}" == dedicated_card ]]; then
+      [[ "${AP_NATIVE_PHY}" != "${sta_phy}" && "${AP_NATIVE_WDEV}" != "${sta_wdev}" ]] || die "Dedicated AP requires an independent physical radio"
+    fi
+    AP_OWN_PHY="${AP_NATIVE_PHY}"; AP_OWN_INDEX="${AP_NATIVE_INDEX}"; AP_OWN_WDEV="${AP_NATIVE_WDEV}"
+    ap_create_owner owned
+    setup_ap_interface_physical "${AP_IFACE}" "${AP_IP}" "${AP_PREFIX}" "${AP_OWN_WDEV}" || die "Physical AP preparation failed" ;;
+esac
 
-setup_nat_rules "${AP_IFACE}" "${UPLINK_IFACE}"
-
-log "AP interface ${AP_IFACE} is up at ${AP_IP}/${AP_PREFIX}"
+setup_nat_rules "${AP_IFACE}" "${UPLINK_IFACE:-}"
+trap - EXIT
+log "${AP_MODE} AP interface ${AP_IFACE} is up at ${AP_IP}/${AP_PREFIX}"

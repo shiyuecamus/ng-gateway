@@ -15,6 +15,8 @@ macro_rules! take_service_items {
 
 mod attribute;
 mod method;
+/// Original-domain assembly of complete method results and diagnostics.
+mod method_results;
 mod monitored_items;
 mod node_management;
 mod query;

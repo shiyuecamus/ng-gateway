@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part4/5.5.4/#5.5.4.2
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GetEndpointsRequest {
-    pub request_header: opcua::types::request_header::RequestHeader,
-    pub endpoint_url: opcua::types::string::UAString,
-    pub locale_ids: Option<Vec<opcua::types::LocaleId>>,
-    pub profile_uris: Option<Vec<opcua::types::string::UAString>>,
+    pub request_header: crate::request_header::RequestHeader,
+    pub endpoint_url: crate::string::UAString,
+    pub locale_ids: Option<Vec<crate::LocaleId>>,
+    pub profile_uris: Option<Vec<crate::string::UAString>>,
 }
-impl opcua::types::MessageInfo for GetEndpointsRequest {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::GetEndpointsRequest_Encoding_DefaultBinary
+impl crate::MessageInfo for GetEndpointsRequest {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::GetEndpointsRequestEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::GetEndpointsRequest_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::GetEndpointsRequestEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::GetEndpointsRequest_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::GetEndpointsRequestEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::GetEndpointsRequest
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::GetEndpointsRequest
     }
 }

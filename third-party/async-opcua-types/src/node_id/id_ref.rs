@@ -18,13 +18,10 @@ impl PartialEq<(u16, &str)> for NodeId {
     }
 }
 
-impl PartialEq<(u16, &[u8; 16])> for NodeId {
-    fn eq(&self, other: &(u16, &[u8; 16])) -> bool {
+impl PartialEq<(u16, crate::guid::Guid)> for NodeId {
+    fn eq(&self, other: &(u16, crate::guid::Guid)) -> bool {
         self.namespace == other.0
-            && match &self.identifier {
-                Identifier::Guid(s) => s.as_bytes() == other.1,
-                _ => false,
-            }
+            && matches!(&self.identifier,Identifier::Guid(value)if *value==other.1)
     }
 }
 

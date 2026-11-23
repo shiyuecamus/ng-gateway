@@ -26,8 +26,8 @@ jobs:
           count="$(gh release view "${RELEASE_TAG}" --repo "${REPO}" --json assets --jq '.assets | length')"
           test "${count}" -eq 0
 
-  build_ui_zip:
-    name: Build UI dist zip
+  build_ui_tree:
+    name: Build immutable UI tree
     needs: [validate_boot_release]
     runs-on: ubuntu-latest
     steps:
@@ -48,8 +48,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          cache: "pnpm"
+          node-version: '20'
+          cache: 'pnpm'
           cache-dependency-path: ng-gateway-ui/pnpm-lock.yaml
 
       - name: Install UI dependencies
@@ -60,37 +60,24 @@ jobs:
         working-directory: ng-gateway-ui
         run: pnpm run build --filter @vben/web-antd
 
-      - name: Pack dist
-        run: |
-          set -euo pipefail
-          dist_dir="ng-gateway-ui/apps/web-antd/dist"
-          # Best practice:
-          # - Keep the artifact payload as a *single file at the root* to make
-          #   download/extract deterministic (no nested directories).
-          # - Consumer jobs will download it into `ng-gateway-web/ui-dist.zip`,
-          #   which matches the contract used by `ui-embedded` builds.
-          out_zip="ui-dist.zip"
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
 
-          test -d "${dist_dir}"
-
-          # Create a zip that can be consumed by the Rust build (ui-embedded).
-          # -X: eXclude extra file attributes for better reproducibility across runners.
-          out_zip_abs="$(pwd)/${out_zip}"
-          (cd "${dist_dir}" && zip -X -r -q "${out_zip_abs}" .)
-
-          test -f "${out_zip}"
-          echo "[ok] packed: ${out_zip}"
+      - name: Publish immutable UI tree
+        run: cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir ng-gateway-web/ui-dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ui-dist-zip
-          path: ui-dist.zip
+          name: ui-dist-tree
+          path: ng-gateway-web/ui-dist/
           if-no-files-found: error
 
   build_macos_homebrew:
     name: Build macOS Homebrew tarball (${{ matrix.arch }})
-    needs: [build_ui_zip]
+    needs: [build_ui_tree]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -110,14 +97,8 @@ jobs:
       - name: Download UI artifact
         uses: actions/download-artifact@v4
         with:
-          name: ui-dist-zip
-          path: ng-gateway-web
-
-      - name: Verify ui-dist.zip
-        run: |
-          set -euo pipefail
-          test -f "ng-gateway-web/ui-dist.zip"
-          echo "[ok] ui-dist.zip ready: $(pwd)/ng-gateway-web/ui-dist.zip"
+          name: ui-dist-tree
+          path: ng-gateway-web/ui-dist
 
       # Read the channel from `rust-toolchain.toml` (single source of truth).
       # Disable built-in cache; Swatinem/rust-cache handles caching below.
@@ -134,13 +115,16 @@ jobs:
             .
           cache-on-failure: true
 
+      - name: Verify complete UI tree
+        run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+
       - name: Install Protoc
         run: brew install protobuf cyrus-sasl pkg-config
 
       - name: Package tarball
         env:
           VERSION: ${{ env.RELEASE_TAG }}
-          WITHOUT_UI: "1"
+          WITHOUT_UI: '1'
           # Cross-arch packaging support (also works for native arch).
           ARCH: ${{ matrix.arch }}
           TARGET_TRIPLE: ${{ matrix.target }}
@@ -250,7 +234,7 @@ jobs:
 
   build_linux_deb:
     name: Build Linux .deb (${{ matrix.deb_arch }})
-    needs: [build_ui_zip]
+    needs: [build_ui_tree]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -267,14 +251,8 @@ jobs:
       - name: Download UI artifact
         uses: actions/download-artifact@v4
         with:
-          name: ui-dist-zip
-          path: ng-gateway-web
-
-      - name: Verify ui-dist.zip
-        run: |
-          set -euo pipefail
-          test -f "ng-gateway-web/ui-dist.zip"
-          echo "[ok] ui-dist.zip ready: $(pwd)/ng-gateway-web/ui-dist.zip"
+          name: ui-dist-tree
+          path: ng-gateway-web/ui-dist
 
       # Read the channel from `rust-toolchain.toml` (single source of truth).
       # Disable built-in cache; Swatinem/rust-cache handles caching below.
@@ -290,10 +268,35 @@ jobs:
             .
           cache-on-failure: true
 
-      - name: Install Protoc
+      - name: Verify complete UI tree
+        run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+
+      - &linux_packaging_dependencies
+        name: Install Linux packaging dependencies
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          set -euo pipefail
+          packages=(cmake protobuf-compiler)
+          if [[ "$TARGET_TRIPLE" == "aarch64-unknown-linux-gnu" ]]; then
+            packages+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross)
+            toolchain="${RUNNER_TEMP}/xsd-aarch64-linux-gnu.cmake"
+            cat > "$toolchain" <<'CMAKE'
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR aarch64)
+          set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+          set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          # Avoid requiring the hosted runner's glibc version on package targets.
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")
+          CMAKE
+            printf 'XSD_VALIDATOR_CMAKE_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          fi
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
 
       - name: Install cross
         uses: taiki-e/install-action@v2
@@ -333,7 +336,7 @@ jobs:
 
   build_linux_rpm:
     name: Build Linux .rpm (${{ matrix.rpm_arch }})
-    needs: [build_ui_zip]
+    needs: [build_ui_tree]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -350,14 +353,8 @@ jobs:
       - name: Download UI artifact
         uses: actions/download-artifact@v4
         with:
-          name: ui-dist-zip
-          path: ng-gateway-web
-
-      - name: Verify ui-dist.zip
-        run: |
-          set -euo pipefail
-          test -f "ng-gateway-web/ui-dist.zip"
-          echo "[ok] ui-dist.zip ready: $(pwd)/ng-gateway-web/ui-dist.zip"
+          name: ui-dist-tree
+          path: ng-gateway-web/ui-dist
 
       # Read the channel from `rust-toolchain.toml` (single source of truth).
       # Disable built-in cache; Swatinem/rust-cache handles caching below.
@@ -373,10 +370,10 @@ jobs:
             .
           cache-on-failure: true
 
-      - name: Install Protoc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+      - name: Verify complete UI tree
+        run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+
+      - *linux_packaging_dependencies
 
       - name: Install cross
         uses: taiki-e/install-action@v2

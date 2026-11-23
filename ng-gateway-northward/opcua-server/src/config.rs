@@ -82,6 +82,11 @@ pub struct OpcuaServerPluginConfig {
     #[serde(default)]
     pub allow_no_security_endpoint: bool,
 
+    /// Aggregate admitted native storage bytes across PKI, model, requests and responses.
+    /// The same connector-owned domain survives listener replacement. Defaults to 64 MiB.
+    #[serde(default = "OpcuaServerPluginConfig::default_native_allocation_bytes")]
+    pub native_allocation_bytes: usize,
+
     /// Update queue capacity (batches).
     #[serde(default = "OpcuaServerPluginConfig::default_update_queue_capacity")]
     pub update_queue_capacity: usize,
@@ -113,9 +118,10 @@ pub struct OpcuaServerPluginConfig {
 }
 
 impl OpcuaServerPluginConfig {
-    /// Validate control admission before creating any listener or PKI background work.
-    pub fn validate_write_limits(&self) -> NorthwardResult<()> {
-        if self.write_timeout_ms == 0
+    /// Validate control and native admission before any listener or PKI background work.
+    pub fn validate_resource_limits(&self) -> NorthwardResult<()> {
+        if self.native_allocation_bytes == 0
+            || self.write_timeout_ms == 0
             || self.write_timeout_ms > 600_000
             || self.write_max_pending == 0
             || self.write_max_pending > 4096
@@ -125,10 +131,16 @@ impl OpcuaServerPluginConfig {
             || self.write_max_pending_value_bytes > 256 * 1024 * 1024
         {
             return Err(NorthwardError::ConfigurationError {
-                message: "Invalid OPC UA write count, value-byte or deadline budget".into(),
+                message:
+                    "Invalid OPC UA native allocation, write count, value-byte or deadline budget"
+                        .into(),
             });
         }
         Ok(())
+    }
+
+    fn default_native_allocation_bytes() -> usize {
+        opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES
     }
 
     fn default_write_max_pending() -> usize {
@@ -172,6 +184,7 @@ impl Default for OpcuaServerPluginConfig {
             namespace_uri: "urn:ng:ng-gateway".to_string(),
             trusted_client_certs: Vec::new(),
             allow_no_security_endpoint: false,
+            native_allocation_bytes: Self::default_native_allocation_bytes(),
             update_queue_capacity: Self::default_update_queue_capacity(),
             drop_policy: DropPolicy::DiscardOldest,
             write_timeout_ms: Self::default_write_timeout_ms(),

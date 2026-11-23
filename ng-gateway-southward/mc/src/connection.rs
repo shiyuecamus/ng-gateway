@@ -7,6 +7,7 @@ pub mod write_report;
 use self::write_report::{WriteFrameResult, WriteReport};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use ng_gateway_runtime::cancellation::Cancellation;
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 #[cfg(test)]
 use ng_proto_mc::planner::{ReadPlan, ReadResult, ReadSpec};
@@ -112,7 +113,7 @@ impl RequestFailure {
 
 /// Dropping an awaiting caller revokes its child send capability at the actual socket fence.
 struct PendingRequest {
-    cancel: CancellationToken,
+    cancel: Cancellation,
 }
 
 impl Drop for PendingRequest {
@@ -125,7 +126,7 @@ impl Drop for PendingRequest {
 struct Request {
     prepared: Prepared,
     deadline: Instant,
-    cancel: CancellationToken,
+    cancel: Cancellation,
     response: oneshot::Sender<Result<Reply, RequestFailure>>,
     _slots: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
@@ -245,8 +246,9 @@ impl Connection {
         &self,
         prepared: PreparedWrites,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> WriteReport {
+        let cancel: Cancellation = cancel.into();
         let count = prepared.requests.len();
         let mut frames = Vec::with_capacity(count);
         for request in prepared.requests {
@@ -278,8 +280,9 @@ impl Connection {
         &self,
         specs: &[ReadSpec],
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> DriverResult<Vec<(ReadResult, Option<DateTime<Utc>>)>> {
+        let cancel: Cancellation = cancel.into();
         let plan = ReadPlan::new(self.config.limits, specs).map_err(configuration)?;
         let requests = self.prepare_reads(plan.frames())?;
         let mut replies = Vec::with_capacity(requests.len());
@@ -356,8 +359,9 @@ impl Connection {
         &self,
         request: PreparedRead,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> (ReadReply, Option<DateTime<Utc>>) {
+        let cancel: Cancellation = cancel.into();
         match self.request(request.0, deadline, cancel).await {
             Ok(reply) if reply.status.code == 0 => {
                 (ReadReply::Data(reply.payload), Some(reply.received_at))
@@ -375,8 +379,9 @@ impl Connection {
         &self,
         prepared: Prepared,
         deadline: Instant,
-        cancel: CancellationToken,
+        cancel: impl Into<Cancellation>,
     ) -> Result<Reply, RequestFailure> {
+        let cancel: Cancellation = cancel.into();
         let wire_bytes = u32::try_from(prepared.bytes().len())
             .map_err(|_| RequestFailure::unsent("outbound byte capacity exceeded"))?;
         let admission = async {
@@ -396,7 +401,9 @@ impl Connection {
                 _ => return Err(RequestFailure::unsent("original request expired or admission closed before send")),
             },
         };
-        let cancel = cancel.child_token();
+        let cancel = cancel
+            .request()
+            .map_err(|error| RequestFailure::unsent(error.to_string()))?;
         let _pending = PendingRequest {
             cancel: cancel.clone(),
         };

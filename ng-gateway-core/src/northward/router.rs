@@ -1,14 +1,20 @@
 //! Subscription router for efficient device-to-app mapping
 //!
 //! Resolves which apps should receive data from specific devices based on subscriptions.
-//! Uses DashMap for lock-free concurrent access.
+//! Uses DashMap indexes and original-domain immutable subscription data.
 
 use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
-use ng_gateway_models::entities::prelude::AppSubModel;
+use ng_gateway_runtime::{
+    admission::ByteBudget,
+    allocation::{Buffer, PreparedShared, Shared},
+};
 use ng_gateway_sdk::northward::runtime_api::ScopeChange;
-use once_cell::sync::Lazy;
-use std::{cmp::Ordering, sync::Arc};
+use std::{
+    cmp::Ordering,
+    io,
+    sync::{Arc, LazyLock},
+};
 use tokio::sync::broadcast;
 use tracing::{debug, info};
 
@@ -18,7 +24,7 @@ type AppPriority = (AppId, Priority);
 type AppPriorityList = Arc<Vec<AppPriority>>;
 type DeviceSubscriptions = DashMap<AppId, AppPriorityList>;
 
-static EMPTY_SUBSCRIPTIONS: Lazy<AppPriorityList> = Lazy::new(|| Arc::new(Vec::new()));
+static EMPTY_SUBSCRIPTIONS: LazyLock<AppPriorityList> = LazyLock::new(|| Arc::new(Vec::new()));
 
 #[inline]
 fn cmp_app_priority(a: &AppPriority, b: &AppPriority) -> Ordering {
@@ -46,21 +52,70 @@ fn insert_sorted(entries: &mut Vec<AppPriority>, value: AppPriority) {
 }
 
 /// Subscription information for an app
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SubscriptionInfo {
     /// App ID
     pub app_id: i32,
     /// Subscribe to all devices?
     pub all_devices: bool,
     /// Specific device IDs (if not all_devices)
-    pub device_ids: Vec<i32>,
+    device_ids: Buffer<i32>,
+    /// Logical unique view; the complete physical array remains admitted.
+    device_count: usize,
     /// Priority for routing (higher = processed first)
     pub priority: i16,
+    /// None and an explicitly empty list preserve different legacy route states.
+    specific: bool,
+    /// Identity witness for the existing process domain, never a new quota.
+    original: ByteBudget,
 }
 
-/// High-performance subscription router using DashMap for lock-free access
+impl SubscriptionInfo {
+    /// Admit real receiving controls and backing before copying accepted IDs.
+    pub fn new(
+        original: &ByteBudget,
+        app_id: i32,
+        all_devices: bool,
+        ids: Option<&[i32]>,
+        priority: i16,
+    ) -> io::Result<Shared<Self>> {
+        let storage = PreparedShared::try_new(original)?;
+        let values = if all_devices {
+            &[][..]
+        } else {
+            ids.unwrap_or_default()
+        };
+        let mut device_ids = Buffer::try_new(original, values.len(), |index| values[index])?;
+        device_ids.sort_unstable();
+        let mut device_count = 0;
+        for index in 0..device_ids.len() {
+            if device_count == 0 || device_ids[index] != device_ids[device_count - 1] {
+                device_ids[device_count] = device_ids[index];
+                device_count += 1;
+            }
+        }
+        storage.initialize(Self {
+            app_id,
+            all_devices,
+            device_ids,
+            device_count,
+            priority,
+            specific: ids.is_some(),
+            original: original.clone(),
+        })
+    }
+
+    /// Borrow normalized IDs while the exact original storage owner remains live.
+    pub fn device_ids(&self) -> &[i32] {
+        &self.device_ids[..self.device_count]
+    }
+}
+
+/// Subscription router with concurrent indexes and admitted primary snapshots.
 #[derive(Clone)]
 pub struct SubscriptionRouter {
+    /// The actual manager's existing original process domain.
+    original: ByteBudget,
     /// Device ID -> List of (app_id, priority)
     /// For fast lookup: "which apps subscribe to this device?"
     ///
@@ -78,7 +133,7 @@ pub struct SubscriptionRouter {
 
     /// App ID -> Subscription info
     /// For management operations (update, remove)
-    app_subscriptions: Arc<DashMap<i32, SubscriptionInfo>>,
+    app_subscriptions: Arc<DashMap<i32, Shared<SubscriptionInfo>>>,
 
     /// Bounded control-plane hint; lagged plugins rescan their scoped metadata.
     scope_changes: broadcast::Sender<ScopeChange>,
@@ -148,17 +203,12 @@ impl Iterator for MergedApps {
     }
 }
 
-impl Default for SubscriptionRouter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SubscriptionRouter {
     /// Create a new empty router
-    pub fn new() -> Self {
+    pub fn new(original: ByteBudget) -> Self {
         let (scope_changes, _) = broadcast::channel(256);
         Self {
+            original,
             device_subscriptions: Arc::new(DashMap::new()),
             all_devices_apps: Arc::new(DashMap::new()),
             all_devices_sorted: Arc::new(ArcSwap::from_pointee(Vec::new())),
@@ -171,7 +221,7 @@ impl SubscriptionRouter {
     #[inline]
     pub fn permits(&self, app_id: i32, device_id: i32) -> bool {
         self.app_subscriptions.get(&app_id).is_some_and(|entry| {
-            entry.all_devices || entry.device_ids.binary_search(&device_id).is_ok()
+            entry.all_devices || entry.device_ids().binary_search(&device_id).is_ok()
         })
     }
 
@@ -205,7 +255,11 @@ impl SubscriptionRouter {
     ///
     /// This replaces the previous subscription for this app in the router.
     /// The subscription should already be persisted in the database.
-    pub fn update(&self, app_id: i32, sub: AppSubModel) {
+    pub fn update(&self, sub: Shared<SubscriptionInfo>) -> io::Result<()> {
+        if !sub.original.is_same_domain(&self.original) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let app_id = sub.app_id;
         // Remove old subscriptions first
         self.remove_without_notice(app_id);
 
@@ -213,39 +267,20 @@ impl SubscriptionRouter {
             // Subscribe to all devices
             self.all_devices_apps.insert(app_id, sub.priority);
             self.refresh_all_devices_sorted();
-            self.app_subscriptions.insert(
-                app_id,
-                SubscriptionInfo {
-                    app_id,
-                    all_devices: true,
-                    device_ids: vec![],
-                    priority: sub.priority,
-                },
-            );
             info!(
                 "App {} subscribed to ALL devices (priority {})",
                 app_id, sub.priority
             );
-        } else if let Some(device_ids) = sub.device_ids {
-            // Subscribe to specific devices (deduplicated)
-            let mut device_ids = device_ids.0;
-            device_ids.sort_unstable();
-            device_ids.dedup();
-            for device_id in &device_ids {
+        } else if sub.specific {
+            for device_id in sub.device_ids() {
                 self.upsert_device_subscription(*device_id, app_id, sub.priority);
             }
-
-            self.app_subscriptions.insert(
-                app_id,
-                SubscriptionInfo {
-                    app_id,
-                    all_devices: false,
-                    device_ids,
-                    priority: sub.priority,
-                },
-            );
+        }
+        if sub.all_devices || sub.specific {
+            self.app_subscriptions.insert(app_id, sub);
         }
         let _ = self.scope_changes.send(ScopeChange::App(app_id));
+        Ok(())
     }
 
     /// Remove all subscriptions for an app
@@ -272,13 +307,13 @@ impl SubscriptionRouter {
             info!("Removed app {} from all-devices subscriptions", app_id);
         } else {
             // Remove from specific device subscriptions
-            for device_id in &sub_info.device_ids {
+            for device_id in sub_info.device_ids() {
                 self.remove_device_subscription(*device_id, app_id);
             }
             debug!(
                 "Removed app {} from {} device subscriptions",
                 app_id,
-                sub_info.device_ids.len()
+                sub_info.device_ids().len()
             );
         }
         true
@@ -290,18 +325,10 @@ impl SubscriptionRouter {
     }
 
     /// Get subscription info for an app
-    pub fn get_subscription_info(&self, app_id: i32) -> Option<SubscriptionInfo> {
+    pub fn get_subscription_info(&self, app_id: i32) -> Option<Shared<SubscriptionInfo>> {
         self.app_subscriptions
             .get(&app_id)
             .map(|entry| entry.value().clone())
-    }
-
-    /// Get device IDs that an app subscribes to
-    pub fn get_app_subscriptions(&self, app_id: i32) -> Vec<i32> {
-        self.app_subscriptions
-            .get(&app_id)
-            .map(|entry| entry.value().device_ids.clone())
-            .unwrap_or_default()
     }
 
     /// Get total number of apps with subscriptions
@@ -371,49 +398,97 @@ impl SubscriptionRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_models::entities::prelude::AppSubIds;
 
     #[test]
-    fn scoped_metadata_revisions_follow_exact_app_membership() {
-        let router = SubscriptionRouter::new();
+    fn scoped_metadata_revisions_follow_exact_app_membership() -> io::Result<()> {
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let router = SubscriptionRouter::new(original.clone());
         let mut changes = router.subscribe_scope_changes();
         assert!(!router.permits(7, 3));
-        router.update(
+        router.update(SubscriptionInfo::new(
+            &original,
             7,
-            AppSubModel {
-                id: 1,
-                app_id: 7,
-                all_devices: false,
-                device_ids: Some(AppSubIds(vec![9, 3, 9])),
-                priority: 0,
-            },
-        );
+            false,
+            Some(&[9, 3, 9]),
+            0,
+        )?)?;
         assert_eq!(changes.try_recv().ok(), Some(ScopeChange::App(7)));
         assert!(router.permits(7, 3));
         assert!(router.permits(7, 9));
         assert!(!router.permits(7, 4));
         assert!(!router.permits(8, 3));
         assert_eq!(
-            router.get_subscription_info(7).map(|info| info.device_ids),
+            router
+                .get_subscription_info(7)
+                .map(|info| info.device_ids().to_vec()),
             Some(vec![3, 9])
         );
         router.remove(7);
         assert_eq!(changes.try_recv().ok(), Some(ScopeChange::App(7)));
         assert!(!router.permits(7, 3));
-        router.update(
-            7,
-            AppSubModel {
-                id: 1,
-                app_id: 7,
-                all_devices: true,
-                device_ids: None,
-                priority: 0,
-            },
-        );
+        router.update(SubscriptionInfo::new(&original, 7, true, None, 0)?)?;
         assert_eq!(changes.try_recv().ok(), Some(ScopeChange::App(7)));
         assert!(router.permits(7, 4));
         router.clear();
         assert_eq!(changes.try_recv().ok(), Some(ScopeChange::All));
         assert!(!router.permits(7, 4));
+        router.update(SubscriptionInfo::new(&original, 7, false, None, 0)?)?;
+        assert!(!router.has_subscriptions(7));
+        router.update(SubscriptionInfo::new(&original, 7, false, Some(&[]), 0)?)?;
+        assert!(router.has_subscriptions(7));
+        assert!(!router.permits(7, 4));
+        Ok(())
+    }
+
+    /// Real primary backing stays charged through management aliases after route removal.
+    #[test]
+    fn persistent_primary_storage_retires_with_its_last_alias() -> io::Result<()> {
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let router = SubscriptionRouter::new(original.clone());
+        let values = [7; 4096];
+        let prepared = SubscriptionInfo::new(&original, 7, false, Some(&values), 10)?;
+        assert_eq!(prepared.device_ids(), &[7]);
+        assert!(original.used_bytes() >= 16 * 1024);
+        router.update(prepared)?;
+        let first = router
+            .get_subscription_info(7)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let before = original.used_bytes();
+        let last = first.clone();
+        assert!(Shared::ptr_eq(&first, &last));
+        assert_eq!(original.used_bytes(), before);
+        router.remove(7);
+        drop(first);
+        assert!(original.used_bytes() >= 16 * 1024);
+        assert_eq!(last.device_ids(), &[7]);
+        drop(last);
+        assert_eq!(original.used_bytes(), 24);
+        Ok(())
+    }
+
+    /// Numeric quota equality cannot authorize a foreign persistent snapshot.
+    #[test]
+    fn full_and_foreign_original_domains_cannot_replace_live_primary_data() -> io::Result<()> {
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let foreign = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let router = SubscriptionRouter::new(original.clone());
+        router.update(SubscriptionInfo::new(&original, 7, false, Some(&[3]), 1)?)?;
+        let occupied = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        assert!(SubscriptionInfo::new(&original, 7, false, Some(&[9]), 2)
+            .is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory));
+        assert!(router.permits(7, 3));
+        assert!(!router.permits(7, 9));
+        drop(occupied);
+        let snapshot = SubscriptionInfo::new(&foreign, 7, false, Some(&[9]), 2)?;
+        assert!(router
+            .update(snapshot)
+            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+        assert!(router.permits(7, 3));
+        router.clear();
+        assert_eq!(original.used_bytes(), 24);
+        assert_eq!(foreign.used_bytes(), 24);
+        Ok(())
     }
 }

@@ -6,7 +6,7 @@
 //! - writes (`write_point`, `execute_action`)
 //! - immutable subscription topology for one activated configuration
 //!
-//! Connection lifecycle is governed by the SDK supervisor; the current `opcua::client::Session`
+//! Connection lifecycle is governed by the SDK supervisor; the current `opcua_client::Session`
 //! is attached/detached by `OpcUaSession`.
 
 mod collect;
@@ -14,15 +14,15 @@ mod collect;
 use super::{
     capacity::SubscriptionCapacity,
     node_ref::OpcUaNodeRef,
-    subscribe::SubscriptionPlan,
+    subscribe::{CallbackSource, SubscriptionPlan},
     types::{
         DeviceMeta, OpcUaAction, OpcUaChannel, OpcUaDevice, OpcUaParameter, OpcUaPoint, PointMeta,
         PointSnapshot,
     },
     value_codec::OpcUaCodec,
 };
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlSendPhase},
     control_binding::{ControlBinding, PhysicalAuthorityId},
@@ -38,8 +38,10 @@ use ng_gateway_sdk::{
     supervision::protocol::ReconnectHandle,
     value::NGValue,
 };
-use opcua::types::{NodeId, StatusCode, WriteResponse, WriteValue};
 use opcua_client::{services::write::Write, Session};
+use opcua_core::sync::RwLock;
+use opcua_types::admission::shared::SharedDecoded;
+use opcua_types::{NodeId, StatusCode, WriteResponse, WriteValue};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -65,8 +67,8 @@ struct WriteTarget {
 pub struct OpcUaHandle {
     /// Typed runtime channel configuration.
     inner: Arc<OpcUaChannel>,
-    /// Current active OPC UA session (lock-free hot reads).
-    session: ArcSwapOption<Session>,
+    /// Current admitted native Session; owned clones leave the short read lock before awaiting.
+    session: RwLock<Option<SharedDecoded<Session>>>,
     /// Supervisor reconnect handle (best-effort).
     reconnect: OnceLock<ReconnectHandle>,
 
@@ -84,6 +86,8 @@ pub struct OpcUaHandle {
     subscribe_enabled: bool,
     subscribe_batch_size: usize,
     ingress: Arc<dyn SampleIngress>,
+    /// Shared host projection credit, retained by the actual callback owner.
+    staging: ByteBudget,
 }
 
 impl OpcUaHandle {
@@ -104,7 +108,7 @@ impl OpcUaHandle {
         let subscribe_batch_size = inner.config.subscribe_batch_size.max(1);
         Ok(Self {
             inner,
-            session: ArcSwapOption::from(None),
+            session: RwLock::new(None),
             reconnect: OnceLock::new(),
             read_chunk_size: AtomicU64::new(0),
             consecutive_timeouts: AtomicU64::new(0),
@@ -113,19 +117,32 @@ impl OpcUaHandle {
             subscribe_enabled,
             subscribe_batch_size,
             ingress,
+            staging: ctx.pending_ingress.clone(),
         })
     }
 
     /// Attach a connected session for this attempt.
-    #[inline]
-    pub(crate) fn attach_session(&self, session: Arc<Session>) {
-        self.session.store(Some(session));
+    pub(crate) fn attach_session(&self, session: SharedDecoded<Session>) {
+        let retired = { self.session.write().replace(session) };
+        drop(retired);
     }
 
-    /// Detach session (best-effort).
-    #[inline]
-    pub(crate) fn detach_session(&self) {
-        self.session.store(None);
+    /// A delayed attempt cannot detach a newer session; retire the owner after unlocking.
+    pub(crate) fn detach_session(&self, expected: &SharedDecoded<Session>) -> bool {
+        let retired = {
+            let mut current = self.session.write();
+            if current
+                .as_ref()
+                .is_some_and(|value| SharedDecoded::ptr_eq(value, expected))
+            {
+                current.take()
+            } else {
+                None
+            }
+        };
+        let detached = retired.is_some();
+        drop(retired);
+        detached
     }
 
     /// Inject reconnect handle (best-effort, idempotent).
@@ -201,11 +218,14 @@ impl OpcUaHandle {
         SubscriptionPlan::new(&snapshot, capacity, self.subscribe_batch_size)?
             .install(
                 session,
-                Arc::clone(&self.ingress),
-                generation,
-                Arc::clone(&snapshot),
+                Arc::new(CallbackSource {
+                    ingress: Arc::clone(&self.ingress),
+                    generation,
+                    snapshot: Arc::clone(&snapshot),
+                    reconnect,
+                    staging: self.staging.clone(),
+                }),
                 deadline,
-                reconnect,
             )
             .await
     }
@@ -282,9 +302,11 @@ impl OpcUaHandle {
         Ok(Arc::new(snapshot))
     }
 
-    fn load_session(&self) -> DriverResult<Arc<Session>> {
+    fn load_session(&self) -> DriverResult<SharedDecoded<Session>> {
         self.session
-            .load_full()
+            .read()
+            .as_ref()
+            .cloned()
             .ok_or(DriverError::ServiceUnavailable)
     }
 
@@ -417,16 +439,16 @@ impl OpcUaHandle {
 
     fn validate_write_session(
         &self,
-        session: &Arc<Session>,
+        session: &SharedDecoded<Session>,
         binding: &ControlBinding,
         targets: &[WriteTarget],
         context: &ControlContext,
     ) -> DriverResult<()> {
         if !self
             .session
-            .load()
+            .read()
             .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, session))
+            .is_some_and(|current| SharedDecoded::ptr_eq(current, session))
         {
             return Err(DriverError::InvalidStateError(
                 "OPC UA session changed while preparing the operation".into(),
@@ -450,7 +472,7 @@ impl OpcUaHandle {
 
     async fn dispatch_writes(
         &self,
-        session: Arc<Session>,
+        session: SharedDecoded<Session>,
         writes: Vec<ResolvedWrite>,
         context: ControlContext,
         phase: ControlSendPhase,
@@ -481,11 +503,11 @@ impl OpcUaHandle {
         let prepared = tokio::select! {
             biased;
             _ = context.cancellation().cancelled() => return Err(DriverError::InvalidStateError("OPC UA control was cancelled before native preparation".into())),
-            result = request.prepare(session.channel()) => result.map_err(|status| {
-                if status == StatusCode::BadTcpNotEnoughResources {
+            result = request.prepare(session.channel()) => result.map_err(|error| {
+                if error.status() == StatusCode::BadTcpNotEnoughResources {
                     DriverError::ResourceExhausted { resource: "OPC UA native pending service requests".into() }
                 } else {
-                    DriverError::SessionError(format!("OPC UA Write preparation failed before dispatch: {status}"))
+                    DriverError::SessionError(format!("OPC UA Write preparation failed before dispatch: {error}"))
                 }
             })?,
         };
@@ -514,11 +536,11 @@ impl OpcUaHandle {
             response = prepared.send() => response,
         };
         Ok(match response {
-            Ok(response) => classify_write_response(&identities, request_handle, response),
-            Err(status) => ControlOutcome::Indeterminate {
+            Ok(response) => classify_write_response(&identities, request_handle, &response),
+            Err(error) => ControlOutcome::Indeterminate {
                 reason: "OPC UA ended without a complete correlated WriteResponse".into(),
                 evidence: Some(
-                    serde_json::json!({"requestHandle":request_handle,"nodes":identities,"nativeErrorCode":status.bits(),"nativeError":status.to_string()}),
+                    serde_json::json!({"requestHandle":request_handle,"nodes":identities,"nativeErrorCode":error.status().bits(),"nativeError":error.to_string(),"nativeRequestContext":error.full_context()}),
                 ),
             },
         })
@@ -595,7 +617,7 @@ impl SouthwardHandle for OpcUaHandle {
 fn classify_write_response(
     identities: &[(String, String)],
     request_handle: u32,
-    response: WriteResponse,
+    response: &WriteResponse,
 ) -> ControlOutcome {
     let results = response.results.as_ref().map(|statuses| {
         statuses
@@ -623,7 +645,7 @@ fn classify_write_response(
             "OPC UA WriteResponse header does not establish a matching successful service response",
         );
     }
-    let Some(statuses) = response.results else {
+    let Some(statuses) = response.results.as_ref() else {
         return unresolved("OPC UA WriteResponse omitted per-node results");
     };
     if identities.is_empty() || statuses.len() != identities.len() {
@@ -648,7 +670,7 @@ fn classify_write_response(
 #[cfg(test)]
 mod write_result_tests {
     use super::*;
-    use opcua::types::{ResponseHeader, StatusCode};
+    use opcua_types::{ResponseHeader, StatusCode};
 
     fn response(handle: u32, results: Option<Vec<StatusCode>>) -> WriteResponse {
         WriteResponse {
@@ -672,7 +694,7 @@ mod write_result_tests {
     fn only_correlated_complete_good_results_are_service_accepted() {
         let ids = identities();
         assert!(matches!(
-            classify_write_response(&ids, 7, response(7, Some(vec![StatusCode::Good; 2]))),
+            classify_write_response(&ids, 7, &response(7, Some(vec![StatusCode::Good; 2]))),
             ControlOutcome::ServiceAccepted { .. }
         ));
         for actual in [
@@ -683,7 +705,7 @@ mod write_result_tests {
             response(7, Some(vec![StatusCode::Good, StatusCode::Uncertain])),
         ] {
             assert!(matches!(
-                classify_write_response(&ids, 7, actual),
+                classify_write_response(&ids, 7, &actual),
                 ControlOutcome::Indeterminate {
                     evidence: Some(_),
                     ..
@@ -693,7 +715,7 @@ mod write_result_tests {
         let mut bad_header = response(7, Some(vec![StatusCode::Good; 2]));
         bad_header.response_header.service_result = StatusCode::BadInternalError;
         assert!(matches!(
-            classify_write_response(&ids, 7, bad_header),
+            classify_write_response(&ids, 7, &bad_header),
             ControlOutcome::Indeterminate { .. }
         ));
     }
@@ -704,7 +726,7 @@ mod write_result_tests {
         let outcome = classify_write_response(
             &ids,
             7,
-            response(7, Some(vec![StatusCode::Good, StatusCode::BadNotWritable])),
+            &response(7, Some(vec![StatusCode::Good, StatusCode::BadNotWritable])),
         );
         let ControlOutcome::PartialServiceAcceptance { evidence } = outcome else {
             panic!("mixed confirmed results must remain partial");
@@ -719,7 +741,7 @@ mod write_result_tests {
             classify_write_response(
                 &ids,
                 7,
-                response(7, Some(vec![StatusCode::BadNotWritable; 2]))
+                &response(7, Some(vec![StatusCode::BadNotWritable; 2]))
             ),
             ControlOutcome::ProtocolRejected { .. }
         ));

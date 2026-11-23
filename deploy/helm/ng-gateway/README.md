@@ -47,14 +47,14 @@ helm install my-gateway ./ng-gateway \
 
 前提：集群已安装 Prometheus Operator（推荐 Helm 安装 `kube-prometheus-stack`）。
 
-1) 安装/升级 ng-gateway 并启用 observability bundle：
+1. 安装/升级 ng-gateway 并启用 observability bundle：
 
 ```bash
 helm upgrade --install ng-gateway ./ng-gateway -n ng --create-namespace \
   --set observability.enabled=true
 ```
 
-2) 如果你的 `kube-prometheus-stack` Helm release 名不是默认的 `kube-prometheus-stack`，需要对齐 selector label：
+2. 如果你的 `kube-prometheus-stack` Helm release 名不是默认的 `kube-prometheus-stack`，需要对齐 selector label：
 
 ```bash
 helm upgrade --install ng-gateway ./ng-gateway -n ng --create-namespace \
@@ -62,7 +62,7 @@ helm upgrade --install ng-gateway ./ng-gateway -n ng --create-namespace \
   --set observability.prometheusOperator.selectorLabelValue=<your-kps-release>
 ```
 
-3) Grafana dashboards “默认是否可见”取决于 Grafana sidecar 的 namespace watch 策略：
+3. Grafana dashboards “默认是否可见”取决于 Grafana sidecar 的 namespace watch 策略：
 
 - **方案 A（推荐）**：让 kube-prometheus-stack 的 grafana sidecar watch `ALL` namespaces（或包含 `ng`）
 - **方案 B（无改监控栈）**：把 dashboards ConfigMap 直接创建到 Grafana 所在 namespace：
@@ -81,16 +81,16 @@ The following table lists the configurable parameters and their default values.
 
 ### Global Parameters
 
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `global.imageRegistry` | Global Docker image registry | `""` |
-| `global.imagePullPolicy` | Global image pull policy | `IfNotPresent` |
-| `global.storageClass` | Global storage class for PVCs | `""` |
+| Parameter                | Description                   | Default        |
+| ------------------------ | ----------------------------- | -------------- |
+| `global.imageRegistry`   | Global Docker image registry  | `""`           |
+| `global.imagePullPolicy` | Global image pull policy      | `IfNotPresent` |
+| `global.storageClass`    | Global storage class for PVCs | `""`           |
 
 ### Gateway Parameters
 
 | Parameter | Description | Default |
-|-----------|-------------|---------|
+| --- | --- | --- |
 | `gateway.enabled` | Enable gateway deployment | `true` |
 | `gateway.image.repository` | Gateway image repository | `ng-gateway` |
 | `gateway.image.tag` | Gateway image tag | `latest` |
@@ -108,7 +108,7 @@ The following table lists the configurable parameters and their default values.
 ### Persistence Parameters
 
 | Parameter | Description | Default |
-|-----------|-------------|---------|
+| --- | --- | --- |
 | `persistence.gatewayData.enabled` | Enable gateway data persistence | `true` |
 | `persistence.gatewayData.size` | Gateway data PVC size | `10Gi` |
 | `persistence.gatewayDrivers.enabled` | Enable gateway drivers persistence | `true` |
@@ -120,17 +120,17 @@ The following table lists the configurable parameters and their default values.
 
 ### Ingress Parameters
 
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `ingress.enabled` | Enable ingress | `false` |
-| `ingress.className` | Ingress class name | `""` |
-| `ingress.hosts` | Ingress hosts configuration | `[]` |
-| `ingress.tls` | Ingress TLS configuration | `[]` |
+| Parameter           | Description                 | Default |
+| ------------------- | --------------------------- | ------- |
+| `ingress.enabled`   | Enable ingress              | `false` |
+| `ingress.className` | Ingress class name          | `""`    |
+| `ingress.hosts`     | Ingress hosts configuration | `[]`    |
+| `ingress.tls`       | Ingress TLS configuration   | `[]`    |
 
 ### Monitoring Parameters
 
 | Parameter | Description | Default |
-|-----------|-------------|---------|
+| --- | --- | --- |
 | `observability.enabled` | Enable one-click observability bundle | `false` |
 | `observability.scrape.kind` | Scrape resource kind (`ServiceMonitor` or `PodMonitor`) | `ServiceMonitor` |
 | `observability.prometheusOperator.selectorLabelKey` | Prometheus Operator selector label key | `release` |
@@ -141,7 +141,7 @@ The following table lists the configurable parameters and their default values.
 ### Autoscaling Parameters
 
 | Parameter | Description | Default |
-|-----------|-------------|---------|
+| --- | --- | --- |
 | `gateway.autoscaling.enabled` | Enable HPA | `false` |
 | `gateway.autoscaling.minReplicas` | Minimum replicas | `1` |
 | `gateway.autoscaling.maxReplicas` | Maximum replicas | `10` |
@@ -160,23 +160,20 @@ The configuration uses a nested YAML structure that mirrors the gateway's intern
 gateway:
   config:
     # Logging
-    logLevel: "info"           # Maps to RUST_LOG
-    timezone: "Asia/Shanghai"   # Maps to TZ
-    
+    logLevel: 'info' # Maps to RUST_LOG
+    timezone: 'Asia/Shanghai' # Maps to TZ
+
     # General configuration
     general:
-      caCertPath: "ca.crt"
-      caKeyPath: "ca.key"
-      
       # Southward communication
       southward:
-        driverSyncStartTimeout: 2000  # milliseconds (maps to NG__GENERAL__SOUTHWARD__START_TIMEOUT_MS)
+        driverSyncStartTimeout: 2000 # milliseconds (maps to NG__GENERAL__SOUTHWARD__START_TIMEOUT_MS)
         snapshot:
           deviceChangeCacheTtlMs: 600000
           gcIntervalMs: 60000
           gcWorkers: 2
           maxDevicesPerTick: 256
-      
+
       # Northward communication
       northward:
         extensionStore:
@@ -189,7 +186,7 @@ gateway:
           requestTimeoutMs: 5000
         queueCapacity: 10000
         appSyncStartTimeout: 2000
-      
+
       # Collector
       collector:
         collectionTimeout: 30000
@@ -204,39 +201,44 @@ gateway:
         overrideMaxTtlMs: 1800000
         overrideCleanupIntervalMs: 5000
         ingestQueueCapacity: 10000
-    
+
     # Web configuration
     web:
-      routerPrefix: "/api"
+      routerPrefix: '/api'
       workers: 0
       port: 5678
 
-      ssl:
-        enabled: true
+      tls:
+        mode: 'disabled' # HTTPS requires an explicit identity choice
         port: 5679
-        type: "auto"
-        cert: "./certs/cert.pem"
-        key: "./certs/key.pem"
-      
+        managed:
+          existingClaim: '' # Required stable PVC when mode=managed
+          store: '/app/pki/web'
+          dnsNames: ['gateway.example.com']
+          ipAddresses: []
+        provided:
+          certificate: ''
+          privateKey: ''
+
       cors:
-        mode: "allow_all"
-      
+        mode: 'allow_all'
+
       jwt:
-        signingKeyFile: ""
+        signingKeyFile: ''
         ttlSeconds: 3600
-        issuer: "ng-gateway"
-        audience: "ng-gateway-console"
-    
+        issuer: 'ng-gateway'
+        audience: 'ng-gateway-console'
+
     # Cache
     cache:
-      type: "moka"
-      prefix: "ng-gateway"
-      delimiter: ":"
-    
+      type: 'moka'
+      prefix: 'ng-gateway'
+      delimiter: ':'
+
     # Database
     db:
       sqlite:
-        path: "ng-gateway.db"
+        path: 'ng-gateway.db'
         timeout: 5000
         idleTimeout: 5000
         maxLifetime: 5000
@@ -244,9 +246,20 @@ gateway:
         autoCreate: true
 ```
 
+### TLS Identity and Persistent Ownership
+
+HTTPS defaults to `disabled`. HTTP `web.port` remains independently configured. Choose one mode; chart values keep `managed` and `provided` settings in separate maps, while the ConfigMap emits only the selected canonical `NG__WEB__TLS__*` fields. Obsolete `web.ssl`, General CA pairs, flat TLS identity fields, and unknown modes fail rendering; there are no compatibility aliases.
+
+For `provided`, set explicit `gateway.config.web.tls.provided.certificate` and `privateKey` paths to the original regular files in the mounted `/app/data` volume. The backend reads those exact descriptors and never writes the files. Private keys must belong to the process user and deny group/other access. Symlink projections are rejected; this chart does not copy or import Secret material.
+
+For `managed`, explicitly select an existing persistent claim with `gateway.config.web.tls.managed.existingClaim`, set the real DNS/IP names, and keep the store below `/app/pki/`. The claim is mounted at `/app/pki`; no `emptyDir` fallback is allowed for this identity. Keep that claim when replacing a Pod. Managed mode requires `replicaCount: 1` and autoscaling disabled, and selects Deployment strategy `Recreate` to retire old Pods before creating new Pods during a normal Deployment upgrade. Manual Pod deletion can still overlap termination; the backend's actual exclusive store lock rejects a competing owner. The chart's TLS schema rejects unknown mode-specific fields in merged values. A shared filesystem's lock and durability behavior still needs qualification on the actual Kubernetes/Linux storage backend.
+
+An existing committed authority is never automatically rekeyed. Corrupt, partial, mismatched, or expired authority material fails closed. Preserve a legacy identity by selecting `provided` with its original pair; enabling a fresh managed authority requires an explicit trust change. Renewal preserves the committed authority and existing valid TLS connections. A leaf cannot outlive its authority; replace the trust configuration before that authority expires.
+
 ### Type Conversion
 
 All configuration values are automatically converted to strings in the ConfigMap:
+
 - **Numbers** (integers, floats) are converted to string representation
 - **Booleans** are converted to "true" or "false"
 - **Strings** remain as strings
@@ -254,12 +267,13 @@ All configuration values are automatically converted to strings in the ConfigMap
 ### Environment Variable Mapping
 
 The nested configuration structure is automatically converted to environment variables:
+
 - `logLevel` → `RUST_LOG`
 - `timezone` → `TZ`
 - `general.name` → `NG__GENERAL__NAME`
 - `general.southward.driverSyncStartTimeout` → `NG__GENERAL__SOUTHWARD__START_TIMEOUT_MS`
 - `web.port` → `NG__WEB__PORT`
-- `web.ssl.enabled` → `NG__WEB__SSL__ENABLED`
+- `web.tls.mode` → `NG__WEB__TLS__MODE` (disabled/provided/managed)
 - And so on...
 
 The conversion follows the pattern: nested paths are converted to uppercase with `__` separators and prefixed with `NG__` (except for special cases like `RUST_LOG` and `TZ`).
@@ -294,7 +308,7 @@ helm install my-gateway ./ng-gateway -f values.yaml
 # values.yaml
 ingress:
   enabled: true
-  className: "nginx"
+  className: 'nginx'
   annotations:
     kubernetes.io/ingress.class: nginx
   hosts:
@@ -327,11 +341,21 @@ gateway:
 persistence:
   gatewayData:
     enabled: true
-    storageClass: "fast-ssd"
+    storageClass: 'fast-ssd'
     size: 50Gi
 ```
 
 If you omit `storageClass`, the chart will mount `emptyDir` volumes instead of provisioning PVCs.
+
+The gateway data PVC contains the SQLite database and its installation identity. A
+Deployment with this PVC supports at most one replica, including the bounds of an
+enabled HPA. Upgrades use `Recreate` and interrupt service while the replacement Pod
+starts.
+
+Set `gateway.config.general.shutdownTimeoutMs` to configure the Gateway's
+shutdown budget. The Pod grace period is the next whole second after that budget,
+so the default 60,000 ms produces a 61-second grace period. The container reads
+this setting from the chart's ConfigMap with precedence over `envFromSecrets`.
 
 ## Upgrading
 
@@ -387,5 +411,6 @@ For offline installation, see the offline packaging script documentation.
 ## Support
 
 For issues and questions, please refer to:
+
 - [Project README](../../../README.md)
 - [Deploy README](../../README.md)

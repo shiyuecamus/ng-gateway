@@ -3,7 +3,6 @@ use crate::{
     config::{config_error, Limits, PathStep},
     model::Point,
 };
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ng_gateway_sdk::sample::time::SourceTimeStatus;
 use ng_gateway_sdk::{
@@ -24,7 +23,7 @@ use ng_proto_iec61850::{
         model::{Shape, Step},
     },
 };
-use std::sync::Arc;
+use std::{alloc::Layout, mem, sync::Arc};
 
 /// One report slot's selected view into a shared, association-verified base type.
 pub(crate) struct MemberType {
@@ -280,33 +279,84 @@ impl Mapping {
             time,
         })
     }
-    /// Charge owned variable payloads before copying any received bytes.
-    pub fn payload_bytes(&self, data: &Data<'_>) -> DriverResult<usize> {
-        let bytes = match at(data, &self.value)? {
-            Data::OctetString(value) => value.len(),
-            Data::VisibleString(value) | Data::MmsString(value) => value.len(),
-            Data::BitString(value) => {
-                value
-                    .as_bits()
-                    .map_err(|error| config_error(error.to_string()))?
-                    .bytes()
-                    .len()
-                    + 1
+    /// Admit the host value, source identity and raw evidence before projection.
+    /// No data means a freshness-only replacement after a native service failure.
+    pub fn heap_bytes(&self, point: &Point, data: Option<&Data<'_>>) -> DriverResult<usize> {
+        let arc_bytes = |length| {
+            Layout::new::<[usize; 2]>()
+                .extend(Layout::array::<u8>(length).ok()?)
+                .ok()
+                .map(|(layout, _)| layout.pad_to_align().size())
+        };
+        let mut total = arc_bytes(point.source_id.len())
+            .ok_or_else(|| config_error("source identity layout overflow"))?;
+        let Some(data) = data else {
+            return Ok(total);
+        };
+        let value = match at(data, &self.value)? {
+            Data::VisibleString(value) | Data::MmsString(value) => {
+                arc_bytes(value.len()).ok_or_else(|| config_error("text layout overflow"))?
             }
-            Data::BinaryTime(_) => 6,
+            value @ (Data::OctetString(_)
+            | Data::BitString(_)
+            | Data::BinaryTime(_)
+            | Data::UtcTime(_)) => {
+                let length = match value {
+                    Data::OctetString(value) => value.len(),
+                    Data::BitString(value) => {
+                        value
+                            .as_bits()
+                            .map_err(|cause| config_error(cause.to_string()))?
+                            .bytes()
+                            .len()
+                            + 1
+                    }
+                    Data::BinaryTime(BinaryTime::TimeOnly(_)) => 4,
+                    Data::BinaryTime(BinaryTime::TimeAndDate(_)) => 6,
+                    Data::UtcTime(_) if point.data_type == DataType::Binary => 8,
+                    _ => 0,
+                };
+                if length == 0 {
+                    0
+                } else {
+                    length
+                        .checked_mul(2)
+                        .and_then(|bytes| bytes.checked_add(4 * mem::size_of::<usize>()))
+                        .ok_or_else(|| config_error("binary layout overflow"))?
+                }
+            }
             _ => 0,
         };
-        Ok(bytes + usize::from(self.quality.is_some()) * 2 + usize::from(self.time.is_some()))
+        total = total
+            .checked_add(value)
+            .ok_or_else(|| config_error("sample layout overflow"))?;
+        for (path, protocol, raw_bytes) in [
+            (self.quality.as_ref(), "iec61850.quality", 2),
+            (self.time.as_ref(), "iec61850.timeQuality", 1),
+        ] {
+            if path.is_some() {
+                total = total
+                    .checked_add(
+                        arc_bytes(protocol.len())
+                            .ok_or_else(|| config_error("quality protocol layout overflow"))?,
+                    )
+                    .and_then(|bytes| bytes.checked_add(arc_bytes(raw_bytes)?))
+                    .ok_or_else(|| config_error("quality aggregate layout overflow"))?;
+            }
+        }
+        Ok(total)
     }
+
     pub fn sample(
         &self,
         point: &Point,
         data: &Data<'_>,
         received: DateTime<Utc>,
         generation: IngressGeneration,
+        point_key: Arc<str>,
     ) -> DriverResult<PointSample> {
         let value = sample_value(point, at(data, &self.value)?)?;
-        let mut sample = PointSample::observed(point.id, Arc::clone(&point.key), value, received);
+        let mut sample = PointSample::observed(point.id, point_key, value, received);
         sample.origin = origin(point, generation, None);
         sample.source_time_status = SourceTimeStatus::NotBound;
         if let Some(path) = &self.quality {
@@ -442,7 +492,9 @@ pub(crate) fn scalar(value: &Data<'_>, typ: DataType) -> DriverResult<NGValue> {
         {
             NGValue::Float64(f64::from_bits(*v))
         }
-        (Data::OctetString(v), DataType::Binary) => NGValue::Binary(Bytes::copy_from_slice(v)),
+        (Data::OctetString(v), DataType::Binary) => {
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&v[..]))
+        }
         (Data::BitString(v), DataType::Binary) => {
             let bits = v
                 .as_bits()
@@ -453,10 +505,10 @@ pub(crate) fn scalar(value: &Data<'_>, typ: DataType) -> DriverResult<NGValue> {
             NGValue::Binary(bytes.into())
         }
         (Data::BinaryTime(BinaryTime::TimeOnly(v)), DataType::Binary) => {
-            NGValue::Binary(Bytes::copy_from_slice(v))
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(v))
         }
         (Data::BinaryTime(BinaryTime::TimeAndDate(v)), DataType::Binary) => {
-            NGValue::Binary(Bytes::copy_from_slice(v))
+            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(v))
         }
         (Data::VisibleString(v) | Data::MmsString(v), DataType::String) => {
             NGValue::String(Arc::from(v.as_ref()))
@@ -506,8 +558,12 @@ pub(crate) fn origin(
         source_epoch,
     }
 }
-pub(crate) fn stale(point: &Point, generation: IngressGeneration) -> PointSample {
-    let mut sample = PointSample::uninitialized(point.id, Arc::clone(&point.key), Utc::now());
+pub(crate) fn stale(
+    point: &Point,
+    generation: IngressGeneration,
+    point_key: Arc<str>,
+) -> PointSample {
+    let mut sample = PointSample::uninitialized(point.id, point_key, Utc::now());
     sample.freshness = Freshness::Stale;
     sample.origin = origin(point, generation, None);
     sample

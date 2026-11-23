@@ -1,5 +1,6 @@
 use ng_proto_iec61850::{
-    asn1::{DecodeBudget, Limits as BudgetLimits},
+    asn1::{BitStringValue, DecodeBudget, Limits as BudgetLimits},
+    ber::BitString,
     error::ProtocolError,
     mms::{
         codec::{self, Pdu, Response, TypeComponent, TypeSpecification},
@@ -8,7 +9,7 @@ use ng_proto_iec61850::{
             activation::{Action, Activation, Issue, Phase, Policy},
             binding::Binding,
             rcb::{Kind, Layout},
-            Limits as ReportLimits,
+            Limits as ReportLimits, ReportedOptions,
         },
     },
 };
@@ -23,7 +24,9 @@ fn vector(name: &str) -> Vec<u8> {
         .expect("independent RCB fixture exists");
     encoded
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             u8::from_str_radix(std::str::from_utf8(pair).expect("fixture ASCII"), 16)
                 .expect("fixture hex")
@@ -139,6 +142,64 @@ fn independent_edition_urcb_types_and_values_use_unbuffered_contract() -> Result
         assert!(state.entry_id.is_none());
         assert!(state.reservation_time_seconds.is_none());
         state.validate_reporting_options()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn report_segmentation_readback_does_not_change_the_rcb_configuration() -> Result<(), ProtocolError>
+{
+    for (name, kind) in [("rcb", Kind::Buffered), ("urcb", Kind::Unbuffered)] {
+        let attributes = vector(&format!("{name}_attributes_ed2_response"));
+        let Pdu::Response {
+            service: Response::GetVariableAccessAttributes { specification, .. },
+            ..
+        } = decode(&attributes)?
+        else {
+            return Err(ProtocolError::InvalidMms("expected RCB type response"));
+        };
+        let layout = Layout::from_type(kind, &specification)?;
+        let TypeSpecification::Structure { components, .. } = &specification else {
+            return Err(ProtocolError::InvalidMms("expected RCB type structure"));
+        };
+        let slot = components
+            .iter()
+            .position(|component| component.name.as_deref() == Some("OptFlds"))
+            .ok_or(ProtocolError::InvalidMms("missing RCB OptFlds"))?;
+        let read = vector(&format!("{name}_read_ed2_response"));
+        let original = read_value(&read)?;
+        let state = layout.read(&original)?;
+        let Data::Structure(mut values) = read_value(&read)? else {
+            return Err(ProtocolError::InvalidMms("expected RCB value structure"));
+        };
+        let Data::BitString(bits) = &values[slot] else {
+            return Err(ProtocolError::InvalidMms("expected RCB OptFlds bits"));
+        };
+        let decoded = bits.as_bits()?;
+        let [first, second] = decoded.bytes() else {
+            return Err(ProtocolError::InvalidMms("expected two OptFlds octets"));
+        };
+        let unused_bits = decoded.unused_bits();
+        let first = *first;
+        let reported = [first, *second | 0x40];
+        let bits = BitStringValue::from(BitString::new(unused_bits, &reported)?);
+        assert!(ReportedOptions::try_from(bits.clone())?.segmentation);
+        values[slot] = Data::BitString(bits);
+        let observed = Data::Structure(values);
+        let observed = layout.read(&observed)?;
+        assert_eq!(observed.options, state.options);
+        assert!(observed.configuration_matches(&state));
+        observed.validate_reporting_options()?;
+
+        let reserved = [first | 0x80, reported[1]];
+        let Data::Structure(mut values) = read_value(&read)? else {
+            return Err(ProtocolError::InvalidMms("expected RCB value structure"));
+        };
+        values[slot] = Data::BitString(BitStringValue::from(BitString::new(
+            unused_bits,
+            &reserved,
+        )?));
+        assert!(layout.read(&Data::Structure(values)).is_err());
     }
     Ok(())
 }

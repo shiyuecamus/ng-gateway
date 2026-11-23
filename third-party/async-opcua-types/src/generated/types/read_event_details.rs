@@ -5,30 +5,28 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.5.2/#6.5.2.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReadEventDetails {
-    pub num_values_per_node: opcua::types::Counter,
-    pub start_time: opcua::types::data_types::UtcTime,
-    pub end_time: opcua::types::data_types::UtcTime,
+    pub num_values_per_node: crate::Counter,
+    pub start_time: crate::data_types::UtcTime,
+    pub end_time: crate::data_types::UtcTime,
     pub filter: super::event_filter::EventFilter,
 }
-impl opcua::types::MessageInfo for ReadEventDetails {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReadEventDetails_Encoding_DefaultBinary
+impl crate::MessageInfo for ReadEventDetails {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReadEventDetailsEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReadEventDetails_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReadEventDetailsEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::ReadEventDetails_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::ReadEventDetailsEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::ReadEventDetails
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::ReadEventDetails
     }
 }

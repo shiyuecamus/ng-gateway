@@ -1,7 +1,6 @@
 //! Protected installation identity and one-time bootstrap credentials.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use fs2::FileExt;
 use ng_gateway_error::auth::AuthError;
 use ng_gateway_models::domain::auth_session::CredentialSnapshot;
 use rand::{rngs::SysRng, TryRng};
@@ -9,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{Read, Write},
     path::{Path, PathBuf},
     str::FromStr,
@@ -51,8 +50,11 @@ pub(super) fn prepare(
     options.read(true).write(true).create(true).truncate(false);
     private_mode(&mut options)?;
     let lock = options.open(&lock_path).map_err(io_error)?;
-    lock.try_lock_exclusive().map_err(|_| {
-        AuthError::Unavailable("another gateway owns this database installation".into())
+    lock.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => {
+            AuthError::Unavailable("another gateway owns this database installation".into())
+        }
+        TryLockError::Error(error) => io_error(error),
     })?;
     bind_installation(directory, external_key, installation_id)?;
     let key = if let Some(path) = external_key {

@@ -1,27 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
-# init-network.sh
-#
-# First-boot network initialization for NG Gateway AP hotspot.
-#
-# This script is called by postinstall.sh on first install. It:
-# 1. Detects wireless hardware (via `iw dev` / `iw phy`)
-# 2. Generates default AP configuration files (ap-env, hostapd.conf, dnsmasq-ap.conf)
-# 3. Sanitizes conflicting system services (dnsmasq, hostapd)
-# 4. Deploys systemd unit files and enables/starts AP services
-#
-# If no wireless hardware is detected, the script exits silently (graceful degradation).
-# The script is idempotent — safe to re-run.
-#
-# Configuration directory: /etc/ng-gateway/
-# Runtime directory:       /var/lib/ng-gateway/
-#
-# Environment knobs:
-#   FORCE_REGENERATE=1            Regenerate AP config files even if they exist.
-#   DEFER_SERVICE_ACTIVATION=1    Do not start/restart AP services in this run;
-#                                 only deploy/enable them for later boot stages.
-
+# One validated retained/generated AP plan owns configuration, NM policy and boot dispatch.
+# Bootstrap discovery is read-only. The gateway's supervised native probe owns active detection.
+# FORCE_REGENERATE=1 replaces a complete stopped configuration generation.
+# DEFER_SERVICE_ACTIVATION=1 enables the selected boot policy without starting services.
 LOG_TAG="[init-network]"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SCRIPT_DIR}/_common.sh" ]]; then
@@ -29,338 +13,302 @@ if [[ -f "${SCRIPT_DIR}/_common.sh" ]]; then
 else
   source "${SCRIPT_DIR}/../shared/_common.sh"
 fi
-
 CONFIG_DIR="/etc/ng-gateway"
 OPT_DIR="/opt/ng-gateway"
 SYSTEMD_DIR="$(systemd_unit_dir)"
 
-# ─── Defaults (can be overridden via /etc/ng-gateway/gateway.toml in future) ───
+# Fixed format/work capacities bound this one cold-start process, independent of runtime RSS.
+readonly AP_BOOT_MAX_FILE_BYTES=65536
+readonly AP_BOOT_MAX_PHY_BYTES=1048576
+readonly AP_BOOT_MAX_INTERFACES=64
 DEFAULT_AP_SSID_TEMPLATE="NG-Gateway-{MAC4}"
 DEFAULT_AP_PASSWORD="ng-gateway"
-DEFAULT_AP_CHANNEL=0          # 0 = auto-select based on hardware (5 GHz preferred)
 DEFAULT_AP_COUNTRY_CODE="CN"
 DEFAULT_AP_IP="10.47.0.1"
 DEFAULT_AP_PREFIX=24
 DEFAULT_AP_DHCP_START="10.47.0.10"
 DEFAULT_AP_DHCP_END="10.47.0.200"
 DEFAULT_AP_DHCP_LEASE="12h"
+AP_FILES=(ap-env hostapd.conf dnsmasq-ap.conf)
+AP_UNITS=(ng-gateway-ap-setup.service ng-gateway-hostapd.service ng-gateway-dnsmasq.service)
 
-# ─── Wi-Fi Detection Helpers ───
+# The bound applies before a complete file can enter shell memory. NUL/truncation is refused.
+boot_file_text() {
+  [[ -f "$1" ]] || return 1
+  head -c "$((AP_BOOT_MAX_FILE_BYTES + 1))" "$1" | LC_ALL=C awk -v limit="${AP_BOOT_MAX_FILE_BYTES}" '
+    { bytes+=length($0)+1; if(bytes>limit || index($0,sprintf("%c",0))) bad=1; lines[NR]=$0 }
+    END {if(bad) exit 1; for(i=1;i<=NR;i++) print lines[i]}'
+}
 
+# Parse data assignments only; a retained environment is never sourced or evaluated as shell code.
+boot_load_identity() {
+  local assignments key value
+  assignments=$(boot_file_text "$1" | awk '
+    function trim(s) {sub(/^[ \t]+/,"",s);sub(/[ \t\r]+$/,"",s);return s}
+    {t=trim($0);if(t=="" || substr(t,1,1)=="#") next
+     eq=index(t,"=");if(!eq) {bad=1;next};key=trim(substr(t,1,eq-1));v=trim(substr(t,eq+1))
+     q=substr(v,1,1);if(q=="\"" || q==sprintf("%c",39)) {
+       if(length(v)<2 || substr(v,length(v),1)!=q) {bad=1;next};v=substr(v,2,length(v)-2)
+     }
+     if(key=="AP_MODE" || key=="AP_EXCLUSIVE" || key=="AP_IFACE" || key=="STA_IFACE") {
+       if(seen[key]++) bad=1;values[key]=v
+     }}
+    END {if(bad || !seen["AP_IFACE"] || !seen["STA_IFACE"] || (!seen["AP_MODE"] && !seen["AP_EXCLUSIVE"])) exit 1
+      split("AP_MODE AP_EXCLUSIVE AP_IFACE STA_IFACE",keys," ");for(i=1;i<=4;i++) if(seen[keys[i]]) print keys[i] "\t" values[keys[i]]}') || return 1
+  while IFS=$'\t' read -r key value; do
+    case "${key}" in
+      AP_MODE) AP_MODE="${value}" ;;
+      AP_EXCLUSIVE) AP_EXCLUSIVE="${value}" ;;
+      AP_IFACE) AP_IFACE="${value}" ;;
+      STA_IFACE) STA_IFACE="${value}" ;;
+      *) return 1 ;;
+    esac
+  done <<< "${assignments}"
+  resolve_ap_mode
+}
+
+# Every retained daemon file must describe the same selected interface generation.
+boot_file_interface() {
+  boot_file_text "$1" | awk '
+    /^[ \t]*#/ {next}
+    {eq=index($0,"=");if(!eq) next;key=substr($0,1,eq-1);gsub(/^[ \t]+|[ \t]+$/,"",key)
+     if(key=="interface") {value=substr($0,eq+1);gsub(/^[ \t]+|[ \t\r]+$/,"",value);count++}}
+    END {if(count!=1) exit 1;print value}'
+}
+
+# A native phy name is read-only and bounded before it becomes a command argument.
 get_phy_name() {
-  local iface="$1"
-  local phy_path="/sys/class/net/${iface}/phy80211/name"
-  [[ -f "$phy_path" ]] && cat "$phy_path" | tr -d '\n'
+  local name
+  name=$(head -c 64 "/sys/class/net/$1/phy80211/name") || return 1
+  [[ "${name}" =~ ^phy[0-9]+$ && ${#name} -le 16 ]] || return 1
+  printf '%s\n' "${name}"
 }
 
-# Check if a phy supports AP mode.
-#
-# Looks for "AP" in `Supported interface modes:` section only. We must avoid
-# matching "AP" strings elsewhere (e.g. "HE Iftypes: AP", "Supported TX
-# frame types: ... AP"). The reliable approach is to parse line-by-line,
-# entering the section on "Supported interface modes:" and exiting on
-# the next non-"* ..." line.
-phy_supports_ap() {
-  local phy="$1"
-  local info
-  info=$(iw phy "$phy" info 2>/dev/null) || return 1
-
-  local in_section=0
-  while IFS= read -r line; do
-    local trimmed="${line#"${line%%[![:space:]]*}"}"
-    if [[ "$trimmed" == "Supported interface modes:"* ]]; then
-      in_section=1
-      continue
-    fi
-    if [[ $in_section -eq 1 ]]; then
-      if [[ "$trimmed" == "* "* ]]; then
-        local mode="${trimmed#\* }"
-        [[ "$mode" == "AP" ]] && return 0
-      else
-        break
-      fi
-    fi
-  done <<< "$info"
-
-  return 1
+# One query has a fixed output capacity and supervised wait; never create a probe interface here.
+boot_read_phy() {
+  local LC_ALL=C
+  BOOT_PHY_INFO=$(timeout --signal=TERM --kill-after=1s 5s iw phy "$1" info | head -c "$((AP_BOOT_MAX_PHY_BYTES + 1))") || return 1
+  [[ ${#BOOT_PHY_INFO} -le ${AP_BOOT_MAX_PHY_BYTES} && -n "${BOOT_PHY_INFO}" ]]
 }
 
-# Check if a phy supports STA+AP concurrency.
-#
-# Strategy (ordered by reliability):
-#   1. Parse `valid interface combinations:` — if both `managed` and `AP`
-#      appear in the same combination block, concurrent mode is confirmed.
-#   2. If the driver reports `interface combinations are not supported`
-#      (common with Realtek RTL8852BE and similar), try to **probe** by
-#      actually creating a temporary virtual AP interface and immediately
-#      removing it.
+# Exact advertised roles exclude AP/VLAN and unrelated HE/frame-type mentions.
+phy_supports_mode() {
+  printf '%s\n' "$1" | awk -v wanted="$2" '
+    {t=$0;sub(/^[ \t]+/,"",t);sub(/[ \t]+$/,"",t)
+     if(t=="Supported interface modes:") {section=1;next}
+     if(section) {if(t !~ /^\* /) exit;sub(/^\* /,"",t);if(t==wanted) found=1}}
+    END {exit !found}'
+}
+
+# STA and AP must fit one complete alternative, every shared role limit and the total limit.
 phy_supports_sta_ap() {
-  local phy="$1"
-  local sta_iface="${2:-}"
-  local info
-  info=$(iw phy "$phy" info 2>/dev/null) || return 1
+  printf '%s\n' "$1" | awk '
+    function feasible(text,rest,group,cap,types,n,i,sta,ap,hassta,hasap,total) {
+      if(!match(text,/total[ \t]*<=[ \t]*[0-9]+/)) return 0
+      total=substr(text,RSTART,RLENGTH);sub(/^.*<=[ \t]*/,"",total);if(total+0<2) return 0
+      rest=text;hassta=0;hasap=0
+      while(match(rest,/#\{[^}]*\}[ \t]*<=[ \t]*[0-9]+/)) {
+        group=substr(rest,RSTART,RLENGTH);rest=substr(rest,RSTART+RLENGTH)
+        cap=group;sub(/^.*<=[ \t]*/,"",cap)
+        types=group;sub(/^#\{/,"",types);sub(/\}.*$/,"",types);n=split(types,tokens,",");sta=0;ap=0
+        for(i=1;i<=n;i++) {gsub(/^[ \t]+|[ \t]+$/,"",tokens[i]);if(tokens[i]=="managed") sta=1;if(tokens[i]=="AP") ap=1}
+        if(cap+0<sta+ap) return 0
+        hassta=hassta||sta;hasap=hasap||ap
+      }
+      return hassta && hasap
+    }
+    {t=$0;sub(/^[ \t]+/,"",t)
+     if(t=="valid interface combinations:") {section=1;next}
+     if(!section) next
+     if(t ~ /^\* #\{/) {if(feasible(alternative)) found=1;alternative=t;next}
+     if(t ~ /^(#\{|total|#channels)/) {alternative=alternative " " t;next}
+     if(t=="") next
+     if(feasible(alternative)) found=1;alternative="";section=0}
+    END {if(feasible(alternative)) found=1;exit !found}'
+}
 
-  if echo "$info" | grep -q "valid interface combinations:"; then
-    local combo_section
-    combo_section=$(echo "$info" | awk '/valid interface combinations:/,/^[^ \t]/')
-    if echo "$combo_section" | grep -q "managed" &&
-       echo "$combo_section" | grep -q "AP"; then
-      return 0
-    fi
-    return 1
+# Only bounded names from actual native enumeration can be dedicated-card candidates.
+boot_interfaces() {
+  timeout --signal=TERM --kill-after=1s 5s iw dev | head -c "$((AP_BOOT_MAX_PHY_BYTES + 1))" | awk -v maximum="${AP_BOOT_MAX_INTERFACES}" -v limit="${AP_BOOT_MAX_PHY_BYTES}" '
+    {bytes+=length($0)+1;if(bytes>limit) bad=1}
+    $1=="Interface" {if(++count>maximum) bad=1;names[count]=$2}
+    END {if(bad) exit 1;for(i=1;i<=count;i++) print names[i]}' | LC_ALL=C sort
+}
+
+# New defaults follow the configured station: advertised concurrent, independent card, exclusive.
+boot_choose_identity() {
+  STA_IFACE=$(find_managed_wifi_iface) || return 1
+  BOOT_STA_PHY=$(get_phy_name "${STA_IFACE}") || die "Cannot identify station phy"
+  boot_read_phy "${BOOT_STA_PHY}" || die "Cannot read station capabilities"
+  local station_info="${BOOT_PHY_INFO}" names candidate candidate_phy
+  phy_supports_mode "${station_info}" managed || die "Station role is not supported"
+  if phy_supports_mode "${station_info}" AP && phy_supports_sta_ap "${station_info}"; then
+    AP_MODE=concurrent;AP_IFACE="${STA_IFACE}_ap";AP_EXCLUSIVE=false;BOOT_AP_PHY="${BOOT_STA_PHY}"
+    BOOT_PHY_INFO="${station_info}";resolve_ap_mode;return 0
   fi
-
-  if [[ -n "$sta_iface" ]]; then
-    log "No interface combinations advertised — probing virtual AP support..."
-    local probe_iface="${sta_iface}_ap_probe"
-    if iw dev "$sta_iface" interface add "$probe_iface" type __ap 2>/dev/null; then
-      # The interface was created — now verify it can actually be brought up.
-      # Some drivers (Realtek RTL8852BE / rtw89) allow creation but refuse
-      # activation with EBUSY, making concurrent STA+AP impossible.
-      if ip link set "$probe_iface" up 2>/dev/null; then
-        ip link set "$probe_iface" down 2>/dev/null || true
-        iw dev "$probe_iface" del 2>/dev/null || true
-        log "  Probe succeeded: virtual AP create + bring-up confirmed"
-        return 0
-      else
-        iw dev "$probe_iface" del 2>/dev/null || true
-        log "  Probe partial: interface created but bring-up failed (EBUSY) — exclusive mode only"
-        return 1
-      fi
-    else
-      log "  Probe failed: virtual AP interface creation not supported"
-      return 1
+  names=$(boot_interfaces) || die "Wireless interface enumeration exceeded its capacity"
+  while IFS= read -r candidate; do
+    [[ -n "${candidate}" && "${candidate}" != "${STA_IFACE}" ]] || continue
+    candidate_phy=$(get_phy_name "${candidate}") || continue
+    [[ "${candidate_phy}" != "${BOOT_STA_PHY}" ]] || continue
+    [[ "$(wifi_iface_type "${candidate}")" == managed ]] || continue
+    boot_read_phy "${candidate_phy}" || die "Cannot read candidate AP phy"
+    if phy_supports_mode "${BOOT_PHY_INFO}" AP; then
+      AP_MODE=dedicated_card;AP_IFACE="${candidate}";AP_EXCLUSIVE=false;BOOT_AP_PHY="${candidate_phy}"
+      resolve_ap_mode;return 0
     fi
+  done <<< "${names}"
+  if phy_supports_mode "${station_info}" AP; then
+    AP_MODE=exclusive;AP_IFACE="${STA_IFACE}";AP_EXCLUSIVE=true;BOOT_AP_PHY="${BOOT_STA_PHY}"
+    BOOT_PHY_INFO="${station_info}";resolve_ap_mode;return 0
   fi
-
   return 1
 }
 
-mac_suffix() {
-  local iface="$1"
-  local mac
-  mac=$(cat "/sys/class/net/${iface}/address" 2>/dev/null || echo "00:00:00:00:00:00")
-  echo "$mac" | tr -d ':' | grep -oE '.{4}$' | tr '[:lower:]' '[:upper:]'
-}
-
-# Check if a phy supports 5 GHz band (5150–5850 MHz).
-phy_supports_5ghz() {
-  local phy="$1"
-  iw phy "$phy" info 2>/dev/null | grep -qE '^\s+\*\s+5[1-8][0-9]{2}(\.[0-9]+)?\s+MHz'
-}
-
-# Find the best AP-usable channel by querying the kernel's regulatory data.
-#
-# Strategy:
-#   1. Parse `iw phy <phy> info` for channels without DFS/RADAR/no-IR/disabled flags.
-#   2. Prefer non-DFS 5 GHz UNII-3 (149-165) for best throughput.
-#   3. Fall back to non-DFS 5 GHz UNII-1 (36-48) if kernel says they're usable.
-#   4. Fall back to 2.4 GHz channel 6 as universal safe default.
-#
-# Sets global: BEST_AP_CHANNEL (0 if detection fails → caller uses fallback).
-find_best_ap_channel() {
-  local phy="$1"
-  BEST_AP_CHANNEL=0
-
-  local phy_info
-  phy_info=$(iw phy "$phy" info 2>/dev/null) || return
-
-  # Extract usable channels: lines with MHz that don't have DFS/radar/no-IR/disabled.
-  # Example line: "  * 5745.0 MHz [149] (30.0 dBm)"
-  # DFS line:     "  * 5180.0 MHz [36] (23.0 dBm) (no IR, radar detection)"
-  local usable_5g_unii3=""
-  local usable_5g_unii1=""
-  local usable_2g_ch6=""
-  local usable_2g_any=""
-
-  while IFS= read -r line; do
-    local trimmed="${line#"${line%%[![:space:]]*}"}"
-    [[ "$trimmed" == "* "* ]] || continue
-    echo "$trimmed" | grep -qi "MHz" || continue
-
-    # Skip channels with DFS/radar/no-IR/disabled flags.
-    local lower
-    lower=$(echo "$trimmed" | tr '[:upper:]' '[:lower:]')
-    echo "$lower" | grep -qE '(disabled|no ir|radar|passive)' && continue
-
-    # Extract channel number from [N].
-    local ch
-    ch=$(echo "$trimmed" | grep -oP '\[\K[0-9]+(?=\])') || continue
-
-    if [[ "$ch" -ge 149 && "$ch" -le 165 ]]; then
-      [[ -z "$usable_5g_unii3" ]] && usable_5g_unii3="$ch"
-    elif [[ "$ch" -ge 36 && "$ch" -le 48 ]]; then
-      [[ -z "$usable_5g_unii1" ]] && usable_5g_unii1="$ch"
-    elif [[ "$ch" -eq 6 ]]; then
-      usable_2g_ch6=6
-    elif [[ "$ch" -ge 1 && "$ch" -le 14 ]]; then
-      [[ -z "$usable_2g_any" ]] && usable_2g_any="$ch"
+# Retained configuration selects the AP radio; a new hardware guess cannot rewrite its mode.
+boot_validate_identity() {
+  BOOT_STA_PHY=$(get_phy_name "${STA_IFACE}") || die "Configured station interface is unavailable"
+  boot_read_phy "${BOOT_STA_PHY}" || die "Cannot read configured station phy"
+  phy_supports_mode "${BOOT_PHY_INFO}" managed || die "Configured station role is unavailable"
+  if [[ "${AP_MODE}" == dedicated_card ]]; then
+    BOOT_AP_PHY=$(get_phy_name "${AP_IFACE}") || die "Configured AP card is unavailable"
+    [[ "${BOOT_AP_PHY}" != "${BOOT_STA_PHY}" ]] || die "Dedicated AP requires a different physical radio"
+    boot_read_phy "${BOOT_AP_PHY}" || die "Cannot read configured AP phy"
+  else
+    BOOT_AP_PHY="${BOOT_STA_PHY}"
+    if [[ "${AP_MODE}" == concurrent && -e "/sys/class/net/${AP_IFACE}" ]]; then
+      [[ "$(get_phy_name "${AP_IFACE}")" == "${BOOT_STA_PHY}" ]] || die "Concurrent AP target belongs to a different radio"
     fi
-  done <<< "$phy_info"
+  fi
+  phy_supports_mode "${BOOT_PHY_INFO}" AP || die "Configured AP role is unavailable"
+}
 
-  # Select best channel in priority order.
-  if [[ -n "$usable_5g_unii3" ]]; then
-    BEST_AP_CHANNEL="$usable_5g_unii3"
-  elif [[ -n "$usable_5g_unii1" ]]; then
-    BEST_AP_CHANNEL="$usable_5g_unii1"
-  elif [[ -n "$usable_2g_ch6" ]]; then
-    BEST_AP_CHANNEL=6
-  elif [[ -n "$usable_2g_any" ]]; then
-    BEST_AP_CHANNEL="$usable_2g_any"
+# A current runtime owner can be retained, but never regenerated or silently changed by bootstrap.
+boot_check_running_owner() {
+  BOOT_RUNNING=false
+  local owner="/run/ng-gateway-ap/interface-owner" unit
+  if [[ -e "${owner}" || -L "${owner}" ]]; then
+    [[ "${FORCE_REGENERATE:-0}" != 1 ]] || die "Stop the owned AP before regenerating its configuration"
+    (
+      local mode="${AP_MODE}" ap="${AP_IFACE}" sta="${STA_IFACE}"
+      AP_OWNER_FILE="${owner}";ap_load_owner || exit 1
+      [[ "${AP_MODE}" == "${mode}" && "${AP_IFACE}" == "${ap}" && "${STA_IFACE}" == "${sta}" ]] || exit 1
+      ap_interface_identity "${AP_IFACE}" || exit 1
+      [[ "${AP_NATIVE_TYPE}" == AP || "${AP_NATIVE_TYPE}" == __ap ]] || exit 1
+      [[ "${AP_NATIVE_PHY}" == "${AP_OWN_PHY}" && "${AP_NATIVE_INDEX}" == "${AP_OWN_INDEX}" && "${AP_NATIVE_WDEV}" == "${AP_OWN_WDEV}" ]]
+    ) || die "Existing AP ownership requires recovery before bootstrap"
+    for unit in "${AP_UNITS[@]}"; do
+      systemctl is-active --quiet "${unit}" || die "Recorded AP services require recovery before bootstrap"
+    done
+    BOOT_RUNNING=true
+  else
+    for unit in "${AP_UNITS[@]}"; do
+      if systemctl is-active --quiet "${unit}"; then die "Active AP service has no accepted interface owner"; fi
+    done
   fi
 }
 
-# Resolve channel and hw_mode based on hardware capabilities.
-#   - If channel=0 (auto): query kernel for best non-DFS channel.
-#     Prefers 5 GHz UNII-3 (149-165), then UNII-1 (36-48), then 2.4 GHz ch 6.
-#     Falls back to ch 6 if kernel query fails or no usable channels found.
-#   - Returns via globals: RESOLVED_CHANNEL, RESOLVED_HW_MODE, RESOLVED_BAND_CAPS.
+# Only non-DFS advertised 2.4/5-GHz channels participate in the original default preference.
 resolve_channel_and_band() {
-  local phy="$1"
-  local requested_channel="$2"
-
-  if [[ "$requested_channel" -eq 0 ]]; then
-    find_best_ap_channel "$phy"
-    if [[ "$BEST_AP_CHANNEL" -gt 0 ]]; then
-      RESOLVED_CHANNEL="$BEST_AP_CHANNEL"
-      log "Auto-selected AP channel ${RESOLVED_CHANNEL} (kernel-verified non-DFS)"
-    else
-      RESOLVED_CHANNEL=6
-      log "No kernel channel data available — using safe default channel 6"
-    fi
+  RESOLVED_CHANNEL=$(printf '%s\n' "${BOOT_PHY_INFO}" | awk '
+    {t=tolower($0);if(t ~ /disabled|no[- ]ir|radar|passive/) next
+     if($1!="*" || $3!="MHz" || !match($0,/\[[0-9]+\]/)) next
+     ch=substr($0,RSTART+1,RLENGTH-2)+0;freq=$2+0;rank=0
+     if(freq>=5000 && freq<5900) {if(ch>=149 && ch<=165) rank=4;else if(ch>=36 && ch<=48) rank=3}
+     else if(freq>=2400 && freq<2500 && ch>=1 && ch<=14) rank=(ch==6 ? 2 : 1)
+     if(rank>best || (rank==best && rank>0 && ch<channel)) {best=rank;channel=ch}}
+    END {print best>0 ? channel : 6}')
+  if [[ "${RESOLVED_CHANNEL}" -ge 32 ]]; then
+    RESOLVED_HW_MODE=a;RESOLVED_BAND_CAPS=$'ieee80211n=1\nieee80211ac=1\nwmm_enabled=1'
   else
-    RESOLVED_CHANNEL="$requested_channel"
-  fi
-
-  if [[ "$RESOLVED_CHANNEL" -ge 32 ]]; then
-    RESOLVED_HW_MODE="a"
-    # 5 GHz: 802.11n + 802.11ac, WMM required
-    RESOLVED_BAND_CAPS="ieee80211n=1\nieee80211ac=1\nwmm_enabled=1"
-  else
-    RESOLVED_HW_MODE="g"
-    # 2.4 GHz: 802.11n, WMM off for IoT compatibility
-    RESOLVED_BAND_CAPS="ieee80211n=1\nwmm_enabled=0"
+    RESOLVED_HW_MODE=g;RESOLVED_BAND_CAPS=$'ieee80211n=1\nwmm_enabled=0'
   fi
 }
 
-# ─── Main Logic ───
-
-main() {
-  require_root
-
-  log "Starting network initialization..."
-
-  local defer_service_activation="${DEFER_SERVICE_ACTIVATION:-0}"
-
-  # 0. Check prerequisites.
-  if ! command -v iw >/dev/null 2>&1; then
-    local pkg_manager
-    pkg_manager=$(detect_package_manager) || {
-      warn "'iw' missing and no supported package manager detected. Skipping AP setup."
-      exit 0
-    }
-    log "WARN: 'iw' not installed. Installing via ${pkg_manager}..."
-    install_packages "$pkg_manager" iw >/dev/null 2>&1 || {
-      warn "Failed to install 'iw' with ${pkg_manager}. Skipping AP setup."
-      exit 0
-    }
+# Staging and original inodes stay private; a failed/crashed publication leaves an explicit fence.
+boot_file_id() { stat -c '%d:%i' -- "$1"; }
+boot_stage_cleanup() {
+  local name
+  for name in "${AP_FILES[@]}"; do
+    [[ ! -e "${BOOT_STAGE}/${name}" && ! -L "${BOOT_STAGE}/${name}" ]] || rm -- "${BOOT_STAGE}/${name}" || return 1
+  done
+  rmdir -- "${BOOT_STAGE}"
+}
+boot_restore_files() {
+  local i name target id failed=0
+  for i in 2 1 0; do
+    name="${AP_FILES[$i]}";target="${CONFIG_DIR}/${name}"
+    if [[ -e "${target}" || -L "${target}" ]]; then
+      id=$(boot_file_id "${target}") || { failed=1;continue; }
+      if [[ "${id}" == "${BOOT_NEW_IDS[$i]}" ]]; then
+        rm -- "${target}" || { failed=1;continue; }
+      elif [[ "${id}" == "${BOOT_OLD_IDS[$i]}" && ! -e "${BOOT_STAGE}/old-${name}" && ! -L "${BOOT_STAGE}/old-${name}" ]]; then
+        continue
+      else
+        failed=1;continue
+      fi
+    fi
+    if [[ "${BOOT_OLD_IDS[$i]}" != absent ]]; then
+      id=$(boot_file_id "${BOOT_STAGE}/old-${name}") || { failed=1;continue; }
+      [[ "${id}" == "${BOOT_OLD_IDS[$i]}" ]] || { failed=1;continue; }
+      mv --no-clobber -T -- "${BOOT_STAGE}/old-${name}" "${target}" || { failed=1;continue; }
+      [[ "$(boot_file_id "${target}")" == "${BOOT_OLD_IDS[$i]}" ]] || failed=1
+    fi
+  done
+  [[ ${failed} -eq 0 ]] || return 1
+  sync -f "${CONFIG_DIR}"
+}
+boot_publish_exit() {
+  local result=$?
+  trap - EXIT
+  if [[ ${result} -ne 0 && "${BOOT_DECIDED}" == false && -n "${BOOT_INTENT_ID}" ]]; then
+    if boot_restore_files && [[ "$(boot_file_id "${CONFIG_DIR}/.ap-config.intent")" == "${BOOT_INTENT_ID}" ]] && boot_stage_cleanup; then
+      rm -- "${CONFIG_DIR}/.ap-config.intent" || warn "Restored bootstrap intent could not be retired"
+      sync -f "${CONFIG_DIR}" || warn "Restored bootstrap directory could not be synced"
+    else
+      warn "AP bootstrap recovery is incomplete; intent/preimages are retained"
+    fi
+  elif [[ "${BOOT_INTENT_CREATED}" == false ]]; then
+    boot_stage_cleanup || warn "Private AP candidates require cleanup"
   fi
+  exit "${result}"
+}
 
-  # 1. Detect Wi-Fi hardware.
-  local wifi_iface
-  wifi_iface=$(find_managed_wifi_iface) || {
-    log "No wireless interface detected. AP hotspot will not be configured."
-    log "This is normal for devices without Wi-Fi hardware (pure wired gateways)."
-    exit 0
-  }
-  log "Found wireless interface: ${wifi_iface}"
-
-  local phy_name
-  phy_name=$(get_phy_name "$wifi_iface") || {
-    warn "Cannot determine phy for ${wifi_iface}. Skipping AP setup."
-    exit 0
-  }
-  log "PHY: ${phy_name}"
-
-  # 2. Check AP mode support.
-  if ! phy_supports_ap "$phy_name"; then
-    warn "${phy_name} does not support AP mode. Skipping AP setup."
-    exit 0
-  fi
-  log "AP mode supported on ${phy_name}"
-
-  # 3. Determine AP interface name and mode.
-  local ap_iface
-  local ap_exclusive
-  if phy_supports_sta_ap "$phy_name" "$wifi_iface"; then
-    ap_iface="${wifi_iface}_ap"
-    ap_exclusive="false"
-    log "STA+AP concurrent supported — will use virtual interface: ${ap_iface}"
-  else
-    ap_iface="${wifi_iface}"
-    ap_exclusive="true"
-    log "STA+AP NOT supported — exclusive mode, AP uses primary interface: ${ap_iface}"
-  fi
-
-  # Concurrent mode uses a virtual AP interface that must stay outside
-  # NetworkManager control, otherwise NM can clear the static AP address and
-  # break DHCP for hotspot clients. Exclusive mode removes any stale rule.
-  configure_nm_ap_unmanaged "${ap_iface}" "${ap_exclusive}"
-
-  # 4. Detect uplink interface for NAT.
-  local uplink_iface
-  uplink_iface=$(find_uplink_iface) || true
-  if [[ -z "$uplink_iface" ]]; then
-    uplink_iface="$wifi_iface"
-    warn "No default route found, using ${wifi_iface} as uplink fallback"
-  else
-    log "Uplink interface: ${uplink_iface}"
-  fi
-
-  # 5. Generate SSID from template.
-  local mac4
-  mac4=$(mac_suffix "$wifi_iface")
-  local ssid="${DEFAULT_AP_SSID_TEMPLATE/\{MAC4\}/$mac4}"
-  log "AP SSID: ${ssid}"
-
-  # 5b. Resolve channel and band based on hardware capabilities.
-  resolve_channel_and_band "$phy_name" "$DEFAULT_AP_CHANNEL"
-  log "Resolved channel: ${RESOLVED_CHANNEL} (hw_mode=${RESOLVED_HW_MODE})"
-
-  # 6. Generate configuration files.
+# Complete all candidate bytes before the first target move; exact original absence is distinct.
+boot_publish_files() {
   mkdir -p "${CONFIG_DIR}"
-
-  # ap-env
-  if [[ ! -f "${CONFIG_DIR}/ap-env" ]] || [[ "${FORCE_REGENERATE:-}" == "1" ]]; then
-    log "Generating ${CONFIG_DIR}/ap-env"
-    cat > "${CONFIG_DIR}/ap-env" <<APENV
-# Auto-generated by init-network.sh — editable, but changes may be overwritten by Web UI.
-AP_IFACE="${ap_iface}"
-STA_IFACE="${wifi_iface}"
-UPLINK_IFACE="${uplink_iface}"
-AP_EXCLUSIVE="${ap_exclusive}"
+  BOOT_STAGE=$(mktemp -d "${CONFIG_DIR}/.ap-bootstrap.XXXXXXXX")
+  BOOT_INTENT_ID="";BOOT_DECIDED=false;BOOT_INTENT_CREATED=false
+  BOOT_NEW_IDS=(absent absent absent);BOOT_OLD_IDS=(absent absent absent)
+  trap boot_publish_exit EXIT
+  local mac suffix i name target
+  mac=$(head -c 18 "/sys/class/net/${STA_IFACE}/address")
+  [[ "${mac}" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || die "Cannot derive the bootstrap device identity"
+  suffix="${mac//:/}";suffix="${suffix: -4}";suffix=$(printf '%s' "${suffix}" | tr '[:lower:]' '[:upper:]')
+  local ssid="${DEFAULT_AP_SSID_TEMPLATE/\{MAC4\}/${suffix}}"
+  resolve_channel_and_band
+  cat > "${BOOT_STAGE}/ap-env" <<APENV
+# Auto-generated by init-network.sh; one explicit AP generation.
+AP_IFACE="${AP_IFACE}"
+STA_IFACE="${STA_IFACE}"
+UPLINK_IFACE="${BOOT_UPLINK}"
+AP_MODE="${AP_MODE}"
+AP_EXCLUSIVE="${AP_EXCLUSIVE}"
 AP_IP="${DEFAULT_AP_IP}"
 AP_PREFIX="${DEFAULT_AP_PREFIX}"
 AP_DHCP_START="${DEFAULT_AP_DHCP_START}"
 AP_DHCP_END="${DEFAULT_AP_DHCP_END}"
 APENV
-  else
-    log "${CONFIG_DIR}/ap-env already exists, skipping (use FORCE_REGENERATE=1 to overwrite)"
-  fi
-
-  # hostapd.conf
-  if [[ ! -f "${CONFIG_DIR}/hostapd.conf" ]] || [[ "${FORCE_REGENERATE:-}" == "1" ]]; then
-    log "Generating ${CONFIG_DIR}/hostapd.conf"
-    cat > "${CONFIG_DIR}/hostapd.conf" <<HOSTAPD
-# Auto-generated by init-network.sh — editable, but changes may be overwritten by Web UI.
-interface=${ap_iface}
+  cat > "${BOOT_STAGE}/hostapd.conf" <<HOSTAPD
+# Auto-generated by init-network.sh.
+interface=${AP_IFACE}
 driver=nl80211
 ssid=${ssid}
 country_code=${DEFAULT_AP_COUNTRY_CODE}
 ieee80211d=1
 hw_mode=${RESOLVED_HW_MODE}
 channel=${RESOLVED_CHANNEL}
-$(echo -e "${RESOLVED_BAND_CAPS}")
+${RESOLVED_BAND_CAPS}
 macaddr_acl=0
 auth_algs=1
 ignore_broadcast_ssid=0
@@ -368,22 +316,12 @@ wpa=2
 wpa_passphrase=${DEFAULT_AP_PASSWORD}
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
-
-# Control interface for status queries
 ctrl_interface=/var/run/hostapd
 ctrl_interface_group=0
 HOSTAPD
-  else
-    log "${CONFIG_DIR}/hostapd.conf already exists, skipping"
-  fi
-
-  # dnsmasq-ap.conf
-  if [[ ! -f "${CONFIG_DIR}/dnsmasq-ap.conf" ]] || [[ "${FORCE_REGENERATE:-}" == "1" ]]; then
-    log "Generating ${CONFIG_DIR}/dnsmasq-ap.conf"
-    cat > "${CONFIG_DIR}/dnsmasq-ap.conf" <<DNSMASQ
-# Auto-generated by init-network.sh — editable, but changes may be overwritten by Web UI.
-# DHCP + DNS for AP clients only.
-interface=${ap_iface}
+  cat > "${BOOT_STAGE}/dnsmasq-ap.conf" <<DNSMASQ
+# Auto-generated by init-network.sh.
+interface=${AP_IFACE}
 bind-dynamic
 listen-address=${DEFAULT_AP_IP}
 dhcp-range=${DEFAULT_AP_DHCP_START},${DEFAULT_AP_DHCP_END},${DEFAULT_AP_DHCP_LEASE}
@@ -392,117 +330,130 @@ no-resolv
 server=8.8.8.8
 server=1.1.1.1
 DNSMASQ
-  else
-    log "${CONFIG_DIR}/dnsmasq-ap.conf already exists, skipping"
-  fi
-
-  # 7. Ensure hostapd and dnsmasq packages are installed.
-  local pkg_manager
-  local missing_pkgs=()
-  command -v hostapd >/dev/null 2>&1 || missing_pkgs+=(hostapd)
-  command -v dnsmasq >/dev/null 2>&1 || {
-    if command -v apt-get >/dev/null 2>&1; then
-      missing_pkgs+=(dnsmasq-base)
-    else
-      missing_pkgs+=(dnsmasq)
-    fi
-  }
-  command -v iptables >/dev/null 2>&1 || missing_pkgs+=(iptables)
-
-  if [[ ${#missing_pkgs[@]} -gt 0 ]]; then
-    pkg_manager=$(detect_package_manager) || {
-      warn "Missing AP packages (${missing_pkgs[*]}) and no supported package manager detected."
-      warn "Please install required packages manually. AP hotspot may not work."
-      pkg_manager=""
-    }
-    if [[ -n "$pkg_manager" ]]; then
-      log "Installing missing packages via ${pkg_manager}: ${missing_pkgs[*]}"
-      install_packages "$pkg_manager" "${missing_pkgs[@]}" >/dev/null 2>&1 || {
-        warn "Failed to install ${missing_pkgs[*]} via ${pkg_manager}. AP hotspot may not work."
-      }
-    fi
-  fi
-
-  # 8. Sanitize conflicting system services.
-  sanitize_conflicting_services
-
-  # 9. Deploy systemd unit files.
-  for unit in ng-gateway-ap-setup.service ng-gateway-hostapd.service ng-gateway-dnsmasq.service ng-gateway-ap-auto.service; do
-    local src="${OPT_DIR}/systemd/${unit}"
-    local dst="${SYSTEMD_DIR}/${unit}"
-    if [[ -f "$src" ]]; then
-      cp -f "$src" "$dst"
-      log "Deployed ${dst}"
-    else
-      warn "${src} not found, skipping"
+  for i in 0 1 2; do
+    name="${AP_FILES[$i]}";target="${CONFIG_DIR}/${name}"
+    BOOT_NEW_IDS[$i]=$(boot_file_id "${BOOT_STAGE}/${name}")
+    sync -f "${BOOT_STAGE}/${name}"
+    if [[ -e "${target}" || -L "${target}" ]]; then
+      [[ -f "${target}" || -L "${target}" ]] || die "Unsupported AP configuration file type"
+      BOOT_OLD_IDS[$i]=$(boot_file_id "${target}")
     fi
   done
-
-  systemctl daemon-reload || true
-
-  # 10. Enable and optionally start AP services.
-  if [[ "$ap_exclusive" == "true" ]]; then
-    systemctl disable ng-gateway-ap-setup.service 2>/dev/null || true
-    systemctl disable ng-gateway-hostapd.service 2>/dev/null || true
-    systemctl disable ng-gateway-dnsmasq.service 2>/dev/null || true
-
-    systemctl enable ng-gateway-ap-auto.service 2>/dev/null || true
-    if [[ "${defer_service_activation}" == "1" ]]; then
-      log "Deferring AP auto-provision start to later boot stage (DEFER_SERVICE_ACTIVATION=1)"
-    else
-      log "Running AP auto-provision probe now..."
-      systemctl restart ng-gateway-ap-auto.service 2>/dev/null || {
-        warn "ap-auto-provision failed. Check: journalctl -u ng-gateway-ap-auto -n 50"
-      }
+  (set -o noclobber;printf 'NGAPBT01\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "${BOOT_STAGE}" "${BOOT_OLD_IDS[0]}" "${BOOT_OLD_IDS[1]}" "${BOOT_OLD_IDS[2]}" "${BOOT_NEW_IDS[0]}" "${BOOT_NEW_IDS[1]}" "${BOOT_NEW_IDS[2]}" > "${CONFIG_DIR}/.ap-config.intent") || die "An AP configuration intent already requires recovery"
+  BOOT_INTENT_CREATED=true
+  BOOT_INTENT_ID=$(boot_file_id "${CONFIG_DIR}/.ap-config.intent")
+  sync -f "${CONFIG_DIR}/.ap-config.intent"
+  for i in 0 1 2; do
+    name="${AP_FILES[$i]}";target="${CONFIG_DIR}/${name}"
+    [[ "$(boot_file_id "${CONFIG_DIR}/.ap-config.intent")" == "${BOOT_INTENT_ID}" ]] || die "Bootstrap configuration intent was replaced"
+    if [[ "${BOOT_OLD_IDS[$i]}" != absent ]]; then
+      [[ "$(boot_file_id "${target}")" == "${BOOT_OLD_IDS[$i]}" ]] || die "An AP original was replaced before preservation"
+      mv -T -- "${target}" "${BOOT_STAGE}/old-${name}"
     fi
-
-    log ""
-    log "EXCLUSIVE MODE: AP auto-provision enabled (ng-gateway-ap-auto.service)."
-    log "On boot: if WiFi module exists and no WiFi is connected, AP starts automatically."
-    if [[ "${defer_service_activation}" == "1" ]]; then
-      log "Install-time probe: deferred because this run occurs inside an earlier boot stage."
-    else
-      log "Install-time probe: running once now so AP is available immediately when WiFi is not connected."
+    [[ ! -e "${target}" && ! -L "${target}" ]] || die "An unowned AP target appeared"
+    mv --no-clobber -T -- "${BOOT_STAGE}/${name}" "${target}"
+    [[ "$(boot_file_id "${target}")" == "${BOOT_NEW_IDS[$i]}" ]] || die "AP candidate publication did not acquire its intended target"
+  done
+  sync -f "${CONFIG_DIR}"
+  BOOT_DECIDED=true
+  printf 'committed\n' >> "${CONFIG_DIR}/.ap-config.intent"
+  sync -f "${CONFIG_DIR}/.ap-config.intent"
+  for i in 0 1 2; do
+    name="${AP_FILES[$i]}"
+    if [[ "${BOOT_OLD_IDS[$i]}" != absent ]]; then
+      [[ "$(boot_file_id "${BOOT_STAGE}/old-${name}")" == "${BOOT_OLD_IDS[$i]}" ]] || die "A preserved AP original changed during retirement"
+      rm -- "${BOOT_STAGE}/old-${name}"
     fi
-    log "Manual control: use the NG Gateway Web UI to start/stop the AP hotspot."
-  else
-    systemctl enable ng-gateway-ap-setup.service 2>/dev/null || true
-    systemctl enable ng-gateway-hostapd.service 2>/dev/null || true
-    systemctl enable ng-gateway-dnsmasq.service 2>/dev/null || true
-
-    if [[ "${defer_service_activation}" == "1" ]]; then
-      log "Deferring AP service start to later boot stage (DEFER_SERVICE_ACTIVATION=1)"
-    else
-      log "Starting AP services..."
-      systemctl start ng-gateway-ap-setup.service 2>/dev/null || {
-        warn "ap-setup failed (virtual interface may not be available). Continuing..."
-      }
-      systemctl start ng-gateway-hostapd.service 2>/dev/null || {
-        warn "hostapd failed to start. Check: journalctl -u ng-gateway-hostapd -n 20"
-      }
-      systemctl start ng-gateway-dnsmasq.service 2>/dev/null || {
-        warn "dnsmasq failed to start. Check: journalctl -u ng-gateway-dnsmasq -n 20"
-      }
-    fi
-  fi
-
-  # 11. Verify.
-  log ""
-  log "AP Service Status:"
-  local ap_status; ap_status=$(systemctl is-active ng-gateway-ap-setup.service 2>/dev/null) || ap_status="unknown"
-  local hp_status; hp_status=$(systemctl is-active ng-gateway-hostapd.service 2>/dev/null) || hp_status="unknown"
-  local dn_status; dn_status=$(systemctl is-active ng-gateway-dnsmasq.service 2>/dev/null) || dn_status="unknown"
-  log "  ap-setup:  ${ap_status}"
-  log "  hostapd:   ${hp_status}"
-  log "  dnsmasq:   ${dn_status}"
-  log ""
-  log "Network initialization complete."
-  log "AP SSID: ${ssid} | Password: ${DEFAULT_AP_PASSWORD} | IP: ${DEFAULT_AP_IP}"
-  if [[ "$ap_exclusive" == "true" ]]; then
-    log "Mode: EXCLUSIVE (start AP via Web UI)"
-  else
-    log "Mode: CONCURRENT (STA+AP)"
-  fi
+  done
+  boot_stage_cleanup
+  [[ "$(boot_file_id "${CONFIG_DIR}/.ap-config.intent")" == "${BOOT_INTENT_ID}" ]] || die "Bootstrap intent retirement is not owned"
+  rm -- "${CONFIG_DIR}/.ap-config.intent"
+  sync -f "${CONFIG_DIR}"
+  trap - EXIT
 }
 
+# Only services accepted by this invocation participate in failure rollback.
+boot_start_services() {
+  [[ "${BOOT_RUNNING}" == false && "${DEFER_SERVICE_ACTIVATION:-0}" != 1 ]] || return 0
+  if [[ "${AP_MODE}" == exclusive ]]; then
+    systemctl restart ng-gateway-ap-auto.service
+    return
+  fi
+  local accepted=() unit index failed=0
+  for unit in "${AP_UNITS[@]}"; do
+    if systemctl start "${unit}"; then
+      accepted+=("${unit}")
+    else
+      for ((index=${#accepted[@]}-1;index>=0;index--)); do
+        systemctl stop "${accepted[$index]}" || failed=1
+      done
+      [[ ${failed} -eq 0 ]] || warn "Accepted AP services did not all confirm rollback"
+      die "AP service start failed; subsequent start work was refused"
+    fi
+  done
+}
+
+main() {
+  require_root
+  log "Starting network initialization"
+  [[ ! -e "${CONFIG_DIR}/.ap-config.intent" && ! -L "${CONFIG_DIR}/.ap-config.intent" ]] || die "Pending AP configuration requires recovery"
+  if ! command -v iw >/dev/null 2>&1; then
+    local pkg_manager
+    pkg_manager=$(detect_package_manager) || { log "No wireless tooling/package manager; AP remains unavailable";return 0; }
+    install_packages "${pkg_manager}" iw || die "Cannot install required wireless tooling"
+  fi
+  require_commands awk head timeout
+  local AP_MODE AP_EXCLUSIVE AP_IFACE STA_IFACE BOOT_AP_PHY BOOT_STA_PHY BOOT_PHY_INFO BOOT_UPLINK BOOT_RUNNING
+  unset AP_MODE AP_EXCLUSIVE AP_IFACE STA_IFACE
+  local retained=false name unit
+  if [[ -e "${CONFIG_DIR}/ap-env" || -L "${CONFIG_DIR}/ap-env" ]] && [[ "${FORCE_REGENERATE:-0}" != 1 ]]; then
+    boot_load_identity "${CONFIG_DIR}/ap-env" || die "Retained AP environment is invalid or exceeds its input bound"
+    for name in hostapd.conf dnsmasq-ap.conf; do
+      [[ "$(boot_file_interface "${CONFIG_DIR}/${name}")" == "${AP_IFACE}" ]] || die "Retained AP configuration is incomplete or describes different interfaces"
+    done
+    boot_validate_identity;retained=true
+  else
+    if [[ "${FORCE_REGENERATE:-0}" != 1 ]]; then
+      for name in hostapd.conf dnsmasq-ap.conf; do
+        [[ ! -e "${CONFIG_DIR}/${name}" && ! -L "${CONFIG_DIR}/${name}" ]] || die "Incomplete retained AP configuration requires recovery"
+      done
+    fi
+    if ! boot_choose_identity; then
+      log "No usable wireless AP hardware; wired gateway initialization is unchanged"
+      return 0
+    fi
+  fi
+  require_commands stat sync mktemp mv systemctl
+  boot_check_running_owner
+  BOOT_UPLINK=$(find_uplink_iface) || die "Cannot read the bootstrap uplink decision"
+  [[ -n "${BOOT_UPLINK}" ]] || BOOT_UPLINK="${STA_IFACE}"
+  [[ "${retained}" == true ]] || boot_publish_files
+  configure_nm_ap_unmanaged "${AP_IFACE}" "${AP_MODE}"
+
+  local missing=() pkg_manager
+  command -v hostapd >/dev/null 2>&1 || missing+=(hostapd)
+  command -v dnsmasq >/dev/null 2>&1 || {
+    if command -v apt-get >/dev/null 2>&1; then missing+=(dnsmasq-base);else missing+=(dnsmasq);fi
+  }
+  command -v iptables >/dev/null 2>&1 || missing+=(iptables)
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    pkg_manager=$(detect_package_manager) || die "AP packages are unavailable"
+    install_packages "${pkg_manager}" "${missing[@]}" || die "AP package installation failed"
+  fi
+  sanitize_conflicting_services
+  for unit in "${AP_UNITS[@]}" ng-gateway-ap-auto.service; do
+    [[ -f "${OPT_DIR}/systemd/${unit}" ]] || die "Required AP unit is missing"
+    cp -f "${OPT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
+  done
+  systemctl daemon-reload
+  if [[ "${AP_MODE}" == exclusive ]]; then
+    for unit in "${AP_UNITS[@]}"; do systemctl disable "${unit}";done
+    systemctl enable ng-gateway-ap-auto.service
+  else
+    systemctl disable ng-gateway-ap-auto.service
+    for unit in "${AP_UNITS[@]}"; do systemctl enable "${unit}";done
+  fi
+  boot_start_services
+  log "AP bootstrap complete: mode=${AP_MODE}, interface=${AP_IFACE}, phy=${BOOT_AP_PHY}, retained=${retained}"
+}
 main "$@"

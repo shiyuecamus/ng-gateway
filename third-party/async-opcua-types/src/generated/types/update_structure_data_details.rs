@@ -5,29 +5,27 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part11/6.9.3/#6.9.3.1
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStructureDataDetails {
-    pub node_id: opcua::types::node_id::NodeId,
+    pub node_id: crate::node_id::NodeId,
     pub perform_insert_replace: super::enums::PerformUpdateType,
-    pub update_values: Option<Vec<opcua::types::data_value::DataValue>>,
+    pub update_values: Option<Vec<crate::data_value::DataValue>>,
 }
-impl opcua::types::MessageInfo for UpdateStructureDataDetails {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UpdateStructureDataDetails_Encoding_DefaultBinary
+impl crate::MessageInfo for UpdateStructureDataDetails {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UpdateStructureDataDetailsEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UpdateStructureDataDetails_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UpdateStructureDataDetailsEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::UpdateStructureDataDetails_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::UpdateStructureDataDetailsEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::UpdateStructureDataDetails
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::UpdateStructureDataDetails
     }
 }

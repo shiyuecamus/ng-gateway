@@ -3,13 +3,12 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_sdk::northward::model::Command;
-use once_cell::sync::Lazy;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Global command registry for gateway-level commands
-pub static GATEWAY_COMMAND_REGISTRY: Lazy<DashMap<String, Arc<dyn GatewayCommandHandler>>> =
-    Lazy::new(DashMap::new);
+pub static GATEWAY_COMMAND_REGISTRY: LazyLock<DashMap<String, Arc<dyn GatewayCommandHandler>>> =
+    LazyLock::new(DashMap::new);
 
 #[inline]
 /// Get the command registry instance

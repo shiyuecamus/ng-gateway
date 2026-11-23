@@ -1,3 +1,6 @@
+#[path = "collection.rs"]
+mod collection;
+
 #[path = "native_peer.rs"]
 mod native_peer;
 
@@ -5,6 +8,10 @@ use super::*;
 use crate::{
     node_ref::namespace_map,
     types::{OpcUaAuth, OpcUaChannelConfig, SecurityMode, SecurityPolicy},
+};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
 };
 use ng_gateway_sdk::{
     control::{ControlIdentity, ControlOutcome, ControlProgress, ControlTarget},
@@ -16,11 +23,12 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use opcua::{
-    client::{ClientBuilder, IdentityToken},
-    types::{array::Array, EndpointDescription, MessageSecurityMode, UserTokenPolicy, Variant},
-};
 use opcua_client::{services::Read, UARequest};
+use opcua_client::{ClientBuilder, IdentityToken};
+use opcua_types::admission::shared::SharedDecoded;
+use opcua_types::{
+    array::Array, EndpointDescription, MessageSecurityMode, UserTokenPolicy, Variant,
+};
 use std::{
     sync::atomic::AtomicUsize,
     time::{Duration, Instant},
@@ -53,6 +61,26 @@ impl SampleIngress for InactiveIngress {
     ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
         Err(IngressError::Inactive)
     }
+    fn accept_with_work(
+        &self,
+        generation: ng_gateway_sdk::ingress::IngressGeneration,
+        data: &[ng_gateway_sdk::northward::NorthwardData],
+        deadline: Option<std::time::Instant>,
+        _work: &mut ng_gateway_sdk::ingress::IngressWork,
+    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
+    {
+        // This observation double has no authoritative Core preparation workspace.
+        match deadline {
+            Some(deadline) => self.accept_before(generation, data, deadline),
+            None => self.accept(generation, data).map(|receipt| {
+                ng_gateway_sdk::ingress::TimedIngressReceipt {
+                    receipt,
+                    admitted_at: std::time::Instant::now(),
+                }
+            }),
+        }
+    }
+
     fn accept_patches(
         &self,
         _: IngressGeneration,
@@ -88,13 +116,13 @@ fn handle() -> OpcUaHandle {
             max_pending_service_requests:
                 opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT,
             max_pending_publish_requests:
-                opcua::client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
+                opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
             max_timeouts: 3,
         },
     };
     OpcUaHandle {
         inner: Arc::new(channel),
-        session: ArcSwapOption::from(None),
+        session: RwLock::new(None),
         reconnect: OnceLock::new(),
         read_chunk_size: AtomicU64::new(0),
         consecutive_timeouts: AtomicU64::new(0),
@@ -103,6 +131,14 @@ fn handle() -> OpcUaHandle {
         subscribe_enabled: false,
         subscribe_batch_size: 10,
         ingress: Arc::new(InactiveIngress),
+        staging: {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(16 * 1024 * 1024)
+                    .expect("test quota total"),
+            )
+            .expect("test budget admission")
+        },
     }
 }
 
@@ -222,17 +258,35 @@ fn namespaces(session: &Session, reordered: bool) -> DriverResult<()> {
     if reordered {
         uris.swap(2, 3);
     }
-    session.set_namespaces(namespace_map(&Array::from(uris))?);
+    let budget = session
+        .encoding_context()
+        .read()
+        .allocation_budget()
+        .clone();
+    let namespaces = namespace_map(&Array::from(uris), &budget)?;
+    // Offline control fixtures install their model before a server identity exists.
+    session
+        .encoding_context()
+        .write()
+        .set_namespaces(namespaces)
+        .map_err(|error| DriverError::SessionError(error.to_string()))?;
     Ok(())
 }
-fn session(path: &std::path::Path) -> anyhow::Result<Arc<Session>> {
-    let mut client = ClientBuilder::new()
-        .application_name("resolver fixture")
-        .application_uri("urn:resolver-fixture")
-        .pki_dir(path)
-        .create_sample_keypair(false)
-        .client()
-        .map_err(|e| anyhow::anyhow!("client config: {e:?}"))?;
+fn session(path: &std::path::Path) -> anyhow::Result<SharedDecoded<Session>> {
+    let mut client = ClientBuilder::new(path, {
+        let root =
+            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
+        ng_gateway_runtime::admission::ByteBudget::try_new(
+            root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                .expect("test quota total"),
+        )
+        .expect("test budget admission")
+    })
+    .application_name("resolver fixture")
+    .application_uri("urn:resolver-fixture")
+    .create_sample_keypair(false)
+    .client()
+    .map_err(|e| anyhow::anyhow!("client config: {e:?}"))?;
     let endpoint: EndpointDescription = (
         "opc.tcp://127.0.0.1:1/",
         "None",
@@ -254,7 +308,7 @@ fn aliases_and_reindexed_namespaces_share_the_same_physical_binding() -> anyhow:
     let dir = tempfile::tempdir()?;
     let session = session(dir.path())?;
     let handle = handle();
-    handle.attach_session(Arc::clone(&session));
+    handle.attach_session(session.clone());
     let device = device();
     let first = point("nsu=urn:physical-A;s=output")?;
     let mut alias = first.clone();
@@ -338,7 +392,7 @@ enum GrantEffect {
 
 struct DispatchProbe {
     effect: GrantEffect,
-    session: Arc<Session>,
+    session: SharedDecoded<Session>,
     dispatch_calls: AtomicUsize,
 }
 #[async_trait]
@@ -403,6 +457,11 @@ fn control_context(
     progress: Arc<dyn ControlProgress>,
     cancellation: CancellationToken,
 ) -> anyhow::Result<ControlContext> {
+    // This standalone fixture owns its receiving domain; it is not a host identity witness.
+    let fixture_original = ByteBudget::try_new(1024 * 1024)?;
+    let receiving = Shared::try_new(&fixture_original, || {
+        DataLease::from(ByteLease::new(fixture_original.clone()))
+    })?;
     Ok(ControlContext::new(
         ControlIdentity {
             operation_id: "11111111-2222-4333-8444-555555555555".parse()?,
@@ -427,6 +486,7 @@ fn control_context(
         Instant::now() + Duration::from_secs(2),
         cancellation,
         progress,
+        receiving,
     ))
 }
 
@@ -434,9 +494,9 @@ fn control_context(
 async fn namespace_change_during_host_grant_is_rejected_before_native_dispatch(
 ) -> anyhow::Result<()> {
     let peer = native_peer::ControlPeer::connect().await?;
-    let session = Arc::clone(&peer.session);
+    let session = peer.session.clone();
     let handle = handle();
-    handle.attach_session(Arc::clone(&session));
+    handle.attach_session(session.clone());
     let device = device();
     let point = point("nsu=urn:physical-A;s=output")?;
     let value = NGValue::Int32(12);
@@ -450,7 +510,7 @@ async fn namespace_change_during_host_grant_is_rejected_before_native_dispatch(
     )?;
     let progress = Arc::new(DispatchProbe {
         effect: GrantEffect::Reindex,
-        session: Arc::clone(&session),
+        session: session.clone(),
         dispatch_calls: AtomicUsize::new(0),
     });
     let context = control_context(
@@ -471,15 +531,15 @@ async fn namespace_change_during_host_grant_is_rejected_before_native_dispatch(
 async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_writes(
 ) -> anyhow::Result<()> {
     let peer = native_peer::ControlPeer::connect().await?;
-    let session = Arc::clone(&peer.session);
+    let session = peer.session.clone();
     let handle = handle();
-    handle.attach_session(Arc::clone(&session));
+    handle.attach_session(session.clone());
     let device = device();
     let point = point("nsu=urn:physical-A;s=output")?;
     let value = NGValue::Int32(12);
     let progress = Arc::new(DispatchProbe {
         effect: GrantEffect::Allow,
-        session: Arc::clone(&session),
+        session: session.clone(),
         dispatch_calls: AtomicUsize::new(0),
     });
     let mut owners = Vec::new();
@@ -511,7 +571,7 @@ async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_
     assert!(matches!(
         handle
             .dispatch_writes(
-                Arc::clone(&session),
+                session.clone(),
                 writes,
                 context,
                 ControlSendPhase::ParameterWrite
@@ -546,7 +606,7 @@ async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_
     assert!(matches!(
         handle
             .dispatch_writes(
-                Arc::clone(&session),
+                session.clone(),
                 writes,
                 context,
                 ControlSendPhase::ParameterWrite
@@ -564,9 +624,10 @@ async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_
     assert_eq!(
         response
             .results
-            .and_then(|values| values.into_iter().next())
-            .and_then(|value| value.value),
-        Some(Variant::Int32(12))
+            .as_ref()
+            .and_then(|values| values.first())
+            .and_then(|value| value.value.as_ref()),
+        Some(&Variant::Int32(12))
     );
     peer.stop().await
 }
@@ -576,15 +637,15 @@ async fn denied_or_cancelled_host_permission_never_submits_the_prepared_native_w
 ) -> anyhow::Result<()> {
     for cancelled in [false, true] {
         let peer = native_peer::ControlPeer::connect().await?;
-        let session = Arc::clone(&peer.session);
+        let session = peer.session.clone();
         let handle = handle();
-        handle.attach_session(Arc::clone(&session));
+        handle.attach_session(session.clone());
         let device = device();
         let point = point("nsu=urn:physical-A;s=output")?;
         let value = NGValue::Int32(12);
         let token = CancellationToken::new();
         let progress = Arc::new(DispatchProbe {
-            session: Arc::clone(&session),
+            session: session.clone(),
             dispatch_calls: AtomicUsize::new(0),
             effect: if cancelled {
                 GrantEffect::Cancel(token.clone())
@@ -607,7 +668,7 @@ async fn denied_or_cancelled_host_permission_never_submits_the_prepared_native_w
         )?;
         let outcome = handle
             .dispatch_writes(
-                Arc::clone(&session),
+                session.clone(),
                 writes,
                 context,
                 ControlSendPhase::ParameterWrite,
@@ -646,5 +707,22 @@ fn ordinary_service_budget_covers_the_declared_read_window_and_keepalive() -> an
             .ok_or_else(|| anyhow::anyhow!("nonzero service limit"))?;
         configuration.validate()?;
     }
+    Ok(())
+}
+
+#[test]
+fn delayed_native_loop_cleanup_cannot_detach_the_new_attempt_session() -> anyhow::Result<()> {
+    let first_path = tempfile::tempdir()?;
+    let next_path = tempfile::tempdir()?;
+    let first = session(first_path.path())?;
+    let next = session(next_path.path())?;
+    let handle = handle();
+    handle.attach_session(first.clone());
+    handle.attach_session(next.clone());
+    assert!(!handle.detach_session(&first));
+    assert!(SharedDecoded::ptr_eq(&handle.load_session()?, &next));
+    assert!(handle.detach_session(&next));
+    assert!(handle.load_session().is_err());
+    assert!(!handle.detach_session(&next));
     Ok(())
 }

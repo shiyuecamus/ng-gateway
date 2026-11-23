@@ -112,10 +112,11 @@ where
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: serde_json::Value,
-    ) -> NorthwardResult<serde_json::Value> {
+        request: bytes::Bytes,
+        context: crate::capability::Context,
+    ) -> NorthwardResult<crate::capability::Reply> {
         self.supervisor
-            .invoke_capability(capability_id, request)
+            .invoke_capability(capability_id, request, context)
             .await
     }
 

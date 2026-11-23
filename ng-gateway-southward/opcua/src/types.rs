@@ -8,14 +8,13 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use opcua::{
-    client::{IssuedTokenWrapper, Password},
-    crypto::{PrivateKey, X509},
-    types::{ByteString, NodeId, StatusCode},
-};
+use opcua_client::{IdentityToken, IssuedTokenWrapper};
+use opcua_crypto::{rsa_key::PrivateKey, X509};
+use opcua_types::{admission::DecodeScope, NodeId, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use zeroize::Zeroizing;
 
 /// OPC UA channel
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +121,7 @@ impl OpcUaChannelConfig {
     }
 
     fn default_max_pending_publish_requests() -> NonZeroUsize {
-        opcua::client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS
+        opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS
     }
 
     fn default_max_concurrent_reads() -> usize {
@@ -387,39 +386,48 @@ pub enum OpcUaAuth {
         token: String,
     },
     Certificate {
-        private_key: String,
+        /// Erase this configured PEM buffer when its owner is dropped.
+        private_key: Zeroizing<String>,
         certificate: String,
     },
 }
 
-impl TryFrom<OpcUaAuth> for opcua::client::IdentityToken {
-    type Error = DriverError;
-
-    fn try_from(value: OpcUaAuth) -> Result<Self, Self::Error> {
-        match value {
-            OpcUaAuth::Anonymous => Ok(opcua::client::IdentityToken::Anonymous),
-            OpcUaAuth::UserPassword { username, password } => Ok(
-                opcua::client::IdentityToken::UserName(username, Password::new(password)),
-            ),
-            OpcUaAuth::IssuedToken { token } => Ok(opcua::client::IdentityToken::IssuedToken(
-                IssuedTokenWrapper::new_source(
-                    ByteString::from_base64(&token)
-                        .ok_or(DriverError::ConfigurationError("Invalid token".to_string()))?,
-                ),
+impl OpcUaAuth {
+    /// Build an identity using the original connector allocation domain.
+    pub fn identity_token(&self, scope: DecodeScope) -> DriverResult<IdentityToken> {
+        match self {
+            Self::Anonymous => Ok(IdentityToken::Anonymous),
+            Self::UserPassword { username, password } => Ok(IdentityToken::new_user_name(
+                username.as_str(),
+                password.as_str(),
             )),
-            OpcUaAuth::Certificate {
+            Self::IssuedToken { token } => {
+                let bytes =
+                    opcua_crypto::secret::SecretBytes::from_base64(token, scope).map_err(|e| {
+                        DriverError::ConfigurationError(format!("Invalid issued token: {e}"))
+                    })?;
+                Ok(IdentityToken::IssuedToken(IssuedTokenWrapper::new_source(
+                    bytes,
+                )))
+            }
+            Self::Certificate {
                 private_key,
                 certificate,
-            } => Ok(opcua::client::IdentityToken::X509(
-                Box::new(
-                    X509::from_pem(certificate.as_bytes())
-                        .map_err(|e| DriverError::ConfigurationError(e.to_string()))?,
-                ),
-                Box::new(
-                    PrivateKey::from_pem(private_key.as_bytes())
-                        .map_err(|e| DriverError::ConfigurationError(e.to_string()))?,
-                ),
-            )),
+            } => {
+                let certificate_scope = scope
+                    .child()
+                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+                let certificate = X509::from_pem(certificate.as_bytes(), certificate_scope)
+                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+                let private_key = PrivateKey::from_pem(private_key.as_bytes(), scope)
+                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+                if !certificate.matches_private_key(&private_key) {
+                    return Err(DriverError::ConfigurationError(
+                        "OPC UA user certificate and private key do not match".into(),
+                    ));
+                }
+                Ok(IdentityToken::new_x509(certificate, private_key))
+            }
         }
     }
 }
@@ -437,18 +445,18 @@ pub enum SecurityPolicy {
     Unknown = 6,
 }
 
-impl From<SecurityPolicy> for opcua::crypto::SecurityPolicy {
+impl From<SecurityPolicy> for opcua_crypto::SecurityPolicy {
     fn from(policy: SecurityPolicy) -> Self {
         match policy {
-            SecurityPolicy::None => opcua::crypto::SecurityPolicy::None,
-            SecurityPolicy::Basic128Rsa15 => opcua::crypto::SecurityPolicy::Basic128Rsa15,
-            SecurityPolicy::Basic256 => opcua::crypto::SecurityPolicy::Basic256,
-            SecurityPolicy::Basic256Sha256 => opcua::crypto::SecurityPolicy::Basic256Sha256,
+            SecurityPolicy::None => opcua_crypto::SecurityPolicy::None,
+            SecurityPolicy::Basic128Rsa15 => opcua_crypto::SecurityPolicy::Basic128Rsa15,
+            SecurityPolicy::Basic256 => opcua_crypto::SecurityPolicy::Basic256,
+            SecurityPolicy::Basic256Sha256 => opcua_crypto::SecurityPolicy::Basic256Sha256,
             SecurityPolicy::Aes128Sha256RsaOaep => {
-                opcua::crypto::SecurityPolicy::Aes128Sha256RsaOaep
+                opcua_crypto::SecurityPolicy::Aes128Sha256RsaOaep
             }
-            SecurityPolicy::Aes256Sha256RsaPss => opcua::crypto::SecurityPolicy::Aes256Sha256RsaPss,
-            SecurityPolicy::Unknown => opcua::crypto::SecurityPolicy::Unknown,
+            SecurityPolicy::Aes256Sha256RsaPss => opcua_crypto::SecurityPolicy::Aes256Sha256RsaPss,
+            SecurityPolicy::Unknown => opcua_crypto::SecurityPolicy::Unknown,
         }
     }
 }
@@ -463,13 +471,13 @@ pub enum SecurityMode {
     SignAndEncrypt = 3,
 }
 
-impl From<SecurityMode> for opcua::types::MessageSecurityMode {
+impl From<SecurityMode> for opcua_types::MessageSecurityMode {
     fn from(mode: SecurityMode) -> Self {
         match mode {
-            SecurityMode::Invalid => opcua::types::MessageSecurityMode::Invalid,
-            SecurityMode::None => opcua::types::MessageSecurityMode::None,
-            SecurityMode::Sign => opcua::types::MessageSecurityMode::Sign,
-            SecurityMode::SignAndEncrypt => opcua::types::MessageSecurityMode::SignAndEncrypt,
+            SecurityMode::Invalid => opcua_types::MessageSecurityMode::Invalid,
+            SecurityMode::None => opcua_types::MessageSecurityMode::None,
+            SecurityMode::Sign => opcua_types::MessageSecurityMode::Sign,
+            SecurityMode::SignAndEncrypt => opcua_types::MessageSecurityMode::SignAndEncrypt,
         }
     }
 }

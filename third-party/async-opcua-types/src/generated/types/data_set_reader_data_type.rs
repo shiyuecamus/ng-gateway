@@ -5,43 +5,41 @@
 // OPCUA for Rust
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2017-2024 Adam Lock, Einar Omang
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-#[opcua::types::ua_encodable]
+#[::opcua_macros::ua_encodable]
+#[derive(::opcua_macros::AdmittedClone)]
+#[opcua(types = crate, macros = ::opcua_macros)]
 ///https://reference.opcfoundation.org/v105/Core/docs/Part14/6.2.9/#6.2.9.13.1
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DataSetReaderDataType {
-    pub name: opcua::types::string::UAString,
+    pub name: crate::string::UAString,
     pub enabled: bool,
-    pub publisher_id: opcua::types::variant::Variant,
+    pub publisher_id: crate::variant::Variant,
     pub writer_group_id: u16,
     pub data_set_writer_id: u16,
     pub data_set_meta_data: super::data_set_meta_data_type::DataSetMetaDataType,
     pub data_set_field_content_mask: super::enums::DataSetFieldContentMask,
-    pub message_receive_timeout: opcua::types::data_types::Duration,
+    pub message_receive_timeout: crate::data_types::Duration,
     pub key_frame_count: u32,
-    pub header_layout_uri: opcua::types::string::UAString,
+    pub header_layout_uri: crate::string::UAString,
     pub security_mode: super::enums::MessageSecurityMode,
-    pub security_group_id: opcua::types::string::UAString,
+    pub security_group_id: crate::string::UAString,
     pub security_key_services: Option<Vec<super::endpoint_description::EndpointDescription>>,
     pub data_set_reader_properties: Option<Vec<super::key_value_pair::KeyValuePair>>,
-    pub transport_settings: opcua::types::extension_object::ExtensionObject,
-    pub message_settings: opcua::types::extension_object::ExtensionObject,
-    pub subscribed_data_set: opcua::types::extension_object::ExtensionObject,
+    pub transport_settings: crate::extension_object::ExtensionObject,
+    pub message_settings: crate::extension_object::ExtensionObject,
+    pub subscribed_data_set: crate::extension_object::ExtensionObject,
 }
-impl opcua::types::MessageInfo for DataSetReaderDataType {
-    fn type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataSetReaderDataType_Encoding_DefaultBinary
+impl crate::MessageInfo for DataSetReaderDataType {
+    fn type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataSetReaderDataTypeEncodingDefaultBinary
     }
-    fn json_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataSetReaderDataType_Encoding_DefaultJson
+    fn json_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataSetReaderDataTypeEncodingDefaultJson
     }
-    fn xml_type_id(&self) -> opcua::types::ObjectId {
-        opcua::types::ObjectId::DataSetReaderDataType_Encoding_DefaultXml
+    fn xml_type_id(&self) -> crate::ObjectId {
+        crate::ObjectId::DataSetReaderDataTypeEncodingDefaultXml
     }
-    fn data_type_id(&self) -> opcua::types::DataTypeId {
-        opcua::types::DataTypeId::DataSetReaderDataType
+    fn data_type_id(&self) -> crate::DataTypeId {
+        crate::DataTypeId::DataSetReaderDataType
     }
 }

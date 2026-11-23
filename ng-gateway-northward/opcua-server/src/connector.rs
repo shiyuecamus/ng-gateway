@@ -2,9 +2,9 @@
 //!
 //! # Lifecycle ownership
 //! The connector owns long-lived, cross-attempt resources:
-//! - `NodeCache` — preserves point→NodeId bindings across reconnects so the
-//!   inspector keeps reporting the materialized AddressSpace even while the
-//!   underlying server is rebinding.
+//! - `NodeCache` — admits variable backing across attempts while each live
+//!   binding is fenced by its actual server incarnation. Offline snapshots
+//!   never present an old AddressSpace as a running model.
 //! - `RuntimePublisher` — control-plane channel exposed to the inspector. Each
 //!   attempt's session republishes its live runtime metadata via a RAII guard
 //!   (see `crate::publication`).
@@ -48,6 +48,7 @@ use super::{
     session::OpcuaServerSession,
     write_dispatch::WriteDispatcher,
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
@@ -69,9 +70,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{info, Instrument};
 
-/// One PKI mutation at a time per plugin image. A second construction waits
-/// before touching the same app directory after a cancelled first attempt.
-static PKI_BOOTSTRAP: Semaphore = Semaphore::const_new(1);
+/// One actual certificate material worker per plugin image. Bootstrap waits; public reads
+/// fail closed while occupied, and every admitted poll retains the permit until work completes.
+static PKI_MATERIAL_WORK: Semaphore = Semaphore::const_new(1);
 
 enum MonitorCompletion {
     Running(JoinHandle<()>),
@@ -111,12 +112,13 @@ impl Drop for MonitorLifecycle {
 /// OPC UA Server connector — connector-level ownership of long-lived resources.
 pub struct OpcuaServerConnector {
     config: Arc<OpcuaServerPluginConfig>,
+    allocation_budget: ByteBudget,
     runtime: Arc<dyn NorthwardRuntimeApi>,
     /// App id (for log attribution and per-app overrides).
     app_id: i32,
     /// One request budget and reply owner survives listener/session replacement.
     write_dispatch: Arc<WriteDispatcher>,
-    /// Connector-owned NodeId cache, shared across supervision attempts.
+    /// Connector-owned byte domain; bindings are fenced by the live server incarnation.
     node_cache: Arc<NodeCache>,
     /// Publisher half of the runtime-publication channel; shared with sessions.
     publisher: RuntimePublisher,
@@ -125,7 +127,6 @@ pub struct OpcuaServerConnector {
     /// PKI directory used by both the connector (for the expiry monitor) and
     /// the runtime start sequence.
     pki_dir: PathBuf,
-    cert_intent: CertIntent,
     /// Active application instance fingerprint and startup summary.
     ///
     /// The fingerprint pins the certificate loaded by this connector. It is
@@ -169,7 +170,9 @@ impl OpcuaServerConnector {
             .map_err(|_| NorthwardError::ConfigurationError {
                 message: "Failed to downcast to OpcuaServerPluginConfig".to_string(),
             })?;
-        config.validate_write_limits()?;
+        config.validate_resource_limits()?;
+        let allocation_budget = ByteBudget::try_new(config.native_allocation_bytes)
+            .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
 
         // Validate the advertised-endpoint list and derive the certificate
         // intent. Failing here surfaces misconfiguration BEFORE the
@@ -188,7 +191,7 @@ impl OpcuaServerConnector {
         // begins. `block_in_place` hands other work off the worker thread but
         // keeps the mutation inside this construction task until completion.
         let pki_permit =
-            PKI_BOOTSTRAP
+            PKI_MATERIAL_WORK
                 .acquire()
                 .await
                 .map_err(|error| NorthwardError::RuntimeError {
@@ -213,6 +216,7 @@ impl OpcuaServerConnector {
             let trusted_client_certs = config.trusted_client_certs.clone();
             let warn_days = config.cert_expiry_warn_days;
             let intent = intent.clone();
+            let certificate_budget = allocation_budget.clone();
             tokio::task::block_in_place(move || {
                 let summary = pki::prepare_for_runtime(
                     &pki_dir,
@@ -221,14 +225,19 @@ impl OpcuaServerConnector {
                     &intent,
                     warn_days,
                     app_id,
+                    &certificate_budget,
                 )?;
-                materialize_trusted_client_certs(&pki_dir, &trusted_client_certs)?;
+                materialize_trusted_client_certs(
+                    &pki_dir,
+                    &trusted_client_certs,
+                    &certificate_budget,
+                )?;
                 Ok::<_, NorthwardError>(summary)
             })?
         };
         drop(pki_permit);
 
-        let node_cache = Arc::new(NodeCache::new());
+        let node_cache = Arc::new(NodeCache::new(&allocation_budget));
         let (publisher, subscriber) = publication::channel();
         let inspector = Arc::new(OpcuaServerInspector::new(
             Arc::clone(&config),
@@ -260,12 +269,14 @@ impl OpcuaServerConnector {
                 config.cert_expiry_warn_days,
                 app_id,
                 monitor_token.child_token(),
+                allocation_budget.clone(),
             )
             .instrument(monitor_span),
         );
 
         Ok(Self {
             config,
+            allocation_budget,
             runtime: ctx.runtime,
             app_id,
             write_dispatch,
@@ -273,7 +284,6 @@ impl OpcuaServerConnector {
             publisher,
             inspector,
             pki_dir,
-            cert_intent: intent,
             cert_summary: Arc::new(cert_summary),
             monitor_lifecycle: MonitorLifecycle {
                 token: monitor_token,
@@ -321,7 +331,9 @@ impl Connector for OpcuaServerConnector {
             create_update_queue(self.config.update_queue_capacity, self.config.drop_policy);
         let (node_build_tx, node_build_rx) = mpsc::channel::<i32>(4096);
 
+        let incarnation = uuid::Uuid::new_v4();
         let handle = Arc::new(OpcuaServerHandle::new(
+            incarnation,
             Arc::clone(&self.config),
             Arc::clone(&self.runtime),
             Arc::clone(&self.node_cache),
@@ -334,6 +346,8 @@ impl Connector for OpcuaServerConnector {
         drop(connect_span_guard);
         let server = OpcuaServerRuntime::start(OpcuaServerRuntimeStartParams {
             app_id: self.app_id,
+            incarnation,
+            allocation_budget: self.allocation_budget.clone(),
             config: Arc::clone(&self.config),
             write_dispatch: Arc::clone(&handle.write_dispatch),
             cert_summary: Arc::clone(&self.cert_summary),
@@ -342,6 +356,7 @@ impl Connector for OpcuaServerConnector {
         })
         .await?;
 
+        self.node_cache.begin_attempt(incarnation);
         let ready_span_guard = ctx.span.enter();
         info!(
             target: log_fields::TARGET_PLUGIN,
@@ -369,24 +384,44 @@ impl Connector for OpcuaServerConnector {
         self.monitor_lifecycle.shutdown().await
     }
 
+    fn plugin_capabilities() -> &'static [ng_gateway_sdk::capability::Definition] {
+        ng_gateway_sdk::northward::opcua_server::CAPABILITIES
+    }
+
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: serde_json::Value,
-    ) -> NorthwardResult<serde_json::Value> {
+        request: bytes::Bytes,
+        context: ng_gateway_sdk::capability::Context,
+    ) -> NorthwardResult<ng_gateway_sdk::capability::Reply> {
+        context.check()?;
         match capability_id {
-            CAPABILITY_INSPECTOR_BOOT => self.inspector.handle(request).await,
-            CAPABILITY_PUBLIC_CERTIFICATE_BOOT if request.is_null() => {
-                let certificate = pki::read_public_certificate(
-                    &self.pki_dir,
-                    &self.cert_summary,
-                    &self.cert_intent,
-                    self.config.cert_expiry_warn_days,
-                )
-                .await?;
-                serde_json::to_value(certificate).map_err(|error| NorthwardError::RuntimeError {
-                    reason: format!("public certificate response cannot be encoded: {error}"),
-                })
+            CAPABILITY_INSPECTOR_BOOT => self.inspector.handle(request, context).await,
+            CAPABILITY_PUBLIC_CERTIFICATE_BOOT
+                if serde_json::from_slice::<()>(&request).is_ok() =>
+            {
+                let _permit = PKI_MATERIAL_WORK.try_acquire().map_err(|_| {
+                    NorthwardError::ResourceExhausted {
+                        resource: "OPC UA certificate material worker".into(),
+                    }
+                })?;
+                let runtime = tokio::runtime::Handle::try_current()
+                    .map_err(|_| NorthwardError::NotConnected)?;
+                if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                    return Err(NorthwardError::RuntimeError {
+                        reason: "certificate work requires the multithreaded plugin runtime".into(),
+                    });
+                }
+                // The material permit and byte owners remain inside this poll until real work ends.
+                let certificate = tokio::task::block_in_place(|| {
+                    pki::read_public_certificate(
+                        &self.pki_dir,
+                        &self.cert_summary,
+                        self.config.cert_expiry_warn_days,
+                        context.allocation_budget(),
+                    )
+                })?;
+                context.respond(certificate.as_ref()).map_err(Into::into)
             }
             CAPABILITY_PUBLIC_CERTIFICATE_BOOT => Err(NorthwardError::ConfigurationError {
                 message: "public certificate capability expects a null request".into(),

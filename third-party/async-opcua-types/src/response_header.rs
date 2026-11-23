@@ -21,21 +21,21 @@ use crate::{
     Error,
 };
 
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-
 /// The `ResponseHeader` contains information common to every response from server to client.
-#[derive(Debug, Clone, PartialEq, Default, crate::UaNullable)]
+#[derive(Debug, Clone, PartialEq, Default, ::opcua_macros::UaNullable)]
 #[cfg_attr(
     feature = "json",
     derive(opcua_macros::JsonEncodable, opcua_macros::JsonDecodable)
 )]
 #[cfg_attr(
     feature = "xml",
-    derive(crate::XmlEncodable, crate::XmlDecodable, crate::XmlType)
+    derive(
+        ::opcua_macros::XmlEncodable,
+        ::opcua_macros::XmlDecodable,
+        ::opcua_macros::XmlType
+    )
 )]
+#[opcua(types = crate)]
 pub struct ResponseHeader {
     /// Response timestamp.
     pub timestamp: UtcTime,
@@ -52,7 +52,7 @@ pub struct ResponseHeader {
 }
 
 impl BinaryEncodable for ResponseHeader {
-    fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
+    fn byte_len(&self, ctx: &crate::Context<'_>) -> usize {
         let mut size = 0;
         size += self.timestamp.byte_len(ctx);
         size += self.request_handle.byte_len(ctx);
@@ -168,5 +168,33 @@ impl ResponseHeader {
             string_table: None,
             additional_header: ExtensionObject::null(),
         }
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for ResponseHeader {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            timestamp: crate::admission::cloning::AdmittedClone::try_clone(&self.timestamp, scope)?,
+            request_handle: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.request_handle,
+                scope,
+            )?,
+            service_result: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.service_result,
+                scope,
+            )?,
+            service_diagnostics: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.service_diagnostics,
+                scope,
+            )?,
+            string_table: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.string_table,
+                scope,
+            )?,
+            additional_header: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.additional_header,
+                scope,
+            )?,
+        })
     }
 }

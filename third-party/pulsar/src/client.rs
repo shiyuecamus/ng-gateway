@@ -10,7 +10,8 @@ use futures::{
 use crate::{
     connection::Authentication,
     connection_manager::{
-        BrokerAddress, ConnectionManager, ConnectionRetryOptions, OperationRetryOptions, TlsOptions,
+        BrokerAddress, BrokerRoute, ConnectionManager, ConnectionRetryOptions,
+        OperationRetryOptions, TlsOptions,
     },
     consumer::{ConsumerBuilder, ConsumerOptions, InitialPosition},
     error::{ConnectionError, Error},
@@ -180,6 +181,8 @@ impl<Exe: Executor> Pulsar<Exe> {
         operation_retry_parameters: Option<OperationRetryOptions>,
         tls_options: Option<TlsOptions>,
         outbound_channel_size: Option<usize>,
+        max_frame_bytes: Option<usize>,
+        request_limits: Option<crate::RequestLimits>,
         executor: Exe,
     ) -> Result<Self, Error> {
         let url: String = url.into();
@@ -193,6 +196,8 @@ impl<Exe: Executor> Pulsar<Exe> {
             operation_retry_options.clone(),
             tls_options,
             outbound_channel_size,
+            max_frame_bytes,
+            request_limits,
             executor.clone(),
         )
         .await?;
@@ -204,7 +209,7 @@ impl<Exe: Executor> Pulsar<Exe> {
         let res = executor.spawn(Box::pin(async move {
             while let Some(()) = interval.next().await {
                 if let Some(strong_manager) = weak_manager.upgrade() {
-                    strong_manager.check_connections().await;
+                    strong_manager.check_connections();
                 } else {
                     // if all the strong references to the manager were dropped,
                     // we can stop the task
@@ -256,6 +261,8 @@ impl<Exe: Executor> Pulsar<Exe> {
             operation_retry_options: None,
             tls_options: None,
             outbound_channel_size: None,
+            max_frame_bytes: None,
+            request_limits: None,
             executor,
         }
     }
@@ -336,10 +343,16 @@ impl<Exe: Executor> Pulsar<Exe> {
     /// ```
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn lookup_topic<S: Into<String>>(&self, topic: S) -> Result<BrokerAddress, Error> {
-        self.service_discovery
-            .lookup_topic(topic)
+        self.lookup_topic_route(topic)
             .await
-            .map_err(|e| e.into())
+            .map(|route| route.address.clone())
+    }
+
+    pub(crate) async fn lookup_topic_route<S: Into<String>>(
+        &self,
+        topic: S,
+    ) -> Result<Arc<BrokerRoute>, Error> {
+        Ok(self.service_discovery.lookup_topic_route(topic).await?)
     }
 
     /// gets the number of partitions for a partitioned topic
@@ -376,10 +389,22 @@ impl<Exe: Executor> Pulsar<Exe> {
         &self,
         topic: S,
     ) -> Result<Vec<(String, BrokerAddress)>, Error> {
-        self.service_discovery
-            .lookup_partitioned_topic(topic)
-            .await
-            .map_err(|e| e.into())
+        Ok(self
+            .lookup_partitioned_topic_routes(topic)
+            .await?
+            .into_iter()
+            .map(|(topic, route)| (topic, route.address.clone()))
+            .collect())
+    }
+
+    pub(crate) async fn lookup_partitioned_topic_routes<S: Into<String>>(
+        &self,
+        topic: S,
+    ) -> Result<Vec<(String, Arc<BrokerRoute>)>, Error> {
+        Ok(self
+            .service_discovery
+            .lookup_partitioned_topic_routes(topic)
+            .await?)
     }
 
     /// gets the list of topics from a namespace
@@ -447,6 +472,40 @@ impl<Exe: Executor> Pulsar<Exe> {
             .map_err(|_| Error::Custom("producer unexpectedly disconnected".into()))?;
         Ok(SendFuture(future))
     }
+
+    /// Creates an [`AdminClient`][crate::AdminClient] for this cluster.
+    ///
+    /// The admin client reuses the TLS and authentication configuration
+    /// already present on this `Pulsar` instance. Requires one of the
+    /// `admin-api` feature flags and a tokio runtime.
+    ///
+    /// # Arguments
+    ///
+    /// * `admin_url` — base URL of the Pulsar admin HTTP endpoint, e.g.
+    ///   `"http://pulsar-proxy"`.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # async fn run(pulsar: pulsar::Pulsar<pulsar::TokioExecutor>) -> Result<(), pulsar::Error> {
+    /// let admin = pulsar.admin("http://pulsar-proxy")?;
+    /// admin
+    ///     .set_max_unacked_messages_per_consumer(
+    ///         "persistent://public/default/my-topic",
+    ///         500,
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "admin-api")]
+    pub fn admin(&self, admin_url: impl Into<String>) -> Result<crate::AdminClient, Error> {
+        crate::admin::AdminClient::new(
+            admin_url.into(),
+            &self.manager.tls_options,
+            self.manager.auth.clone(),
+        )
+    }
 }
 
 /// Helper structure to generate a [Pulsar] client
@@ -457,6 +516,8 @@ pub struct PulsarBuilder<Exe: Executor> {
     operation_retry_options: Option<OperationRetryOptions>,
     tls_options: Option<TlsOptions>,
     outbound_channel_size: Option<usize>,
+    max_frame_bytes: Option<usize>,
+    request_limits: Option<crate::RequestLimits>,
     executor: Exe,
 }
 
@@ -561,6 +622,19 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
         self
     }
 
+    /// Limit complete inbound and outbound frames, including the four-byte size prefix.
+    /// The limit is validated before any connection is opened.
+    pub fn with_max_frame_bytes(mut self, limit: usize) -> Self {
+        self.max_frame_bytes = Some(limit);
+        self
+    }
+
+    /// Bound outstanding correlation owners and prioritized control messages per connection.
+    pub fn with_request_limits(mut self, limits: crate::RequestLimits) -> Self {
+        self.request_limits = Some(limits);
+        self
+    }
+
     /// creates the Pulsar client and connects it
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn build(self) -> Result<Pulsar<Exe>, Error> {
@@ -571,19 +645,25 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
             operation_retry_options,
             tls_options,
             outbound_channel_size,
+            max_frame_bytes,
+            request_limits,
             executor,
         } = self;
 
-        Pulsar::new(
+        let pulsar = Pulsar::new(
             url,
             auth_provider.map(|p| Arc::new(Mutex::new(p))),
             connection_retry_options,
             operation_retry_options,
             tls_options,
             outbound_channel_size,
+            max_frame_bytes,
+            request_limits,
             executor,
         )
-        .await
+        .await?;
+
+        Ok(pulsar)
     }
 }
 

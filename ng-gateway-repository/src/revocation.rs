@@ -36,7 +36,7 @@ impl RevocationRepository {
         db: &C,
         maximum: usize,
     ) -> Result<Vec<CrlGeneration>, Error> {
-        let rows = db.query_all(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+        let rows = db.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "SELECT scope,number,fingerprint,this_update,next_update FROM security_crl_generation ORDER BY scope LIMIT ?",
             [i64::try_from(maximum.checked_add(1).ok_or(Error::Capacity)?).map_err(|_| Error::Capacity)?.into()])).await?;
         if rows.len() > maximum {
@@ -77,7 +77,7 @@ impl RevocationRepository {
         let mut scopes = BTreeSet::new();
         let mut changes = Vec::new();
         let count = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT COUNT(*) AS count FROM security_crl_generation",
             ))
@@ -91,7 +91,7 @@ impl RevocationRepository {
                 return Err(Error::Corrupt);
             }
             let scope = hex::encode(candidate.scope);
-            let previous = db.query_one(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            let previous = db.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
                 "SELECT number,fingerprint,this_update,next_update FROM security_crl_generation WHERE scope=?",[scope.clone().into()])).await?;
             if let Some(previous) = previous {
                 let number: CrlNumber = previous
@@ -122,7 +122,7 @@ impl RevocationRepository {
             changes.push((scope, *candidate));
         }
         for (scope, candidate) in changes {
-            db.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
                 "INSERT INTO security_crl_generation(scope,number,fingerprint,this_update,next_update) VALUES(?,?,?,?,?) ON CONFLICT(scope) DO UPDATE SET number=excluded.number,fingerprint=excluded.fingerprint,this_update=excluded.this_update,next_update=excluded.next_update",
                 [scope.into(),candidate.number.to_string().into(),hex::encode(candidate.fingerprint).into(),candidate.this_update.into(),candidate.next_update.into()])).await?;
         }

@@ -23,7 +23,6 @@ pub mod engineering_asset;
 pub mod menu;
 pub mod plugin;
 pub mod point;
-pub mod prelude;
 pub mod relation;
 pub mod role;
 pub mod user;

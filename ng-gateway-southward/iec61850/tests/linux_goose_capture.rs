@@ -474,8 +474,9 @@ fn codec_error(error: impl std::fmt::Display) -> DriverError {
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
 async fn independent_linux_capture_projects_complete_owned_samples_and_expires_without_new_frames(
 ) -> anyhow::Result<()> {
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
-        ingress::{IngressGeneration, PendingIngressBudget, SampleIngress},
+        ingress::{IngressGeneration, SampleIngress},
         sample::Freshness,
         southward::{RuntimeDevice, RuntimePoint},
     };
@@ -582,7 +583,11 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
         },
     };
     let pool = Pool::new(128 * 1024)?;
-    let budget = Arc::new(PendingIngressBudget::new(64 * 1024));
+    let budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(64 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
     let host = Arc::new(Host::default());
     let mut source = receiver::Source::new(
         model,
@@ -597,7 +602,7 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
             clock_origin: capture.clock_origin(),
             ingress: Arc::clone(&host) as Arc<dyn SampleIngress>,
             retained_frames: Arc::clone(&pool),
-            pending_samples: Arc::clone(&budget),
+            pending_samples: budget.clone(),
             ethernet: Arc::clone(&registry),
         },
     )?;
@@ -686,7 +691,10 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
     assert_eq!(budget.used_bytes(), output_charge);
     drop(source);
     assert_eq!(pool.used_bytes(), 0);
-    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(
+        budget.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
     capture.close()?;
     opener.shutdown().await?;
     Ok(())
@@ -698,8 +706,9 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
 async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_deadlines(
 ) -> anyhow::Result<()> {
     use ng_driver_iec61850::goose::{group, runtime::Runtime};
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
-        ingress::{IngressGeneration, PendingIngressBudget, SampleIngress},
+        ingress::{IngressGeneration, SampleIngress},
         southward::{RuntimeDevice, RuntimePoint},
     };
     use ng_proto_iec61850::{
@@ -811,7 +820,11 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
             .into(),
         });
     }
-    let budget = Arc::new(PendingIngressBudget::new(128 * 1024));
+    let budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
     let host = Arc::new(Host::default());
     let sources = group::Sources::new(
         inputs,
@@ -823,7 +836,7 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
             },
             clock_origin: capture.clock_origin(),
             ingress: Arc::clone(&host) as Arc<dyn SampleIngress>,
-            pending_samples: Arc::clone(&budget),
+            pending_samples: budget.clone(),
             ethernet: Arc::clone(&registry),
         },
         group::Limits {
@@ -935,7 +948,10 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
         .await?;
     opener.shutdown().await?;
     assert_eq!(registry.reserved_bytes()?, 0);
-    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(
+        budget.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
+    );
     Ok(())
 }
 

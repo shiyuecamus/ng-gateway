@@ -1,6 +1,8 @@
 //! Authentication uses real SQLite authority, including login races and revocation.
 
-use ng_gateway_models::domain::auth_session::{SessionLimits, SessionRegistration};
+use ng_gateway_models::domain::auth_session::{
+    AuthenticatedSession, SessionIssue, SessionLimits, SessionRegistration,
+};
 use ng_gateway_repository::auth_session::AuthSessionRepository as Sessions;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
@@ -13,12 +15,12 @@ async fn fixture() -> Result<DatabaseConnection, Box<dyn Error>> {
     options.max_connections(1);
     let db = Database::connect(options).await?;
     ng_gateway_storage::boot::initialize(&db).await?;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET password='verified-hash' WHERE id=1",
     ))
     .await?;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE auth_user_state SET generation=1 WHERE user_id=1",
     ))
@@ -37,6 +39,14 @@ fn registration(request_id: Uuid) -> SessionRegistration {
     }
 }
 
+/// Only a committed new session may supply a native test identity.
+fn created(issue: SessionIssue) -> Result<AuthenticatedSession, Box<dyn Error>> {
+    match issue {
+        SessionIssue::Created { session, .. } => Ok(session),
+        _ => Err("expected a newly committed session".into()),
+    }
+}
+
 fn limits() -> SessionLimits {
     SessionLimits {
         max_sessions: 4,
@@ -50,8 +60,12 @@ async fn login_retry_keeps_one_session_and_logout_survives_new_readers(
 ) -> Result<(), Box<dyn Error>> {
     let db = fixture().await?;
     let request = Uuid::new_v4();
-    let first = Sessions::issue(&db, registration(request), &limits()).await?;
-    let repeated = Sessions::issue(&db, registration(request), &limits()).await?;
+    let first = created(Sessions::issue(&db, registration(request), &limits()).await?)?;
+    let SessionIssue::Replayed(repeated) =
+        Sessions::issue(&db, registration(request), &limits()).await?
+    else {
+        return Err("expected the original durable session on retry".into());
+    };
     assert_eq!(first.session_id, repeated.session_id);
     assert!(Sessions::validate(&db, first.session_id, 1, 1600, 1001)
         .await?
@@ -75,8 +89,8 @@ async fn login_retry_keeps_one_session_and_logout_survives_new_readers(
 async fn password_changes_revoke_sessions_and_defeat_an_inflight_old_password_check(
 ) -> Result<(), Box<dyn Error>> {
     let db = fixture().await?;
-    let first = Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?;
-    db.execute(Statement::from_string(
+    let first = created(Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?)?;
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET password='new-hash' WHERE id=1",
     ))
@@ -91,8 +105,8 @@ async fn password_changes_revoke_sessions_and_defeat_an_inflight_old_password_ch
     );
     let mut next = registration(Uuid::new_v4());
     next.verified_password_hash = "new-hash".into();
-    let next = Sessions::issue(&db, next, &limits()).await?;
-    db.execute(Statement::from_string(
+    let next = created(Sessions::issue(&db, next, &limits()).await?)?;
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET status=1 WHERE id=1",
     ))
@@ -115,7 +129,7 @@ async fn authorization_changes_advance_the_durable_policy_revision() -> Result<(
         "DELETE FROM relation WHERE to_id=2 AND to_type='ROLE'",
         "DELETE FROM casbin WHERE v0='OPERATOR'",
     ] {
-        db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
             .await?;
         let next = Sessions::policy_revision(&db).await?;
         assert!(next > revision);
@@ -128,17 +142,16 @@ async fn authorization_changes_advance_the_durable_policy_revision() -> Result<(
 async fn expired_sessions_free_capacity_without_accepting_their_tokens(
 ) -> Result<(), Box<dyn Error>> {
     let db = fixture().await?;
-    let first = Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?;
-    Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?;
-    assert!(
-        Sessions::issue(&db, registration(Uuid::new_v4()), &limits())
-            .await
-            .is_err()
-    );
+    let first = created(Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?)?;
+    created(Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?)?;
+    assert!(matches!(
+        Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?,
+        SessionIssue::UserLimit
+    ));
     let mut next = registration(Uuid::new_v4());
     next.now = 1601;
     next.expires_at = 1900;
-    Sessions::issue(&db, next, &limits()).await?;
+    created(Sessions::issue(&db, next, &limits()).await?)?;
     assert!(Sessions::validate(&db, first.session_id, 1, 1600, 1601)
         .await?
         .is_none());

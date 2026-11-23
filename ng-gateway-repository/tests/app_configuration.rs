@@ -22,8 +22,8 @@ async fn app_revision_cas_retains_last_applied_when_activation_fails(
             plugin_id: Set(1),
             name: Set("test".into()),
             config: Set(json!({})),
-            retry_policy: Set(RetryPolicy::default()),
-            queue_policy: Set(QueuePolicy::default()),
+            retry_policy: Set(serde_json::to_value(RetryPolicy::default())?),
+            queue_policy: Set(serde_json::to_value(QueuePolicy::default())?),
             status: Set(Status::Enabled),
             ..Default::default()
         },

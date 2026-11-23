@@ -31,18 +31,14 @@ bitflags! {
     }
 }
 
-#[allow(unused)]
-mod opcua {
-    pub(super) use crate as types;
-}
-
 /// A data value is a value of a variable in the OPC UA server and contains information about its
 /// value, status and change timestamps.
-#[derive(Debug, Clone, PartialEq, crate::UaNullable)]
+#[derive(Debug, Clone, PartialEq, ::opcua_macros::UaNullable)]
 #[cfg_attr(
     feature = "json",
     derive(opcua_macros::JsonEncodable, opcua_macros::JsonDecodable)
 )]
+#[opcua(types = crate)]
 pub struct DataValue {
     /// The value. BaseDataType
     /// Not present if the Value bit in the EncodingMask is False.
@@ -73,13 +69,13 @@ pub struct DataValue {
 mod xml {
     use super::DataValue;
 
-    impl crate::xml::XmlEncodable for DataValue {
+    impl crate::xml::encoding::XmlEncodable for DataValue {
         fn encode(
             &self,
-            stream: &mut crate::xml::XmlStreamWriter<&mut dyn std::io::Write>,
+            stream: &mut opcua_xml::encoding::writer::XmlStreamWriter<&mut dyn std::io::Write>,
             ctx: &crate::Context<'_>,
         ) -> crate::EncodingResult<()> {
-            use crate::xml::XmlWriteExt;
+            use crate::xml::encoding::XmlWriteExt;
             stream.encode_child("Value", &self.value, ctx)?;
             stream.encode_child("StatusCode", &self.status, ctx)?;
             stream.encode_child("SourceTimestamp", &self.source_timestamp, ctx)?;
@@ -89,12 +85,12 @@ mod xml {
             Ok(())
         }
     }
-    impl crate::xml::XmlDecodable for DataValue {
+    impl crate::xml::encoding::XmlDecodable for DataValue {
         fn decode(
-            stream: &mut crate::xml::XmlStreamReader<&mut dyn std::io::Read>,
+            stream: &mut opcua_xml::encoding::reader::XmlStreamReader<&mut dyn std::io::Read>,
             ctx: &crate::Context<'_>,
         ) -> crate::EncodingResult<Self> {
-            use crate::xml::XmlReadExt;
+            use crate::xml::encoding::XmlReadExt;
             let mut value = None;
             let mut status = None;
             let mut source_timestamp = None;
@@ -105,24 +101,26 @@ mod xml {
                 |__key, stream, ctx| {
                     match __key.as_str() {
                         "Value" => {
-                            value = Some(crate::xml::XmlDecodable::decode(stream, ctx)?);
+                            value = Some(crate::xml::encoding::XmlDecodable::decode(stream, ctx)?);
                         }
                         "StatusCode" => {
-                            status = Some(crate::xml::XmlDecodable::decode(stream, ctx)?);
+                            status = Some(crate::xml::encoding::XmlDecodable::decode(stream, ctx)?);
                         }
                         "SourceTimestamp" => {
-                            source_timestamp = Some(crate::xml::XmlDecodable::decode(stream, ctx)?);
+                            source_timestamp =
+                                Some(crate::xml::encoding::XmlDecodable::decode(stream, ctx)?);
                         }
                         "SourcePicoseconds" => {
                             source_picoseconds =
-                                Some(crate::xml::XmlDecodable::decode(stream, ctx)?);
+                                Some(crate::xml::encoding::XmlDecodable::decode(stream, ctx)?);
                         }
                         "ServerTimestamp" => {
-                            server_timestamp = Some(crate::xml::XmlDecodable::decode(stream, ctx)?);
+                            server_timestamp =
+                                Some(crate::xml::encoding::XmlDecodable::decode(stream, ctx)?);
                         }
                         "ServerPicoseconds" => {
                             server_picoseconds =
-                                Some(crate::xml::XmlDecodable::decode(stream, ctx)?);
+                                Some(crate::xml::encoding::XmlDecodable::decode(stream, ctx)?);
                         }
                         _ => {
                             stream.skip_value()?;
@@ -142,13 +140,13 @@ mod xml {
             })
         }
     }
-    impl crate::xml::XmlType for DataValue {
+    impl crate::xml::encoding::XmlType for DataValue {
         const TAG: &'static str = "DataValue";
     }
 }
 
 impl BinaryEncodable for DataValue {
-    fn byte_len(&self, ctx: &opcua::types::Context<'_>) -> usize {
+    fn byte_len(&self, ctx: &crate::Context<'_>) -> usize {
         let mut size = 1;
         let encoding_mask = self.encoding_mask();
         if encoding_mask.contains(DataValueFlags::HAS_VALUE) {
@@ -237,8 +235,9 @@ impl BinaryDecodable for DataValue {
         } else {
             None
         };
+        // OPC UA Part6 5.2.2.17 requires out-of-range picoseconds to decode as9999.
         let source_picoseconds = if encoding_mask.contains(DataValueFlags::HAS_SOURCE_PICOSECONDS) {
-            Some(u16::decode(stream, ctx)?)
+            Some(u16::decode(stream, ctx)?.min(9_999))
         } else {
             None
         };
@@ -249,7 +248,7 @@ impl BinaryDecodable for DataValue {
             None
         };
         let server_picoseconds = if encoding_mask.contains(DataValueFlags::HAS_SERVER_PICOSECONDS) {
-            Some(u16::decode(stream, ctx)?)
+            Some(u16::decode(stream, ctx)?.min(9_999))
         } else {
             None
         };
@@ -458,6 +457,65 @@ impl Default for DataValue {
 }
 
 impl DataValue {
+    /// Select one sample under the caller's original domain without synthesizing timestamps.
+    /// Logical missing ranges become the operation's DataValue status; resource failures propagate.
+    pub fn select(
+        &self,
+        range: &crate::numeric_range::NumericRange,
+        timestamps: TimestampsToReturn,
+        budget: &ng_gateway_runtime::admission::ByteBudget,
+    ) -> Result<crate::admission::Decoded<Self>, crate::StatusCode> {
+        if timestamps == TimestampsToReturn::Invalid {
+            return Err(crate::StatusCode::BadTimestampsToReturnInvalid);
+        }
+        let mut metadata = Self {
+            value: None,
+            status: self.status,
+            source_timestamp: self.source_timestamp,
+            source_picoseconds: self.source_picoseconds,
+            server_timestamp: self.server_timestamp,
+            server_picoseconds: self.server_picoseconds,
+        };
+        let result = if let Some(value) = &self.value {
+            match value.range_of(range, crate::admission::DecodeScope::new(budget)) {
+                Ok(value) => value.map(|value| {
+                    metadata.value = Some(value);
+                    metadata
+                }),
+                Err(
+                    crate::StatusCode::BadIndexRangeNoData
+                    | crate::StatusCode::BadIndexRangeInvalid,
+                ) => {
+                    metadata.status = Some(crate::StatusCode::BadIndexRangeNoData);
+                    crate::admission::DecodeScope::new(budget).finish(metadata)
+                }
+                Err(status) => return Err(status),
+            }
+        } else {
+            crate::admission::DecodeScope::new(budget).finish(metadata)
+        };
+        Ok(result.map(|mut value| {
+            match timestamps {
+                TimestampsToReturn::Source => {
+                    value.server_timestamp = None;
+                    value.server_picoseconds = None;
+                }
+                TimestampsToReturn::Server => {
+                    value.source_timestamp = None;
+                    value.source_picoseconds = None;
+                }
+                TimestampsToReturn::Neither => {
+                    value.source_timestamp = None;
+                    value.source_picoseconds = None;
+                    value.server_timestamp = None;
+                    value.server_picoseconds = None;
+                }
+                TimestampsToReturn::Both | TimestampsToReturn::Invalid => {}
+            }
+            value
+        }))
+    }
+
     /// Creates a `DataValue` from the supplied value with nothing else.
     pub fn value_only<V>(value: V) -> DataValue
     where
@@ -625,7 +683,7 @@ impl DataValue {
 
     /// Returns the status code or Good if there is no code on the value
     pub fn status(&self) -> StatusCode {
-        self.status.map_or(StatusCode::Good, |s| s)
+        self.status.unwrap_or(StatusCode::Good)
     }
 
     /// Test if the value held by this data value is known to be good
@@ -655,5 +713,30 @@ impl DataValue {
             }
         }
         encoding_mask
+    }
+}
+
+impl crate::admission::cloning::AdmittedClone for DataValue {
+    fn try_clone(&self, scope: &crate::admission::DecodeScope) -> crate::EncodingResult<Self> {
+        Ok(Self {
+            value: crate::admission::cloning::AdmittedClone::try_clone(&self.value, scope)?,
+            status: crate::admission::cloning::AdmittedClone::try_clone(&self.status, scope)?,
+            source_timestamp: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.source_timestamp,
+                scope,
+            )?,
+            source_picoseconds: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.source_picoseconds,
+                scope,
+            )?,
+            server_timestamp: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.server_timestamp,
+                scope,
+            )?,
+            server_picoseconds: crate::admission::cloning::AdmittedClone::try_clone(
+                &self.server_picoseconds,
+                scope,
+            )?,
+        })
     }
 }

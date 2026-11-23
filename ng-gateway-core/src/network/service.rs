@@ -4,26 +4,34 @@
 //! It delegates to the platform-specific [`PlatformNetworkManager`] and manages
 //! caching, capability state, and startup AP initialization.
 
-#[cfg(target_os = "linux")]
-use crate::network::ap_manager::ApServiceManager;
 use crate::network::platform::{self, PlatformNetworkManager};
 use ng_gateway_error::NGResult;
-use ng_gateway_models::domain::prelude::{
+use ng_gateway_models::domain::network::{
     ApStatus, ConfigureApRequest, ConfigureInterfaceRequest, ForgetWifiRequest, InterfaceKind,
     LinkState, NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary,
     SavedWifiConnection, WifiAccessPoint, WifiConnectPreflight, WifiConnectRequest,
     WifiDisconnectRequest, WifiScanResult, WifiScanStatus, WifiStaStatus, WiredStatus,
 };
-use std::{sync::Arc, time::Instant};
-use tokio::sync::RwLock;
-use tracing::{info, instrument, warn};
+use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::{BackingOwner, Shared},
+};
+use std::time::Instant;
+use tokio::sync::{Mutex, RwLock};
+use tracing::{info, instrument};
+
+#[cfg(test)]
+mod tests;
 
 /// How long cached capabilities remain valid before requiring a refresh.
 const CAPABILITIES_TTL_SECS: u64 = 60;
 
 /// Cached capabilities with timestamp for TTL-based invalidation.
 struct CachedCapabilities {
-    data: NetworkCapabilities,
+    /// Independent cache storage never retains an HTTP origin or response receipt.
+    data: BackingOwner<NetworkCapabilities, ByteLease>,
+    /// Successful publication starts the original sixty-second TTL.
     fetched_at: Instant,
 }
 
@@ -35,46 +43,52 @@ impl CachedCapabilities {
 
 /// High-level network management service.
 ///
-/// Thread-safe (`Arc`-wrapped internally) — clone freely across handlers.
+/// Shared as `Arc<NetworkService>` by the Web owner; cache storage belongs to this facade.
 pub struct NetworkService {
+    /// The process domain used by the real platform service and its read receivers.
+    original: ByteBudget,
     /// Platform-specific network manager.
     manager: Box<dyn PlatformNetworkManager>,
     /// Cached platform capabilities with TTL (refreshed on startup, on demand, or after expiry).
-    capabilities: Arc<RwLock<Option<CachedCapabilities>>>,
+    capabilities: RwLock<Option<CachedCapabilities>>,
+    /// One bounded service refresh coalesces concurrent misses; native work remains in its caller.
+    refresh: Mutex<()>,
 }
 
 impl NetworkService {
     /// Create and initialize the network service.
-    #[instrument(name = "network-service-init")]
-    pub async fn new() -> NGResult<Self> {
+    #[instrument(
+        name = "network-service-init",
+        skip(original, startup, probe, status, services, bus)
+    )]
+    pub async fn new(
+        original: ByteBudget,
+        startup: &ng_gateway_models::lifecycle::StartupContext,
+        probe: &ng_gateway_models::settings::NetworkProbeSettings,
+        status: ng_gateway_models::settings::NetworkStatusSettings,
+        services: &ng_gateway_models::settings::NetworkServiceSettings,
+        bus: ng_gateway_models::settings::NetworkBusSettings,
+    ) -> NGResult<Self> {
+        startup.check()?;
         info!("Initializing network service...");
 
-        let manager = platform::create_platform_manager().await?;
+        let manager = platform::create_platform_manager(
+            original.clone(),
+            startup,
+            probe,
+            status,
+            services,
+            bus,
+        )
+        .await?;
+        startup.check()?;
 
         let service = Self {
+            original,
             manager,
-            capabilities: Arc::new(RwLock::new(None)),
+            capabilities: RwLock::new(None),
+            refresh: Mutex::new(()),
         };
-
-        // Pre-warm capabilities cache.
-        match service.refresh_capabilities().await {
-            Ok(caps) => {
-                info!(
-                    platform = ?caps.platform,
-                    nm_available = caps.network_manager_available,
-                    can_wifi = caps.can_scan_wifi,
-                    can_ap = caps.can_manage_ap,
-                    "Platform capabilities detected"
-                );
-            }
-            Err(e) => {
-                warn!("Failed to detect platform capabilities on startup: {e}");
-            }
-        }
-
-        // Check AP service status on Linux (may already be running via boot-time auto-provision).
-        #[cfg(target_os = "linux")]
-        service.check_ap_state().await;
 
         info!("Network service initialized");
         Ok(service)
@@ -82,42 +96,95 @@ impl NetworkService {
 
     // ─── Interface Discovery ───
 
-    /// List all network interfaces.
-    #[inline]
-    pub async fn list_interfaces(&self) -> NGResult<Vec<NetworkInterfaceSummary>> {
-        self.manager.list_interfaces().await
+    /// Preserve the caller's first stop deadline through actual native transport retirement.
+    pub async fn retire(&self, deadline: Instant) -> NGResult<()> {
+        self.manager.retire(deadline).await
+    }
+
+    /// Refuse foreign data scopes before a platform can start work or copy a result.
+    fn check_receiving<T>(&self, receiving: &RequestInput<T>) -> NGResult<()> {
+        receiving.check().map_err(platform::input_failure)?;
+        if !self
+            .original
+            .is_same_domain(receiving.origin().allocation_budget())
+        {
+            return Err(platform::input_failure(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// List interfaces while retaining their original request and actual data receiver.
+    pub async fn list_interfaces(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<NetworkInterfaceSummary>>> {
+        self.check_receiving(&receiving)?;
+        self.manager.list_interfaces(receiving).await
     }
 
     /// Get detailed info for a specific interface.
-    #[inline]
-    pub async fn get_interface(&self, name: &str) -> NGResult<NetworkInterfaceDetail> {
-        self.manager.get_interface(name).await
+    pub async fn get_interface(
+        &self,
+        name: &str,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkInterfaceDetail>> {
+        self.check_receiving(&receiving)?;
+        self.manager.get_interface(name, receiving).await
     }
 
     // ─── Capabilities ───
 
-    /// Get cached capabilities, refreshing if expired or absent.
-    pub async fn capabilities(&self) -> NGResult<NetworkCapabilities> {
-        {
-            let guard = self.capabilities.read().await;
-            if let Some(cached) = guard.as_ref() {
-                if cached.is_valid() {
-                    return Ok(cached.data.clone());
-                }
-            }
+    /// Copy a fresh snapshot into the actual receiver; coalesce concurrent expired readers.
+    pub async fn capabilities(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<NetworkCapabilities>> {
+        self.check_receiving(&receiving)?;
+        if let Some(value) = self.cached_capabilities(&receiving).await? {
+            return Ok(value);
         }
-        self.refresh_capabilities().await
-    }
-
-    /// Force-refresh platform capabilities and reset the TTL.
-    pub async fn refresh_capabilities(&self) -> NGResult<NetworkCapabilities> {
-        let caps = self.manager.detect_capabilities().await?;
+        let _refresh = self.refresh.lock().await;
+        self.check_receiving(&receiving)?;
+        if let Some(value) = self.cached_capabilities(&receiving).await? {
+            return Ok(value);
+        }
+        let context = receiving.context();
+        let detected = self.manager.detect_capabilities(receiving).await?;
+        self.check_receiving(&context)?;
+        if !Shared::ptr_eq(detected.origin(), context.origin()) {
+            return Err(platform::input_failure(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        }
+        let data = detected
+            .copy_for_cache(&self.original)
+            .map_err(platform::input_failure)?;
         let mut guard = self.capabilities.write().await;
+        self.check_receiving(&context)?;
         *guard = Some(CachedCapabilities {
-            data: caps.clone(),
+            data,
             fetched_at: Instant::now(),
         });
-        Ok(caps)
+        // The cold reader keeps the actual detector backing; no extra response clone is needed.
+        Ok(detected)
+    }
+
+    /// Borrow a still-valid cache while admitting every field of an independent response copy.
+    async fn cached_capabilities(
+        &self,
+        receiving: &RequestInput<()>,
+    ) -> NGResult<Option<RequestInput<NetworkCapabilities>>> {
+        let guard = self.capabilities.read().await;
+        guard
+            .as_ref()
+            .filter(|cached| cached.is_valid())
+            .map(|cached| {
+                NetworkCapabilities::receive(receiving, &cached.data)
+                    .map_err(platform::input_failure)
+            })
+            .transpose()
     }
 
     // ─── Aggregated Status ───
@@ -127,32 +194,28 @@ impl NetworkService {
     /// Selection priority: connected (up) ethernet > first ethernet > none.
     /// This is the single source of truth for the "Wired Network" tab —
     /// the frontend does not need to do interface selection.
-    pub async fn wired_status(&self) -> NGResult<WiredStatus> {
-        let all = self.manager.list_interfaces().await?;
-        let ethernet: Vec<NetworkInterfaceSummary> = all
-            .into_iter()
-            .filter(|i| i.kind == InterfaceKind::Ethernet)
-            .collect();
-
-        if ethernet.is_empty() {
-            return Ok(WiredStatus {
-                available: false,
-                interface: None,
-                all_interfaces: Vec::new(),
-            });
-        }
-
-        let best = ethernet
+    pub async fn wired_status(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<WiredStatus>> {
+        self.check_receiving(&receiving)?;
+        let all = self.manager.list_interfaces(receiving).await?;
+        let best = all
             .iter()
-            .find(|i| i.link_state == LinkState::Up)
-            .or(ethernet.first())
-            .cloned();
-
-        Ok(WiredStatus {
-            available: true,
-            interface: best,
-            all_interfaces: ethernet,
-        })
+            .find(|i| i.kind == InterfaceKind::Ethernet && i.link_state == LinkState::Up)
+            .or_else(|| all.iter().find(|i| i.kind == InterfaceKind::Ethernet))
+            .map(|value| NetworkInterfaceSummary::receive(&all.context(), value))
+            .transpose()
+            .map_err(platform::input_failure)?
+            .map(|value| value.into_parts().value);
+        Ok(all.map(|mut ethernet| {
+            ethernet.retain(|item| item.kind == InterfaceKind::Ethernet);
+            WiredStatus {
+                available: !ethernet.is_empty(),
+                interface: best,
+                all_interfaces: ethernet,
+            }
+        }))
     }
 
     // ─── Interface Configuration ───
@@ -162,9 +225,12 @@ impl NetworkService {
     pub async fn configure_interface(
         &self,
         name: &str,
-        config: &ConfigureInterfaceRequest,
+        config: &RequestInput<ConfigureInterfaceRequest>,
     ) -> NGResult<()> {
-        self.manager.configure_interface(name, config).await
+        let context = config.context();
+        self.manager
+            .configure_interface(name, &config.ip_config, &context)
+            .await
     }
 
     // ─── Wi-Fi ───
@@ -194,17 +260,20 @@ impl NetworkService {
     #[inline]
     pub async fn wifi_connect_preflight(
         &self,
-        request: &WifiConnectRequest,
-    ) -> NGResult<WifiConnectPreflight> {
+        request: &RequestInput<WifiConnectRequest>,
+    ) -> NGResult<RequestInput<WifiConnectPreflight>> {
         self.manager.wifi_connect_preflight(request).await
     }
 
-    /// Connect to a Wi-Fi network.
+    /// Connect to a Wi-Fi network with its original admitted data owner.
     ///
     /// If AP is running in exclusive mode, this will orchestrate the full
     /// stop-AP → connect-STA → (optionally restore-AP) sequence.
-    #[inline]
-    pub async fn connect_wifi(&self, request: &WifiConnectRequest) -> NGResult<WifiStaStatus> {
+    pub async fn connect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiConnectRequest>>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
+        self.check_receiving(&request)?;
         self.manager.connect_wifi(request).await
     }
 
@@ -212,25 +281,40 @@ impl NetworkService {
     ///
     /// Optionally disables autoconnect on the profile and evaluates AP restore.
     #[inline]
-    pub async fn disconnect_wifi(&self, request: &WifiDisconnectRequest) -> NGResult<()> {
+    pub async fn disconnect_wifi(
+        &self,
+        request: Shared<RequestInput<WifiDisconnectRequest>>,
+    ) -> NGResult<()> {
         self.manager.disconnect_wifi(request).await
     }
 
     /// Get Wi-Fi STA connection status.
-    #[inline]
-    pub async fn wifi_sta_status(&self, interface_name: Option<&str>) -> NGResult<WifiStaStatus> {
-        self.manager.wifi_sta_status(interface_name).await
+    pub async fn wifi_sta_status(
+        &self,
+        interface_name: Option<&str>,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<WifiStaStatus>> {
+        self.check_receiving(&receiving)?;
+        self.manager
+            .wifi_sta_status(interface_name, receiving)
+            .await
     }
 
     /// List all saved Wi-Fi connection profiles.
-    #[inline]
-    pub async fn list_saved_wifi_connections(&self) -> NGResult<Vec<SavedWifiConnection>> {
-        self.manager.list_saved_wifi_connections().await
+    pub async fn list_saved_wifi_connections(
+        &self,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<SavedWifiConnection>>> {
+        self.check_receiving(&receiving)?;
+        self.manager.list_saved_wifi_connections(receiving).await
     }
 
     /// Forget (delete) a saved Wi-Fi connection profile.
     #[inline]
-    pub async fn forget_wifi(&self, request: &ForgetWifiRequest) -> NGResult<()> {
+    pub async fn forget_wifi(
+        &self,
+        request: Shared<RequestInput<ForgetWifiRequest>>,
+    ) -> NGResult<()> {
         self.manager.forget_wifi(request).await
     }
 
@@ -238,60 +322,30 @@ impl NetworkService {
 
     /// Get AP hotspot status.
     #[inline]
-    pub async fn ap_status(&self) -> NGResult<ApStatus> {
-        self.manager.ap_status().await
+    pub async fn ap_status(&self, context: &RequestInput<()>) -> NGResult<ApStatus> {
+        self.check_receiving(context)?;
+        self.manager.ap_status(context).await
     }
 
     /// Start the AP hotspot.
     #[inline]
-    pub async fn start_ap(&self) -> NGResult<ApStatus> {
-        self.manager.start_ap().await
+    pub async fn start_ap(&self, context: RequestInput<()>) -> NGResult<ApStatus> {
+        self.manager.start_ap(context).await
     }
 
     /// Stop the AP hotspot.
     #[inline]
-    pub async fn stop_ap(&self) -> NGResult<ApStatus> {
-        self.manager.stop_ap().await
+    pub async fn stop_ap(&self, context: RequestInput<()>) -> NGResult<ApStatus> {
+        self.manager.stop_ap(context).await
     }
 
     /// Configure AP hotspot.
     #[inline]
-    pub async fn configure_ap(&self, config: &ConfigureApRequest) -> NGResult<ApStatus> {
+    pub async fn configure_ap(
+        &self,
+        config: RequestInput<ConfigureApRequest>,
+    ) -> NGResult<ApStatus> {
         self.manager.configure_ap(config).await
-    }
-
-    /// Check AP service status on startup (Linux only).
-    ///
-    /// The AP hotspot may have been started by `ng-gateway-ap-auto.service`
-    /// (boot-time auto-provision for exclusive-mode hardware) before the gateway
-    /// process launched.  We log the current state for operational visibility
-    /// but do not attempt to start or stop AP — that is handled by the systemd
-    /// unit (boot-time) or by the user via the Web UI / API (runtime).
-    #[cfg(target_os = "linux")]
-    async fn check_ap_state(&self) {
-        match ApServiceManager::new().await {
-            Ok(mgr) => match mgr.status().await {
-                Ok(status) => {
-                    if status.ap_broadcasting() {
-                        info!(
-                            "AP hotspot is active (started by boot-time auto-provision \
-                             or previous manual action)"
-                        );
-                    } else {
-                        info!(
-                            "AP hotspot is not broadcasting — normal when a WiFi or \
-                             wired management channel is available"
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!("Failed to query AP service status: {e}");
-                }
-            },
-            Err(e) => {
-                info!("AP service manager not available (expected on dev machines): {e}");
-            }
-        }
     }
 }
 

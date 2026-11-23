@@ -12,11 +12,6 @@ use tracing::{info, instrument};
 
 use crate::validation::EntityValidator;
 
-/// Configure all routes
-pub fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.configure(boot::configure_boot_routes);
-}
-
 /// Configure public root routes (mounted outside `/api` router prefix).
 ///
 /// # Notes
