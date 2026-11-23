@@ -19,7 +19,6 @@ use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
     authentication::IdentityMutation,
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         common::{PageResult, PathId},
         user::{
@@ -29,6 +28,7 @@ use ng_gateway_models::{
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -552,5 +552,5 @@ async fn user_roles(
 }
 
 #[cfg(test)]
-#[path = "user/user_role_tests.rs"]
+#[path = "../../../tests/unit/api/boot/user/user_role.rs"]
 mod receiving_tests;

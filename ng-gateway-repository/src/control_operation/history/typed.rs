@@ -522,4 +522,5 @@ impl fmt::Write for ErrorLength {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/control_operation/history/typed/mod.rs"]
 mod tests;

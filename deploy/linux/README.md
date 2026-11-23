@@ -166,6 +166,10 @@ apt install ./ng-gateway_*.deb
 可重新配置同一个软件包，已有链接和已保留目录可继续使用。系统服务会在
 每次启动前重新核对制品摘要和两个目录的指向。
 
+系统服务从 `/var/lib/ng-gateway/config/gateway.toml` 启动。安装时只在活动文件缺失的情况下导入旧
+`/etc/ng-gateway/gateway.toml` 或包内模板。运行中的设置和配额保存到活动文件所在目录。
+AP 生成文件由 `/var/lib/ng-gateway/ap/` 承载，供手机配网和运行时 AP 管理共同使用。
+
 在线配置时，systemd 重载、启用或启动 Gateway 失败会使配置脚本返回非零状态。启动请求
 完成后，可通过 `/health` 确认网关已就绪。首次初始化管理员时，Gateway 会在启动
 日志中报告受保护的 `bootstrap-admin.json` 路径，其中保存一次性登录凭据。
@@ -183,7 +187,9 @@ systemd 会清理服务组中剩余的进程。
 状态查询或停机失败会中止后续清理。
 
 安装本版后，Debian 升级钩子只停止并确认 Gateway 主服务，保留 AP 配置、服务单元及启用状态。最后一次移除软件包仍会执行原有清理。
-从仍会清理 AP 的旧软件包首次迁移时，dpkg 先执行旧钩子。若需保留现有 AP 配置，先备份 `/etc/ng-gateway/ap-env`、`hostapd.conf` 和 `dnsmasq-ap.conf`，在 `dpkg --unpack <包路径>` 和 `dpkg --configure ng-gateway` 之间恢复这些文件。
+从将 AP 文件放在 `/etc/ng-gateway/` 的版本升级时，可在维护窗口保存原有 `ap-env`、`hostapd.conf` 和
+`dnsmasq-ap.conf`。如需继续使用该组 AP 配置，在运行新包配置步骤前将三份文件一并导入
+`/var/lib/ng-gateway/ap/`，目录权限设为 `0700`，文件权限设为 `0600`。
 
 RPM 在解包前确认旧 Gateway 已停止，并在 `%posttrans` 完成配置和启动。
 从本版起，RPM 被替换时保留共享运行资源，最后一次卸载仍执行清理。
@@ -191,6 +197,15 @@ Oracle Linux 9.8 的 `rpm` 可在记录 `%posttrans` 失败警告后仍以 0 退
 遇到该警告时，修复日志所示的原因，用同一个包执行 `rpm --reinstall <包路径>`，
 然后运行 `/opt/ng-gateway/scripts/verify-builtin.sh` 核对制品和运行目录。
 在线安装还需通过 `/health` 确认服务已就绪。
+
+### 量产设备用手机完成首次配网
+
+1. 在 QA 工位完成单台设备的首次开机，确认热点能获得地址并打开网关 Web。设备生成独立的热点口令和一次性管理员凭据。
+2. 从该设备的受控维护终端，在权限为 `0700` 的目录中执行
+   `sudo python3 create-device-label.py --serial <设备编号> --output <私有目录>/label.json`。
+   使用 `wifi_qr` 生成接入二维码，单独封装 `bootstrap_admin` 中的临时凭据。工位台账可以保存命令输出的设备编号、安装身份和 SSID。
+3. 手机加入热点，打开标签的 `management_url` 并完成首次登录和强制改密。在现有网络管理页面选择 Wi-Fi，或按现场方案配置有线网络。
+4. 如果配网使独占无线网卡从 AP 切回 STA，手机改连现场网络，再使用设备的新地址验证。电脑始终可以从已配置的现场网络按网关现有 HTTP 和 HTTPS 地址管理。
 
 ### 首次启动
 

@@ -1,6 +1,5 @@
 mod common;
-#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
-mod control_context;
+use ng_gateway_test_support::control_context;
 
 use chrono::{TimeZone, Utc};
 use common::{build_init_context, build_test_topology_for_version, init_tracing};

@@ -956,7 +956,7 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
 }
 
 /// This test sink records exact adapter outputs; genuine Core acceptance has separate cases.
-#[path = "common/goose_receiver_fixture.rs"]
+#[path = "common/goose_receiver.rs"]
 mod receiver_fixture;
 
 /// Explicit test catalog policy, independent of frame and retention allowances.

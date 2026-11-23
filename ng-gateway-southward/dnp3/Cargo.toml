@@ -39,3 +39,6 @@ exacl = { version = "0.13.0", default-features = false }
 
 [dev-dependencies]
 uuid = { workspace = true }
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../../tests/support"

@@ -13,7 +13,6 @@ use ng_gateway_common::{
 };
 use ng_gateway_error::{rbac::RBACError, web::WebError, NGResult, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::system_settings::{
         ApplySystemSettingsResult, CleanupLogFilesRequest, CleanupLogFilesResponse,
         CollectorSettingsView, DownloadLogFilesRequest, EventLimitsView, GlobalLogLevelView,
@@ -25,6 +24,7 @@ use ng_gateway_models::{
         SouthwardSettingsView, SystemSettingsOverviewView, TtlRange,
     },
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -696,7 +696,7 @@ pub async fn download_log_files(
 }
 
 #[cfg(test)]
-#[path = "system/log_download_tests.rs"]
+#[path = "../../../tests/unit/api/boot/system/log_download.rs"]
 mod log_download_tests;
 
 /// The receiving storage belongs to the original accepted input through its consumers.

@@ -466,5 +466,5 @@ impl UiManifestDecoder {
 }
 
 #[cfg(test)]
-#[path = "manifest_tests.rs"]
+#[path = "../tests/unit/manifest.rs"]
 mod manifest_tests;

@@ -15,7 +15,6 @@ use futures_util::StreamExt;
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::engineering::{
         AssetInfo, AssetPreview, AssetSource, BrowsePage, BrowseRequest, CaptureRequest,
         ComparisonPage, ComparisonRequest, Engineering, EngineeringOutput, MappingPreview,
@@ -27,6 +26,7 @@ use ng_gateway_models::{
         PublishRequest,
     },
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::{input::RequestInput, WebResponse},
     PermChecker,
 };

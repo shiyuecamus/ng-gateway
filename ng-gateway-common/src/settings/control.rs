@@ -1,7 +1,6 @@
 use crate::log::control::{self as log_control, LogControlSettings};
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
-    constants::{DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR},
     domain::system_settings::{
         ApplySystemSettingsResult, CollectorSettingsView, EventLimitsView, IngressLimitsView,
         LoggingCleanupSettingsView, LoggingControlSettingsView, LoggingFileOutputSettingsView,
@@ -14,6 +13,7 @@ use ng_gateway_models::{
         SystemSettingsDomain, SystemSettingsImpact,
     },
     settings::Settings,
+    settings::{DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR},
 };
 use std::{env, fs, io, path::Path};
 use toml_edit::{value as toml_value, DocumentMut, Item};

@@ -36,7 +36,8 @@ if name=='iw':
  if a==['dev']:
   for iface,v in s['interfaces'].items():print('phy#'+str(v['phy'])+'\n\tInterface '+iface)
  elif a[0]=='phy':
-  phy=int(a[1].removeprefix('phy'))
+  assert a[1].startswith('phy')
+  phy=int(a[1][len('phy'):])
   if s.get('phy_timeout'):time.sleep(30)
   if str(phy) not in s['phys']:fail()
   print(s['phys'][str(phy)])
@@ -96,7 +97,7 @@ elif name=='systemctl':
   elif unit=='ng-gateway-ap-auto.service' and action!='stop':script='ap-auto-provision.sh'
   if script:
    save();env=dict(os.environ,RUNTIME_DIRECTORY='/run/ng-gateway-ap')
-   for line in Path('/etc/ng-gateway/ap-env').read_text().splitlines():
+   for line in Path('/var/lib/ng-gateway/ap/ap-env').read_text().splitlines():
     if '=' in line and not line.lstrip().startswith('#'):
      k,v=line.split('=',1);env[k.strip()]=v.strip().strip('"')
    result=subprocess.run(['bash',str(Path(os.environ['NG_BOOT_TEST_RUNTIME'])/script)],env=env)
@@ -105,17 +106,17 @@ elif name=='systemctl':
   s['active'][unit]=(action!='stop')
  else:raise RuntimeError(('systemctl',a))
 elif name=='stat':
- if a[-1]=='/etc/ng-gateway/.ap-config.intent' and s.get('intent_stat_failure'):
+ if a[-1]=='/var/lib/ng-gateway/ap/.ap-config.intent' and s.get('intent_stat_failure'):
   s['intent_stat_failure']=False;fail(21)
  save();answer=subprocess.run(['/usr/bin/stat',*a]);s=json.loads(p.read_text())
  if answer.returncode:fail(answer.returncode)
 elif name=='mv':
  target=a[-1];source=a[-2]
- publishing=target.startswith('/etc/ng-gateway/') and '/.ap-bootstrap.' in source and '/old-' not in source
+ publishing=target.startswith('/var/lib/ng-gateway/ap/') and '/.ap-bootstrap.' in source and '/old-' not in source
  if publishing and target.endswith('/hostapd.conf') and s.get('publication_failure'):
   s['publication_failure']=False
   if s.get('replace_published'):
-   q=Path('/etc/ng-gateway/ap-env');q.unlink();q.write_text('FOREIGN=preserve\n')
+   q=Path('/var/lib/ng-gateway/ap/ap-env');q.unlink();q.write_text('FOREIGN=preserve\n')
   fail(19)
  save();answer=subprocess.run(['/usr/bin/mv',*a]);s=json.loads(p.read_text())
  if answer.returncode:fail(answer.returncode)
@@ -160,7 +161,7 @@ def inside(args):
         native_awk=Path(shutil.which('awk')).resolve()
         def command(argv):subprocess.run(argv,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=15)
         command(['mount','--make-rprivate','/'])
-        for target in ['/etc','/run']:
+        for target in ['/etc','/run','/var/lib']:
             command(['mount','-t','tmpfs','-o','size=16m,mode=755','tmpfs',target])
         Path('/etc/alternatives').mkdir()
         Path('/etc/alternatives/awk').symlink_to(native_awk)
@@ -175,7 +176,7 @@ def inside(args):
             'phys':{'0':phy(['managed','AP'],combinations),'9':phy(['managed','AP'],None)},'calls':[],'active':{},'enabled':{}}
         case=args.case
         retained=None
-        if case.startswith('retained-'):retained=case.removeprefix('retained-').replace('dedicated','dedicated_card')
+        if case.startswith('retained-'):retained=case[len('retained-'):].replace('dedicated','dedicated_card')
         if case in ['publish-rollback','foreign-publish','crash-publish','running-force-refused']:retained='exclusive'
         if case=='retained-concurrent':state['phys']['0']=phy(['managed','AP'],None);state['create_failure']=True
         if case in ['no-combinations','private-secrets']:state['phys']['0']=phy(['managed','AP'],None)
@@ -213,7 +214,7 @@ def inside(args):
             (path/'phy80211/name').write_text('phy'+str(v['phy'])+'\n');(path/'address').write_text(v['mac']+'\n')
         units=Path('/opt/ng-gateway/systemd');units.mkdir(parents=True)
         for unit in ['ng-gateway-ap-setup.service','ng-gateway-ap-auto.service','ng-gateway-hostapd.service','ng-gateway-dnsmasq.service']:shutil.copy2(Path(args.units)/unit,units/unit)
-        etc=Path('/etc/ng-gateway');etc.mkdir()
+        etc=Path('/var/lib/ng-gateway/ap');etc.mkdir(parents=True)
         files=config(retained) if retained else {}
         if case in ['invalid-mode','invalid-identity','malformed-env','oversized-env','partial-retained','pending-intent']:
             files=config('concurrent')
@@ -299,6 +300,12 @@ def inside(args):
                 else:
                     assert 'AP_MODE="'+mode+'"' in (etc/'ap-env').read_text()
                     assert all((etc/name).stat().st_mode&0o777==0o600 for name in names)
+                    hostapd=(etc/'hostapd.conf').read_text().splitlines()
+                    assert 'ap_isolate=1' in hostapd
+                    prefix='wpa_passphrase='
+                    password=next(line[len(prefix):] for line in hostapd if line.startswith(prefix))
+                    assert len(password)==48 and all(c in '0123456789abcdef' for c in password)
+                    assert password not in result.stdout and password not in result.stderr
                 nm=Path('/etc/NetworkManager/conf.d/90-ng-gateway-ap-unmanaged.conf')
                 assert nm.exists()==(mode=='concurrent')
                 if nm.exists():assert 'interface-name:=wlan0_ap;' in nm.read_text()
@@ -328,7 +335,8 @@ def main():
     for case in [args.case] if args.case else CASES:
         cmd=['unshare','--mount','--net','--pid','--fork','--mount-proc',sys.executable,str(Path(__file__).resolve()),'--inside','--case',case,'--runtime',args.runtime,'--units',args.units,'--outside-net',net,'--outside-mount',mount]
         answer=subprocess.run(cmd,capture_output=True,text=True,timeout=65)
-        values=[line.removeprefix('NG_AP_BOOT_CASE:') for line in answer.stdout.splitlines() if line.startswith('NG_AP_BOOT_CASE:')]
+        prefix='NG_AP_BOOT_CASE:'
+        values=[line[len(prefix):] for line in answer.stdout.splitlines() if line.startswith(prefix)]
         assert len(values)==1,(case,answer.returncode,answer.stdout[-3000:],answer.stderr[-3000:])
         row=json.loads(values[0]);assert not Path(row['temporary_root']).exists(),row['temporary_root'];row['namespace_process_exit_code']=answer.returncode;row['namespace_stderr']=answer.stderr;records.append(row)
     assert os.readlink('/proc/self/ns/net')==net and os.readlink('/proc/self/ns/mnt')==mount

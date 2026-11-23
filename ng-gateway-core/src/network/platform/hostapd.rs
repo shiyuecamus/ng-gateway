@@ -18,6 +18,7 @@ use std::{
 };
 use tokio::net::UnixDatagram;
 #[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/unit/network/platform/hostapd/native.rs"]
 mod native_tests;
 
 /// The existing hostapd service publishes one per-interface local control socket here.

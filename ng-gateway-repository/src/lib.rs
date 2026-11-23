@@ -37,6 +37,7 @@ pub mod sort;
 pub mod user;
 
 #[cfg(test)]
+#[path = "../tests/unit/bulk_insert.rs"]
 mod bulk_insert_tests;
 
 #[inline]
@@ -52,4 +53,5 @@ pub async fn get_db_connection() -> Result<DatabaseConnection, StorageError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/control_model_receiving.rs"]
 mod control_model_receiving_tests;

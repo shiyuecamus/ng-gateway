@@ -362,5 +362,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "control/decimal_tests.rs"]
+#[path = "../../tests/unit/domain/control/decimal.rs"]
 mod decimal_tests;

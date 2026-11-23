@@ -271,7 +271,7 @@ mod tests {
 
     fn issuer() -> Result<CertificateDer<'static>> {
         Ok(CertificateDer::from(public_fixture(
-            include_bytes!("fixtures/signature-issuer.pem"),
+            include_bytes!("../../tests/fixtures/tls/signature-issuer.pem"),
             ng_gateway_pki::pem::Role::Certificates,
         )?))
     }
@@ -284,7 +284,9 @@ mod tests {
     fn genuine_legacy_sha1_signature_cannot_produce_authenticated_generation() -> Result<()> {
         let issuer = issuer()?;
         let (_, certificate) = parse_x509_certificate(issuer.as_ref())?;
-        let original = crl(include_bytes!("fixtures/legacy-sha1.crl.pem"))?;
+        let original = crl(include_bytes!(
+            "../../tests/fixtures/tls/legacy-sha1.crl.pem"
+        ))?;
         let (_, crl) = CertificateRevocationList::from_der(&original)?;
         // The convenience verifier really accepts this signed fixture; our policy must not.
         crl.verify_signature(certificate.public_key())?;
@@ -300,7 +302,9 @@ mod tests {
     {
         let issuer = issuer()?;
         let (_, certificate) = parse_x509_certificate(issuer.as_ref())?;
-        let original = crl(include_bytes!("fixtures/sha256-pss.crl.pem"))?;
+        let original = crl(include_bytes!(
+            "../../tests/fixtures/tls/sha256-pss.crl.pem"
+        ))?;
         let (_, mut crl) = CertificateRevocationList::from_der(&original)?;
         crl.verify_signature(certificate.public_key())?;
         validate(&crl.tbs_cert_list.signature, &crl.signature_algorithm)?;
@@ -339,7 +343,9 @@ mod tests {
     fn convenience_verification_cannot_ignore_a_mislabeled_issuer_key() -> Result<()> {
         let issuer = issuer()?;
         let (_, certificate) = parse_x509_certificate(issuer.as_ref())?;
-        let original = crl(include_bytes!("fixtures/sha256-pss.crl.pem"))?;
+        let original = crl(include_bytes!(
+            "../../tests/fixtures/tls/sha256-pss.crl.pem"
+        ))?;
         let (_, crl) = CertificateRevocationList::from_der(&original)?;
         let mut key = certificate.public_key().clone();
         key.algorithm.algorithm = OID_KEY_TYPE_EC_PUBLIC_KEY;
@@ -350,7 +356,9 @@ mod tests {
 
     #[test]
     fn pss_trailing_unknown_fields_cannot_be_silently_skipped() -> Result<()> {
-        let original = crl(include_bytes!("fixtures/sha256-pss.crl.pem"))?;
+        let original = crl(include_bytes!(
+            "../../tests/fixtures/tls/sha256-pss.crl.pem"
+        ))?;
         let (_, mut crl) = CertificateRevocationList::from_der(&original)?;
         let parameters = crl
             .signature_algorithm

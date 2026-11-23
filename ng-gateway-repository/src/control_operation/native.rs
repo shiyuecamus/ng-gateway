@@ -596,5 +596,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "native_tests.rs"]
+#[path = "../../tests/unit/control_operation/native.rs"]
 mod native_tests;

@@ -10,12 +10,12 @@ use actix_web::web;
 use ng_gateway_error::{web::WebError, WebResult};
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::resource_alarm::{
         ArchivedAppAlarmPage, QuotaAlarm, QuotaAlarmAction, QuotaAlarmEvent, QuotaAlarmResource,
         QuotaAlarmRule, QuotaAlarmRuleEdit, QuotaAlarmScope, QuotaAlarmView,
     },
     domain::resource_quota::QuotaPublicationGrant,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::{input::RequestInput, WebResponse},
 };
 use ng_gateway_repository::{

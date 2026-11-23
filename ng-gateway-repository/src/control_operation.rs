@@ -1449,5 +1449,5 @@ impl From<ControlError> for ng_gateway_error::NGError {
 }
 
 #[cfg(test)]
-#[path = "control_operation/json_copy_tests.rs"]
+#[path = "../tests/unit/control_operation/json_copy.rs"]
 mod json_copy_tests;

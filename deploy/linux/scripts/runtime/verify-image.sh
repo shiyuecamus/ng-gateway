@@ -152,7 +152,7 @@ check_service() {
 
 check_service "ng-gateway.service" "true"
 
-AP_EXCLUSIVE=$(grep 'AP_EXCLUSIVE=' /etc/ng-gateway/ap-env 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "unknown")
+AP_EXCLUSIVE=$(grep 'AP_EXCLUSIVE=' /var/lib/ng-gateway/ap/ap-env 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "unknown")
 if [[ "${AP_EXCLUSIVE}" == "true" ]]; then
   check_service "ng-gateway-ap-auto.service" "false"
   check_service "ng-gateway-hostapd.service" "false"
@@ -180,7 +180,7 @@ else
   check_warn "network" "AP SSID not configured" "No hostapd.conf or missing ssid="
 fi
 
-AP_IFACE=$(grep 'AP_IFACE=' /etc/ng-gateway/ap-env 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "")
+AP_IFACE=$(grep 'AP_IFACE=' /var/lib/ng-gateway/ap/ap-env 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "")
 if [[ -n "${AP_IFACE}" ]]; then
   AP_IP=$(ip -4 addr show "${AP_IFACE}" 2>/dev/null | grep -oP 'inet \K[\d.]+' | head -1 || echo "")
   if [[ -n "${AP_IP}" ]]; then
@@ -228,8 +228,9 @@ else
   check_fail "data" "Gateway binary" "missing or not executable"
 fi
 
-if [[ -f /etc/ng-gateway/gateway.toml ]]; then
-  check_pass "data" "Gateway config" "/etc/ng-gateway/gateway.toml"
+active_config="/var/lib/ng-gateway/config/gateway.toml"
+if [[ -f "$active_config" && ! -L "$active_config" ]]; then
+  check_pass "data" "Gateway config" "$active_config"
 else
   check_fail "data" "Gateway config missing"
 fi

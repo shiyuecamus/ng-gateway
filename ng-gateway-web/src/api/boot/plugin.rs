@@ -13,13 +13,14 @@ use actix_web::{http::Method, web};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::{CUSTOM_DIR, PLUGIN_DIR, SYSTEM_ADMIN_ROLE_CODE},
     domain::{
         common::{PageResult, PathId},
         plugin::{NewPlugin, PluginInfo, PluginPageParams},
     },
     enums::common::{EntityType, Operation, SourceType},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
+    settings::{CUSTOM_DIR, PLUGIN_DIR},
     web::{input::RequestInput, WebResponse},
     PermChecker,
 };
@@ -322,5 +323,5 @@ pub async fn get_metadata_by_id(
 }
 
 #[cfg(test)]
-#[path = "plugin/plugin_tests.rs"]
+#[path = "../../../tests/unit/api/boot/plugin/plugin.rs"]
 mod receiving_tests;

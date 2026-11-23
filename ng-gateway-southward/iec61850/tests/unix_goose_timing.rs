@@ -29,7 +29,7 @@ use std::{env, sync::Arc, time::Duration};
 use tokio::{process::Command, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-#[path = "common/goose_receiver_fixture.rs"]
+#[path = "common/goose_receiver.rs"]
 mod receiver_fixture;
 
 /// A genuine queued native packet keeps its original source window after reader suspension.

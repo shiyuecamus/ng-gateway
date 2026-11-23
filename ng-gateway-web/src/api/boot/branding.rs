@@ -21,7 +21,7 @@ use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE, domain::branding::UpdateBrandingTitle, rbac::PermRule,
+    domain::branding::UpdateBrandingTitle, rbac::PermRule, rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse, PermChecker,
 };
 use ng_gateway_repository::{branding::BrandingRepository, get_db_connection};
@@ -268,5 +268,5 @@ async fn read_single_file_multipart(
 }
 
 #[cfg(test)]
-#[path = "branding_upload_tests.rs"]
+#[path = "../../../tests/unit/api/boot/branding_upload.rs"]
 mod tests;

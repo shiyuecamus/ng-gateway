@@ -375,4 +375,5 @@ impl Write for EncodingBuffer {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/protocol_store/mod.rs"]
 mod tests;

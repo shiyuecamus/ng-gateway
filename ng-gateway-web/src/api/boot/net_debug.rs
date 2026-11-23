@@ -17,12 +17,12 @@ use futures_util::StreamExt;
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::net_debug::{
         HttpMethod, HttpRequest, HttpResponse, PingMode, PingRequest, PingResponse, PingSample,
         TcpConnectRequest, TcpConnectResponse,
     },
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };

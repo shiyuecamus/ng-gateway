@@ -12,12 +12,66 @@ use ng_gateway_models::{
         engineering_publication::{EngineeringPublicationRecord, IedContractRecord},
         ied_contract::{CapturedContract, CapturedDeclarations},
     },
+    entities::{channel, channel_configuration, device},
     settings::EngineeringPublicationQuotaLimits,
 };
 use ng_gateway_sdk::engineering::declarations::{IedContract, MAX_CONTRACT_BYTES};
 use ng_gateway_sdk::engineering::AssetDigest;
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, QueryResult, Statement};
+use sea_orm::{
+    sea_query::{Expr, ExprTrait, Query, SelectStatement},
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, DeriveIden, EntityName,
+    EntityTrait, QueryFilter, QueryResult, QuerySelect, QueryTrait, Statement,
+};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Columns retained by the current-publication projection.
+#[derive(Copy, Clone, DeriveIden)]
+enum PublicationColumn {
+    #[sea_orm(iden = "engineering_publication")]
+    Table,
+    ChannelId,
+    DesiredRevision,
+    BaseRevision,
+    SourceDigest,
+    PreviewDigest,
+    PublishedBy,
+    CreatedAt,
+}
+
+/// Join current desired revisions before materializing any publication metadata.
+fn current_publications() -> SelectStatement {
+    let mut select = Query::select();
+    select
+        .columns(
+            [
+                PublicationColumn::ChannelId,
+                PublicationColumn::DesiredRevision,
+                PublicationColumn::BaseRevision,
+                PublicationColumn::SourceDigest,
+                PublicationColumn::PreviewDigest,
+                PublicationColumn::PublishedBy,
+                PublicationColumn::CreatedAt,
+            ]
+            .map(|column| (PublicationColumn::Table, column)),
+        )
+        .from(PublicationColumn::Table)
+        .inner_join(
+            channel_configuration::Entity.table_ref(),
+            Expr::col((PublicationColumn::Table, PublicationColumn::ChannelId))
+                .equals((
+                    channel_configuration::Entity,
+                    channel_configuration::Column::ChannelId,
+                ))
+                .and(
+                    Expr::col((PublicationColumn::Table, PublicationColumn::DesiredRevision))
+                        .equals((
+                            channel_configuration::Entity,
+                            channel_configuration::Column::DesiredRevision,
+                        )),
+                ),
+        );
+    select
+}
 
 /// Admission precedes materialization; every mutation uses the coordinator's connection.
 pub struct EngineeringPublicationRepository;
@@ -52,18 +106,24 @@ impl EngineeringPublicationRepository {
 
     /// Lock one exact desired revision only inside the caller's short transaction.
     /// Network IO and file hashing must occur after that transaction has been released.
-    pub async fn capture_declarations<C: ConnectionTrait>(
-        db: &C,
+    pub async fn capture_declarations(
+        transaction: &DatabaseTransaction,
         channel_id: i32,
         revision: ConfigurationRevision,
         maximum_bytes: usize,
     ) -> NGResult<CapturedDeclarations> {
-        let result = db.execute_raw(statement(
-            "UPDATE channel_configuration SET desired_revision=desired_revision WHERE channel_id=? AND desired_revision=?",
-            vec![channel_id.into(), i64::from(revision).into()],
-        )).await?;
-        if result.rows_affected() != 1 {
-            let actual = ChannelConfigurationRepository::get(db, channel_id)
+        let result = channel_configuration::Entity::update_many()
+            // A matching self-assignment acquires SQLite's writer lock without advancing the revision.
+            .col_expr(
+                channel_configuration::Column::DesiredRevision,
+                Expr::col(channel_configuration::Column::DesiredRevision),
+            )
+            .filter(channel_configuration::Column::ChannelId.eq(channel_id))
+            .filter(channel_configuration::Column::DesiredRevision.eq(i64::from(revision)))
+            .exec(transaction)
+            .await?;
+        if result.rows_affected != 1 {
+            let actual = ChannelConfigurationRepository::get(transaction, channel_id)
                 .await
                 .map_err(|error| match error {
                     ConfigurationError::Database(source) => NGError::from(source),
@@ -72,18 +132,21 @@ impl EngineeringPublicationRepository {
                 .ok_or(ng_gateway_error::engineering::EngineeringError::NotFound)?;
             return Err(NGError::ConfigurationConflict(format!("capture channel {channel_id} desired revision changed: expected {revision}, actual {}", actual.desired_revision_value()?)));
         }
-        let declarations =
-            match Self::current_contract(db, channel_id, maximum_bytes.min(MAX_CONTRACT_BYTES))
-                .await?
-            {
-                None => CapturedDeclarations::Unrecorded {},
-                Some(record) => CapturedDeclarations::Published {
-                    snapshot: Box::new(CapturedContract {
-                        publication: record.publication,
-                        contract: record.contract,
-                    }),
-                },
-            };
+        let declarations = match Self::current_contract(
+            transaction,
+            channel_id,
+            maximum_bytes.min(MAX_CONTRACT_BYTES),
+        )
+        .await?
+        {
+            None => CapturedDeclarations::Unrecorded {},
+            Some(record) => CapturedDeclarations::Published {
+                snapshot: Box::new(CapturedContract {
+                    publication: record.publication,
+                    contract: record.contract,
+                }),
+            },
+        };
         declarations.validate(channel_id, revision)?;
         Ok(declarations)
     }
@@ -95,17 +158,12 @@ impl EngineeringPublicationRepository {
     ) -> NGResult<BTreeMap<i32, EngineeringPublicationRecord>> {
         let mut result = BTreeMap::new();
         for chunk in ids.chunks(512) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql=format!("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id IN ({placeholders})");
-            for row in db
-                .query_all_raw(statement(
-                    &sql,
-                    chunk.iter().map(|id| (*id).into()).collect(),
-                ))
-                .await?
-            {
+            let mut select = current_publications();
+            select.and_where(
+                Expr::col((PublicationColumn::Table, PublicationColumn::ChannelId))
+                    .is_in(chunk.iter().copied()),
+            );
+            for row in db.query_all(&select).await? {
                 let publication = record(&row)?;
                 result.insert(publication.channel_id, publication);
             }
@@ -154,13 +212,17 @@ impl EngineeringPublicationRepository {
         name: &str,
         retained_id: Option<i32>,
     ) -> NGResult<()> {
-        let row = db
-            .query_one_raw(statement(
-                "SELECT id FROM channel WHERE name=? AND (? IS NULL OR id!=?) LIMIT 1",
-                vec![name.into(), retained_id.into(), retained_id.into()],
-            ))
+        let existing = channel::Entity::find()
+            .select_only()
+            .column(channel::Column::Id)
+            .filter(channel::Column::Name.eq(name))
+            .apply_if(retained_id, |select, id| {
+                select.filter(channel::Column::Id.ne(id))
+            })
+            .into_tuple::<i32>()
+            .one(db)
             .await?;
-        if row.is_some() {
+        if existing.is_some() {
             return Err(NGError::ConfigurationConflict(
                 "engineering channel name is already in use".into(),
             ));
@@ -175,18 +237,17 @@ impl EngineeringPublicationRepository {
         retained_channel: Option<i32>,
     ) -> NGResult<()> {
         for chunk in names.chunks(512) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT device_name FROM device WHERE (? IS NULL OR channel_id<>?) AND device_name IN ({placeholders}) LIMIT 1"
-            );
-            let values = [retained_channel.into(), retained_channel.into()]
-                .into_iter()
-                .chain(chunk.iter().map(|name| (*name).into()))
-                .collect();
-            if let Some(row) = db.query_one_raw(statement(&sql, values)).await? {
-                let name: String = row.try_get("", "device_name")?;
+            let existing = device::Entity::find()
+                .select_only()
+                .column(device::Column::DeviceName)
+                .apply_if(retained_channel, |select, id| {
+                    select.filter(device::Column::ChannelId.ne(id))
+                })
+                .filter(device::Column::DeviceName.is_in(chunk.iter().copied()))
+                .into_tuple::<String>()
+                .one(db)
+                .await?;
+            if let Some(name) = existing {
                 return Err(NGError::ConfigurationConflict(format!(
                     "engineering device name '{name}' belongs to another channel"
                 )));
@@ -273,7 +334,15 @@ impl EngineeringPublicationRepository {
         db: &C,
         channel_id: i32,
     ) -> NGResult<Option<EngineeringPublicationRecord>> {
-        db.query_one_raw(statement("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id=?",vec![channel_id.into()])).await?.as_ref().map(record).transpose()
+        let mut select = current_publications();
+        select.and_where(
+            Expr::col((PublicationColumn::Table, PublicationColumn::ChannelId)).eq(channel_id),
+        );
+        db.query_one(&select)
+            .await?
+            .as_ref()
+            .map(record)
+            .transpose()
     }
 
     /// Read a bounded, deduplicated page of immutable originals for one published revision.
@@ -285,6 +354,7 @@ impl EngineeringPublicationRepository {
     ) -> NGResult<Vec<AssetDigest>> {
         let revision = i64::try_from(revision)?;
         let after = after.map(|digest| digest.to_string()).unwrap_or_default();
+        // Each branch binds the same channel, revision, and last verified digest.
         let rows = db
             .query_all_raw(statement(
                 "SELECT digest FROM (\
@@ -293,7 +363,7 @@ impl EngineeringPublicationRepository {
                  UNION SELECT digest FROM engineering_publication_document \
                  WHERE channel_id=?1 AND desired_revision=?2 AND digest>?3 \
                  UNION SELECT digest FROM engineering_publication_dependency \
-                 WHERE channel_id=?1 AND desired_revision=?2 AND digest>?) \
+                 WHERE channel_id=?1 AND desired_revision=?2 AND digest>?3) \
                  ORDER BY digest LIMIT 32",
                 vec![channel_id.into(), revision.into(), after.into()],
             ))

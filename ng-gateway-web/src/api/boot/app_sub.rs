@@ -8,7 +8,6 @@ use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, WebResult};
 use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         app_sub::{
             AppSubInfo, AppSubPageParams, ChannelDeviceTree, DeviceTreeNode, NewAppSub,
@@ -18,6 +17,7 @@ use ng_gateway_models::{
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -205,5 +205,5 @@ pub async fn delete(
 }
 
 #[cfg(test)]
-#[path = "app_sub/app_sub_tests.rs"]
+#[path = "../../../tests/unit/api/boot/app_sub/app_sub.rs"]
 mod receiving_tests;

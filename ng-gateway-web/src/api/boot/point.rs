@@ -10,13 +10,13 @@ use actix_web::{http::Method, web};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         common::{BatchDeletePayload, ClearByDevicePayload, PageResult, PathId},
         point::{NewPoint, PointInfo, PointPageParams, UpdatePoint, WritePointPayload},
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -450,5 +450,5 @@ pub(super) fn execution_rule() -> Result<Box<dyn PermRule>, RBACError> {
 }
 
 #[cfg(test)]
-#[path = "point/point_tests.rs"]
+#[path = "../../../tests/unit/api/boot/point/point.rs"]
 mod receiving_tests;

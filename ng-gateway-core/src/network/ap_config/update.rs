@@ -19,7 +19,7 @@ use std::{
     io::{self, Write},
 };
 #[cfg(test)]
-#[path = "update_tests.rs"]
+#[path = "../../../tests/unit/network/ap_config/update.rs"]
 mod tests;
 
 /// Interface text is rendered directly into funded outputs, without an intermediate String.

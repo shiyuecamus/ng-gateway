@@ -18,6 +18,7 @@ mod build_environment;
 mod build_inputs;
 mod protocol_boundary;
 mod sdk_public_paths;
+mod test_layout;
 
 #[derive(Parser)]
 #[command(name = "ng-gateway-xtask")]
@@ -33,6 +34,8 @@ enum Commands {
     CheckProtocolBoundaries,
     /// Require original definition paths throughout the first-party Rust workspace.
     CheckPublicPaths,
+    /// Verify the first-party Cargo integration targets and test fixture layout.
+    CheckTestLayout,
     /// Publish an existing public UI dist as an immutable build input.
     StageUi {
         /// Complete public Vite output directory.
@@ -184,6 +187,7 @@ fn main() -> ExitCode {
         Commands::CheckPublicPaths => {
             workspace_root().and_then(|root| sdk_public_paths::check(&root))
         }
+        Commands::CheckTestLayout => workspace_root().and_then(|root| test_layout::check(&root)),
         Commands::StageUi { dist_dir, out_dir } => workspace_root().and_then(|root| {
             let input = if dist_dir.is_absolute() {
                 dist_dir

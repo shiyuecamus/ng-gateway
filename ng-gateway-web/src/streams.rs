@@ -9,12 +9,12 @@ use ng_gateway_models::{
     authentication::{
         AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority, Permission,
     },
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::resource_quota::{
         websocket_admission::{WebSocketAdmissionQuotaSnapshot, WebSocketQuotaSource},
         websocket_traffic::WebSocketTrafficQuotaSnapshot,
         QuotaAmount, QuotaUsage,
     },
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::{Authentication, WebSocketAdmissionQuotaLimits, WebSocketTrafficQuotaLimits},
 };
 use rand::{rngs::SysRng, TryRng};

@@ -8,7 +8,7 @@ use std::{env, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-#[path = "common/goose_receiver_fixture.rs"]
+#[path = "common/goose_receiver.rs"]
 mod receiver_fixture;
 
 /// The same source group/runtime accepts BPF input and isolates a quiet publisher during load.

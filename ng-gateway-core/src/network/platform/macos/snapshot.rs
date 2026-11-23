@@ -13,6 +13,7 @@ use std::{
 };
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/network/platform/macos/snapshot/mod.rs"]
 mod tests;
 
 /// Native snapshot backing keeps its original admission until every borrowed record retires.

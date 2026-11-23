@@ -225,5 +225,5 @@ fn memory_error(kind: ErrorKind) -> NorthwardError {
 }
 
 #[cfg(test)]
-#[path = "identity/tests.rs"]
+#[path = "../tests/unit/identity/mod.rs"]
 pub(crate) mod tests;

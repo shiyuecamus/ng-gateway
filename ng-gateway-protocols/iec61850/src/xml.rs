@@ -1062,5 +1062,5 @@ fn xml_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "xml_tests.rs"]
+#[path = "../tests/unit/xml.rs"]
 mod tests;

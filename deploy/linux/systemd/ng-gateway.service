@@ -21,7 +21,9 @@ WorkingDirectory=/var/lib/ng-gateway
 
 # An interrupted package configuration must not start a mixed module set.
 ExecStartPre=/bin/bash /opt/ng-gateway/scripts/verify-builtin.sh
-ExecStart=/opt/ng-gateway/bin/ng-gateway-bin --config /etc/ng-gateway/gateway.toml
+ExecStartPre=/usr/bin/test -f /var/lib/ng-gateway/config/gateway.toml
+ExecStartPre=/usr/bin/test ! -L /var/lib/ng-gateway/config/gateway.toml
+ExecStart=/opt/ng-gateway/bin/ng-gateway-bin --config /var/lib/ng-gateway/config/gateway.toml
 Restart=always
 RestartSec=2
 

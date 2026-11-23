@@ -200,5 +200,5 @@ async fn decode<T: DeserializeOwned>(mut response: Response) -> anyhow::Result<T
 }
 
 #[cfg(test)]
-#[path = "control_api_tests.rs"]
+#[path = "../tests/unit/control_api.rs"]
 mod tests;

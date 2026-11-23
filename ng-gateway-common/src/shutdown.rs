@@ -124,5 +124,5 @@ async fn settle(
 }
 
 #[cfg(test)]
-#[path = "shutdown_tests.rs"]
+#[path = "../tests/unit/shutdown.rs"]
 mod tests;

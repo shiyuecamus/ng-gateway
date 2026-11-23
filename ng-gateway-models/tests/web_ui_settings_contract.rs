@@ -1,7 +1,7 @@
 use config::{Config, Environment, File, FileFormat};
 use ng_gateway_models::{
-    constants::{ENV_PREFIX, ENV_SEPARATOR},
     settings::{WebUi, WebUiMode},
+    settings::{ENV_PREFIX, ENV_SEPARATOR},
 };
 use std::{collections::HashMap, error::Error};
 

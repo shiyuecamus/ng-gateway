@@ -291,4 +291,5 @@ impl<W: Write> Write for BrotliWriter<W> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/brotli/stream/mod.rs"]
 mod tests;

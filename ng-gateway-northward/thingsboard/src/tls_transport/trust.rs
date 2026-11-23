@@ -1,19 +1,20 @@
 //! Default server trust acquisition within the supervised TLS preparation worker.
 
-use super::{
-    admission, certificates, check, invalid, material_length, open_material, read_material_bytes,
-    CertificateDer, DataLease, TransportSettings,
-};
+use super::{admission, check, invalid, CertificateDer, DataLease, TransportSettings};
+#[cfg(all(unix, not(target_os = "macos")))]
+use super::{certificates, material_length, open_material, read_material_bytes};
 #[cfg(windows)]
 use schannel::{cert_context::ValidUses, cert_store::CertStore};
 #[cfg(target_os = "macos")]
 use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
-use std::{collections::HashMap, env, fs, io, path::Path, sync::atomic::AtomicBool};
-#[cfg(unix)]
-use std::{collections::HashSet, os::unix::fs::MetadataExt};
+#[cfg(not(windows))]
+use std::collections::HashMap;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::{collections::HashSet, fs, os::unix::fs::MetadataExt, path::Path};
+use std::{io, sync::atomic::AtomicBool};
 
-/// Prefer the process trust override when either environment variable is present.
-pub(super) fn load(
+/// Load the platform trust store without consulting process environment overrides.
+pub(super) fn load_platform(
     settings: &TransportSettings,
     receiving: &DataLease,
     cancel: &AtomicBool,
@@ -26,63 +27,33 @@ pub(super) fn load(
             .checked_mul(16)
             .ok_or_else(admission)?,
     )?;
-    let file = env::var_os("SSL_CERT_FILE");
-    let dirs = env::var_os("SSL_CERT_DIR");
-    let mut files = TrustFiles {
-        roots: TrustRoots {
-            settings,
-            seen: HashMap::new(),
-            der_bytes: 0,
-        },
-        remaining_encoded_bytes: settings.max_material_bytes,
-        cancel,
-        stop,
-        #[cfg(unix)]
-        seen_files: HashSet::new(),
-    };
-    if file.is_some() || dirs.is_some() {
-        if let Some(file) = file {
-            files.read_file(Path::new(&file))?;
-        }
-        if let Some(dirs) = dirs {
-            for dir in env::split_paths(&dirs) {
-                files.read_directory(&dir)?;
-            }
-        }
-        files.roots.into_certificates()
-    } else {
-        load_system(files)
-    }
+    load_system(settings, cancel, stop)
 }
 
-/// Bounded admission for regular-file sources selected by platform or operator.
+/// Bounded admission for the Unix system CA bundle and rehash directory.
+#[cfg(all(unix, not(target_os = "macos")))]
 struct TrustFiles<'a> {
     roots: TrustRoots<'a>,
     remaining_encoded_bytes: usize,
     cancel: &'a AtomicBool,
     stop: &'a AtomicBool,
-    #[cfg(unix)]
     seen_files: HashSet<(u64, u64)>,
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 impl TrustFiles<'_> {
     fn read_file(&mut self, path: &Path) -> io::Result<()> {
         check(self.cancel, self.stop)?;
         let input = open_material(path)?;
         let metadata = input.metadata()?;
-        #[cfg(unix)]
         let identity = (metadata.dev(), metadata.ino());
-        #[cfg(unix)]
         if self.seen_files.contains(&identity) {
             return Ok(());
         }
         let length = material_length(&metadata, self.remaining_encoded_bytes)?;
         self.remaining_encoded_bytes -= length;
-        #[cfg(unix)]
-        {
-            self.seen_files.try_reserve(1).map_err(|_| admission())?;
-            self.seen_files.insert(identity);
-        }
+        self.seen_files.try_reserve(1).map_err(|_| admission())?;
+        self.seen_files.insert(identity);
         let mut material = read_material_bytes(input, length, self.cancel, self.stop)?;
         mask_bundle_comments(&mut material);
         let settings = self.roots.settings;
@@ -110,13 +81,24 @@ impl TrustFiles<'_> {
 }
 
 /// Keep the first trust decision for each DER identity and bound the retained set.
+#[cfg(not(windows))]
 struct TrustRoots<'a> {
     settings: &'a TransportSettings,
     seen: HashMap<CertificateDer<'static>, bool>,
     der_bytes: usize,
 }
 
-impl TrustRoots<'_> {
+#[cfg(not(windows))]
+impl<'a> TrustRoots<'a> {
+    /// Start an empty root set under the app material limits.
+    fn new(settings: &'a TransportSettings) -> Self {
+        Self {
+            settings,
+            seen: HashMap::new(),
+            der_bytes: 0,
+        }
+    }
+
     fn record(&mut self, certificate: CertificateDer<'static>, trusted: bool) -> io::Result<()> {
         if self.seen.contains_key(&certificate) {
             return Ok(());
@@ -154,6 +136,7 @@ impl TrustRoots<'_> {
 
 /// Treat the identifying comments in OpenSSL-compatible trust bundles as whitespace.
 /// Keep comment-like text inside a certificate for the strict decoder to reject.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn mask_bundle_comments(input: &mut [u8]) {
     let mut in_certificate = false;
     for line in input.split_inclusive_mut(|byte| matches!(byte, b'\r' | b'\n')) {
@@ -166,14 +149,53 @@ fn mask_bundle_comments(input: &mut [u8]) {
     }
 }
 
-/// Probe the regular OpenSSL sources, then use the same file reader as process overrides.
+/// Use the first system CA bundle, or its certificate directory on bundle-less systems.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn load_system(mut files: TrustFiles<'_>) -> io::Result<Vec<CertificateDer<'static>>> {
-    let paths = openssl_probe::probe();
-    if let Some(file) = paths.cert_file {
-        files.read_file(&file)?;
+fn load_system(
+    settings: &TransportSettings,
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+) -> io::Result<Vec<CertificateDer<'static>>> {
+    const BUNDLE_NAMES: &[&str] = &[
+        "cert.pem",
+        "certs.pem",
+        "ca-bundle.pem",
+        "cacert.pem",
+        "ca-certificates.crt",
+        "certs/ca-certificates.crt",
+        "certs/ca-root-nss.crt",
+        "certs/ca-bundle.crt",
+        "CARootCertificates.pem",
+        "tls-ca-bundle.pem",
+    ];
+    let mut files = TrustFiles {
+        roots: TrustRoots::new(settings),
+        remaining_encoded_bytes: settings.max_material_bytes,
+        cancel,
+        stop,
+        seen_files: HashSet::new(),
+    };
+    let mut certificates = None;
+    // The distribution bundle already contains its TLS trust set. Its rehash directory
+    // may also contain OpenSSL auxiliary-trust files that the PEM decoder cannot use.
+    for candidate in openssl_probe::candidate_cert_dirs() {
+        check(files.cancel, files.stop)?;
+        if let Some(bundle) = BUNDLE_NAMES
+            .iter()
+            .map(|name| candidate.join(name))
+            .find(|path| path.exists())
+        {
+            files.read_file(&bundle)?;
+            return files.roots.into_certificates();
+        }
+        if certificates.is_none() {
+            let directory = candidate.join("certs");
+            if directory.exists() {
+                certificates = Some(directory);
+            }
+        }
     }
-    if let Some(dir) = paths.cert_dir {
+    if let Some(dir) = certificates {
         files.read_directory(&dir)?;
     }
     files.roots.into_certificates()
@@ -181,12 +203,17 @@ fn load_system(mut files: TrustFiles<'_>) -> io::Result<Vec<CertificateDer<'stat
 
 /// Respect User, Admin and System precedence for the native TLS trust decisions.
 #[cfg(target_os = "macos")]
-fn load_system(mut files: TrustFiles<'_>) -> io::Result<Vec<CertificateDer<'static>>> {
+fn load_system(
+    settings: &TransportSettings,
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+) -> io::Result<Vec<CertificateDer<'static>>> {
+    let mut roots = TrustRoots::new(settings);
     for domain in [Domain::User, Domain::Admin, Domain::System] {
-        check(files.cancel, files.stop)?;
+        check(cancel, stop)?;
         let settings = TrustSettings::new(domain);
         for cert in settings.iter().map_err(io::Error::other)? {
-            check(files.cancel, files.stop)?;
+            check(cancel, stop)?;
             let decision = settings
                 .tls_trust_settings_for_certificate(&cert)
                 .map_err(io::Error::other)?;
@@ -197,23 +224,24 @@ fn load_system(mut files: TrustFiles<'_>) -> io::Result<Vec<CertificateDer<'stat
                         | TrustSettingsForCertificate::TrustAsRoot
                 )
             );
-            files
-                .roots
-                .record(CertificateDer::from(cert.to_der()), trusted)?;
+            roots.record(CertificateDer::from(cert.to_der()), trusted)?;
         }
     }
-    files.roots.into_certificates()
+    roots.into_certificates()
 }
 
 /// Use time-valid server-auth roots from the current user's native ROOT store.
 #[cfg(windows)]
-fn load_system(files: TrustFiles<'_>) -> io::Result<Vec<CertificateDer<'static>>> {
+fn load_system(
+    limits: &TransportSettings,
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+) -> io::Result<Vec<CertificateDer<'static>>> {
     let store = CertStore::open_current_user("ROOT")?;
-    let limits = files.roots.settings;
     let mut certificates = Vec::new();
     let mut der_bytes = 0usize;
     for cert in store.certs() {
-        check(files.cancel, files.stop)?;
+        check(cancel, stop)?;
         let server_auth = match cert.valid_uses()? {
             ValidUses::All => true,
             ValidUses::Oids(oids) => oids.iter().any(|oid| oid == "1.3.6.1.5.5.7.3.1"),

@@ -6,6 +6,7 @@
 mod bus;
 mod journal;
 #[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/unit/network/ap_manager/native.rs"]
 mod native_tests;
 
 use bus::{Bus, Snapshot, State};

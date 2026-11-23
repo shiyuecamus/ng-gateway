@@ -12,6 +12,7 @@ members = [
   "ng-gateway-core",
   "ng-gateway-bench",
   "ng-gateway-sdk",
+  "tests/support",
   "ng-gateway-runtime",
   "ng-gateway-pki",
   "ng-gateway-ui-artifact",

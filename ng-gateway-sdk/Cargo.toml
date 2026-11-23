@@ -20,21 +20,20 @@ include = [
   "Cargo.toml",
   "README.md",
   "build.rs",
-  "build_support.rs",
+  "build_identity.rs",
   "build_environment.rs",
   "boot-contract",
   "src/**",
 ]
 
+[package.metadata.ng-plugin-build]
+inputs = ["build_identity.rs"]
+env = []
 
 [build-dependencies]
 hex = { workspace = true }
 sha2 = "0.11.1"
 serde_json = "1.0.154"
-
-[[test]]
-name = "sdk_build_identity"
-path = "build_support.rs"
 
 [dependencies]
 ng-gateway-runtime = { workspace = true }
@@ -111,3 +110,6 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 
 # Lock-free pointer swap for hot-path handles (supervision).
 arc-swap = { version = "1.9.2" }
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../tests/support"

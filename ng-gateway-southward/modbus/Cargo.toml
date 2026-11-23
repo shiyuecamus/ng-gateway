@@ -28,3 +28,6 @@ arc-swap = { version = "1.9.2" }
 
 [dev-dependencies]
 uuid = { workspace = true }
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../../tests/support"

@@ -3,13 +3,13 @@ use chrono::Utc;
 use ng_gateway_error::auth::AuthError;
 use ng_gateway_models::{
     authentication::{AuthorizationDecision, Permission},
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         auth_session::{AuthorizationSnapshot, AuthorizationUser},
         resource_quota::{
             authorization_policy::AuthorizationPolicyQuotaSnapshot, QuotaAmount, QuotaUsage,
         },
     },
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::AuthorizationPolicyQuotaLimits,
 };
 use std::{

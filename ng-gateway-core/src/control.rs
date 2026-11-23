@@ -2241,21 +2241,21 @@ impl ControlProgress for HostControlProgress {
 }
 
 #[cfg(test)]
-#[path = "control_tests.rs"]
+#[path = "../tests/unit/control.rs"]
 pub(crate) mod tests;
 
 #[cfg(test)]
-#[path = "control/status_tests.rs"]
+#[path = "../tests/unit/control/status.rs"]
 mod status_tests;
 
 #[cfg(test)]
-#[path = "control/history_preflight_tests.rs"]
+#[path = "../tests/unit/control/history_preflight.rs"]
 mod history_preflight_tests;
 
 #[cfg(test)]
-#[path = "control/read_tests.rs"]
+#[path = "../tests/unit/control/read.rs"]
 mod read_tests;
 
 #[cfg(test)]
-#[path = "control/finite_error_tests.rs"]
+#[path = "../tests/unit/control/finite_error.rs"]
 mod finite_error_tests;

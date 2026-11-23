@@ -1,6 +1,7 @@
 //! Durable, bounded observation of installed northward applications.
 
 #[cfg(test)]
+#[path = "../../tests/unit/resource_alarm/app_queue/mod.rs"]
 mod tests;
 
 use super::{

@@ -604,6 +604,8 @@ impl Control {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/tls/owner.rs"]
 mod owner_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/tls/store.rs"]
 mod store_tests;

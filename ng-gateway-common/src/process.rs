@@ -463,5 +463,5 @@ impl AppProcess {
 }
 
 #[cfg(test)]
-#[path = "process_tests.rs"]
+#[path = "../tests/unit/process.rs"]
 mod tests;

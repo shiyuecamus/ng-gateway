@@ -39,7 +39,7 @@ use tracing::{info_span, Instrument};
 use uuid::Uuid;
 
 #[cfg(test)]
-#[path = "extension_tests.rs"]
+#[path = "../../tests/unit/northward/extension.rs"]
 mod tests;
 
 struct State {

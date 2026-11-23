@@ -350,4 +350,5 @@ fn exhausted(resource: &'static str) -> Error {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/capability/mod.rs"]
 mod tests;

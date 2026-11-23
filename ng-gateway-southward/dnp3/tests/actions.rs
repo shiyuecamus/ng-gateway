@@ -1,6 +1,5 @@
 mod common;
-#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
-mod control_context;
+use ng_gateway_test_support::control_context;
 
 use anyhow::Context;
 use common::{

@@ -124,7 +124,7 @@ impl Permission {
         scope: &str,
     ) -> Self {
         Self::Any(vec![
-            Self::AnyRole(vec![crate::constants::SYSTEM_ADMIN_ROLE_CODE.into()]),
+            Self::AnyRole(vec![crate::rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
             Self::Resource {
                 resource: resource.to_string(),
                 operation: operation.to_string(),
@@ -186,7 +186,7 @@ impl IdentityMutation {
                 Operation::ResetPassword,
                 "user:reset-password",
             ),
-            _ => Permission::AnyRole(vec![crate::constants::SYSTEM_ADMIN_ROLE_CODE.into()]),
+            _ => Permission::AnyRole(vec![crate::rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
         }
     }
 }

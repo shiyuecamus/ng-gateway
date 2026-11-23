@@ -534,4 +534,5 @@ impl Connector {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/southward/transport/tcp/mod.rs"]
 mod tests;

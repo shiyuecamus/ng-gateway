@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info_span, Instrument, Span};
 
 #[cfg(test)]
-#[path = "loop_tests.rs"]
+#[path = "../../tests/unit/supervision/loop.rs"]
 mod tests;
 
 /// Configuration for a supervised component loop.

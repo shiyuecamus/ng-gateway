@@ -10,13 +10,13 @@ use actix_web::{http::Method, web};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         action::{ActionInfo, ActionPageParams, NewAction, UpdateAction},
         common::{BatchDeletePayload, ClearByDevicePayload, PageResult, PathId, SortParams},
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -482,5 +482,5 @@ decode_json_object!(DebugPayload, true, {
 });
 
 #[cfg(test)]
-#[path = "action/action_tests.rs"]
+#[path = "../../../tests/unit/api/boot/action/action.rs"]
 mod receiving_tests;

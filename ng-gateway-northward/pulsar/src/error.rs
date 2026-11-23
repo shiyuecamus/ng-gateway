@@ -112,4 +112,5 @@ impl From<NativeFailure> for DeliveryError {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/error/mod.rs"]
 mod tests;

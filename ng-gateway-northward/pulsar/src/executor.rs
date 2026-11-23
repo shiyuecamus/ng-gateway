@@ -315,4 +315,5 @@ impl Executor for PulsarExecutor {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/executor/mod.rs"]
 mod tests;

@@ -8,6 +8,7 @@ mod goose;
 mod goose_mapping;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "../../tests/unit/engineering/goose_publication.rs"]
 mod goose_publication_fixture;
 mod input;
 mod mapping;
@@ -21,4 +22,5 @@ mod value_type;
 mod view;
 
 #[cfg(test)]
+#[path = "../../tests/unit/engineering/mod.rs"]
 mod tests;

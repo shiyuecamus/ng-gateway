@@ -24,13 +24,13 @@ use actix_web::{
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         capability::{CapabilityTarget, Observation, ObservationResponse},
         common::PathId,
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::{input::RequestInput, WebResponse},
     Gateway, PermChecker,
 };

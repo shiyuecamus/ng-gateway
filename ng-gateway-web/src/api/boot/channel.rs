@@ -23,7 +23,6 @@ use ng_gateway_error::{rbac::RBACError, web::WebError, NGResult, WebResult};
 use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     authentication::Permission,
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         channel::{ChangeChannelStatus, ChannelInfo, ChannelPageParams, NewChannel, UpdateChannel},
         common::{PageResult, PathId, SortParams},
@@ -41,6 +40,7 @@ use ng_gateway_models::{
     entities::channel,
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -1399,5 +1399,5 @@ async fn activation_allowed(context: RequestContext, state: &AppState) -> WebRes
 }
 
 #[cfg(test)]
-#[path = "channel/channel_page_tests.rs"]
+#[path = "../../../tests/unit/api/boot/channel/channel_page.rs"]
 mod receiving_tests;

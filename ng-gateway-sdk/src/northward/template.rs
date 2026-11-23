@@ -170,4 +170,5 @@ impl RenderContext<'_> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/northward/template/mod.rs"]
 mod tests;

@@ -250,4 +250,5 @@ fn checked(code: usize) -> io::Result<usize> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/native_zstd/stream/mod.rs"]
 mod tests;

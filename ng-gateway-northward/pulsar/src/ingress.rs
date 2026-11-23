@@ -76,4 +76,5 @@ impl CoreIngress<'_> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/ingress/mod.rs"]
 mod tests;

@@ -13,7 +13,6 @@ use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_core::network::service::NetworkService;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::network::{
         ApStatus, ConfigureApRequest, ConfigureInterfaceRequest, ForgetWifiRequest,
         InterfaceNamePath, NetworkCapabilities, NetworkInterfaceDetail, NetworkInterfaceSummary,
@@ -21,6 +20,7 @@ use ng_gateway_models::{
         WifiInterfaceQuery, WifiScanResult, WifiStaStatus, WifiUuidPath, WiredStatus,
     },
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::{input::RequestInput, WebResponse},
     PermChecker,
 };

@@ -13,10 +13,10 @@ use ng_gateway_error::{
     NGError, NGResult,
 };
 use ng_gateway_models::{
-    constants::{
+    settings::Settings,
+    settings::{
         BUILTIN_DIR, CERT_DIR, CUSTOM_DIR, DATA_DIR, DRIVER_DIR, LOG_DIR, PKI_DIR, PLUGIN_DIR,
     },
-    settings::Settings,
     CacheProvider, DbManager, Gateway, PermChecker, WebServer,
 };
 use ng_gateway_runtime::execution::RuntimeContext;

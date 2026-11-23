@@ -129,4 +129,5 @@ impl TlsCaMaterial {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tls/mod.rs"]
 mod tests;

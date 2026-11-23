@@ -234,13 +234,10 @@ fi
 log "Step 7/7: Re-initializing AP hotspot configuration..."
 
 init_script="${OPT_DIR}/scripts/init-network.sh"
-if [[ -f "${init_script}" ]]; then
-  FORCE_REGENERATE=1 DEFER_SERVICE_ACTIVATION=1 bash "${init_script}" || {
-    warn "AP re-initialization had issues (non-fatal)"
-  }
-else
-  warn "init-network.sh not found — AP config may use golden sample's SSID"
-fi
+[[ -f "${init_script}" ]] || die "Packaged AP initialization script is missing"
+DEFER_SERVICE_ACTIVATION=1 bash "${init_script}" || die "Device AP initialization must complete before release"
+[[ -f /var/lib/ng-gateway/ap/hostapd.conf ]] ||
+  die "No device AP configuration was generated"
 
 # ─── Finalize ───
 

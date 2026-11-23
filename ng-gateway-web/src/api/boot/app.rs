@@ -17,7 +17,6 @@ use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     authentication::Permission,
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         app::{AppInfo, AppPageParams, ChangeAppStatus, DeleteAppRequest, NewApp, UpdateApp},
         common::{PageResult, PathId},
@@ -26,6 +25,7 @@ use ng_gateway_models::{
     entities::app::ActiveModel,
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -395,5 +395,5 @@ pub async fn clear_app_log_level(
 }
 
 #[cfg(test)]
-#[path = "app/app_tests.rs"]
+#[path = "../../../tests/unit/api/boot/app/app.rs"]
 mod receiving_tests;

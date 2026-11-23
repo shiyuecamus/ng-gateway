@@ -69,7 +69,9 @@ pub(super) fn validate_for_commit(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/api/boot/import/mod.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/api/boot/import/resource.rs"]
 mod resource_tests;

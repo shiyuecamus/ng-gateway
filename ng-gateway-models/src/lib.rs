@@ -1,6 +1,5 @@
 pub mod authentication;
 pub mod cache;
-pub mod constants;
 pub mod core;
 pub mod domain;
 pub mod entities;

@@ -237,5 +237,5 @@ impl std::fmt::Debug for NativeJoinScope {
 }
 
 #[cfg(test)]
-#[path = "native_tests.rs"]
+#[path = "../../tests/unit/admission/native.rs"]
 mod tests;

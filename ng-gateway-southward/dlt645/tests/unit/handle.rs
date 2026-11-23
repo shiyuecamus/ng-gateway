@@ -26,8 +26,7 @@ use ng_proto_dlt645::{
 use std::error::Error;
 use tokio_util::codec::Framed;
 
-#[path = "../../../../ng-gateway-sdk/tests/support/control_context.rs"]
-mod control_context;
+use ng_gateway_test_support::control_context;
 
 #[test]
 fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation(

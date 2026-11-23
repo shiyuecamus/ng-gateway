@@ -1,8 +1,6 @@
 //! Manual device controls require native acceptance, exact readback and confirmed shutdown.
 use ng_gateway_sdk::collection::plan::CollectionPlan;
 mod common;
-#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
-mod control_context;
 use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
@@ -26,6 +24,7 @@ use ng_gateway_sdk::{
     transform::Transform,
     value::NGValue,
 };
+use ng_gateway_test_support::control_context;
 use std::{
     sync::Arc,
     time::{Duration, Instant},

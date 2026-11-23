@@ -169,3 +169,6 @@ workspace = true
 [dev-dependencies.zbus]
 workspace = true
 features = ["proxy"]
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../tests/support"

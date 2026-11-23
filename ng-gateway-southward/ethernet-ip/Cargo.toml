@@ -37,3 +37,6 @@ uuid = { workspace = true }
 name = "scalar-read-plan"
 path = "tests/performance/read_plan.rs"
 harness = false
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../../tests/support"

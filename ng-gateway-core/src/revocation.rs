@@ -350,4 +350,5 @@ fn exhausted() -> DriverError {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/revocation/mod.rs"]
 mod tests;

@@ -3,6 +3,7 @@
 
 mod frame;
 #[cfg(test)]
+#[path = "../../../tests/unit/network/platform/bus/mod.rs"]
 mod tests;
 mod transport;
 

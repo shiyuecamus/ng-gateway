@@ -18,4 +18,5 @@ mod revocation;
 pub mod southward;
 
 #[cfg(test)]
+#[path = "../tests/unit/request_input.rs"]
 mod request_input_fixture;

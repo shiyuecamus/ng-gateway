@@ -5,6 +5,10 @@ publish = { workspace = true }
 version = { workspace = true }
 rust-version = { workspace = true }
 
+[package.metadata.ng-plugin-build]
+inputs = ["embed_ui.rs"]
+env = []
+
 # Local
 [dependencies.ng-gateway-common]
 workspace = true
@@ -103,10 +107,6 @@ version = "0.100.0"
 # - Single-binary distribution (Homebrew philosophy)
 # - Offline single-file deployments
 ui-embedded = ["dep:rust-embed"]
-
-[[test]]
-name = "embedded_ui_build"
-path = "build_support.rs"
 
 [dev-dependencies]
 ng-gateway-ui-artifact = { workspace = true }

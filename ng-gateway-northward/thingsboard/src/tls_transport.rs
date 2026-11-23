@@ -587,7 +587,7 @@ fn prepare_blocking(
                     .map_err(|_| invalid("invalid TLS trust certificate"))?;
             }
         } else {
-            for cert in trust::load(&input.settings, &receiving, cancel, stop)? {
+            for cert in trust::load_platform(&input.settings, &receiving, cancel, stop)? {
                 digest.update(cert.as_ref());
                 roots
                     .add(cert)
@@ -824,4 +824,5 @@ fn admission() -> io::Error {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tls_transport/mod.rs"]
 mod tests;

@@ -817,5 +817,5 @@ pub(super) fn provided(p: &ProvidedTls, context: &Context) -> Result<Compiled> {
 }
 
 #[cfg(test)]
-#[path = "crypto_tests.rs"]
+#[path = "../../tests/unit/tls/crypto.rs"]
 mod crypto_tests;

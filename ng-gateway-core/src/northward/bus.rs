@@ -31,7 +31,7 @@ mod capacity;
 pub(crate) mod processor;
 
 #[cfg(test)]
-#[path = "bus_tests.rs"]
+#[path = "../../tests/unit/northward/bus.rs"]
 mod tests;
 
 /// An in-process event retains the exact producing instance, never just its reusable ID.

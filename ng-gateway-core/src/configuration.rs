@@ -1324,7 +1324,7 @@ impl Write for PayloadCounter {
 }
 
 #[cfg(test)]
-#[path = "configuration_tests.rs"]
+#[path = "../tests/unit/configuration.rs"]
 mod tests;
 
 /// Original request time and authority fence precede transactional publication.

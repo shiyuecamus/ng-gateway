@@ -492,5 +492,5 @@ impl Drop for UiPreparation {
 }
 
 #[cfg(test)]
-#[path = "preparation_tests.rs"]
+#[path = "../../tests/unit/static_ui/preparation.rs"]
 mod tests;

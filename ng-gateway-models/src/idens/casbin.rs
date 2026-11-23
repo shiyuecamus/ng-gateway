@@ -1,12 +1,12 @@
 use super::pk_auto;
 use crate::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{casbin::NewCasbin, role::NewRoleWithId},
     enums::common::EntityType,
     idens::role::Role,
     initializer::{
         DataSeederTrait, InitContext, NGInitializer, SeedableInitializerTrait, SeedableTrait,
     },
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
 };
 use ng_gateway_macros::SeedableInitializer;
 use sea_orm::sea_query::*;

@@ -1,7 +1,6 @@
 //! Native artifact startup belongs to runtime assembly; protected mutations use repositories.
 use ng_gateway_error::{init::InitContextError, NGError, NGResult};
 use ng_gateway_models::{
-    constants::{BUILTIN_DIR, DRIVER_DIR, PLUGIN_DIR},
     domain::{control::ControlCapacity, driver::NewDriver, plugin::NewPlugin},
     entities::{
         app::{Column as AppColumn, Entity as App},
@@ -12,6 +11,7 @@ use ng_gateway_models::{
         },
     },
     enums::common::SourceType,
+    settings::{BUILTIN_DIR, DRIVER_DIR, PLUGIN_DIR},
 };
 use ng_gateway_repository::driver::DriverRepository;
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};

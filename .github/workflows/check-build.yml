@@ -69,11 +69,19 @@ jobs:
       - name: Boot factory artifact contract
         run: bash deploy/linux/scripts/factory/tests/boot-artifact.sh
 
+      - name: Linux configuration and factory identity
+        run: |
+          bash deploy/linux/scripts/runtime/tests/initialize-config.sh
+          bash deploy/linux/scripts/factory/tests/factory-state.sh
+
       - name: Protocol dependency boundaries
         run: cargo xtask check-protocol-boundaries
 
       - name: SDK public paths
         run: cargo xtask check-public-paths
+
+      - name: First-party test layout
+        run: cargo xtask check-test-layout
 
       # The compiled-image unit contract requires its explicit 1 MiB fixture.
       # Actual Vite UI and host/business qualification use their own real input tree.

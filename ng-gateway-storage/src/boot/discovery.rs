@@ -1,8 +1,18 @@
+use ng_gateway_sdk::control_operation::ControlOperationState;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Statement};
 
 pub(super) async fn create(db: &DatabaseTransaction) -> Result<(), DbErr> {
     db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, SCHEMA))
         .await?;
+    // SQLite matches partial indexes against the fixed predicate in the control list.
+    for index in UNRESOLVED_INDEXES {
+        let sql = format!(
+            "{index} WHERE state NOT IN ({})",
+            ControlOperationState::TERMINAL_SQL_VALUES
+        );
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            .await?;
+    }
     for sql in STATEMENTS {
         db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, *sql))
             .await?;
@@ -11,10 +21,15 @@ pub(super) async fn create(db: &DatabaseTransaction) -> Result<(), DbErr> {
 }
 
 const SCHEMA: &str = "CREATE TABLE control_operation_discovery (record_sequence INTEGER PRIMARY KEY CHECK(record_sequence>0), operation_id TEXT NOT NULL UNIQUE REFERENCES control_operation(operation_id) ON DELETE RESTRICT, principal TEXT NOT NULL, state TEXT NOT NULL, channel_id INTEGER NOT NULL, device_id INTEGER NOT NULL, authority_id TEXT NOT NULL, created_at_key TEXT NOT NULL CHECK(length(created_at_key)=28))";
+const UNRESOLVED_INDEXES: &[&str] = &[
+    "CREATE INDEX control_discovery_unresolved ON control_operation_discovery(record_sequence DESC)",
+    "CREATE INDEX control_discovery_owner_unresolved ON control_operation_discovery(principal,record_sequence DESC)",
+];
+
 const STATEMENTS: &[&str] = &[
             "CREATE INDEX control_discovery_owner ON control_operation_discovery(principal,record_sequence DESC)",
-            "CREATE INDEX control_discovery_unresolved ON control_operation_discovery(record_sequence DESC) WHERE state NOT IN ('serviceAccepted','partialServiceAccepted','partialProtocolCompleted','protocolSucceeded','protocolRejected','failedBeforeDispatch','cancelled','expired','resolvedByOperator')",
-            "CREATE INDEX control_discovery_owner_unresolved ON control_operation_discovery(principal,record_sequence DESC) WHERE state NOT IN ('serviceAccepted','partialServiceAccepted','partialProtocolCompleted','protocolSucceeded','protocolRejected','failedBeforeDispatch','cancelled','expired','resolvedByOperator')",
+
+
             "CREATE INDEX control_discovery_state ON control_operation_discovery(state,record_sequence DESC)",
             "CREATE INDEX control_discovery_channel ON control_operation_discovery(channel_id,record_sequence DESC)",
             "CREATE INDEX control_discovery_device ON control_operation_discovery(device_id,record_sequence DESC)",

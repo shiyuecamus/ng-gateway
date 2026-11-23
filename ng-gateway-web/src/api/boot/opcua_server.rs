@@ -41,7 +41,6 @@ use actix_web::{
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         app::AppInfo,
         capability::{CapabilityResult, CapabilityTarget, Observation, ObservationResponse},
@@ -50,6 +49,7 @@ use ng_gateway_models::{
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::{input::RequestInput, WebResponse},
     Gateway, PermChecker,
 };
@@ -67,6 +67,7 @@ use tracing::{info, instrument};
 mod export;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/api/boot/opcua_server/export.rs"]
 mod export_tests;
 
 /// Plugin type identifier this endpoint accepts.

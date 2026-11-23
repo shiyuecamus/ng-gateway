@@ -4,55 +4,79 @@ use crate::control::ControlSendPhase;
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-/// Host-owned state; connectivity and observed process values are separate evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ControlOperationState {
-    Registered,
-    Dispatching,
-    Selected,
+// Literal tags are shared by serde, Display and SQLite partial-index predicates.
+macro_rules! terminal_sql_literal {
+    ($tag:literal, open) => {
+        ""
+    };
+    ($tag:literal, terminal) => {
+        concat!(",'", $tag, "'")
+    };
+}
+
+macro_rules! terminal_state {
+    (open) => {
+        false
+    };
+    (terminal) => {
+        true
+    };
+}
+
+macro_rules! control_operation_states {
+    ($($(#[$doc:meta])* $state:ident => $tag:literal, $kind:ident;)+) => {
+        /// Host-owned state; connectivity and observed process values are separate evidence.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum ControlOperationState {
+            $($(#[$doc])* #[serde(rename = $tag)] $state,)+
+        }
+
+        impl ControlOperationState {
+            /// Fixed SQL literals for terminal states in gateway SQLite partial indexes.
+            pub const TERMINAL_SQL_VALUES: &str =
+                concat!($(terminal_sql_literal!($tag, $kind)),+).split_at(1).1;
+
+            /// Terminal evidence releases object occupancy, while preserving the audit forever.
+            pub const fn is_terminal(self) -> bool {
+                match self {
+                    $(Self::$state => terminal_state!($kind),)+
+                }
+            }
+        }
+
+        impl fmt::Display for ControlOperationState {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(match self {
+                    $(Self::$state => $tag,)+
+                })
+            }
+        }
+    };
+}
+
+control_operation_states! {
+    Registered => "registered", open;
+    Dispatching => "dispatching", open;
+    Selected => "selected", open;
     /// Operate has a durable result, but the remote operate-many selection remains held.
-    ReleasePending,
+    ReleasePending => "releasePending", open;
     /// Verified after the send deadline; the retained selection cannot authorize Cancel.
-    ReleasePendingLate,
-    AwaitingTermination,
-    ServiceAccepted,
+    ReleasePendingLate => "releasePendingLate", open;
+    AwaitingTermination => "awaitingTermination", open;
+    ServiceAccepted => "serviceAccepted", terminal;
     /// Every item has a definite result: at least one accepted and one known nonaccepted.
     /// Proven NotAttempted items are recorded separately from remote rejection.
     /// This does not assert atomic application or a field observation.
-    PartialServiceAccepted,
+    PartialServiceAccepted => "partialServiceAccepted", terminal;
     /// Positive completions and rejected/unsent items; every effect is known.
-    PartialProtocolCompleted,
-    ProtocolSucceeded,
-    ProtocolRejected,
-    FailedBeforeDispatch,
-    Cancelled,
-    Expired,
-    Indeterminate,
-    ResolvedByOperator,
-}
-
-impl fmt::Display for ControlOperationState {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Registered => "registered",
-            Self::Dispatching => "dispatching",
-            Self::Selected => "selected",
-            Self::ReleasePending => "releasePending",
-            Self::ReleasePendingLate => "releasePendingLate",
-            Self::AwaitingTermination => "awaitingTermination",
-            Self::ServiceAccepted => "serviceAccepted",
-            Self::PartialServiceAccepted => "partialServiceAccepted",
-            Self::PartialProtocolCompleted => "partialProtocolCompleted",
-            Self::ProtocolSucceeded => "protocolSucceeded",
-            Self::ProtocolRejected => "protocolRejected",
-            Self::FailedBeforeDispatch => "failedBeforeDispatch",
-            Self::Cancelled => "cancelled",
-            Self::Expired => "expired",
-            Self::Indeterminate => "indeterminate",
-            Self::ResolvedByOperator => "resolvedByOperator",
-        })
-    }
+    PartialProtocolCompleted => "partialProtocolCompleted", terminal;
+    ProtocolSucceeded => "protocolSucceeded", terminal;
+    ProtocolRejected => "protocolRejected", terminal;
+    FailedBeforeDispatch => "failedBeforeDispatch", terminal;
+    Cancelled => "cancelled", terminal;
+    Expired => "expired", terminal;
+    Indeterminate => "indeterminate", open;
+    ResolvedByOperator => "resolvedByOperator", terminal;
 }
 
 impl FromStr for ControlOperationState {
@@ -79,22 +103,6 @@ impl ControlOperationState {
             _ => false,
         }
     }
-    /// Terminal evidence releases object occupancy, while preserving the audit forever.
-    pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::ServiceAccepted
-                | Self::PartialServiceAccepted
-                | Self::PartialProtocolCompleted
-                | Self::ProtocolSucceeded
-                | Self::ProtocolRejected
-                | Self::FailedBeforeDispatch
-                | Self::Cancelled
-                | Self::Expired
-                | Self::ResolvedByOperator
-        )
-    }
-
     /// Validate a fresh phase grant without permitting retries of a previous grant.
     pub fn permits_dispatch(
         self,

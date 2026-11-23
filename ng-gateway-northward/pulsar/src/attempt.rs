@@ -224,4 +224,5 @@ impl PulsarAttempt {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/attempt/mod.rs"]
 mod tests;

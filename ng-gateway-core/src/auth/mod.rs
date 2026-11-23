@@ -6,6 +6,7 @@ mod quota;
 mod rate;
 mod session_quota;
 #[cfg(test)]
+#[path = "../../tests/unit/auth/mod.rs"]
 pub(crate) mod tests;
 
 use async_trait::async_trait;

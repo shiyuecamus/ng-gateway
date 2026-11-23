@@ -182,7 +182,8 @@ environment watcher can treat that value as absent, so build.rs validation
 alone cannot establish this preflight guarantee.
 
 Every local package directory is watched so creating or deleting an optional
-`build.rs`, `build_support.rs`, `boot-contract`, `src` or `assets` invalidates the
+`build.rs`, `build_identity.rs`, `boot-contract`, `src`, `assets` or a package's
+declared build inputs invalidates the
 identity. Existing production files in those roots are hashed. Cargo output must
 be outside every watched package or declared input directory; the workspace's
 usual `target/` satisfies this when packages are subdirectories. External plugins

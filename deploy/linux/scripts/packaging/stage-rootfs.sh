@@ -111,6 +111,7 @@ done
 cp -f "${REPO_ROOT}/deploy/linux/scripts/shared/_common.sh" "${opt_dir}/scripts/_common.sh"
 chmod +x "${opt_dir}/scripts/_common.sh"
 install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/runtime/verify-builtin.sh" "${opt_dir}/scripts/verify-builtin.sh"
+install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/runtime/initialize-config.sh" "${opt_dir}/scripts/initialize-config.sh"
 for script in init-network.sh ap-setup.sh ap-teardown.sh ap-auto-provision.sh first-boot-resize.sh verify-image.sh; do
   src="${REPO_ROOT}/deploy/linux/scripts/runtime/${script}"
   if [[ -f "$src" ]]; then

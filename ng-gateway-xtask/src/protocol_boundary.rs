@@ -36,14 +36,46 @@ impl Metadata {
         serde_json::from_slice(&output.stdout).context("Invalid Cargo workspace metadata")
     }
 
-    /// Production Rust sources in the first-party packages.
-    pub(super) fn owned_rust_sources(&self) -> impl Iterator<Item = PathBuf> + '_ {
+    /// Package roots owned by the gateway.
+    pub(super) fn owned_package_roots(&self) -> impl Iterator<Item = &Path> {
         self.packages
             .iter()
             .filter(|package| package.name.starts_with("ng-"))
             .filter_map(|package| package.manifest_path.parent())
+    }
+
+    /// Production Rust sources in the first-party packages.
+    pub(super) fn owned_rust_sources(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.owned_package_roots()
             .map(|folder| folder.join("src"))
             .filter(|source| source.is_dir())
+    }
+
+    /// Integration target source paths paired with their declared package test directory.
+    pub(super) fn owned_test_targets(&self) -> impl Iterator<Item = (PathBuf, &Path)> + '_ {
+        self.packages
+            .iter()
+            .filter(|package| package.name.starts_with("ng-"))
+            .filter_map(|package| Some((package, package.manifest_path.parent()?.join("tests"))))
+            .flat_map(|(package, tests)| {
+                package
+                    .targets
+                    .iter()
+                    .filter(|target| target.kind.iter().any(|kind| kind == "test"))
+                    .map(move |target| (tests.clone(), target.src_path.as_path()))
+            })
+    }
+
+    /// Packages exposing test fixtures to a production or build dependency graph.
+    pub(super) fn test_support_runtime_consumers(&self) -> impl Iterator<Item = &str> {
+        self.packages
+            .iter()
+            .filter(|package| {
+                package.dependencies.iter().any(|dep| {
+                    dep.name == "ng-gateway-test-support" && dep.kind.as_deref() != Some("dev")
+                })
+            })
+            .map(|package| package.name.as_str())
     }
 }
 
@@ -118,6 +150,7 @@ struct Dependency {
 struct Target {
     kind: Vec<String>,
     crate_types: Vec<String>,
+    src_path: PathBuf,
 }
 
 pub(super) fn check(root: &Path) -> Result<()> {
@@ -460,8 +493,8 @@ mod tests {
                  "features": [], "uses_default_features": true}
             ],
             "targets": [
-                {"kind": ["lib"], "crate_types": ["lib"]},
-                {"kind": ["bin"], "crate_types": ["bin"]}
+                {"kind": ["lib"], "crate_types": ["lib"], "src_path": "src/lib.rs"},
+                {"kind": ["bin"], "crate_types": ["bin"], "src_path": "src/main.rs"}
             ]
         });
         serde_json::from_value::<Package>(fixture.clone())?.verify_codegen_boundary(root)?;
@@ -490,12 +523,12 @@ mod tests {
             ),
             (
                 "targets",
-                serde_json::json!([{"kind": ["cdylib"], "crate_types": ["cdylib"]}]),
+                serde_json::json!([{"kind": ["cdylib"], "crate_types": ["cdylib"], "src_path": "src/lib.rs"}]),
                 "library/CLI boundary",
             ),
             (
                 "targets",
-                serde_json::json!([{"kind": ["custom-build"], "crate_types": ["bin"]}]),
+                serde_json::json!([{"kind": ["custom-build"], "crate_types": ["bin"], "src_path": "build.rs"}]),
                 "library/CLI boundary",
             ),
         ] {

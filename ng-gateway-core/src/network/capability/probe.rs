@@ -6,6 +6,7 @@ mod journal;
 #[cfg(target_os = "linux")]
 mod link;
 #[cfg(test)]
+#[path = "../../../tests/unit/network/capability/probe/mod.rs"]
 mod tests;
 
 use self::{identity::Identity, journal::Journal};

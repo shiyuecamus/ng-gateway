@@ -12,7 +12,6 @@ use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, NGResult, WebResult};
 use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         action::NewAction,
         common::{BatchDeletePayload, ClearByChannelPayload, PageResult, PathId},
@@ -22,6 +21,7 @@ use ng_gateway_models::{
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::WebResponse,
     PermChecker,
 };
@@ -741,9 +741,9 @@ pub async fn import_action_commit(
 }
 
 #[cfg(test)]
-#[path = "device/fixture.rs"]
+#[path = "../../../tests/unit/api/boot/device/owned_system.rs"]
 pub(super) mod fixture;
 
 #[cfg(test)]
-#[path = "device/device_tests.rs"]
+#[path = "../../../tests/unit/api/boot/device/device.rs"]
 mod receiving_tests;

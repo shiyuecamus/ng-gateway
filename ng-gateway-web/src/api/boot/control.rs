@@ -21,7 +21,6 @@ use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, NGError, NGResult, WebResult};
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         control::{ControlAuthority, ControlOperation, ControlRouteBinding},
         control_request::{
@@ -33,6 +32,7 @@ use ng_gateway_models::{
     },
     enums::common::{EntityType, Operation},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::{input::RequestInput, WebResponse},
     PermChecker,
 };
@@ -890,21 +890,21 @@ mod ingress_time_tests {
 }
 
 #[cfg(test)]
-#[path = "control/list_tests.rs"]
+#[path = "../../../tests/unit/api/boot/control/list.rs"]
 mod list_tests;
 
 #[cfg(test)]
-#[path = "control/status_tests.rs"]
+#[path = "../../../tests/unit/api/boot/control/status.rs"]
 mod status_tests;
 
 #[cfg(test)]
-#[path = "control/read_tests.rs"]
+#[path = "../../../tests/unit/api/boot/control/read.rs"]
 mod read_tests;
 
 #[cfg(test)]
-#[path = "control/authority_route_tests.rs"]
+#[path = "../../../tests/unit/api/boot/control/authority_route.rs"]
 mod authority_route_tests;
 
 #[cfg(test)]
-#[path = "control/submit_response_tests.rs"]
+#[path = "../../../tests/unit/api/boot/control/submit_response.rs"]
 mod submit_response_tests;

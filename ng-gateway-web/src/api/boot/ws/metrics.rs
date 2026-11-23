@@ -12,8 +12,8 @@ use ng_gateway_core::{northward::manager::NGNorthwardManager, southward::NGSouth
 use ng_gateway_error::web::WebError;
 use ng_gateway_models::{
     authentication::Permission,
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     enums::common::{EntityType, Operation},
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
 };
 use serde::{Deserialize, Serialize};
 use std::{

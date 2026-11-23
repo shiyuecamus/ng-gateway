@@ -300,5 +300,5 @@ pub(in crate::control_authority) async fn ensure_unoccupied(
 }
 
 #[cfg(test)]
-#[path = "configuration_tests.rs"]
+#[path = "../../tests/unit/control_authority/configuration.rs"]
 mod tests;

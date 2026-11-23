@@ -140,4 +140,5 @@ async fn schema_hash(db: &DatabaseTransaction) -> Result<String, DbErr> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/boot/mod.rs"]
 mod tests;

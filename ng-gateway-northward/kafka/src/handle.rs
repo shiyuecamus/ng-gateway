@@ -281,4 +281,5 @@ impl NorthwardHandle for KafkaHandle {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/handle/mod.rs"]
 mod tests;

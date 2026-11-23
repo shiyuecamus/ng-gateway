@@ -47,7 +47,10 @@ use ng_gateway_sdk::engineering::{
     AssetDigest, CapturedDeclarationProvenance, Compiled, DeclarationSource,
 };
 use ng_proto_iec61850::{engineering::Model, scl::Limits};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, Statement,
+    TransactionTrait,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -726,7 +729,7 @@ impl EngineeringService {
                 principal.credential_generation,
                 &Permission::Any(vec![
                     Permission::AnyRole(vec![
-                        ng_gateway_models::constants::SYSTEM_ADMIN_ROLE_CODE.into()
+                        ng_gateway_models::rbac::SYSTEM_ADMIN_ROLE_CODE.into()
                     ]),
                     Permission::Scope("engineering:write".into()),
                 ]),
@@ -2086,9 +2089,9 @@ impl EngineeringService {
     }
 
     /// Compare the exact captured documentary claims under the same short asset commit transaction.
-    async fn guard_capture_declarations<C: ConnectionTrait>(
+    async fn guard_capture_declarations(
         &self,
-        transaction: &C,
+        transaction: &DatabaseTransaction,
         source: &ng_gateway_models::domain::engineering::AssetSource,
     ) -> NGResult<()> {
         let ng_gateway_models::domain::engineering::AssetSource::Mms {
@@ -2982,15 +2985,15 @@ fn source_provenance(
 }
 
 #[cfg(test)]
-#[path = "goose_service_tests.rs"]
+#[path = "../../tests/unit/engineering/goose_service.rs"]
 mod goose_source_tests;
 
 #[cfg(test)]
-#[path = "native_compilation_tests.rs"]
+#[path = "../../tests/unit/engineering/native_compilation.rs"]
 mod native_compilation_tests;
 
 #[cfg(test)]
-#[path = "nsd_service_tests.rs"]
+#[path = "../../tests/unit/engineering/nsd_service.rs"]
 mod nsd_service_tests;
 
 #[cfg(test)]
@@ -3065,7 +3068,7 @@ mod commit_tests {
                     principal.user_id,
                     principal.credential_generation,
                     &Permission::AnyRole(vec![
-                        ng_gateway_models::constants::SYSTEM_ADMIN_ROLE_CODE.into(),
+                        ng_gateway_models::rbac::SYSTEM_ADMIN_ROLE_CODE.into()
                     ]),
                 )
                 .await?;

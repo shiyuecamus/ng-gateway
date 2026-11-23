@@ -1,14 +1,11 @@
-use crate::{
-    constants::{DATA_DIR, ENV_PREFIX, ENV_SEPARATOR},
-    domain::{
-        resource_quota::northward_queue::NorthwardEventQueueLimit,
-        system_settings::{
-            LoggingOutputFormat as ApiLoggingOutputFormat,
-            LoggingRotationMode as ApiLoggingRotationMode,
-            LoggingTimeRotation as ApiLoggingTimeRotation, PatchCollectorSettingsRequest,
-            PatchLoggingCleanupSettingsRequest, PatchLoggingOutputSettingsRequest,
-            PatchNorthwardSettingsRequest, PatchSouthwardSettingsRequest, RuntimeSettingKey,
-        },
+use crate::domain::{
+    resource_quota::northward_queue::NorthwardEventQueueLimit,
+    system_settings::{
+        LoggingOutputFormat as ApiLoggingOutputFormat,
+        LoggingRotationMode as ApiLoggingRotationMode,
+        LoggingTimeRotation as ApiLoggingTimeRotation, PatchCollectorSettingsRequest,
+        PatchLoggingCleanupSettingsRequest, PatchLoggingOutputSettingsRequest,
+        PatchNorthwardSettingsRequest, PatchSouthwardSettingsRequest, RuntimeSettingKey,
     },
 };
 use arc_swap::ArcSwapAny;
@@ -27,6 +24,39 @@ use std::{
     },
 };
 use sysinfo::System;
+
+/// Configuration file selected without an explicit startup path.
+pub const DEFAULT_CONFIG_FILE_NAME: &str = "gateway.toml";
+
+/// Prefix used by the existing gateway configuration environment overlay.
+pub const ENV_PREFIX: &str = "NG";
+
+/// Separator between serialized configuration path segments.
+pub const ENV_SEPARATOR: &str = "__";
+
+/// Default directory for gateway-owned log files.
+pub const LOG_DIR: &str = "./logs";
+
+/// Default directory for persistent application state.
+pub const DATA_DIR: &str = "./data";
+
+/// Default directory for imported certificate material.
+pub const CERT_DIR: &str = "./certs";
+
+/// Default directory for gateway-owned PKI state.
+pub const PKI_DIR: &str = "./pki";
+
+/// Root for installed southward driver artifacts.
+pub const DRIVER_DIR: &str = "./drivers";
+
+/// Root for installed northward plugin artifacts.
+pub const PLUGIN_DIR: &str = "./plugins";
+
+/// Package-owned module directory below the driver or plugin root.
+pub const BUILTIN_DIR: &str = "builtin";
+
+/// Operator-installed module directory below the driver or plugin root.
+pub const CUSTOM_DIR: &str = "custom";
 
 #[derive(Debug, Clone)]
 pub struct Settings {

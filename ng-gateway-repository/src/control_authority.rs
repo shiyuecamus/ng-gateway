@@ -726,8 +726,9 @@ fn route_from_row(row: QueryResult) -> Result<ControlRouteBinding, ControlError>
 }
 
 #[cfg(test)]
-#[path = "control_authority/fingerprint_tests.rs"]
+#[path = "../tests/unit/control_authority/fingerprint.rs"]
 mod fingerprint_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/control_authority/event_baseline.rs"]
 mod event_baseline;

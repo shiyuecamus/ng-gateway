@@ -5,7 +5,7 @@
 //! - `hostapd.conf` — hostapd main configuration
 //! - `dnsmasq-ap.conf` — dnsmasq DHCP/DNS for AP clients
 //!
-//! All files are written to `/etc/ng-gateway/` (or a configurable base directory).
+//! All files are written to `/var/lib/ng-gateway/ap/` (or a configurable base directory).
 
 pub(super) mod current;
 mod target;
@@ -30,7 +30,7 @@ use std::path::Path;
 use std::{io, path::PathBuf};
 
 /// Default configuration directory for AP files.
-pub const AP_CONFIG_DIR: &str = "/etc/ng-gateway";
+pub const AP_CONFIG_DIR: &str = "/var/lib/ng-gateway/ap";
 
 /// Configuration file names.
 pub const AP_ENV_FILE: &str = "ap-env";
@@ -455,6 +455,7 @@ ignore_broadcast_ssid=0
 wpa=2
 wpa_passphrase={password}
 wpa_key_mgmt=WPA-PSK
+ap_isolate=1
 rsn_pairwise=CCMP
 
 # Control interface for status queries
@@ -687,5 +688,5 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
-#[path = "ap_config/native_tests.rs"]
+#[path = "../../tests/unit/network/ap_config/native.rs"]
 mod native_input_tests;

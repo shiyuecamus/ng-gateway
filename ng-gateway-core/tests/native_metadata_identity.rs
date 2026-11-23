@@ -1,7 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[path = "../../ng-gateway-sdk/tests/support/native_budget.rs"]
-mod native_budget;
+use ng_gateway_test_support::native_budget;
 
 use dashmap::DashMap;
 use ng_gateway_core::{northward::loader::NorthwardLoader, southward::loader::SouthwardLoader};

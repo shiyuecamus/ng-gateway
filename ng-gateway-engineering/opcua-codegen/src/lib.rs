@@ -51,6 +51,7 @@ pub fn prepare_generation(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/generation_inputs.rs"]
 mod test_support;
 
 #[cfg(test)]

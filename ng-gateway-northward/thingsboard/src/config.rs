@@ -17,7 +17,7 @@ fn invalid(reason: &'static str) -> io::Error {
 pub struct TransportSettings {
     /// Enable server-authenticated TLS; X.509 modes always enable it.
     pub tls: bool,
-    /// Optional local CA PEM file; absent uses the process override or platform trust roots.
+    /// Exclusive CA PEM file for this app; absent uses the platform trust store.
     pub ca_path: Option<String>,
     /// Verified TLS identity, independent of the dial endpoint when specified.
     pub server_name: Option<String>,

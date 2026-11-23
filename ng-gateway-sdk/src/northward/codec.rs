@@ -525,4 +525,5 @@ mod control_schema_tests {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/northward/codec/uplink_writer.rs"]
 mod uplink_writer_tests;

@@ -1,6 +1,8 @@
 #[cfg(test)]
+#[path = "../tests/unit/ui_schema/cell.rs"]
 mod cell_tests;
 #[cfg(test)]
+#[path = "../tests/unit/ui_schema/union.rs"]
 mod union_tests;
 pub mod workbook;
 

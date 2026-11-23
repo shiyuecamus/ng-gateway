@@ -287,7 +287,7 @@ impl ControlRuntime {
                         principal.credential_generation,
                         &Permission::Any(vec![
                             Permission::AnyRole(vec![
-                                ng_gateway_models::constants::SYSTEM_ADMIN_ROLE_CODE.into(),
+                                ng_gateway_models::rbac::SYSTEM_ADMIN_ROLE_CODE.into(),
                             ]),
                             Permission::Scope(scope.into()),
                         ]),
@@ -546,7 +546,7 @@ impl ControlRuntime {
                 }
                 _ => Permission::Any(vec![
                     Permission::AnyRole(vec![
-                        ng_gateway_models::constants::SYSTEM_ADMIN_ROLE_CODE.into()
+                        ng_gateway_models::rbac::SYSTEM_ADMIN_ROLE_CODE.into()
                     ]),
                     Permission::Resource {
                         resource: EntityType::Action.to_string(),
@@ -1755,12 +1755,13 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "control_runtime/replay_input_tests.rs"]
+#[path = "../tests/unit/control_runtime/replay_input.rs"]
 mod replay_input_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/control_runtime/resolution.rs"]
 mod resolution_tests;
 
 #[cfg(test)]
-#[path = "control_runtime/finite_error_tests.rs"]
+#[path = "../tests/unit/control_runtime/finite_error.rs"]
 mod finite_error_tests;

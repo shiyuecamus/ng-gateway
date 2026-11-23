@@ -355,6 +355,7 @@ pub fn decode<'a>(
 }
 
 pub mod activation;
+#[path = "../../tests/unit/mms/report/baseline.rs"]
 pub mod baseline;
 pub mod binding;
 pub mod order;

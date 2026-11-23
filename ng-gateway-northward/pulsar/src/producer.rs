@@ -61,7 +61,7 @@ impl From<&ProducerCloseFailure> for NorthwardError {
 }
 
 #[cfg(test)]
-#[path = "producer_peer_tests.rs"]
+#[path = "../tests/unit/producer_peer.rs"]
 mod peer_tests;
 
 impl<Exe: Executor> ProducerCache<Exe> {

@@ -14,7 +14,7 @@ use ng_gateway_models::domain::{
 use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
-    constants::SYSTEM_ADMIN_ROLE_CODE,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
 use std::sync::Arc;

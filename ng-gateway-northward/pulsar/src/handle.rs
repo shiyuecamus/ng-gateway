@@ -238,4 +238,5 @@ impl NorthwardHandle for PulsarHandle {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/handle/mod.rs"]
 mod tests;

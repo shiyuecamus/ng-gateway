@@ -1142,7 +1142,7 @@ fn sample_bytes(sample: &PointSample) -> usize {
 }
 
 #[cfg(test)]
-#[path = "ingress_tests.rs"]
+#[path = "../../tests/unit/southward/ingress.rs"]
 pub(crate) mod tests;
 
 /// Sample slices share the same identity namespace across telemetry and attributes.

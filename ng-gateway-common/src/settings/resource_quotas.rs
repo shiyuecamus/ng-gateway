@@ -2,7 +2,6 @@
 
 use ng_gateway_error::{NGError, NGResult};
 use ng_gateway_models::{
-    constants::{ENV_PREFIX, ENV_SEPARATOR},
     domain::{
         resource_quota::{
             ExtensionStoreQuotaPatch, GlobalQuotaKey, GlobalQuotaPatch, QuotaAmount,
@@ -11,6 +10,7 @@ use ng_gateway_models::{
         system_settings::SettingValueSource,
     },
     settings::{ExtensionStoreSettings, Settings},
+    settings::{ENV_PREFIX, ENV_SEPARATOR},
 };
 use ng_gateway_utils::hash::sha256_hex;
 #[cfg(unix)]
@@ -598,4 +598,5 @@ fn config_io(operation: &'static str, error: io::Error) -> NGError {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/settings/resource_quotas/mod.rs"]
 mod tests;

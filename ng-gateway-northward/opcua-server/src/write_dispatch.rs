@@ -591,6 +591,7 @@ fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, WriteDispa
 mod tests {
     use super::*;
 
+    #[path = "../../../tests/unit/write_dispatch/tests/reply_receiving.rs"]
     mod reply_receiving_tests;
     use ng_gateway_sdk::{
         control_operation::{ControlOperationState, ControlReceipt},

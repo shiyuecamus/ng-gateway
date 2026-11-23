@@ -11,7 +11,7 @@ use actix_web::{http::Method, web};
 use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, WebResult};
 use ng_gateway_models::{
-    constants::SYSTEM_ADMIN_ROLE_CODE, enums::common::Status, rbac::PermRule, PermChecker,
+    enums::common::Status, rbac::PermRule, rbac::SYSTEM_ADMIN_ROLE_CODE, PermChecker,
 };
 use ng_gateway_repository::{menu::MenuRepository, role::RoleRepository};
 use tracing::{info, instrument};
@@ -133,5 +133,5 @@ async fn accessable_tree(
 }
 
 #[cfg(test)]
-#[path = "menu/menu_tests.rs"]
+#[path = "../../../tests/unit/api/boot/menu/menu.rs"]
 mod receiving_tests;

@@ -71,5 +71,5 @@ impl ControlError {
 }
 
 #[cfg(test)]
-#[path = "receiving_tests.rs"]
+#[path = "../../tests/unit/control_operation/receiving.rs"]
 mod tests;

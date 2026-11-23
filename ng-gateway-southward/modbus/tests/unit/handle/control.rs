@@ -39,8 +39,7 @@ use tokio_modbus::slave::Slave;
 #[cfg(unix)]
 use tokio_serial::{ClearBuffer, SerialPort, SerialPortBuilderExt, SerialStream};
 
-#[path = "../../../../../ng-gateway-sdk/tests/support/control_context.rs"]
-mod control_context;
+use ng_gateway_test_support::control_context;
 
 #[derive(Debug, Default)]
 struct Probe {

@@ -1,5 +1,6 @@
 //! Explicit supported engineering fields; the converter remains authoritative.
 #[cfg(test)]
+#[path = "../tests/unit/metadata/import.rs"]
 mod import_tests;
 
 use ng_gateway_sdk::{

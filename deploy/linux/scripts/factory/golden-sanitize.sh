@@ -13,16 +13,13 @@ set -euo pipefail
 #   - remove NetworkManager saved Wi-Fi profiles
 #   - clear first-boot marker so cloned devices re-run initialization
 #
-# Optional flags:
-#   --keep-db    Preserve /var/lib/ng-gateway/ng-gateway.db* for project-template images
-#   --poweroff   Power off the device after cleanup completes
+# Pass --poweroff to power off after cleanup and verification.
 
 SCRIPT_NAME="$(basename "$0")"
 LOG_TAG="[golden-sanitize]"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../shared/_common.sh"
 
-KEEP_DB=0
 POWER_OFF=0
 
 usage() {
@@ -30,13 +27,11 @@ usage() {
 Usage: ${SCRIPT_NAME} [OPTIONS]
 
 Options:
-  --keep-db     Preserve ng-gateway database files for project-template images
   --poweroff    Power off the device after cleanup completes
   -h, --help    Show this help
 
 Examples:
   sudo ${SCRIPT_NAME}
-  sudo ${SCRIPT_NAME} --keep-db
   sudo ${SCRIPT_NAME} --poweroff
 EOF
   exit 0
@@ -44,7 +39,6 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --keep-db)  KEEP_DB=1; shift ;;
     --poweroff) POWER_OFF=1; shift ;;
     -h|--help)  usage ;;
     *)          die "Unknown option: $1" ;;
@@ -52,15 +46,19 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_root
+require_commands systemctl cmp
+runtime_dir="/var/lib/ng-gateway"
+config_dir="/etc/ng-gateway"
+package_dir="/opt/ng-gateway"
+[[ -x "${package_dir}/scripts/initialize-config.sh" && -f "${package_dir}/gateway.toml" ]] ||
+  die "Install the production package before preparing the image"
+[[ -d "$runtime_dir" && ! -L "$runtime_dir" && -d "$config_dir" && ! -L "$config_dir" ]] ||
+  die "Factory state directories must belong to the installed gateway"
 
 log "=========================================="
 log "NG Gateway Golden Sample Sanitizer"
 log "=========================================="
-if [[ ${KEEP_DB} -eq 1 ]]; then
-  log "Profile: project-template (database preserved)"
-else
-  log "Profile: empty-template (database removed)"
-fi
+log "Profile: empty production template"
 log "=========================================="
 
 # Stop gateway-managed services so files are quiescent before cleanup.
@@ -70,9 +68,11 @@ for unit in \
   ng-gateway-dnsmasq.service \
   ng-gateway-ap-setup.service \
   ng-gateway-ap-auto.service; do
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl stop "${unit}" 2>/dev/null || true
-  fi
+  service_state=$(systemctl show -p LoadState --value "$unit")
+  [[ "$service_state" == not-found ]] && continue
+  systemctl stop "$unit" || die "Could not stop $unit before sanitizing"
+  [[ "$(systemctl show -p ActiveState --value "$unit")" == inactive ]] ||
+    die "Service $unit has not retired"
 done
 
 log "Removing machine identity..."
@@ -83,15 +83,16 @@ log "Removing SSH host keys..."
 rm -f /etc/ssh/ssh_host_*
 
 log "Cleaning NG Gateway runtime state..."
-if [[ ${KEEP_DB} -eq 0 ]]; then
-  rm -f /var/lib/ng-gateway/ng-gateway.db
-  rm -f /var/lib/ng-gateway/ng-gateway.db-wal
-  rm -f /var/lib/ng-gateway/ng-gateway.db-shm
-else
-  log "  Keeping database files as requested"
-fi
-rm -rf /var/lib/ng-gateway/logs/*
-rm -rf /var/lib/ng-gateway/certs/*
+for directory in data certs pki logs ap config; do
+  rm -rf -- "${runtime_dir}/${directory}"
+done
+rm -f -- "${runtime_dir}/ng-gateway.db" "${runtime_dir}/ng-gateway.db-"*
+rm -rf -- "${runtime_dir}/ng-gateway.db.identity"
+install -d -m 0700 "${runtime_dir}/data" "${runtime_dir}/certs" "${runtime_dir}/pki"
+rm -f -- "${config_dir}/gateway.toml" "${config_dir}/env" "${config_dir}/ap-env" \
+  "${config_dir}/hostapd.conf" "${config_dir}/dnsmasq-ap.conf" "${config_dir}/.ap-config.intent"
+bash "${package_dir}/scripts/initialize-config.sh" "${runtime_dir}/config" \
+  "${config_dir}/gateway.toml" "${package_dir}/gateway.toml"
 
 log "Removing saved NetworkManager Wi-Fi profiles..."
 for profile in /etc/NetworkManager/system-connections/*.nmconnection; do
@@ -102,7 +103,9 @@ for profile in /etc/NetworkManager/system-connections/*.nmconnection; do
 done
 
 log "Clearing first-boot completion marker..."
-rm -f /var/lib/ng-gateway/.first-boot-done /var/lib/ng-gateway/.ap-bootstrap-pending
+rm -f -- "${runtime_dir}/.first-boot-done"
+install -m 0600 /dev/null "${runtime_dir}/.ap-bootstrap-pending"
+systemctl enable ng-gateway-first-boot.service ng-gateway-ap-bootstrap.service ng-gateway.service
 
 if command -v apt-get >/dev/null 2>&1; then
   log "Cleaning APT caches..."
@@ -133,8 +136,7 @@ fi
 
 log "Syncing filesystem buffers..."
 sync
-sync
-sync
+bash "${SCRIPT_DIR}/verify-empty-root.sh" /
 
 log ""
 log "Golden sample cleanup complete."

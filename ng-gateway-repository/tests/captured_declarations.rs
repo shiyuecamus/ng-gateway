@@ -29,8 +29,8 @@ use sea_orm::{
 };
 use std::error::Error;
 
-async fn database() -> Result<DatabaseConnection, Box<dyn Error>> {
-    let mut options = ConnectOptions::new("sqlite::memory:");
+async fn database(url: &str) -> Result<DatabaseConnection, Box<dyn Error>> {
+    let mut options = ConnectOptions::new(url);
     options.max_connections(1);
     let db = Database::connect(options).await?;
     ng_gateway_storage::boot::initialize(&db).await?;
@@ -109,7 +109,7 @@ fn contract() -> IedContract {
 #[tokio::test]
 async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_revision_advance(
 ) -> Result<(), Box<dyn Error>> {
-    let db = database().await?;
+    let db = database("sqlite::memory:").await?;
     let revision = "1".parse()?;
     let tx = db.begin().await?;
     assert!(matches!(
@@ -133,6 +133,16 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
         created_at: Utc::now(),
     };
     let tx = db.begin().await?;
+    tx.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO channel(id,driver_id,name,connection_policy,driver_config) VALUES(513,1,'next batch','{}','{}')",
+    ))
+    .await?;
+    ChannelConfigurationRepository::insert_initial(&tx, 513).await?;
+    let next_batch = EngineeringPublicationRecord {
+        channel_id: 513,
+        ..record.clone()
+    };
     let limits = EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default());
     let small = EngineeringPublicationQuotaLimits {
         max_publication_bytes: EngineeringPublicationQuotaLimits::MIN_BYTES,
@@ -162,7 +172,23 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
     )
     .await?;
     assert_eq!(inserted, PublicationInsert::Inserted);
+    assert_eq!(
+        EngineeringPublicationRepository::insert(&tx, &next_batch, "{}", None, &[], &limits)
+            .await?,
+        PublicationInsert::Inserted
+    );
     tx.commit().await?;
+    // Require a publication from each chunk and repeat one ID across the boundary.
+    let mut wanted: Vec<i32> = (1..=513).collect();
+    wanted.push(1);
+    let listed = EngineeringPublicationRepository::list_current(&db, &wanted).await?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed.get(&1), Some(&record));
+    assert_eq!(listed.get(&513), Some(&next_batch));
+    assert_eq!(
+        EngineeringPublicationRepository::current(&db, 1).await?,
+        Some(record.clone())
+    );
     let tx = db.begin().await?;
     let captured = EngineeringPublicationRepository::capture_declarations(
         &tx,
@@ -184,6 +210,12 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
     ));
     tx.rollback().await?;
     ChannelConfigurationRepository::advance(&db, 1, 1).await?;
+    let listed = EngineeringPublicationRepository::list_current(&db, &wanted).await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed.get(&513), Some(&next_batch));
+    assert!(EngineeringPublicationRepository::current(&db, 1)
+        .await?
+        .is_none());
     let tx = db.begin().await?;
     assert!(matches!(
         EngineeringPublicationRepository::capture_declarations(
@@ -214,11 +246,115 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
     Ok(())
 }
 
+/// Activation verifies each distinct immutable original across every digest page.
+#[tokio::test]
+async fn activation_reads_all_originals_in_digest_order() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("publication.sqlite");
+    let db = database(&format!("sqlite://{}?mode=rwc", path.display())).await?;
+    let shared_document_and_dependency = AssetDigest::from([4; 32]);
+    let dependency_source = EngineeringAssetRepository::get(&db, shared_document_and_dependency)
+        .await?
+        .ok_or("missing standard reference")?
+        .source;
+    let mut dependencies = vec![shared_document_and_dependency];
+    for digest in (5..=37).map(|byte| AssetDigest::from([byte; 32])) {
+        EngineeringAssetRepository::insert(
+            &db,
+            &AssetInfo {
+                digest,
+                size_bytes: 1,
+                source: dependency_source.clone(),
+                imported_by: "user:1".into(),
+                created_at: Utc::now(),
+            },
+        )
+        .await?;
+        dependencies.push(digest);
+    }
+    let record = EngineeringPublicationRecord {
+        channel_id: 1,
+        desired_revision: "1".into(),
+        base_revision: None,
+        source_digest: AssetDigest::from([2; 32]),
+        preview_digest: AssetDigest::from([3; 32]),
+        published_by: "user:1".into(),
+        created_at: Utc::now(),
+    };
+    let mut contract = contract();
+    contract.documents.push(DocumentReference {
+        digest: shared_document_and_dependency,
+        roles: vec![DocumentRole::StandardReference],
+        label: "Reference names".into(),
+        locator: None,
+    });
+    let transaction = db.begin().await?;
+    assert_eq!(
+        EngineeringPublicationRepository::insert(
+            &transaction,
+            &record,
+            "{}",
+            Some(&contract),
+            &dependencies,
+            &EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default()),
+        )
+        .await?,
+        PublicationInsert::Inserted
+    );
+    transaction.commit().await?;
+
+    let mut expected = vec![contract.documents[0].digest, record.source_digest];
+    expected.extend(dependencies);
+    let first =
+        EngineeringPublicationRepository::activation_originals_page(&db, 1, 1, None).await?;
+    assert_eq!(first, expected[..32]);
+    let second = EngineeringPublicationRepository::activation_originals_page(
+        &db,
+        1,
+        1,
+        first.last().copied(),
+    )
+    .await?;
+    assert_eq!(second, expected[32..]);
+    assert!(EngineeringPublicationRepository::activation_originals_page(
+        &db,
+        1,
+        1,
+        second.last().copied(),
+    )
+    .await?
+    .is_empty());
+    assert!(
+        EngineeringPublicationRepository::activation_originals_page(&db, 1, 2, None)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// The typed name check binds the name as data and fences the retained channel by ID.
+#[tokio::test]
+async fn engineering_channel_name_check_preserves_identity_and_literal_names(
+) -> Result<(), Box<dyn Error>> {
+    let db = database("sqlite::memory:").await?;
+    assert!(matches!(
+        EngineeringPublicationRepository::check_name(&db, "fixture", None).await,
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    assert!(matches!(
+        EngineeringPublicationRepository::check_name(&db, "fixture", Some(2)).await,
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    EngineeringPublicationRepository::check_name(&db, "fixture", Some(1)).await?;
+    EngineeringPublicationRepository::check_name(&db, "customer's factory", None).await?;
+    Ok(())
+}
+
 /// SQL enforces the same provenance boundary even when a caller bypasses the coordinator.
 #[tokio::test]
 async fn namespace_citations_remain_standard_only_through_atomic_publication_and_capture(
 ) -> Result<(), Box<dyn Error>> {
-    let db = database().await?;
+    let db = database("sqlite::memory:").await?;
     let namespace = AssetDigest::from([4; 32]);
     let record = EngineeringPublicationRecord {
         channel_id: 1,

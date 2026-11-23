@@ -1,7 +1,7 @@
 //! Cargo entry point for the canonical embedded-UI build support.
 
-mod build_support;
+mod embed_ui;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    build_support::run()
+    embed_ui::run()
 }

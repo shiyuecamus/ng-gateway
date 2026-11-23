@@ -22,6 +22,7 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::{info, instrument};
 
 #[cfg(test)]
+#[path = "../../tests/unit/network/service/mod.rs"]
 mod tests;
 
 /// How long cached capabilities remain valid before requiring a refresh.

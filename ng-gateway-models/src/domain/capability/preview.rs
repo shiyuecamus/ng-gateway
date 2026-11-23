@@ -2,8 +2,8 @@
 
 use crate::{
     authentication::Permission,
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     enums::common::{EntityType, Operation},
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
 };
 
 /// Certificate facts have input/output bounds and authority, without an installed native target.

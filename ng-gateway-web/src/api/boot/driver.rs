@@ -15,13 +15,14 @@ use ng_gateway_common::permission::NGPermChecker;
 use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
 use ng_gateway_models::web::input::RequestInput;
 use ng_gateway_models::{
-    constants::{CUSTOM_DIR, DRIVER_DIR, SYSTEM_ADMIN_ROLE_CODE},
     domain::{
         common::{PageResult, PathId},
         driver::{DriverInfo, DriverPageParams, NewDriver, PathEntityId, TemplateQuery},
     },
     enums::common::{EntityType, Operation, SourceType},
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
+    settings::{CUSTOM_DIR, DRIVER_DIR},
     web::WebResponse,
     PermChecker,
 };
@@ -598,5 +599,5 @@ mod route_tests {
 }
 
 #[cfg(test)]
-#[path = "driver/driver_tests.rs"]
+#[path = "../../../tests/unit/api/boot/driver/driver.rs"]
 mod receiving_tests;

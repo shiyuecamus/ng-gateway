@@ -1410,7 +1410,9 @@ fn classify_admission(error: NorthwardError) -> DeliveryFailure {
 mod tests {
     use super::*;
 
+    #[path = "../../../../tests/unit/northward/actor/tests/reply_capacity.rs"]
     mod reply_capacity_tests;
+    #[path = "../../../../tests/unit/northward/actor/tests/reply_receiving.rs"]
     mod reply_receiving_tests;
     use crate::southward::snapshot_cache::SnapshotRevision;
     use async_trait::async_trait;

@@ -499,5 +499,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "snapshot_cache/history_receiving_tests.rs"]
+#[path = "../../tests/unit/southward/snapshot_cache/history_receiving.rs"]
 mod history_receiving_tests;

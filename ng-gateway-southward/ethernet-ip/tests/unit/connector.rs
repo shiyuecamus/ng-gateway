@@ -248,7 +248,7 @@ impl ng_gateway_sdk::supervision::observer::Observer for EpochSource {
     }
 }
 
-use crate::test_support::control_context;
+use ng_gateway_test_support::control_context;
 
 #[tokio::test]
 async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_and_closes(

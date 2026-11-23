@@ -1,13 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[path = "../../ng-gateway-sdk/tests/support/native_budget.rs"]
-mod native_budget;
-
-#[path = "../../ng-gateway-sdk/tests/support/identity_fixture.rs"]
-mod identity_fixture;
+use ng_gateway_test_support::native_budget;
 
 use dashmap::DashMap;
-use identity_fixture::IdentityFixture;
 use ng_gateway_core::{northward::loader::NorthwardLoader, southward::loader::SouthwardLoader};
 use ng_gateway_models::{
     domain::driver::DriverArtifactIdentity, entities::plugin::Model as PluginModel,
@@ -18,6 +13,7 @@ use ng_gateway_sdk::{
     plugin_identity::resident::{NativeImageLimits, NativeImageRegistry},
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
 };
+use ng_gateway_test_support::identity::IdentityFixture;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 

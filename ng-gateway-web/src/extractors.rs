@@ -123,5 +123,5 @@ impl<T: query::Parameters + 'static> FromRequest for ValidatedQuery<T> {
 }
 
 #[cfg(test)]
-#[path = "ingress_tests.rs"]
+#[path = "../tests/unit/ingress.rs"]
 mod ingress_tests;

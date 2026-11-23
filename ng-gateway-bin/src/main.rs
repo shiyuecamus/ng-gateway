@@ -24,7 +24,7 @@ use clap::Parser;
 use ng_gateway_common::{permission::NGPermChecker, NGAppContext};
 use ng_gateway_core::gateway::NGGateway;
 use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{constants::DEFAULT_CONFIG_FILE_NAME, settings::Settings};
+use ng_gateway_models::{settings::Settings, settings::DEFAULT_CONFIG_FILE_NAME};
 use ng_gateway_runtime::{admission::ByteBudget, execution::RuntimeOwner};
 use ng_gateway_storage::{NGCacheProvider, NGDbManager};
 use ng_gateway_web::NGWebServer;

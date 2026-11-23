@@ -79,7 +79,7 @@ done
 # ─── Validate Environment ───
 
 require_root
-require_commands parted partprobe resize2fs e2fsck dumpe2fs sfdisk dd jq blkid findmnt sha256sum
+require_commands parted partprobe resize2fs e2fsck dumpe2fs sfdisk dd jq blkid findmnt sha256sum mount umount mountpoint
 
 case "${COMPRESSION}" in
   zstd) require_commands zstd; COMP_EXT=".zst" ;;
@@ -134,6 +134,16 @@ if [[ "${BOOT_SEPARATE}" == "true" ]] && [[ -n "${BOOT_PART}" ]]; then
     die "Boot partition ${BOOT_PART} is mounted. Ensure eMMC is fully unmounted."
   fi
 fi
+
+# Check the source before resizing and the exported partition before signing its manifest.
+verify_root() (
+  local mount_dir
+  mount_dir=$(mktemp -d)
+  trap 'if mountpoint -q "$mount_dir"; then umount "$mount_dir"; fi; rmdir "$mount_dir"' EXIT
+  mount -t ext4 -o "ro,noload${2:+,$2}" -- "$1" "$mount_dir"
+  bash "${SCRIPT_DIR}/verify-empty-root.sh" "$mount_dir"
+)
+verify_root "${ROOT_PART}" ""
 
 # ─── Detect Allwinner (sunxi) bootloader overlap ───
 #
@@ -297,6 +307,8 @@ if [[ "${SUNXI_BOOTLOADER}" == "true" ]] && [[ -n "${SUNXI_BL_BACKUP}" ]]; then
   log "  6a-sunxi) Restoring Allwinner bootloader into raw image..."
   restore_sunxi_bootloader "${IMG_PATH}" "${SUNXI_BL_BACKUP}"
 fi
+
+verify_root "${IMG_PATH}" "loop,offset=$((ROOT_START_SECTOR * SECTOR_SIZE)),sizelimit=${TARGET_PART_BYTES}"
 
 RAW_SHA256=$(sha256sum "${IMG_PATH}" | awk '{print $1}')
 echo "${RAW_SHA256}  $(basename "${IMG_PATH}")" > "${IMG_PATH}.sha256"

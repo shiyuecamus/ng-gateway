@@ -12,7 +12,6 @@ use actix_web::web;
 use ng_gateway_error::{web::WebError, WebResult};
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, Permission},
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         common::PathId,
         configuration::ConfigurationState,
@@ -25,6 +24,7 @@ use ng_gateway_models::{
         },
     },
     enums::common::EntityType,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     web::{input::RequestInput, WebResponse},
 };
 use ng_gateway_repository::{app::AppRepository, app_queue_quota::AppQueueQuotaRecord};

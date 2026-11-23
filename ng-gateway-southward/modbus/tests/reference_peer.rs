@@ -32,6 +32,7 @@ use ng_gateway_sdk::{
     transform::Transform,
     value::NGValue,
 };
+use ng_gateway_test_support::control_context;
 use serde_json::Value;
 use std::{
     error::Error,
@@ -44,8 +45,6 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
-#[path = "../../../ng-gateway-sdk/tests/support/control_context.rs"]
-mod control_context;
 /// This read-only fixture owns generation retirement; it never acknowledges Core acceptance.
 #[derive(Debug)]
 struct Generation(AtomicBool);

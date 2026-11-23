@@ -21,7 +21,6 @@ use ng_gateway_common::{
 use ng_gateway_error::{rbac::RBACError, web::WebError, NGError, NGResult, WebResult};
 use ng_gateway_models::{
     authentication::Permission,
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         common::PathId,
         resource_quota::{
@@ -104,6 +103,7 @@ use ng_gateway_models::{
         },
     },
     rbac::PermRule,
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::WebUiMode,
     web::{input::RequestInput, WebResponse},
     Gateway, PermChecker,

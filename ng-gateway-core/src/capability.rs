@@ -1,6 +1,7 @@
 //! Host-owned registered observation dispatch, admission and exact runtime fences.
 
 #[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/unit/capability/cold_allocation.rs"]
 pub(crate) mod cold_allocation_tests;
 mod preview;
 mod quota;
@@ -14,7 +15,6 @@ use maitake_sync::{blocking::Mutex as CreditMutex, spin::Spinlock};
 use ng_gateway_error::{auth::AuthError, NGError, NGResult};
 use ng_gateway_models::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
-    constants::SYSTEM_ADMIN_ROLE_CODE,
     domain::{
         capability::{
             Capabilities, CapabilityBinding, CapabilityDefinition, CapabilityInventory,
@@ -23,6 +23,7 @@ use ng_gateway_models::{
         },
         resource_quota::{capability_admission::CapabilityAdmissionQuotaSnapshot, QuotaAmount},
     },
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::CapabilitySettings,
 };
 use ng_gateway_runtime::{

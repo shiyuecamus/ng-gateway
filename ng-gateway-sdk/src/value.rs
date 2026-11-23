@@ -1785,5 +1785,5 @@ mod scalar_json_tests {
 }
 
 #[cfg(test)]
-#[path = "value/receiving_tests.rs"]
+#[path = "../tests/unit/value/receiving.rs"]
 mod receiving_tests;

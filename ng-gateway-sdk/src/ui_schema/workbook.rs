@@ -598,4 +598,5 @@ pub(super) fn range<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/ui_schema/workbook/mod.rs"]
 mod tests;

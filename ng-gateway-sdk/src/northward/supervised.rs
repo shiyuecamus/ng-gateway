@@ -43,7 +43,7 @@ enum PluginLifecycle {
 }
 
 #[cfg(test)]
-#[path = "supervised_tests.rs"]
+#[path = "../../tests/unit/northward/supervised.rs"]
 mod tests;
 
 /// An SDK-supervised `Plugin` backed by `SupervisorLoop`.

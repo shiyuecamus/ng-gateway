@@ -1,5 +1,7 @@
 //! Isolated native transport tests. No field-device addresses are used.
+
 use ng_gateway_sdk::collection::plan::CollectionPlan;
+use ng_gateway_test_support::control_context;
 #[path = "handle/authority.rs"]
 mod authority;
 use crate::test_support::native::{execute_native_control, read_physical};
@@ -23,10 +25,7 @@ use ng_gateway_sdk::{
     value::NGValue,
 };
 
-use crate::test_support::{
-    control_context,
-    fixture::{connected, ManagedFixture},
-};
+use crate::test_support::fixture::{connected, ManagedFixture};
 
 use rust_ethernet_ip::{
     client::{

@@ -25,7 +25,6 @@ use std::{
 use uuid::Uuid;
 
 const SELECT: &str = "SELECT d.record_sequence,o.operation_id,o.principal,o.scope,o.channel_id,o.device_id,o.authority_id,o.state,o.created_at,o.updated_at FROM control_operation_discovery d JOIN control_operation o ON o.operation_id=d.operation_id WHERE 1=1";
-const UNRESOLVED: &str = " AND d.state NOT IN ('serviceAccepted','partialServiceAccepted','partialProtocolCompleted','protocolSucceeded','protocolRejected','failedBeforeDispatch','cancelled','expired','resolvedByOperator')";
 const ORDER: &str = " ORDER BY d.record_sequence DESC LIMIT ?";
 
 impl ControlOperationRepository {
@@ -77,7 +76,12 @@ impl ListSql {
     ) -> Result<Self, ControlError> {
         let clauses = [
             (search.principal.is_some(), " AND d.principal=?"),
-            (search.unresolved_only, UNRESOLVED),
+            (search.unresolved_only, " AND d.state NOT IN ("),
+            (
+                search.unresolved_only,
+                ControlOperationState::TERMINAL_SQL_VALUES,
+            ),
+            (search.unresolved_only, ")"),
             (search.state.is_some(), " AND d.state=?"),
             (search.channel_id.is_some(), " AND d.channel_id=?"),
             (search.device_id.is_some(), " AND d.device_id=?"),
@@ -532,13 +536,13 @@ impl<'a> PageReceiving<'a> {
 }
 
 #[cfg(test)]
-#[path = "list_tests.rs"]
+#[path = "../../tests/unit/control_operation/list.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "list_fixture.rs"]
+#[path = "../../tests/unit/control_operation/discovery_rows.rs"]
 mod fixture;
 
 #[cfg(test)]
-#[path = "list_native_tests.rs"]
+#[path = "../../tests/unit/control_operation/list_native.rs"]
 mod native_tests;

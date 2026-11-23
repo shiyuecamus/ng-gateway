@@ -260,5 +260,5 @@ pub struct ControlIdentityQuery {
 }
 
 #[cfg(test)]
-#[path = "control_request/status_tests.rs"]
+#[path = "../../tests/unit/domain/control_request/status.rs"]
 mod status_tests;

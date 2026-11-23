@@ -558,5 +558,5 @@ fn apply_producer_config(config: &mut ClientConfig, producer: &KafkaProducerConf
 }
 
 #[cfg(test)]
-#[path = "native_tests.rs"]
+#[path = "../tests/unit/native.rs"]
 mod native_tests;

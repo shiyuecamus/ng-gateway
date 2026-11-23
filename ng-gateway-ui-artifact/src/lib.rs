@@ -937,5 +937,5 @@ mod faults {
 }
 
 #[cfg(test)]
-#[path = "artifact_tests.rs"]
+#[path = "../tests/unit/artifact.rs"]
 mod artifact_tests;

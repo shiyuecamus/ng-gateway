@@ -1,12 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[path = "support/native_budget.rs"]
-mod native_budget;
+use ng_gateway_test_support::native_budget;
 
-#[path = "support/identity_fixture.rs"]
-mod identity_fixture;
-
-use identity_fixture::IdentityFixture;
 use libloading::Library;
 use ng_gateway_sdk::{
     error::{DriverError, NorthwardError},
@@ -18,6 +13,7 @@ use ng_gateway_sdk::{
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
     southward::probe::probe_driver_library,
 };
+use ng_gateway_test_support::identity::IdentityFixture;
 
 #[test]
 fn real_library_with_exact_host_identity_passes_both_namespaces(

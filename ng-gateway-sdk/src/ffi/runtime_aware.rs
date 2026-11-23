@@ -64,7 +64,7 @@ use tokio_util::{context::TokioContext, sync::CancellationToken, task::AbortOnDr
 use tracing::{info_span, warn, Instrument};
 
 #[cfg(test)]
-#[path = "runtime_aware_tests.rs"]
+#[path = "../../tests/unit/ffi/runtime_aware.rs"]
 mod tests;
 
 // --------------------------------------------------------------------------
@@ -830,7 +830,7 @@ struct PluginShutdown {
 }
 
 #[cfg(test)]
-#[path = "runtime_aware_plugin_tests.rs"]
+#[path = "../../tests/unit/ffi/runtime_aware_plugin.rs"]
 mod plugin_tests;
 
 struct RuntimeAwarePlugin {

@@ -9,6 +9,7 @@ umask 077
 
 runtime_dir="/var/lib/ng-gateway"
 config_dir="/etc/ng-gateway"
+active_config="${runtime_dir}/config/gateway.toml"
 opt_dir="/opt/ng-gateway"
 systemd_dir="/lib/systemd/system"
 
@@ -57,10 +58,9 @@ if [[ ! "${runtime_dir}/drivers/builtin" -ef "${opt_dir}/drivers/builtin" ||
   exit 1
 fi
 
-# Copy default config on first install (do not overwrite users' config).
-if [[ ! -f "${config_dir}/gateway.toml" && -f "${opt_dir}/gateway.toml" ]]; then
-  cp -f "${opt_dir}/gateway.toml" "${config_dir}/gateway.toml"
-fi
+# The active file is written by the gateway inside its writable state directory.
+bash "${opt_dir}/scripts/initialize-config.sh" "${runtime_dir}/config" \
+  "${config_dir}/gateway.toml" "${opt_dir}/gateway.toml"
 
 # Create an optional environment override file.
 if [[ ! -f "${config_dir}/env" ]]; then
@@ -158,7 +158,7 @@ Runtime directory (WorkingDirectory):
   ${runtime_dir}
 
 Edit configuration:
-  ${config_dir}/gateway.toml
+  ${active_config}
 
 Optional environment overrides:
   ${config_dir}/env
@@ -180,7 +180,7 @@ Service management (systemd):
   - restart: systemctl restart ng-gateway
   - enable:  systemctl enable --now ng-gateway
 
-Health checks (defaults from ${config_dir}/gateway.toml):
+Health checks (defaults from ${active_config}):
   - HTTP:  curl -fsS http://127.0.0.1:8978/health   # -> OK
   - HTTPS: curl -kfsS https://127.0.0.1:8979/health # if enabled (self-signed: -k)
 
@@ -193,7 +193,7 @@ First administrator sign-in:
     bootstrap-admin.json, which contains the one-time credentials.
 
 Manual run (without systemd):
-  cd ${runtime_dir} && ${opt_dir}/bin/ng-gateway-bin --config ${config_dir}/gateway.toml
+  cd ${runtime_dir} && ${opt_dir}/bin/ng-gateway-bin --config ${active_config}
 
 ============================================================
 

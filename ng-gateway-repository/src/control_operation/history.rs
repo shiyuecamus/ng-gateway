@@ -368,19 +368,26 @@ fn acquire(error: sqlx::Error) -> ControlError {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_operation/history/baseline.rs"]
 mod baseline;
 #[cfg(test)]
+#[path = "../../tests/unit/control_operation/history/database.rs"]
 mod fixture;
 #[cfg(test)]
+#[path = "../../tests/unit/control_operation/history/native.rs"]
 mod native_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/control_operation/history/mod.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_operation/history/read_operation.rs"]
 mod read_operation_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_operation/history/replay.rs"]
 mod replay_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/control_operation/history/registration.rs"]
 mod registration_tests;

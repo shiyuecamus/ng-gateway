@@ -3,6 +3,12 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::authentication::{AuthenticatedPrincipal, AuthenticationAuthority};
 
+/// Durable role code for the gateway installation administrator.
+pub const SYSTEM_ADMIN_ROLE_CODE: &str = "SYSTEM_ADMIN";
+
+/// Default display name of the seeded installation administrator role.
+pub const SYSTEM_ADMIN_ROLE_NAME: &str = "系统管理员";
+
 /// One verified principal and the shared current authority used by a request.
 #[derive(Clone)]
 pub struct AuthorizationContext {

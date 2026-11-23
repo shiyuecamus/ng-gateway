@@ -3802,6 +3802,7 @@ dependencies = [
  "futures",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
+ "ng-gateway-test-support",
  "ng-proto-dlt645",
  "serde",
  "serde_json",
@@ -3829,6 +3830,7 @@ dependencies = [
  "hex",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
+ "ng-gateway-test-support",
  "nix 0.31.3",
  "rustls-pki-types",
  "serde",
@@ -3856,6 +3858,7 @@ dependencies = [
  "futures",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
+ "ng-gateway-test-support",
  "rust-ethernet-ip",
  "rust-ethernet-ip-protocol",
  "rust-ethernet-ip-tag-path",
@@ -3961,6 +3964,7 @@ dependencies = [
  "futures",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
+ "ng-gateway-test-support",
  "serde",
  "serde_json",
  "serde_repr",
@@ -4160,6 +4164,7 @@ dependencies = [
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "ng-gateway-storage",
+ "ng-gateway-test-support",
  "ng-gateway-utils",
  "ng-proto-iec61850",
  "nix 0.31.3",
@@ -4333,6 +4338,7 @@ dependencies = [
  "libloading 0.9.0",
  "maitake-sync",
  "ng-gateway-runtime",
+ "ng-gateway-test-support",
  "once_cell",
  "quick-xml",
  "rand 0.10.3",
@@ -4372,6 +4378,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ng-gateway-test-support"
+version = "0.0.0-boot"
+dependencies = [
+ "async-trait",
+ "ng-gateway-runtime",
+ "ng-gateway-sdk",
+ "serde_json",
+ "tokio-util",
  "uuid",
 ]
 

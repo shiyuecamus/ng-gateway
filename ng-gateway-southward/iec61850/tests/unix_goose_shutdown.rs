@@ -33,7 +33,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[path = "common/goose_receiver_fixture.rs"]
+#[path = "common/goose_receiver.rs"]
 mod fixture;
 const MEMBERS: [Shape; 1] = [Shape::Boolean];
 

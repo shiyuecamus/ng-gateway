@@ -167,5 +167,5 @@ fn is_etag_match(req: &HttpRequest, etag: &HeaderValue) -> bool {
 }
 
 #[cfg(test)]
-#[path = "branding_tests.rs"]
+#[path = "../../../tests/unit/api/public/branding.rs"]
 mod tests;

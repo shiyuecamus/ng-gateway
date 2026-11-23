@@ -21,6 +21,7 @@ use std::{
 };
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/network/platform/macos/data/mod.rs"]
 mod tests;
 
 /// Scratch row storage owns address capacities until the actual DTO receiver accepts them.

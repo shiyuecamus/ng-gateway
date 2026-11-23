@@ -625,21 +625,21 @@ pub fn canonical_credit(original: &ByteBudget, value: &Value) -> Result<ByteLeas
 }
 
 #[cfg(test)]
-#[path = "json_copy_tests.rs"]
+#[path = "../tests/unit/json_copy.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "json_copy/receiving_tests.rs"]
+#[path = "../tests/unit/json_copy/receiving.rs"]
 mod receiving_tests;
 
 #[cfg(test)]
-#[path = "json_copy/slice_tests.rs"]
+#[path = "../tests/unit/json_copy/slice.rs"]
 mod slice_tests;
 
 #[cfg(test)]
-#[path = "json_copy/registration_target_tests.rs"]
+#[path = "../tests/unit/json_copy/registration_target.rs"]
 mod registration_target_tests;
 
 #[cfg(test)]
-#[path = "json_copy/into_tests.rs"]
+#[path = "../tests/unit/json_copy/into.rs"]
 mod into_tests;

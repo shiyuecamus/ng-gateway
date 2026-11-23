@@ -1,4 +1,4 @@
-mod build_support;
+mod build_identity;
 
 use std::{env, fs, path::PathBuf};
 
@@ -10,12 +10,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let boot_contract = "boot";
 
-    let identity = build_support::build_identity(&manifest_dir)?;
+    let identity = build_identity::build_identity(&manifest_dir)?;
     println!("cargo:rustc-env=NG_SDK_BUILD_ID={}", identity.id);
     for path in identity.inputs {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    for key in build_support::TRACKED_ENV {
+    for key in build_identity::TRACKED_ENV {
         println!("cargo:rerun-if-env-changed={key}");
     }
     for key in identity.environment {
