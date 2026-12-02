@@ -89,7 +89,9 @@ jobs:
           python3.13 -B ng-gateway-xtask/policy/phase-01/qualify_wire_schema.py \
             "$RUNNER_TEMP/ng-gateway-wire-contract"
       - name: Install the locked UI formatting tools
-        run: pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
+        run: |
+          pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
+          pnpm --dir ng-gateway-ui run postinstall
       - name: Verify generated management declarations
         run: |
           python3.13 -B ng-gateway-xtask/policy/phase-01/page_contract_codegen.py \

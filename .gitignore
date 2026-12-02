@@ -70,7 +70,11 @@ dist/
 /roadmap/
 
 # Local docs (deployment guides, etc.)
-/docs/
+/docs/**
+# The Phase-01 ledger reads its technical plan from a clean checkout.
+!/docs/architecture-refactor/
+!/docs/architecture-refactor/phases/
+!/docs/architecture-refactor/phases/phase-01-engineering-foundation.md
 
 # By default, don't ignore .github directory!
 !.github/
